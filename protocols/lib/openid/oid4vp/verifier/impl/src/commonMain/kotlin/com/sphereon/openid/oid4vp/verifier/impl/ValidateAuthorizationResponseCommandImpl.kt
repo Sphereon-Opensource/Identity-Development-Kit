@@ -127,6 +127,28 @@ import kotlin.time.Instant
 
 import dev.zacsweers.metro.ExposeImplBinding
 
+/**
+ * Status references as stored on the verification evidence. Kept: every field the later re-check needs to address the
+ * status entry and verify its MSO-pinned revocation chain (mechanism, uri, index, purpose, identifier, statusSize and
+ * `certificate`, the issuer-signed MSO pin). Cleared: `trustedCertificates`, the verifier's policy-resolved trust roots,
+ * which a re-check resolves again from the trust domains.
+ */
+internal fun storedStatusReferences(references: List<CredentialStatusReference>): List<CredentialStatusReference> =
+    references.map { it.copy(trustedCertificates = null) }
+
+/** The verified status recorded on the evidence of one credential, with the status references it resolved. */
+internal fun verifiedCredentialStatus(
+    evaluation: CredentialStatusEvaluation,
+    policy: CredentialStatusPolicy,
+): VerifiedCredentialStatus =
+    VerifiedCredentialStatus(
+        evaluation = VerifiedCredentialStatusOutcome.valueOf(evaluation.decision.name),
+        resolvedValues = evaluation.resolved.map { it.value },
+        required = policy.requireStatus,
+        rejectOnUnresolvable = policy.rejectOnUnresolvable,
+        references = storedStatusReferences(evaluation.references),
+    )
+
 /** Appendix A.4 binds a DC API presentation to the browser Origin, even for a signed request. */
 internal fun holderBindingClientId(request: AuthorizationRequest): String? {
     if (request.responseMode != ResponseMode.DC_API.value && request.responseMode != ResponseMode.DC_API_JWT.value) {
@@ -1070,12 +1092,7 @@ class ValidateAuthorizationResponseCommandImpl(
         issuer = issuer,
         trust = trust,
         temporalFacts = temporalFacts,
-        status = VerifiedCredentialStatus(
-            evaluation = VerifiedCredentialStatusOutcome.valueOf(evaluation.decision.name),
-            resolvedValues = evaluation.resolved.map { it.value },
-            required = policy.requireStatus,
-            rejectOnUnresolvable = policy.rejectOnUnresolvable,
-        ),
+        status = verifiedCredentialStatus(evaluation, policy),
     )
 
     private suspend fun doExecuteInternal(

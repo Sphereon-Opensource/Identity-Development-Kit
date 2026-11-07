@@ -2,6 +2,7 @@ package com.sphereon.openid.oid4vp.verifier
 
 import kotlinx.serialization.Serializable
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.statuslist.CredentialStatusReference
 
 /** Server-produced verification facts. Absence on historical sessions is not successful verification. */
 @Serializable
@@ -18,7 +19,14 @@ data class VerifiedCredentialEvidence(
     val temporalFacts: VerifiedCredentialTemporalFacts? = null,
 )
 
-/** Deliberately omits status-list addresses and technical diagnostics. */
+/**
+ * Omits technical diagnostics. [references] keep the status-list addresses so a later check can re-resolve the
+ * credential's status. Kept fields: mechanism, uri, index, purpose, identifier, statusSize and `certificate`. The
+ * `certificate` is the issuer-signed MSO pin for the revocation CWT chain, not a trust root, and a re-check needs it.
+ * Cleared field: `trustedCertificates`, the verifier's policy-resolved trust roots, because a later check resolves
+ * trust again from the trust domains and the stored evidence must not pin them. Empty when the credential carried
+ * no status reference.
+ */
 @Serializable
 @JsExportCompat
 data class VerifiedCredentialStatus(
@@ -26,6 +34,8 @@ data class VerifiedCredentialStatus(
     val resolvedValues: List<Int> = emptyList(),
     val required: Boolean,
     val rejectOnUnresolvable: Boolean,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val references: List<CredentialStatusReference> = emptyList(),
 )
 
 @Serializable

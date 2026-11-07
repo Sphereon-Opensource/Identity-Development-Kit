@@ -1629,8 +1629,10 @@ class JwsMockedErrorPathsTest {
             val result = command.execute(args)
 
             assertTrue(result.isOk, "Should succeed with embedded JWK")
-            // Note: Whether it's valid depends on the mock signature service
-            assertTrue(result.value.isValid, "Should be valid with mocked signature service")
+            // A header-embedded public key is verified locally, never by the signature service; this
+            // placeholder key and signature do not verify.
+            assertFalse(result.value.isValid, "A placeholder embedded key does not verify")
+            coVerify(exactly = 0) { mockSignatureService.isValidRawSignature(any(), any(), any()) }
         }
 
     @Test
@@ -2045,7 +2047,10 @@ class JwsMockedErrorPathsTest {
             val result = command.execute(args)
 
             assertTrue(result.isOk, "Should succeed with ExternalIdentifierResult")
-            assertTrue(result.value.isValid, "Should be valid")
+            // An external result carries public material, so it is verified locally; this placeholder
+            // key and signature do not verify, and the signature service is never asked.
+            assertFalse(result.value.isValid, "A placeholder external key does not verify")
+            coVerify(exactly = 0) { mockSignatureService.isValidRawSignature(any(), any(), any()) }
         }
 
     @Test

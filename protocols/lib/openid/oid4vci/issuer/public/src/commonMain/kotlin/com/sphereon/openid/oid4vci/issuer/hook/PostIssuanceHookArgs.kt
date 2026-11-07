@@ -67,6 +67,11 @@ data class PostIssuanceHookArgs(
      * (e.g. walk-up self-attestation); in that case [subject] may be null.
      */
     val subject: String? = null,
+    /**
+     * The identity under which [PreSigningReservation.reserve] admitted this issuance, present for a session with a
+     * [boundUsageToken]. A hook reports against this reservation instead of deciding anything itself.
+     */
+    val reservationId: String? = null,
 )
 
 /**

@@ -222,6 +222,24 @@ class VerifyJwsCommandImpl(
                     continue
                 }
 
+                // alg is a required protected-header parameter (RFC 7515 4.1.1). Without it the verifier would fall back
+                // to the resolved key's own default algorithm, so the identifier path refuses it like the pinned-JWKS path.
+                if (algValue == null) {
+                    log.warn("JWS_VERIFICATION_FAILED stage=protected-header reason=algorithm_missing signatureIndex=$index")
+                    errorMessages.add("Signature $index: Missing 'alg' in JWS header")
+                    anyResolutionFailed = true
+                    signaturesWithIdentifiers.add(
+                        JwsJsonSignatureWithIdentifier(
+                            protected = signature.protected,
+                            parsedProtectedHeader = protectedHeader,
+                            header = signature.header,
+                            signature = signature.signature,
+                            identifier = null,
+                        ),
+                    )
+                    continue
+                }
+
                 // Resolve identifier from header or use provided identifier
                 stage = "identifier-resolution"
                 val identifierResult =
@@ -317,15 +335,23 @@ class VerifyJwsCommandImpl(
                 // Decode signature
                 val signatureBytes = signature.signature.decodeFrom(Encoding.BASE64URL)
 
-                // Validated X.509 and JWKS URL results carry resolved public keys. After the
-                // trust and compatibility gates above, verify with the protected algorithm;
-                // an unconstrained RSA certificate does not choose a JOSE padding or digest.
+                // Validated X.509 and JWKS URL results, a header-embedded JWK and any other external
+                // result carry resolved public keys. Only X.509 and JWKS URL results passed a trust
+                // gate above; an embedded JWK is caller-supplied and proves key possession only, with
+                // trust left to the caller. After the compatibility gate above,
+                // verify them locally with the protected algorithm; an unconstrained RSA certificate
+                // does not choose a JOSE padding or digest. Public verification is local math and
+                // needs no KMS: only a managed key reference, which carries no caller-supplied public
+                // material, goes to the signature service.
                 log.debug("Verifying signature with keyInfo.signatureAlgorithm = ${keyInfo.signatureAlgorithm}")
                 stage = "cryptographic-verification"
                 anyCryptoAttempted = true
                 val isValid =
                     try {
-                        if (identifierOptsOrResult is ExternalIdentifierResult.JwksUrl || identifierOptsOrResult is ExternalIdentifierResult.X5c) {
+                        if (identifierOptsOrResult is ExternalIdentifierResult.JwksUrl ||
+                            identifierOptsOrResult is ExternalIdentifierResult.X5c ||
+                            (identifierOptsOrResult is ExternalIdentifierResult && keyInfo.hasResolvedPublicJwkVerificationMaterial())
+                        ) {
                             verifyResolvedPublicJwkSignature(
                                 keyInfo = keyInfo,
                                 headerAlg = algValue,
@@ -452,6 +478,13 @@ class VerifyJwsCommandImpl(
         // Check for jwk in header
         val jwkElement = protectedHeader["jwk"]
         if (jwkElement is kotlinx.serialization.json.JsonObject) {
+            // A protected-header key is a public verification key (RFC 7515 4.1.3). A header that
+            // carries private or symmetric members is malformed and its key is not admitted.
+            if (jwkElement.keys.any { it in PRIVATE_JWK_MEMBERS }) {
+                return IdkResult.err(
+                    IdkError.fromString(code = "invalid_jwk", message = "The protected header jwk must contain public-key members only"),
+                )
+            }
             // Convert JsonObject to Jwk
             val jwk = Jwk.fromJsonObject(jwkElement)
 
@@ -523,6 +556,10 @@ class VerifyJwsCommandImpl(
         }
     }
 
+    private companion object {
+        /** JWK members that carry private or symmetric key material (RFC 7517, RFC 7518 section 6). */
+        val PRIVATE_JWK_MEMBERS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "k")
+    }
 }
 
 /** Build the managed selector without copying any untrusted protected-header algorithm. */

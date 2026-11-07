@@ -24,6 +24,7 @@ import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.log.Log
 import com.sphereon.core.api.events.EventTypes
 import com.sphereon.core.api.service.ServiceCommandRegistry
 import com.sphereon.core.api.service.SessionScopedCommandRegistry
@@ -72,6 +73,7 @@ import com.sphereon.openid.oid4vci.issuer.format.SdPolicy
 import com.sphereon.openid.oid4vci.issuer.hook.PostIssuanceHookArgs
 import com.sphereon.openid.oid4vci.issuer.impl.encryption.CredentialResponseEncryptor
 import com.sphereon.openid.oid4vci.issuer.impl.event.emitOid4vciSessionHistoryEvent
+import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
 import com.sphereon.openid.oid4vci.issuer.impl.hook.PostIssuanceHookDispatcher
 import com.sphereon.openid.oid4vci.issuer.impl.nonce.NonceManager
 import com.sphereon.openid.oid4vci.issuer.impl.proof.ProofVerifier
@@ -96,6 +98,7 @@ import com.sphereon.openid.oid4vci.issuer.store.Oid4vciSessionIdentity
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.ExposeImplBinding
 import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provider
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.coroutines.async
@@ -215,6 +218,13 @@ class HandleCredentialRequestCommandImpl(
      * is refused. Null for an unversioned design store: the design bound to the configuration is used as stored.
      */
     private val issuanceDesignVersionSelector: IssuanceDesignVersionSelector? = null,
+    /**
+     * Decides, before anything is signed, that a session bound to an invitation yields one credential. A `Provider`
+     * because Metro keys an optional binding apart from the non-null one a host contributes, so a plain nullable
+     * parameter silently stays null. A session with a bound usage token and no reservation here is refused; a session
+     * without one is not affected.
+     */
+    private val preSigningReservation: Provider<PreSigningReservation>? = null,
 ) : TypedServiceCommandAdapter<HandleCredentialRequestArgs, CredentialResponse, IdkError>(
         commandId = HandleCredentialRequestCommand.COMMAND_ID,
         execution = execution,
@@ -246,6 +256,16 @@ class HandleCredentialRequestCommandImpl(
     private var pendingHistoryOldState: String? = null
     private var pendingHistoryCredentialConfigurationId: String? = null
 
+    /**
+     * The signing claim of one execution, created per call and passed down, never kept on the command. [held] names the
+     * token and reservation identity while this execution holds the claim; [spent] turns true once the session is marked
+     * issued, after which the claim is never given back.
+     */
+    private class SigningClaim {
+        var held: Pair<String, String>? = null
+        var spent: Boolean = false
+    }
+
     private data class HookContext(
         val boundUsageToken: String?,
         val preAuthCode: String?,
@@ -253,6 +273,7 @@ class HandleCredentialRequestCommandImpl(
         val hookAllowList: List<String>?,
         val keyAttestations: List<VerifiedKeyAttestation> = emptyList(),
         val walletInstanceAttestation: ValidatedWalletInstanceAttestationEvidence? = null,
+        val reservationId: String? = null,
     )
 
     override suspend fun doExecute(
@@ -265,7 +286,9 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryInstanceId = null
         pendingHistoryOldState = null
         pendingHistoryCredentialConfigurationId = null
-        val result = doExecuteInternal(args, applyDuring)
+        val claim = SigningClaim()
+        val result = doExecuteInternal(args, applyDuring, claim)
+        releaseSigningClaimUnlessDelivered(claim, result)
         emitOutcome(result)
         // OID4VCI 1.0 §8.3.4: a 202 deferral envelope (transactionId set, credentials null) is NOT
         // an issuance — no credential exists yet, so notification/webhook hooks must NOT fire. The
@@ -282,6 +305,21 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryOldState = null
         pendingHistoryCredentialConfigurationId = null
         return result
+    }
+
+    /**
+     * Gives the signing claim back when the request ends without a credential for the wallet, so a retry can sign. Once
+     * the session is marked issued the claim is never given back: the credential exists, so a failure after that point
+     * must not let a second one be signed.
+     */
+    private suspend fun releaseSigningClaimUnlessDelivered(claim: SigningClaim, result: IdkResult<CredentialResponse, IdkError>) {
+        val held = claim.held ?: return
+        claim.held = null
+        if (result.isOk || claim.spent) return
+        val reservation = preSigningReservation?.invoke() ?: return
+        reservation.release(held.first, held.second).also {
+            if (it.isErr) Log.app().withTag("PreSigningGate").warn("OID4VCI_RESERVATION_RELEASE_FAILED code=${it.error.code}")
+        }
     }
 
     /**
@@ -320,6 +358,7 @@ class HandleCredentialRequestCommandImpl(
                 keyAttestations = correlation?.keyAttestations.orEmpty(),
                 walletInstanceAttestation = correlation?.walletInstanceAttestation,
                 subject = correlation?.subject,
+                reservationId = correlation?.reservationId,
             )
 
         PostIssuanceHookDispatcher(
@@ -391,6 +430,7 @@ class HandleCredentialRequestCommandImpl(
     private suspend fun doExecuteInternal(
         args: HandleCredentialRequestArgs,
         applyDuring: (HandleCredentialRequestArgs) -> HandleCredentialRequestArgs,
+        signingClaim: SigningClaim,
     ): IdkResult<CredentialResponse, IdkError> {
         val applied = applyDuring(args)
         val request = applied.credentialRequest
@@ -699,6 +739,14 @@ class HandleCredentialRequestCommandImpl(
 
         val proofs = request.proofs
         val isBatch = proofs != null && proofs.proofValues.size > 1
+        // Before any proof is verified, so a refused request does not spend the wallet's nonce.
+        proofs?.let {
+            proofCountRefusal(
+                proofCount = it.proofValues.size,
+                batchSize = issuerConfigProvider.batchCredentialIssuance?.batchSize,
+                boundUsageToken = session?.boundUsageToken,
+            )
+        }?.let { return Err(it) }
 
         // OID4VCI 1.0 §8.2.1.2: when `proof_types_supported` is non-empty on the credential
         // configuration, the credential request MUST include a proof of possession. Reject
@@ -902,6 +950,20 @@ class HandleCredentialRequestCommandImpl(
             formatHandlers.firstOrNull { it.canHandle(request, configuration) }
                 ?: return Err(IdkError.fromString(code = "unsupported_credential_format", message = "No format handler for format: ${configuration.format}"))
 
+        // The one decision that an invitation yields one credential is taken here, atomically, before the signer runs. It has
+        // two parts: the reservation of the invitation, which is never given back (not even when signing fails), and the
+        // signing claim of this session, which is given back only when no credential was delivered (see doExecute). The
+        // post-issuance hook only reports the issuance.
+        val reservationId =
+            reserveBeforeSigning(
+                boundUsageToken = session?.boundUsageToken,
+                sessionId = session?.sessionId,
+                holderKeys = batchVerifiedProofs.orEmpty().map { it.holderBindingKey },
+                reservation = preSigningReservation?.invoke(),
+            ).getOrElse { return Err(it) }
+        pendingHookContext = pendingHookContext?.copy(reservationId = reservationId)
+        if (reservationId != null) signingClaim.held = session?.boundUsageToken?.let { it to reservationId }
+
         // 8. Issue credential(s)
         val response =
             if (isBatch && batchVerifiedProofs != null) {
@@ -951,6 +1013,7 @@ class HandleCredentialRequestCommandImpl(
 
                 // If any credential in the batch is deferred, the entire response is deferred
                 if (envelopes.any { it.deferred }) {
+                    if (session?.boundUsageToken != null) return Err(deferralRefusal())
                     return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt).getOrElse { return Err(it) })
                 }
 
@@ -1004,6 +1067,7 @@ class HandleCredentialRequestCommandImpl(
                         .getOrElse { return Err(it) }
 
                 if (envelope.deferred) {
+                    if (session?.boundUsageToken != null) return Err(deferralRefusal())
                     return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt).getOrElse { return Err(it) })
                 }
 
@@ -1034,6 +1098,7 @@ class HandleCredentialRequestCommandImpl(
                 .update(it.copy(status = IssuanceSessionStatus.CREDENTIAL_ISSUED))
                 .getOrElse { return Err(it) }
         }
+        signingClaim.spent = true
 
         contributeOid4vciPhase(
             session = session,
@@ -1169,6 +1234,9 @@ class HandleCredentialRequestCommandImpl(
         val completenessResult = evaluateCompleteness(nonNullSession, hook)
         if (completenessResult.isErr) return Err(completenessResult.error)
         return if (completenessResult.value) {
+            // Before anything is written: an invitation-bound session cannot defer, because the signing claim has no
+            // deferred counterpart and nothing completes a pending entry for it.
+            if (nonNullSession.boundUsageToken != null) return Err(deferralRefusal())
             createDeferredResponse(nonNullSession, configId, cnfJkt)
                 .also {
                     if (it.isOk) {

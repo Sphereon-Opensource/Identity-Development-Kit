@@ -6,6 +6,7 @@ package com.sphereon.openid.oid4vp.verifier
 
 import com.sphereon.catalog.model.AttestationTypeKey
 import com.sphereon.catalog.model.AttestationTypeKeyKind
+import com.sphereon.statuslist.CredentialStatusReference
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +34,29 @@ class VerifiedEvidenceSerializationTest {
         val populatedJson = json.encodeToJsonElement(VerifiedCredentialEvidence.serializer(), populated).jsonObject
         assertNotNull(populatedJson["trust"])
         assertEquals(populated, json.decodeFromJsonElement(VerifiedCredentialEvidence.serializer(), populatedJson))
+    }
+
+    @Test
+    fun shouldOmitEmptyStatusReferencesAndDecodeHistoricalStatusWithoutThem() {
+        val status = VerifiedCredentialStatus(VerifiedCredentialStatusOutcome.ACCEPT, required = false, rejectOnUnresolvable = true)
+        val encoded = json.encodeToJsonElement(VerifiedCredentialStatus.serializer(), status)
+        assertEquals(
+            """{"evaluation":"ACCEPT","resolvedValues":[],"required":false,"rejectOnUnresolvable":true}""",
+            encoded.toString(),
+        )
+        assertEquals(status, json.decodeFromString(VerifiedCredentialStatus.serializer(), encoded.toString()))
+    }
+
+    @Test
+    fun shouldRoundTripStatusReferencesInOrder() {
+        val references = listOf(
+            CredentialStatusReference(mechanism = "token_status_list", uri = "https://issuer.example/status/1", index = 5),
+            CredentialStatusReference(mechanism = "token_status_list", uri = "https://issuer.example/status/2", index = 9),
+        )
+        val status = VerifiedCredentialStatus(VerifiedCredentialStatusOutcome.ACCEPT, required = false, rejectOnUnresolvable = true, references = references)
+        val encoded = json.encodeToJsonElement(VerifiedCredentialStatus.serializer(), status).jsonObject
+        assertNotNull(encoded["references"])
+        assertEquals(status, json.decodeFromJsonElement(VerifiedCredentialStatus.serializer(), encoded))
     }
 
     @Test

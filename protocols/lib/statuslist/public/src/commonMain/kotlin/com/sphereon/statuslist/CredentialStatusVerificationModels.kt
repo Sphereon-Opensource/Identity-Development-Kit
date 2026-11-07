@@ -16,9 +16,16 @@
 
 package com.sphereon.statuslist
 
+import com.sphereon.core.api.decodeFromBase64Url
+import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.statuslist.spi.CredentialStatusVerifier
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonObject
 
 /** A single status reference extracted from a credential, ready to resolve. */
@@ -29,9 +36,14 @@ data class CredentialStatusReference(
     val uri: String,
     val index: Int,
     val purpose: StatusPurpose? = null,
-    /** Binary identifier used by the ISO/IEC 18013 Identifier List profile. */
+    /** Binary identifier used by the ISO/IEC 18013 Identifier List profile; on the wire an unpadded base64url string. */
+    @Serializable(with = StatusReferenceBytesSerializer::class)
     val identifier: ByteArray? = null,
-    /** Optional MSO-supplied certificate that pins the revocation CWT chain; it is not a trust root. */
+    /**
+     * Optional MSO-supplied certificate that pins the revocation CWT chain; it is not a trust root. On the wire an
+     * unpadded base64url string.
+     */
+    @Serializable(with = StatusReferenceBytesSerializer::class)
     val certificate: ByteArray? = null,
     /** W3C Bitstring `statusSize` of the status entry, when the entry declares one. */
     val statusSize: Int? = null,
@@ -42,7 +54,43 @@ data class CredentialStatusReference(
      * configured roots apply.
      */
     val trustedCertificates: List<String>? = null,
-)
+) {
+    // ByteArray fields compare by identity in a generated data-class equals, so two decodings of one reference differed.
+    override fun equals(other: Any?): Boolean =
+        this === other ||
+            (
+                other is CredentialStatusReference &&
+                    mechanism == other.mechanism &&
+                    uri == other.uri &&
+                    index == other.index &&
+                    purpose == other.purpose &&
+                    identifier contentEquals other.identifier &&
+                    certificate contentEquals other.certificate &&
+                    statusSize == other.statusSize &&
+                    trustedCertificates == other.trustedCertificates
+                )
+
+    override fun hashCode(): Int {
+        var result = mechanism.hashCode()
+        result = 31 * result + uri.hashCode()
+        result = 31 * result + index
+        result = 31 * result + (purpose?.hashCode() ?: 0)
+        result = 31 * result + identifier.contentHashCode()
+        result = 31 * result + certificate.contentHashCode()
+        result = 31 * result + (statusSize ?: 0)
+        result = 31 * result + (trustedCertificates?.hashCode() ?: 0)
+        return result
+    }
+}
+
+/** Wire form of the binary status reference fields: base64url without padding; decoding accepts padding too. */
+internal object StatusReferenceBytesSerializer : KSerializer<ByteArray> {
+    override val descriptor = PrimitiveSerialDescriptor("StatusReferenceBytes", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: ByteArray) = encoder.encodeString(value.encodeToBase64Url())
+
+    override fun deserialize(decoder: Decoder): ByteArray = decoder.decodeString().decodeFromBase64Url()
+}
 
 /**
  * Per-(DCQL-query) verifier policy for how to treat a credential's resolved status.
@@ -116,6 +164,8 @@ data class CredentialStatusEvaluation(
     val resolved: List<ResolvedStatus> = emptyList(),
     val reason: String? = null,
     val rejectedStatus: ResolvedStatus? = null,
+    /** Every status reference the verifiers computed for the credential, in order; empty when none. */
+    val references: List<CredentialStatusReference> = emptyList(),
 )
 
 /**
@@ -143,6 +193,7 @@ suspend fun evaluateCredentialStatus(
         return CredentialStatusEvaluation(CredentialStatusDecision.SKIPPED, reason = "no credential status verifiers configured")
     }
     val references = verifiers.flatMap { verifier -> verifier.references(input).map { verifier to it } }
+    val computed = references.map { (_, reference) -> reference }
     if (references.isEmpty()) {
         return if (policy.requireStatus) {
             CredentialStatusEvaluation(
@@ -162,6 +213,7 @@ suspend fun evaluateCredentialStatus(
                         CredentialStatusDecision.REJECT,
                         resolved = resolved,
                         reason = "status could not be resolved for ${reference.uri}#${reference.index}: ${error.message.defaultMessage}",
+                        references = computed,
                     )
                 }
                 continue
@@ -173,8 +225,9 @@ suspend fun evaluateCredentialStatus(
                 resolved = resolved,
                 reason = "credential is ${describeStatus(status)} (status list ${reference.uri}, index ${reference.index})",
                 rejectedStatus = status,
+                references = computed,
             )
         }
     }
-    return CredentialStatusEvaluation(CredentialStatusDecision.ACCEPT, resolved = resolved)
+    return CredentialStatusEvaluation(CredentialStatusDecision.ACCEPT, resolved = resolved, references = computed)
 }

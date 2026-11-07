@@ -21,10 +21,15 @@ import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialSetQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import com.sphereon.openid.oid4vp.dcql.sdJwtVcMeta
+import com.sphereon.statuslist.CredentialStatusReference
+import com.sphereon.statuslist.StatusPurpose
 import com.sphereon.openid.oid4vc.common.CredentialFormat
 import com.sphereon.openid.oid4vp.universal.VerifiedClaimsValue
 import com.sphereon.openid.oid4vp.universal.VerifiedDataMode
 import com.sphereon.openid.oid4vp.verifier.CredentialIssuerRef
+import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialEvidence
+import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialStatus
+import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialStatusOutcome
 import com.sphereon.openid.oid4vp.verifier.CredentialTrustValidation
 import com.sphereon.openid.oid4vp.verifier.CredentialTrustValidationMode
 import com.sphereon.openid.oid4vp.verifier.MatchedCredential
@@ -289,6 +294,59 @@ class VerifiedDataBuilderTest {
         assertEquals(listOf("Diploma", "Passport"), entries.map { it.type })
         assertEquals(listOf(CredentialFormat.JWT_VC_JSON, CredentialFormat.LDP_VC), entries.map { it.format })
         assertEquals(listOf("one", "two"), entries.map { it.claims?.getValue("name")?.jsonPrimitive?.content })
+    }
+
+    @Test
+    fun shouldExposeTheStatusReferencesThatWereResolvedForACredential() {
+        val reference = CredentialStatusReference(
+            mechanism = "token_status_list",
+            uri = "https://issuer.example/status/1",
+            index = 5,
+        )
+        val evidence = VerifiedCredentialEvidence(
+            presentationSha256 = "digest",
+            verifiedAtEpochMillis = 2L,
+            status = VerifiedCredentialStatus(
+                VerifiedCredentialStatusOutcome.ACCEPT,
+                required = false,
+                rejectOnUnresolvable = true,
+                references = listOf(reference),
+            ),
+        )
+        val withStatus = sessionWith(matched(CredentialFormat.SD_JWT_VC, "urn:test:achievement").copy(verificationEvidence = evidence))
+        val exposed = assertNotNull(buildVerifiedData(withStatus, allModes)?.credentialClaims?.single()?.verificationEvidence)
+        assertEquals(listOf(reference), exposed.status.references)
+
+        val withoutStatus = sessionWith(matched(CredentialFormat.SD_JWT_VC, "urn:test:achievement").copy(verificationEvidence = evidence.copy(
+            status = evidence.status.copy(references = emptyList()),
+        )))
+        val plain = assertNotNull(buildVerifiedData(withoutStatus, allModes)?.credentialClaims?.single()?.verificationEvidence)
+        assertEquals(emptyList(), plain.status.references)
+    }
+
+    @Test
+    fun shouldStoreStatusReferencesWithoutTheTrustedRootsTheVerifierResolved() {
+        val resolved = CredentialStatusReference(
+            mechanism = "token_status_list",
+            uri = "https://issuer.example/status/1",
+            index = 5,
+            purpose = StatusPurpose.REVOCATION,
+            identifier = byteArrayOf(1, 2, 3),
+            certificate = byteArrayOf(9, 9),
+            statusSize = 2,
+            trustedCertificates = listOf("-----BEGIN CERTIFICATE-----"),
+        )
+
+        val stored = storedStatusReferences(listOf(resolved)).single()
+
+        assertEquals(null, stored.trustedCertificates)
+        assertEquals(listOf<Byte>(9, 9), stored.certificate?.toList())
+        assertEquals("token_status_list", stored.mechanism)
+        assertEquals("https://issuer.example/status/1", stored.uri)
+        assertEquals(5, stored.index)
+        assertEquals(StatusPurpose.REVOCATION, stored.purpose)
+        assertEquals(listOf<Byte>(1, 2, 3), stored.identifier?.toList())
+        assertEquals(2, stored.statusSize)
     }
 
     @Test

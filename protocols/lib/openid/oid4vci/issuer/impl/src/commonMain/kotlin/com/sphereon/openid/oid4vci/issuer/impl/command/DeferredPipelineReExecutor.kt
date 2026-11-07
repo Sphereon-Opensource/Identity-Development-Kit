@@ -126,6 +126,9 @@ class DeferredPipelineReExecutor(
         session: IssuanceSession,
     ): IdkResult<CredentialResponse, IdkError>? {
         val correlationId = session.lifecycleCorrelationId ?: return null
+        // A deferred credential carries no holder key and was not reserved when the request deferred, so a session bound
+        // to an invitation is never signed here: one invitation yields one credential, decided before signing.
+        if (session.boundUsageToken != null) return null
         issuerConfigProvider.prepare()
         val inputs = prepareDispatchInputs(entry, tokenContext, session) ?: return null
         val issuanceContext = buildIssuanceContext(inputs, tokenContext) ?: return null
