@@ -264,6 +264,10 @@ class InMemoryBlobStoreTest {
             assertTrue(result.isOk)
             assertEquals(3, result.value.descriptors.size)
             assertTrue(result.value.hasMore)
+            val next = store.list(info("page/"), ListOptions(prefix = "page/", maxResults = 3, pageToken = result.value.nextPageToken))
+            assertTrue(next.isOk)
+            assertEquals(listOf("page/item4.txt", "page/item5.txt"), next.value.descriptors.map { it.path })
+            assertFalse(next.value.hasMore)
         }
 
     @Test
@@ -424,7 +428,7 @@ class InMemoryBlobStoreTest {
     @Test
     fun listWithEmptyStoreReturnsEmptyList() =
         runTest {
-            val result = store.list(BlobInfo())
+            val result = store.list(BlobInfo(storeId = "test"))
             assertTrue(result.isOk)
             assertTrue(result.value.descriptors.isEmpty())
         }
@@ -434,7 +438,7 @@ class InMemoryBlobStoreTest {
         runTest {
             store.put(info("item.txt"), "data".encodeToByteArray())
 
-            val result = store.list(BlobInfo(), ListOptions(maxResults = 0))
+            val result = store.list(BlobInfo(storeId = "test"), ListOptions(maxResults = 0))
             assertTrue(result.isOk)
             assertTrue(result.value.descriptors.isEmpty())
         }

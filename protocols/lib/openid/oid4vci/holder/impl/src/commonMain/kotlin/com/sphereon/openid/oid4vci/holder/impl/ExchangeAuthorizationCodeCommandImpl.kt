@@ -22,6 +22,7 @@ import com.sphereon.oauth2.client.command.ExchangeTokenArgs
 import com.sphereon.oauth2.client.command.ExchangeTokenCommand
 import com.sphereon.oauth2.common.command.ApplyClientAuthenticationArgs
 import com.sphereon.oauth2.common.command.ApplyClientAuthenticationCommand
+import com.sphereon.oauth2.common.model.ClientAuthenticationConfig
 import com.sphereon.oauth2.common.model.TokenRequest
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -65,8 +66,15 @@ class ExchangeAuthorizationCodeCommandImpl(
 
         log.debug("Exchanging authorization code at: ${applied.tokenEndpoint}")
 
+        // RFC 6749 section 4.1.3: a client that does not authenticate sends its client_id. With neither a configured
+        // authentication nor a client attestation (which names the client itself), the request is a public client's.
+        val configuredAuthentication =
+            applied.clientAuthentication
+                ?: applied.clientId
+                    ?.takeIf { it.isNotBlank() && applied.clientAttestationJwt == null }
+                    ?.let { ClientAuthenticationConfig.None(it) }
         val clientAuthentication =
-            applied.clientAuthentication?.let {
+            configuredAuthentication?.let {
                 applyClientAuthenticationCommand
                     .execute(ApplyClientAuthenticationArgs(config = it, tokenEndpoint = applied.tokenEndpoint))
                     .getOrElse { error -> return Err(error) }
@@ -96,7 +104,7 @@ class ExchangeAuthorizationCodeCommandImpl(
                                         applied.clientAttestationPopJwt?.let { put("OAuth-Client-Attestation-PoP", it) }
                                         clientAuthentication?.headers?.forEach { (key, value) -> put(key, value) }
                                     },
-                                tokenEndpointAuthMethod = applied.clientAuthentication?.tokenEndpointAuthMethod(),
+                                tokenEndpointAuthMethod = configuredAuthentication?.tokenEndpointAuthMethod(),
                             ),
                     ),
                 )

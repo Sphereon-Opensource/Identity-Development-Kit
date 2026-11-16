@@ -20,6 +20,7 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.data.store.blob.BlobBatchOperation
 import com.sphereon.data.store.blob.BlobByteSource
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobInfo
@@ -54,11 +55,63 @@ internal class InMemoryBlobStore(
             supportsRevisions = true,
             supportsConditionalWrites = true,
             supportsConditionalDelete = true,
+            supportsProtectedOwnerAccess = true,
+            supportsAtomicBatch = true,
             supportsStreamingRead = true,
             supportsStreamingWrite = true,
             supportsRangeReads = true,
             supportsIntegrityVerification = true,
         )
+
+    override suspend fun atomicBatch(operations: List<BlobBatchOperation>): IdkResult<List<BlobDescriptor>, IdkError> =
+        partition.mutex.withLock {
+            if (operations.isEmpty() || operations.map { it.target.tenantId }.distinct().size != 1 ||
+                operations.map { it.target.storeId }.distinct().size != 1 || operations.any { it.target.path.isNullOrBlank() } ||
+                operations.map { it.target.path }.distinct().size != operations.size) {
+                return@withLock Err(BlobStoreError.Unsupported("invalid atomic batch scope or paths").toIdkError())
+            }
+            if (operations.any { it.target.metadata.isNotEmpty() || it.target.opts.isNotEmpty() || (it is BlobBatchOperation.Put && it.options.digestAlgorithm != null) })
+                return@withLock Err(BlobStoreError.Unsupported("atomicBatch metadata or digest").toIdkError())
+            val pending = partition.blobs.toMutableMap()
+            val pendingRevisions = partition.revisions.toMutableMap()
+            val output = mutableListOf<BlobDescriptor>()
+            for (operation in operations) {
+                val path = requireNotNull(operation.target.path)
+                val existing = pending[path]
+                when (operation) {
+                    is BlobBatchOperation.Put -> {
+                        val options = operation.options
+                        if (!options.overwrite && existing != null) return@withLock Err(BlobStoreError.AlreadyExists(path).toIdkError())
+                        if ((options.ifNoneMatch != null && existing != null && (options.ifNoneMatch == "*" || options.ifNoneMatch == etag(existing.revision))) ||
+                            (options.ifMatch != null && (existing == null || (options.ifMatch != "*" && options.ifMatch != etag(existing.revision)))) ||
+                            (options.expectedRevision != null && options.expectedRevision != existing?.revision))
+                            return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob batch precondition failed").toIdkError())
+                        if (maxEntries > 0 && existing == null && pending.size >= maxEntries)
+                            return@withLock Err(BlobStoreError.QuotaExceeded("Max entries ($maxEntries) reached").toIdkError())
+                        val priorRevision = pendingRevisions[path] ?: existing?.revision ?: 0
+                        if (priorRevision == Long.MAX_VALUE) return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob revision exhausted").toIdkError())
+                        val now = Clock.System.now().toEpochMilliseconds()
+                        val value = InMemoryStoredBlob(data = operation.data.copyOf(), metadata = operation.target.toBlobMetadata(),
+                            createdAtEpochMillis = existing?.createdAtEpochMillis ?: now, lastModifiedAtEpochMillis = now, revision = priorRevision + 1)
+                        pendingRevisions[path] = value.revision
+                        pending[path] = value
+                        output += toDescriptor(path, value)
+                    }
+                    is BlobBatchOperation.Delete -> {
+                        val options = operation.options
+                        if (existing == null || (options.ifMatch != null && options.ifMatch != "*" && options.ifMatch != etag(existing.revision)) ||
+                            (options.expectedRevision != null && options.expectedRevision != existing.revision))
+                            return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob batch delete precondition failed").toIdkError())
+                        pending.remove(path)
+                    }
+                }
+            }
+            partition.blobs.clear()
+            partition.blobs.putAll(pending)
+            partition.revisions.clear()
+            partition.revisions.putAll(pendingRevisions)
+            Ok(output)
+        }
 
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun put(
@@ -94,6 +147,8 @@ internal class InMemoryBlobStore(
                     )
                 }
 
+                val priorRevision = partition.revisions[path] ?: existing?.revision ?: 0
+                if (priorRevision == Long.MAX_VALUE) return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob revision exhausted").toIdkError())
                 val metadata = target.toBlobMetadata()
                 val now = Clock.System.now().toEpochMilliseconds()
                 partition.blobs[path] =
@@ -102,9 +157,10 @@ internal class InMemoryBlobStore(
                         metadata = metadata,
                         createdAtEpochMillis = existing?.createdAtEpochMillis ?: now,
                         lastModifiedAtEpochMillis = now,
-                        revision = (existing?.revision ?: 0) + 1,
+                        revision = priorRevision + 1,
                     )
 
+                partition.revisions[path] = priorRevision + 1
                 Ok(toDescriptor(path, partition.blobs.getValue(path)))
             } catch (expected: Exception) {
                 Err(IdkError.fromString(message = "Failed to put blob '${target.path}': ${expected.message}", exception = expected, code = "BLOB_PUT_FAILED"))
@@ -248,9 +304,10 @@ internal class InMemoryBlobStore(
         partition.mutex.withLock {
             try {
                 val prefix = options.prefix ?: info.path ?: ""
+                val pageToken = options.pageToken
                 val entries =
                     partition.blobs.entries
-                        .filter { (path, _) -> path.startsWith(prefix) }
+                        .filter { (path, _) -> path.startsWith(prefix) && (pageToken == null || path >= pageToken) }
                         .sortedBy { it.key }
 
                 val descriptors =
@@ -299,14 +356,17 @@ internal class InMemoryBlobStore(
                 val stored =
                     partition.blobs[sourcePath]
                         ?: return@withLock Err(BlobStoreError.NotFound(sourcePath).toIdkError())
+                val priorRevision = partition.revisions[destPath] ?: partition.blobs[destPath]?.revision ?: 0
+                if (priorRevision == Long.MAX_VALUE) return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob revision exhausted").toIdkError())
                 val now = Clock.System.now().toEpochMilliseconds()
                 partition.blobs[destPath] =
                     stored.copy(
                         data = stored.data.copyOf(),
                         createdAtEpochMillis = now,
                         lastModifiedAtEpochMillis = now,
-                        revision = 1,
+                        revision = priorRevision + 1,
                     )
+                partition.revisions[destPath] = priorRevision + 1
                 Ok(toDescriptor(destPath, partition.blobs.getValue(destPath)))
             } catch (expected: Exception) {
                 Err(IdkError.fromString(message = "Failed to copy blob: ${expected.message}", exception = expected, code = "BLOB_COPY_FAILED"))
@@ -321,11 +381,14 @@ internal class InMemoryBlobStore(
             try {
                 val sourcePath = source.path ?: return@withLock Err(BlobStoreError.NotFound("null").toIdkError())
                 val destPath = destination.path ?: error("Destination path is required for move")
-                val stored =
-                    partition.blobs.remove(sourcePath)
-                        ?: return@withLock Err(BlobStoreError.NotFound(sourcePath).toIdkError())
+                val stored = partition.blobs[sourcePath]
+                    ?: return@withLock Err(BlobStoreError.NotFound(sourcePath).toIdkError())
+                val priorRevision = partition.revisions[destPath] ?: partition.blobs[destPath]?.revision ?: 0
+                if (priorRevision == Long.MAX_VALUE) return@withLock Err(BlobStoreError.PreconditionFailed("Memory blob revision exhausted").toIdkError())
                 val now = Clock.System.now().toEpochMilliseconds()
-                partition.blobs[destPath] = stored.copy(lastModifiedAtEpochMillis = now)
+                partition.blobs.remove(sourcePath)
+                partition.blobs[destPath] = stored.copy(lastModifiedAtEpochMillis = now, revision = priorRevision + 1)
+                partition.revisions[destPath] = priorRevision + 1
                 Ok(toDescriptor(destPath, partition.blobs.getValue(destPath)))
             } catch (expected: Exception) {
                 Err(IdkError.fromString(message = "Failed to move blob: ${expected.message}", exception = expected, code = "BLOB_MOVE_FAILED"))

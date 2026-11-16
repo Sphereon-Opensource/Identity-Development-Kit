@@ -47,6 +47,7 @@ kotlin {
         }
         val jvmTest by getting {
             dependencies {
+                implementation(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-blob-impl-fs:$version" else project(":lib-data-store-blob-impl-fs"))
                 implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-default:$version" else project(":lib-core-api-default"))
             }
         }

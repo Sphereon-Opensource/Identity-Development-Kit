@@ -44,6 +44,12 @@ enum class AttestationLevelOfSurety {
 @Serializable
 enum class AttestationBindingType { claim, key, biometric, none }
 
+/**
+ * The format identifiers the TS11 attestation catalogue data model enumerates. They are the OpenID4VCI 1.0 identifiers,
+ * so the W3C ones are bound to VCDM 1.1: [JWT_VC_JSON], [JWT_VC_JSON_LD] and [LDP_VC]. The VCDM 2.0 identifiers
+ * (`vc`, `vc+jwt`, `vc+cose`) are not part of the TS11 schema and are deliberately not listed here; adding them is a
+ * change to that schema, not to this enum.
+ */
 @JsExportCompat
 @Serializable
 enum class AttestationFormatIdentifier {
@@ -65,19 +71,6 @@ enum class AttestationFormatIdentifier {
 @JsExportCompat
 @Serializable
 enum class TrustFrameworkType { aki, etsi_tl, openid_federation }
-
-@JsExportCompat
-@Serializable
-enum class AttestationTypeKeyKind { VCT, DOCTYPE, SCHEMA_URI }
-
-@JsExportCompat
-@Serializable
-data class AttestationTypeKey @JvmOverloads constructor(
-    val kind: AttestationTypeKeyKind,
-    val value: String,
-) {
-    init { requireTs11Text("attestation type value", value, 2048) }
-}
 
 @JsExportCompat
 @Serializable

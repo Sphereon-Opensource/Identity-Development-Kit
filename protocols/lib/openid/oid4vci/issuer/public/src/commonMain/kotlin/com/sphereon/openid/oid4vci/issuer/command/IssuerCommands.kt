@@ -19,6 +19,7 @@ package com.sphereon.openid.oid4vci.issuer.command
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.crypto.jose.jws.JwsIdentifierMode
 import com.sphereon.crypto.jose.jws.JwtCompactResult
 import com.sphereon.crypto.resolution.managed.ManagedIdentifierOptsOrResult
@@ -37,6 +38,7 @@ import com.sphereon.openid.oid4vci.common.model.NonceResponse
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationPolicySnapshot
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionCallbackConfig
+import com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext
 import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.OptionalBinding
 import kotlinx.serialization.Serializable
@@ -67,6 +69,13 @@ data class CreateCredentialOfferArgs(
      * these as credential subject data; they are passed only to [Oid4vciIssuanceLifecycleHook].
      */
     val initialLifecycleFields: Map<String, JsonElement> = emptyMap(),
+    /**
+     * Context that trusted server code attaches for the [Oid4vciIssuanceLifecycleHook]. It has no wire
+     * representation, so a caller of the public API cannot set it. Keys under the reserved prefix are refused in
+     * [preSeededAttributes] and [initialLifecycleFields].
+     */
+    @JsExportIgnoreCompat
+    val trustedContext: OfferTrustedContext = OfferTrustedContext.EMPTY,
     val offerTtlSeconds: Long = 600,
     /**
      * Opaque usage-token the calling flow wants bound to this issuance.
@@ -107,6 +116,9 @@ data class CreateCredentialOfferArgs(
     val rateLimit: OfferRateLimit? = null,
     /** Immutable AS/profile decision made by the deployment boundary before protocol execution. */
     val authorizationPolicySnapshot: Oid4vciAuthorizationPolicySnapshot,
+    /** Request preconditions only; the issuer selects and stores its own design pins. */
+    @JsExportIgnoreCompat
+    val expectedDesignSelections: Map<String, com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection> = emptyMap(),
 )
 
 @JsExportCompat

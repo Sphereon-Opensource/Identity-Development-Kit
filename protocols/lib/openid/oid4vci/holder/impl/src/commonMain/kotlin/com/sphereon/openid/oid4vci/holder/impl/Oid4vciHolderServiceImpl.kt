@@ -52,6 +52,8 @@ import com.sphereon.openid.oid4vci.holder.Oid4vciHolderAdapter
 import com.sphereon.openid.oid4vci.holder.Oid4vciHolderService
 import com.sphereon.openid.oid4vci.holder.ParseCredentialOfferArgs
 import com.sphereon.openid.oid4vci.holder.ParseCredentialOfferCommand
+import com.sphereon.openid.oid4vci.holder.CredentialResponseBodySink
+import com.sphereon.openid.oid4vci.holder.ReceivedCredentialResponse
 import com.sphereon.openid.oid4vci.holder.RequestCredentialArgs
 import com.sphereon.openid.oid4vci.holder.RequestCredentialCommand
 import com.sphereon.openid.oid4vci.holder.RequestDeferredCredentialArgs
@@ -292,6 +294,70 @@ class Oid4vciHolderServiceImpl(
                 decryptionKey = decryptionKeyId?.let { ManagedOptsKid(identifier = it) },
             ),
         )
+
+    override suspend fun requestCredentialWithBody(
+        credentialEndpoint: String,
+        accessToken: String,
+        dpopProofJwt: String?,
+        credentialConfigurationId: String?,
+        credentialIdentifier: String?,
+        proofs: CredentialRequestProofs?,
+        credentialResponseEncryption: RequestedCredentialResponseEncryption?,
+        requestEncryptionJwk: JsonObject?,
+        requestEncryptionAlg: String?,
+        requestEncryptionEnc: String?,
+        decryptionKeyId: String?,
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
+        var plaintextBody: String? = null
+        val result =
+            requestCredentialCommand.execute(
+                RequestCredentialArgs(
+                    credentialEndpoint = credentialEndpoint,
+                    accessToken = accessToken,
+                    dpopProofJwt = dpopProofJwt,
+                    credentialConfigurationId = credentialConfigurationId,
+                    credentialIdentifier = credentialIdentifier,
+                    proofs = proofs,
+                    credentialResponseEncryption = credentialResponseEncryption,
+                    requestEncryptionJwk = requestEncryptionJwk,
+                    requestEncryptionAlg = requestEncryptionAlg,
+                    requestEncryptionEnc = requestEncryptionEnc,
+                    decryptionKey = decryptionKeyId?.let { ManagedOptsKid(identifier = it) },
+                    responseBodySink = CredentialResponseBodySink { plaintextBody = it },
+                ),
+            )
+        return if (result.isErr) Err(result.error) else Ok(ReceivedCredentialResponse(result.value, plaintextBody))
+    }
+
+    override suspend fun requestDeferredCredentialWithBody(
+        deferredCredentialEndpoint: String,
+        accessToken: String,
+        dpopProofJwt: String?,
+        transactionId: String,
+        credentialResponseEncryption: RequestedCredentialResponseEncryption?,
+        requestEncryptionJwk: JsonObject?,
+        requestEncryptionAlg: String?,
+        requestEncryptionEnc: String?,
+        decryptionKeyId: String?,
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
+        var plaintextBody: String? = null
+        val result =
+            requestDeferredCredentialCommand.execute(
+                RequestDeferredCredentialArgs(
+                    deferredCredentialEndpoint = deferredCredentialEndpoint,
+                    accessToken = accessToken,
+                    dpopProofJwt = dpopProofJwt,
+                    transactionId = transactionId,
+                    credentialResponseEncryption = credentialResponseEncryption,
+                    requestEncryptionJwk = requestEncryptionJwk,
+                    requestEncryptionAlg = requestEncryptionAlg,
+                    requestEncryptionEnc = requestEncryptionEnc,
+                    decryptionKey = decryptionKeyId?.let { ManagedOptsKid(identifier = it) },
+                    responseBodySink = CredentialResponseBodySink { plaintextBody = it },
+                ),
+            )
+        return if (result.isErr) Err(result.error) else Ok(ReceivedCredentialResponse(result.value, plaintextBody))
+    }
 
     override suspend fun sendNotification(
         notificationEndpoint: String,

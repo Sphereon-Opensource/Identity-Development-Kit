@@ -16,6 +16,9 @@
 
 package com.sphereon.data.store.credential.design.impl.mapper
 
+import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
+import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
+import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.data.store.credential.design.model.AppliedDesignLayer
 import com.sphereon.data.store.asset.model.AssetReference
 import com.sphereon.data.store.credential.design.model.ClaimLabel
@@ -57,12 +60,14 @@ class Oid4vciDesignMapperTest {
         displays: List<LocalizedCredentialDisplay> = emptyList(),
         claims: List<ClaimPresentation> = emptyList(),
         renderVariants: List<RenderVariantRecord> = emptyList(),
+        credentialType: CredentialTypeDescriptor? = null,
     ): ResolvedCredentialDesign {
         val record =
             CredentialDesignRecord(
                 id = Uuid.parse("00000000-0000-0000-0000-000000000001"),
                 tenantId = "tenant-1",
                 hostingMode = DesignHostingMode.LOCAL,
+                credentialType = credentialType,
                 bindings = bindings,
                 displays = displays,
                 claims = claims,
@@ -212,6 +217,84 @@ class Oid4vciDesignMapperTest {
         assertEquals(2, types.size)
         assertEquals("VerifiableCredential", types[0])
         assertEquals("EmployeeCredential", types[1])
+    }
+
+    @Test
+    fun ldpVcFormatCarriesTheFullOrderedContextListFromTheBinding() {
+        val contexts = listOf("https://www.w3.org/ns/credentials/v2", "https://example.org/ctx/v1")
+        val design = buildDesign(bindings = listOf(DesignBinding(type = "ExampleCredential", context = contexts)))
+
+        val config = Oid4vciDesignMapper.toCredentialConfiguration(design, "ldp_vc")
+
+        assertEquals(contexts, config.credentialDefinition!!.context)
+    }
+
+    @Test
+    fun ldpVcFormatKeepsASingleBindingContextAsAOneElementList() {
+        val design = buildDesign(bindings = listOf(DesignBinding(type = "ExampleCredential", context = listOf("https://example.org/ctx/v1"))))
+
+        val config = Oid4vciDesignMapper.toCredentialConfiguration(design, "ldp_vc")
+
+        assertEquals(listOf("https://example.org/ctx/v1"), config.credentialDefinition!!.context)
+    }
+
+    @Test
+    fun theTypedCredentialTypeIsTheCanonicalWireIdentityWhenABindingDoesNotRestateIt() {
+        val sdJwt = buildDesign(
+            bindings = listOf(DesignBinding(credentialConfigurationId = "award")),
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "urn:award"),
+        )
+        assertEquals("urn:award", Oid4vciDesignMapper.toCredentialConfiguration(sdJwt, "dc+sd-jwt").vct)
+
+        val mdoc = buildDesign(
+            bindings = listOf(DesignBinding(credentialConfigurationId = "mdl")),
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.MSO_MDOC, docType = "org.iso.18013.5.1.mDL"),
+        )
+        assertEquals("org.iso.18013.5.1.mDL", Oid4vciDesignMapper.toCredentialConfiguration(mdoc, "mso_mdoc").doctype)
+
+        // A W3C descriptor names one primary type and one matching context; the binding carries the full ordered list.
+        val contexts = listOf("https://www.w3.org/ns/credentials/v2", "https://example.test/award/v1")
+        val w3c = buildDesign(
+            bindings = listOf(DesignBinding(context = contexts)),
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.W3C_VC, type = "AwardCredential", context = contexts[1]),
+        )
+        val definition = Oid4vciDesignMapper.toCredentialConfiguration(w3c, "vc").credentialDefinition!!
+        assertEquals(listOf("VerifiableCredential", "AwardCredential"), definition.type)
+        assertEquals(contexts, definition.context)
+        // Without a binding context, the descriptor's single context becomes a one-entry list.
+        val bare = buildDesign(credentialType = CredentialTypeDescriptor(CredentialTypeFormat.W3C_VC, type = "AwardCredential", context = contexts[1]))
+        assertEquals(listOf(contexts[1]), Oid4vciDesignMapper.toCredentialConfiguration(bare, "vc").credentialDefinition!!.context)
+    }
+
+    @Test
+    fun aMultiTypeMultiContextEnvelopeWithProofSettingsKeepsTheDescriptorSingleValued() {
+        val config = CredentialConfigurationSupported(
+            format = "vc+jwt",
+            cryptographicBindingMethodsSupported = listOf("did:key", "jwk"),
+            credentialDefinition = CredentialDefinition(
+                type = listOf("VerifiableCredential", "AwardCredential", "AdditionalCredential"),
+                context = listOf("https://www.w3.org/ns/credentials/v2", "https://example.test/context", "https://example.test/extra"),
+            ),
+        )
+        val metadata = CredentialIssuerMetadata(
+            credentialIssuer = "https://issuer.example", credentialEndpoint = "https://issuer.example/credential",
+            credentialConfigurationsSupported = mapOf("award_config" to config),
+        )
+        val primary = CredentialTypeDescriptor(CredentialTypeFormat.W3C_VC, type = "AwardCredential", context = "https://example.test/context")
+        // Any one member of the published type and context lists is a valid single-valued descriptor for matching.
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary).isOk)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary.copy(type = "AdditionalCredential")).isOk)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary.copy(context = "https://example.test/missing")).isErr)
+        // A design keyed by that descriptor publishes its own primary type and its binding's ordered context list; the
+        // issuer's extra types and binding methods belong to the configuration envelope, not to the design descriptor.
+        val design = buildDesign(
+            bindings = listOf(DesignBinding(context = config.credentialDefinition!!.context)),
+            credentialType = primary,
+        )
+        val published = Oid4vciDesignMapper.toCredentialConfiguration(design, "vc+jwt")
+        assertEquals(listOf("VerifiableCredential", "AwardCredential"), published.credentialDefinition?.type)
+        assertEquals(config.credentialDefinition!!.context, published.credentialDefinition?.context)
+        assertNull(published.cryptographicBindingMethodsSupported, "proof and binding settings come from the issuer configuration, not the design")
     }
 
     @Test
@@ -560,6 +643,98 @@ class Oid4vciDesignMapperTest {
         val street = claims.first { it.path == listOf(JsonPrimitive("address"), JsonPrimitive("street")) }
         assertNull(street.mandatory)
         assertEquals("Street", street.display?.single()?.name)
+    }
+
+    @Test
+    fun importSelectsExactConfigurationAndRejectsMismatchedIdentity() {
+        val metadata = CredentialIssuerMetadata(
+            credentialIssuer = "https://issuer.example", credentialEndpoint = "https://issuer.example/credential",
+            credentialConfigurationsSupported = mapOf(
+                "other" to CredentialConfigurationSupported(format = "dc+sd-jwt", vct = "urn:other"),
+                "chosen" to CredentialConfigurationSupported(format = "dc+sd-jwt", vct = "urn:chosen", display = listOf(com.sphereon.openid.oid4vc.common.DisplayProperties(name = "Chosen", locale = "en"))),
+            ),
+        )
+        val matching = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "urn:chosen")
+        val result = Oid4vciDesignMapper.fromIssuerMetadata(metadata, "chosen", matching)
+        assertTrue(result.isOk)
+        assertEquals("Chosen", result.value.displays.single().name)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "missing", matching).isErr)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "other", matching).isErr)
+    }
+
+    @Test
+    fun everyVcdmCredentialDefinitionFormatIsPublishedAndImportedWithItsOwnIdentifier() {
+        val v11 = listOf("https://www.w3.org/2018/credentials/v1", "https://example.test/award/v1")
+        val v20 = listOf("https://www.w3.org/ns/credentials/v2", "https://example.test/award/v1")
+        val formats = mapOf("jwt_vc_json" to v11, "jwt_vc_json-ld" to v11, "ldp_vc" to v11, "vc" to v20, "vc+jwt" to v20, "vc+cose" to v20)
+        for ((format, contexts) in formats) {
+            val descriptor = CredentialTypeDescriptor(CredentialTypeFormat.W3C_VC, type = "AwardCredential", context = contexts[1])
+            val design = buildDesign(bindings = listOf(DesignBinding(context = contexts)), credentialType = descriptor)
+            val published = Oid4vciDesignMapper.toCredentialConfiguration(design, format)
+            assertEquals(format, published.format)
+            assertEquals(listOf("VerifiableCredential", "AwardCredential"), published.credentialDefinition?.type, format)
+            assertEquals(contexts, published.credentialDefinition?.context, format)
+            val metadata = CredentialIssuerMetadata(
+                credentialIssuer = "https://issuer.example", credentialEndpoint = "https://issuer.example/credential",
+                credentialConfigurationsSupported = mapOf("award_config" to published),
+            )
+            assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", descriptor).isOk, format)
+        }
+    }
+
+    @Test
+    fun importValidatesExplicitPrimaryWithinMultiTypeAndContextW3cMetadata() {
+        val config = CredentialConfigurationSupported(
+            format = "vc+jwt",
+            credentialDefinition = CredentialDefinition(
+                type = listOf("VerifiableCredential", "AwardCredential", "AdditionalCredential"),
+                context = listOf("https://www.w3.org/ns/credentials/v2", "https://example.test/context"),
+            ),
+        )
+        val metadata = CredentialIssuerMetadata(
+            credentialIssuer = "https://issuer.example", credentialEndpoint = "https://issuer.example/credential",
+            credentialConfigurationsSupported = mapOf("award_config" to config),
+        )
+        val primary = CredentialTypeDescriptor(CredentialTypeFormat.W3C_VC, type = "AwardCredential", context = "https://example.test/context")
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary).isOk)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary.copy(type = "OtherCredential")).isErr)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "award_config", primary.copy(context = "https://other.test/context")).isErr)
+        assertEquals(listOf("VerifiableCredential", "AwardCredential", "AdditionalCredential"), config.credentialDefinition?.type)
+        assertEquals(listOf("https://www.w3.org/ns/credentials/v2", "https://example.test/context"), config.credentialDefinition?.context)
+    }
+
+    @Test
+    fun importChecksMdocFamilyAndDocType() {
+        val metadata = CredentialIssuerMetadata(
+            credentialIssuer = "https://issuer.example", credentialEndpoint = "https://issuer.example/credential",
+            credentialConfigurationsSupported = mapOf("mdoc_config" to CredentialConfigurationSupported(format = "mso_mdoc", doctype = "org.example.award")),
+        )
+        val primary = CredentialTypeDescriptor(CredentialTypeFormat.MSO_MDOC, docType = "org.example.award")
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "mdoc_config", primary).isOk)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "mdoc_config", primary.copy(docType = "org.example.other")).isErr)
+        assertTrue(Oid4vciDesignMapper.fromIssuerMetadata(metadata, "mdoc_config", CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "org.example.award")).isErr)
+    }
+
+    @Test
+    fun importPreservesLocalizedAppearanceAndSnapshotReference() {
+        val snapshot = kotlin.uuid.Uuid.random()
+        val config = CredentialConfigurationSupported(
+            format = "dc+sd-jwt", vct = "urn:award",
+            display = listOf(com.sphereon.openid.oid4vc.common.DisplayProperties(
+                name = "Award", locale = "en", backgroundColor = "#123456", textColor = "#ffffff",
+                logo = com.sphereon.openid.oid4vc.common.LogoProperties(uri = "https://issuer.example/logo.png", altText = "Issuer logo"),
+                backgroundImage = com.sphereon.openid.oid4vc.common.ImageProperties(uri = "https://issuer.example/card.png"),
+            )),
+        )
+        val variant = Oid4vciDesignMapper.renderVariantsFromConfiguration("tenant-a", snapshot, config).single()
+        assertEquals("tenant-a", variant.tenantId)
+        assertEquals(snapshot, variant.sourceSnapshotId)
+        assertEquals(listOf("en"), variant.localeApplicability)
+        assertEquals("#123456", variant.backgroundColor)
+        assertEquals("#ffffff", variant.textColor)
+        assertEquals("https://issuer.example/logo.png", variant.logo?.uri)
+        assertEquals("Issuer logo", variant.logo?.altText)
+        assertEquals("https://issuer.example/card.png", variant.backgroundImage?.uri)
     }
 
     @Test

@@ -75,6 +75,7 @@ kotlin {
             dependencies {
                 implementation(sphereonlib.org.jetbrains.kotlin.test)
                 implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.test)
+                implementation(sphereonlib.io.ktor.client.mock)
             }
         }
     }

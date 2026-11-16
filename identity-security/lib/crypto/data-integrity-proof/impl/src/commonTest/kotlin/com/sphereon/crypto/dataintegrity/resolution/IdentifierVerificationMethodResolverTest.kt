@@ -12,10 +12,13 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
 import com.sphereon.crypto.core.ResolvedKeyInfo
 import com.sphereon.crypto.core.ResolvedKeyInfoType
+import com.sphereon.crypto.core.generic.Multikey
 import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwaKeyType
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.core.jose.JoseKeyOperations
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.core.x509.X509VerificationResult
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.resolution.IIdentifierMethod
@@ -24,6 +27,8 @@ import com.sphereon.crypto.resolution.IdentifierMethodDefaults
 import com.sphereon.crypto.resolution.IdentifierOptsOrResult
 import com.sphereon.crypto.resolution.MultiIdentifierResolutionService
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwksUrlOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierCidOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierResult
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
@@ -44,9 +49,12 @@ class IdentifierVerificationMethodResolverTest {
     @Test
     fun arbitraryHttpsReferenceIsRejectedWithoutExplicitPolicy() = kotlinx.coroutines.test.runTest {
         val service = CapturingIdentifierService()
-        val result = IdentifierVerificationMethodResolver(service).resolve("https://issuer.example/keys#key-1")
+        val resolver = IdentifierVerificationMethodResolver(service)
+        val result = resolver.resolve("https://issuer.example/keys#key-1")
+        val unsafeLocalUrl = resolver.resolve("http://127.0.0.1:8080/keys#key-1")
         assertTrue(result.isErr)
-        assertEquals(null, service.captured)
+        assertTrue(unsafeLocalUrl.isErr, "an unadmitted private-network URL must be rejected before resolution")
+        assertEquals(null, service.captured, "unadmitted references must never reach the identifier service")
     }
 
     @Test
@@ -85,7 +93,180 @@ class IdentifierVerificationMethodResolverTest {
         assertEquals(opts, service.captured)
         assertEquals("https://issuer.example/", resolved.value.controller)
         assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), resolved.value.authorizedProofPurposes)
+        assertTrue(resolved.value.externalPublicMaterial, "a JWKS key is external public material")
     }
+
+    @Test
+    fun exactThumbprintUrnPolicyUsesPinnedPublicJwkAndRejectsResolverKeyDrift() = kotlinx.coroutines.test.runTest {
+        val service = CapturingIdentifierService()
+        val admittedJwk = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        val otherJwk = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw")
+        val reference = generateJwkThumbprintUri(admittedJwk)
+        val options = ExternalIdentifierJwkOpts(admittedJwk)
+        val policy = VerificationMethodResolutionPolicy.of(
+            listOf(
+                TrustedVerificationMethod(
+                    reference = reference,
+                    identifierOpts = options,
+                    controller = "https://issuer.example",
+                    authorizedProofPurposes = setOf(ProofPurpose.ASSERTION_METHOD),
+                ),
+            ),
+        )
+        service.result = ExternalIdentifierResult.Jwk(
+            identifierOpts = options,
+            jwks = arrayOf(ResolvedKeyInfo(kid = reference, key = admittedJwk)),
+            keyInfo = ResolvedKeyInfo(kid = reference, key = admittedJwk),
+        )
+
+        val resolver = IdentifierVerificationMethodResolver(service)
+        val resolved = resolver.resolve(reference, policy)
+        assertTrue(resolved.isOk)
+        assertEquals(options, service.captured)
+        assertEquals(reference, resolved.value.reference)
+        assertEquals("https://issuer.example", resolved.value.controller)
+        assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), resolved.value.authorizedProofPurposes)
+
+        val wrongOptions = ExternalIdentifierJwkOpts(otherJwk)
+        service.result = ExternalIdentifierResult.Jwk(
+            identifierOpts = wrongOptions,
+            jwks = arrayOf(ResolvedKeyInfo(kid = reference, key = otherJwk)),
+            keyInfo = ResolvedKeyInfo(kid = reference, key = otherJwk),
+        )
+        assertTrue(
+            resolver.resolve(reference, policy).isErr,
+            "a resolver result that differs from the admitted public JWK must not inherit its controller/purpose",
+        )
+    }
+
+    @Test
+    fun admittedIssuerPolicyRejectsPrivateSymmetricEncryptionAndMalformedKeys() {
+        val publicKey = Jwk(
+            kty = JwaKeyType.OKP,
+            crv = JwaCurve.Ed25519,
+            x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        )
+        val controller = "https://issuer.example"
+
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(controller, listOf(publicKey.copy(d = "AQ")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                controller,
+                listOf(Jwk(kty = JwaKeyType.oct, k = "AQ")),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(controller, listOf(publicKey.copy(use = "enc")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                controller,
+                listOf(publicKey.copy(key_ops = arrayOf(JoseKeyOperations.ENCRYPT))),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(controller, listOf(publicKey.copy(x = "AQ")))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                controller,
+                listOf(publicKey.copy(crv = JwaCurve.X25519)),
+            )
+        }
+    }
+
+    @Test
+    fun admittedIssuerCidPolicyUsesExactHttpsMethodIdsAndAssertionPurpose() {
+        val admitted = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        val controller = "https://issuer.example/credentials"
+        val policy = VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(controller, listOf(admitted))
+        val reference = "$controller#key-${com.sphereon.crypto.core.jose.generateJwkThumbprint(admitted)}"
+        val entry = policy.entry(reference) ?: error("expected admitted HTTPS CID method policy")
+        val options = assertIs<ExternalIdentifierCidOpts>(entry.identifierOpts)
+
+        assertEquals(controller, options.controllerDocumentUrl)
+        assertEquals(reference, options.verificationMethodId)
+        assertEquals(admitted, options.admittedPublicKey)
+        assertEquals(controller, entry.controller)
+        assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), entry.authorizedProofPurposes)
+        assertEquals(null, policy.entry("$controller#key-other"))
+    }
+
+    @Test
+    fun admittedIssuerCidPolicyRejectsNoncanonicalOrNonHttpsPrimaryUrls() {
+        val admitted = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        listOf(
+            "http://issuer.example/credentials",
+            "https://issuer.example/credentials#fragment",
+            "https://issuer.example/credentials?query=1",
+            " https://issuer.example/credentials",
+            "https://user@issuer.example/credentials",
+        ).forEach { url ->
+            assertFailsWith<IllegalArgumentException>(url) {
+                VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(url, listOf(admitted))
+            }
+        }
+    }
+
+    @Test
+    fun cidDocumentIdMustMatchTheAdmittedController() = kotlinx.coroutines.test.runTest {
+        assertCidEvidenceRejected(CidEvidence(documentId = "https://attacker.example/credentials"))
+    }
+
+    @Test
+    fun cidVerificationMethodIdMustMatchTheExactRequestedReference() = kotlinx.coroutines.test.runTest {
+        assertCidEvidenceRejected(CidEvidence(methodId = "https://issuer.example/credentials#key-other"))
+    }
+
+    @Test
+    fun cidControllerMustMatchTheAdmittedController() = kotlinx.coroutines.test.runTest {
+        assertCidEvidenceRejected(CidEvidence(controller = "https://attacker.example"))
+    }
+
+    @Test
+    fun cidMethodMustAppearInAssertionMethodRelationship() = kotlinx.coroutines.test.runTest {
+        assertCidEvidenceRejected(CidEvidence(assertionMethod = emptyList()))
+    }
+
+    @Test
+    fun cidMethodPublicKeyMustMatchTheAdmittedIssuerKey() = kotlinx.coroutines.test.runTest {
+        assertCidEvidenceRejected(
+            CidEvidence(key = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw")),
+        )
+    }
+
+    private suspend fun assertCidEvidenceRejected(evidence: CidEvidence) {
+        val controller = "https://issuer.example/credentials"
+        val admitted = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        val reference = "$controller#key-${com.sphereon.crypto.core.jose.generateJwkThumbprint(admitted)}"
+        val policy = VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(controller, listOf(admitted))
+        val options = policy.entry(reference)!!.identifierOpts as ExternalIdentifierCidOpts
+        val validMultikey = Multikey.fromPublicKey(admitted).value
+        val service = CapturingIdentifierService()
+        service.result = ExternalIdentifierResult.Cid(
+            identifierOpts = options,
+            jwks = arrayOf(ResolvedKeyInfo(kid = reference, key = evidence.key)),
+            keyInfo = ResolvedKeyInfo(kid = reference, key = evidence.key),
+            documentId = evidence.documentId ?: controller,
+            verificationMethodId = evidence.methodId ?: reference,
+            controller = evidence.controller ?: controller,
+            verificationMethodType = "Multikey",
+            publicKeyMultibase = validMultikey,
+            assertionMethod = evidence.assertionMethod ?: listOf(reference),
+        )
+        val resolved = IdentifierVerificationMethodResolver(service).resolve(reference, policy)
+        assertTrue(resolved.isErr, "untrusted CID evidence must not authorize $evidence")
+    }
+
+    private data class CidEvidence(
+        val documentId: String? = null,
+        val methodId: String? = null,
+        val controller: String? = null,
+        val assertionMethod: List<String>? = null,
+        val key: Jwk = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"),
+    )
 
     @Test
     fun jwksPolicyRejectsResolverResultWithDifferentKid() = kotlinx.coroutines.test.runTest {
@@ -198,6 +379,7 @@ class IdentifierVerificationMethodResolverTest {
         assertEquals("issuer-signing-key", (service.captured as ManagedOptsAlias).identifier)
         assertEquals("https://issuer.example/", resolved.value.controller)
         assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), resolved.value.authorizedProofPurposes)
+        assertEquals(false, resolved.value.externalPublicMaterial, "a managed key keeps the KMS signature command")
     }
 
     @Test
@@ -223,6 +405,7 @@ class IdentifierVerificationMethodResolverTest {
         assertTrue(resolved.isOk)
         assertEquals("did:example:issuer", resolved.value.controller)
         assertEquals(setOf(ProofPurpose.ASSERTION_METHOD, ProofPurpose.AUTHENTICATION), resolved.value.authorizedProofPurposes)
+        assertTrue(resolved.value.externalPublicMaterial, "a DID document key is external public material")
     }
 
     @Test

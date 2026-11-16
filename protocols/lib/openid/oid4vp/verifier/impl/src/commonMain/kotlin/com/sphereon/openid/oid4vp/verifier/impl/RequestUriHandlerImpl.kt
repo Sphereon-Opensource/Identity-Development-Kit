@@ -191,7 +191,7 @@ class RequestUriHandlerImpl(
             )
 
         val signedJar =
-            createSignedJarCommand.execute(jarArgs).fold(
+            (signingConfig.signRequestObject(jarArgs) ?: createSignedJarCommand.execute(jarArgs)).fold(
                 success = { it.value },
                 failure = { e ->
                     return Err(

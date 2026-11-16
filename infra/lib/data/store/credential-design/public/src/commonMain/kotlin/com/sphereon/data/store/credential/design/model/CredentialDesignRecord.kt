@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+
 /*
  * Copyright 2023-2026 Sphereon International B.V.
  *
@@ -17,7 +19,10 @@
 package com.sphereon.data.store.credential.design.model
 
 import com.sphereon.core.compat.JsExportCompat
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import kotlin.jvm.JvmOverloads
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -71,4 +76,12 @@ data class CredentialDesignRecord
          * design sets no default (falls through entirely to the template/offer levels).
          */
         val deferral: CredentialDesignDeferralPolicy? = null,
+        /**
+         * Issuer or vendor extension members this platform does not interpret, kept exactly as supplied through save,
+         * reopen, appearance edits and raw copies. Never an identity, lineage or conformance claim; see
+         * [com.sphereon.data.store.credential.design.validation.CredentialDesignExtensions] for the bounds. Never encoded
+         * while absent, so records without extensions keep their existing serialized form and content hash.
+         */
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val extensions: JsonObject? = null,
     )

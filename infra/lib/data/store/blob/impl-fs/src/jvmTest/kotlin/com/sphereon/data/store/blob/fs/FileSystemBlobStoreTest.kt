@@ -29,6 +29,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import okio.Path.Companion.toPath
 import okio.fakefilesystem.FakeFileSystem
+import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -36,26 +37,27 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@OptIn(kotlin.time.ExperimentalTime::class)
 class FileSystemBlobStoreTest {
-    private lateinit var fakeFs: FakeFileSystem
-    private lateinit var store: FileSystemBlobStore
-    private val rootDir = "/blob-test"
+    private lateinit var root: java.nio.file.Path
+    private lateinit var receipt: com.sphereon.data.store.blob.FileSystemAtomicLayoutRef
+    private lateinit var store: BlobStore
 
     @BeforeTest
     fun setup() {
-        fakeFs = FakeFileSystem()
-        fakeFs.createDirectories(rootDir.toPath())
-        store =
-            FileSystemBlobStore(
-                rootDir = rootDir,
-                autoCreateDirs = true,
-                fileSystem = fakeFs,
-            )
+        root = Files.createTempDirectory("prepared-blob-suite")
+        val legacy = Files.createDirectory(root.resolve("legacy")).toRealPath()
+        val atomic = Files.createDirectory(root.resolve("atomic")).toRealPath()
+        receipt = com.sphereon.data.store.blob.FileSystemAtomicLayoutRef(legacy.toString(), atomic.toString(), "test", "a".repeat(64))
+        JvmAtomicBlobDatabase(atomic.resolve("blobs.sqlite").toString()).use {
+            it.initialize(AtomicBlobLayout(receipt.legacyRootDir, receipt.atomicRootDir, receipt.migrationId, receipt.manifestSha256), emptyList())
+        }
+        store = SqliteAtomicBlobStore(receipt)
     }
 
     @AfterTest
     fun teardown() {
-        fakeFs.checkNoOpenFiles()
+        Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
     }
 
     private fun info(path: String) = BlobInfo(storeId = "filesystem", path = path)
@@ -74,92 +76,220 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun capabilitiesAdvertiseRevisionAndConditionalWriteSupport() {
-        assertTrue(store.capabilities.supportsStreamingRead)
-        assertTrue(store.capabilities.supportsStreamingWrite)
-        assertTrue(store.capabilities.supportsEtag)
-        assertTrue(store.capabilities.supportsRevisions)
-        assertTrue(store.capabilities.supportsConditionalWrites)
-        assertFalse(store.capabilities.supportsConditionalDelete)
+    fun legacyReadAndMutationFencePreserveSeededBytes() = runTest {
+        val fs = FakeFileSystem()
+        fs.createDirectories("/legacy".toPath())
+        fs.write("/legacy/credential".toPath()) { writeUtf8("original") }
+        fs.write("/legacy/credential.meta.json".toPath()) { writeUtf8("{\"contentType\":\"text/plain\",\"revision\":1}") }
+        // An atomic migration owns this root once it has claimed it.
+        fs.write("/legacy$LEGACY_MIGRATION_CLAIM_SUFFIX".toPath()) { writeUtf8("v1\nmigration-1\n/atomic\n") }
+        val legacy = FileSystemBlobStore("/legacy", fileSystem = fs)
+        val target = info("credential")
+        assertEquals("original", legacy.get(target).value.data.decodeToString())
+        assertEquals("text/plain", legacy.stat(target).value.contentType)
+        val refused = legacy.put(target, byteArrayOf(1))
+        assertTrue(refused.isErr)
+        assertEquals("BLOB_UNSUPPORTED", refused.error.code)
+        assertTrue(legacy.putStream(info("other"), ByteArrayBlobSource(byteArrayOf(1))).isErr)
+        assertTrue(legacy.delete(target).isErr)
+        assertTrue(legacy.copy(target, info("copy")).isErr)
+        assertTrue(legacy.move(target, info("moved")).isErr)
+        assertTrue(legacy.deletePrefix(info("credential")).isErr)
+        assertEquals("original", fs.read("/legacy/credential".toPath()) { readUtf8() })
+        assertEquals(listOf("credential", "credential.meta.json"), fs.list("/legacy".toPath()).map { it.name }.sorted())
+        assertFalse(legacy.capabilities.supportsConditionalWrites)
+        fs.checkNoOpenFiles()
     }
 
     @Test
-    fun streamWriteAndBoundedReadRoundtrip() =
-        runTest {
-            val target = info("stream/large.bin").copy(contentType = "application/octet-stream")
-            val data = ByteArray(300_000) { (it % 251).toByte() }
-
-            val stored = store.putStream(target, ByteArrayBlobSource(data))
-            assertTrue(stored.isOk)
-            assertEquals(data.size.toLong(), stored.value.sizeBytes)
-
-            val opened = store.openRead(target)
-            assertTrue(opened.isOk)
-            val chunks = mutableListOf<ByteArray>()
-            try {
-                while (true) {
-                    val chunk =
-                        opened.value.source
-                            .read(11_000)
-                            .value ?: break
-                    assertTrue(chunk.size <= 11_000)
-                    chunks += chunk
-                }
-            } finally {
-                opened.value.source.close()
-            }
-            assertTrue(chunks.size > 1)
-            val roundtrip = ByteArray(data.size)
-            var offset = 0
-            chunks.forEach { chunk ->
-                chunk.copyInto(roundtrip, offset)
-                offset += chunk.size
-            }
-            assertTrue(data.contentEquals(roundtrip))
-        }
+    fun unclaimedLegacyRootStaysWritableAndReservesClaimNames() = runTest {
+        val fs = FakeFileSystem()
+        fs.createDirectories("/legacy".toPath())
+        val legacy = FileSystemBlobStore("/legacy", fileSystem = fs)
+        val target = info("nested/credential")
+        assertTrue(legacy.put(target.copy(contentType = "text/plain"), "value".encodeToByteArray()).isOk)
+        assertEquals("value", legacy.get(target).value.data.decodeToString())
+        assertTrue(legacy.put(info("nested/child$LEGACY_MIGRATION_CLAIM_SUFFIX"), byteArrayOf(1)).isErr)
+        fs.write("/legacy/nested/peer$LEGACY_MIGRATION_CLAIM_SUFFIX".toPath()) { writeUtf8("v1\npeer\n/peer-atomic\n") }
+        val listed = legacy.list(info(""), ListOptions(recursive = true)).value.descriptors.map { it.path }
+        assertEquals(listOf("nested/credential"), listed)
+        assertTrue(legacy.delete(target).value)
+        fs.checkNoOpenFiles()
+    }
 
     @Test
-    fun storesOverOneRootShareTheConditionalWriteLock() =
-        runTest {
-            val target = info("shared/manifest.json")
-            val initial = store.put(target, "rev-1".encodeToByteArray()).value
-            // The factory creates a store per session; two of them racing one revision may not both commit.
-            val stores = List(8) { FileSystemBlobStore(rootDir = rootDir, autoCreateDirs = true, fileSystem = fakeFs) }
-            val results =
-                withContext(Dispatchers.Default) {
-                    stores.mapIndexed { index, other ->
-                        async { other.put(target, "writer-$index".encodeToByteArray(), PutOptions(expectedRevision = initial.revision)) }
-                    }.awaitAll()
-                }
-
-            assertEquals(1, results.count { it.isOk })
-            assertEquals(2L, store.get(target).value.descriptor.revision)
+    fun explicitMigrationRetainsOriginalPayloadAndIsIdempotent() = runTest {
+        val root = Files.createTempDirectory("fs-blob-prepare-")
+        try {
+            val legacy = Files.createDirectory(root.resolve("legacy"))
+            val target = root.resolve("atomic")
+            val original = "protected signed bytes".encodeToByteArray()
+            Files.write(legacy.resolve("record"), original)
+            Files.writeString(legacy.resolve("record.meta.json"), """{"contentType":"application/octet-stream","revision":4}""")
+            val migration = SqliteFileSystemAtomicMigration()
+            val first = migration.prepare(legacy.toString(), target.toString(), "migration-1")
+            assertTrue(first.isOk)
+            assertTrue(original.contentEquals(Files.readAllBytes(legacy.resolve("record"))))
+            assertEquals(64, first.value.manifestSha256.length)
+            val restarted = SqliteFileSystemAtomicMigration().prepare(legacy.toString(), target.toString(), "migration-1")
+            assertTrue(restarted.isOk)
+            assertEquals(first.value, restarted.value)
+            assertTrue(migration.verify(first.value).isOk)
+            val migrated = SqliteAtomicBlobStore(first.value).stat(info("record")).value
+            assertEquals(Files.getLastModifiedTime(legacy.resolve("record")).toMillis(), migrated.lastModified?.toEpochMilliseconds())
+            val wrongDigest = if (first.value.manifestSha256 == "0".repeat(64)) "1".repeat(64) else "0".repeat(64)
+            assertTrue(migration.verify(first.value.copy(manifestSha256 = wrongDigest)).isErr)
+        } finally {
+            Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
         }
+    }
 
     @Test
-    fun storesInDifferentProcessesShareTheWriteLockFileOverOneDirectory() =
-        runTest {
-            // A second root reaching the same directory through a symlink has its own in-process lock, as a second
-            // process over a shared volume would; only the lock file beside the blob orders the two.
-            fakeFs.allowSymlinks = true
-            fakeFs.createSymlink("/blob-other-process".toPath(), rootDir.toPath())
-            val target = info("shared/manifest.json")
-            val initial = store.put(target, "rev-1".encodeToByteArray()).value
-            val stores = List(8) { index ->
-                FileSystemBlobStore(rootDir = if (index % 2 == 0) rootDir else "/blob-other-process", autoCreateDirs = true, fileSystem = fakeFs)
-            }
-            val results =
-                withContext(Dispatchers.Default) {
-                    stores.mapIndexed { index, other ->
-                        async { other.put(target, "writer-$index".encodeToByteArray(), PutOptions(expectedRevision = initial.revision)) }
-                    }.awaitAll()
-                }
-
-            assertEquals(1, results.count { it.isOk })
-            assertEquals(2L, store.get(target).value.descriptor.revision)
-            assertTrue(fakeFs.list("$rootDir/shared".toPath()).none { it.name.endsWith(".write-lock") || it.name.endsWith(".tmp") })
-            assertTrue(store.list(BlobInfo()).value.descriptors.none { it.path.endsWith(".write-lock") || it.path.endsWith(".tmp") })
+    fun explicitMigrationRejectsOccupiedTargetWithoutTouchingSource() = runTest {
+        val root = Files.createTempDirectory("fs-blob-collision-")
+        try {
+            val legacy = Files.createDirectory(root.resolve("legacy"))
+            val target = Files.createDirectory(root.resolve("atomic"))
+            Files.writeString(legacy.resolve("record"), "source")
+            Files.writeString(legacy.resolve("record.meta.json"), """{"revision":1}""")
+            Files.writeString(target.resolve("existing"), "do not replace")
+            val result = SqliteFileSystemAtomicMigration().prepare(legacy.toString(), target.toString(), "migration-1")
+            assertTrue(result.isErr)
+            assertEquals("source", Files.readString(legacy.resolve("record")))
+            assertEquals("do not replace", Files.readString(target.resolve("existing")))
+        } finally {
+            Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
         }
+    }
+
+    @Test
+    fun explicitMigrationRejectsMalformedLegacyMetadata() = runTest {
+        val root = Files.createTempDirectory("fs-blob-bad-meta-")
+        try {
+            val legacy = Files.createDirectory(root.resolve("legacy"))
+            Files.writeString(legacy.resolve("record"), "source")
+            Files.writeString(legacy.resolve("record.meta.json"), "invalid metadata")
+            val result = SqliteFileSystemAtomicMigration().prepare(legacy.toString(), root.resolve("atomic").toString(), "migration-1")
+            assertTrue(result.isErr)
+            assertEquals("source", Files.readString(legacy.resolve("record")))
+        } finally {
+            Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
+        }
+    }
+
+    @Test
+    fun legacyRawPayloadCanUpgradeToAtomicRevisionWithoutChangingLogicalBytes() = runTest {
+        val root = Files.createTempDirectory("fs-blob-legacy-")
+        try {
+            val legacy = Files.createDirectory(root.resolve("legacy-dir"))
+            val original = "arbitrary legacy payload".encodeToByteArray()
+            Files.write(legacy.resolve("legacy"), original)
+            Files.writeString(legacy.resolve("legacy.meta.json"), """{"contentType":"text/plain","revision":1}""")
+            val receipt = SqliteFileSystemAtomicMigration().prepare(legacy.toString(), root.resolve("atomic").toString(), "migration-1").value
+            val persistent = SqliteAtomicBlobStore(receipt)
+            val target = info("legacy")
+            val before = persistent.get(target)
+            assertTrue(before.isOk)
+            assertTrue(original.contentEquals(before.value.data))
+            val upgraded = persistent.put(target, "replacement".encodeToByteArray(), PutOptions(expectedRevision = 1))
+            assertTrue(upgraded.isOk)
+            assertEquals(2L, upgraded.value.revision)
+            assertEquals("replacement", persistent.get(target).value.data.decodeToString())
+            assertTrue(original.contentEquals(Files.readAllBytes(legacy.resolve("legacy"))))
+            assertTrue(persistent.put(target, "stale".encodeToByteArray(), PutOptions(expectedRevision = 1)).isErr)
+        } finally {
+            Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
+        }
+    }
+
+    @Test
+    fun pathsCannotEscapeTheConfiguredRoot() = runTest {
+        for (path in listOf("../outside", "a/../../outside", "/outside", "C:/outside", "a\\..\\outside")) {
+            assertTrue(store.put(info(path), byteArrayOf(1)).isErr, path)
+            assertTrue(store.get(info(path)).isErr, path)
+            assertTrue(store.list(info(""), ListOptions(prefix = path, recursive = true)).isErr, path)
+        }
+    }
+
+    @Test
+    fun pathsCannotTraverseAnExistingSymlink() = runTest {
+        val fakeFs = FakeFileSystem().apply { allowSymlinks = true }
+        fakeFs.createDirectories("/blob-test".toPath())
+        fakeFs.createDirectories("/outside".toPath())
+        fakeFs.createSymlink("/blob-test/link".toPath(), "/outside".toPath())
+        val legacy = FileSystemBlobStore("/blob-test", fileSystem = fakeFs)
+        assertTrue(legacy.get(info("link/escaped")).isErr)
+        assertTrue(legacy.put(info("link/escaped"), byteArrayOf(1)).isErr)
+        assertFalse(fakeFs.exists("/outside/escaped".toPath()))
+        fakeFs.checkNoOpenFiles()
+    }
+
+    @Test
+    fun recursiveListingReturnsEveryPathAcrossStablePages() = runTest {
+        repeat(1001) { index -> assertTrue(store.put(info("credentials/$index/record"), byteArrayOf(1)).isOk) }
+        val paths = mutableListOf<String>()
+        var token: String? = null
+        do {
+            val page = store.list(info("credentials"), ListOptions(prefix = "credentials/", recursive = true, maxResults = 100, pageToken = token))
+            assertTrue(page.isOk)
+            paths.addAll(page.value.descriptors.map { it.path })
+            token = page.value.nextPageToken
+        } while (token != null)
+        assertEquals(1001, paths.size)
+        assertEquals(1001, paths.toSet().size)
+        assertEquals(paths.sorted(), paths)
+    }
+
+    @Test
+    fun preparedCapabilitiesAdvertiseSupportedOperations() = runTest {
+        assertTrue(store.capabilities.supportsRevisions)
+        assertTrue(store.capabilities.supportsConditionalWrites)
+        assertTrue(store.capabilities.supportsAtomicBatch)
+        assertTrue(store.capabilities.supportsStreamingRead)
+        assertTrue(store.capabilities.supportsStreamingWrite)
+        assertTrue(store.capabilities.supportsRangeReads)
+        assertTrue(store.capabilities.supportsCopy)
+        assertTrue(store.capabilities.supportsMove)
+        assertTrue(store.capabilities.supportsBulkDelete)
+        assertFalse(store.capabilities.supportsMetadata)
+    }
+
+    @Test
+    fun streamWriteAndBoundedReadRoundtrip() = runTest {
+        val target = info("stream/large.bin")
+        val data = ByteArray(300_000) { (it % 251).toByte() }
+        assertTrue(store.putStream(target, ByteArrayBlobSource(data)).isOk)
+        val stream = store.openReadRange(target, com.sphereon.data.store.blob.BlobReadRange(100, 220_000)).value.source
+        val chunks = mutableListOf<ByteArray>()
+        try { while (true) { val chunk = stream.read(11_000).value ?: break; assertTrue(chunk.size <= 11_000); chunks += chunk } }
+        finally { stream.close() }
+        assertTrue(chunks.size > 1)
+        val result = chunks.fold(ByteArray(0)) { a, b -> a + b }
+        assertTrue(result.contentEquals(data.copyOfRange(100, 220_000)))
+    }
+
+    @Test
+    fun storesOverOneRootShareTheConditionalWriteLock() = runTest {
+        val target = info("shared/manifest.json")
+        val initial = store.put(target, "rev-1".encodeToByteArray()).value
+        val stores = List(8) { SqliteAtomicBlobStore(receipt) }
+        val results = withContext(Dispatchers.Default) {
+            stores.mapIndexed { index, other -> async { other.put(target, "writer-$index".encodeToByteArray(), PutOptions(expectedRevision = initial.revision)) } }.awaitAll()
+        }
+        assertEquals(1, results.count { it.isOk })
+        assertEquals(2L, store.get(target).value.descriptor.revision)
+    }
+
+    @Test
+    fun separateStoreInstancesUseOneSqliteRevisionAuthority() = runTest {
+        // Independent JVM process CAS, rollback and reservation tests live in JvmAtomicBlobProcessTest.
+        val a = SqliteAtomicBlobStore(receipt)
+        val b = SqliteAtomicBlobStore(receipt)
+        val target = info("shared/manifest.json")
+        val revision = a.put(target, byteArrayOf(1)).value.revision
+        assertTrue(b.put(target, byteArrayOf(2), PutOptions(expectedRevision = revision)).isOk)
+        assertTrue(a.put(target, byteArrayOf(3), PutOptions(expectedRevision = revision)).isErr)
+    }
 
     @Test
     fun conditionalWriteUsesRevisionAndRejectsStaleUpdates() =
@@ -227,30 +357,21 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun sidecarMetadataStoresContentType() =
-        runTest {
-            val r = info("sidecar-test.json")
-            store.put(r.copy(contentType = "application/json"), """{"key":"value"}""".encodeToByteArray())
-
-            val metaPath = "$rootDir/sidecar-test.json.meta.json".toPath()
-            assertTrue(fakeFs.exists(metaPath), "Sidecar metadata file should exist")
-
-            val statResult = store.stat(r)
-            assertTrue(statResult.isOk)
-            assertEquals("application/json", statResult.value.contentType)
-        }
+    fun sqliteRecordStoresContentType() = runTest {
+        val target = info("content-type.json").copy(contentType = "application/json")
+        assertTrue(store.put(target, byteArrayOf(1)).isOk)
+        assertEquals("application/json", store.stat(target).value.contentType)
+        assertFalse(Files.exists(root.resolve("legacy/content-type.json.meta.json")))
+    }
 
     @Test
-    fun deleteCleansUpSidecar() =
-        runTest {
-            val r = info("delete-sidecar.txt")
-            store.put(r.copy(contentType = "text/plain"), "data".encodeToByteArray())
-
-            store.delete(r)
-
-            assertFalse(fakeFs.exists("$rootDir/delete-sidecar.txt".toPath()))
-            assertFalse(fakeFs.exists("$rootDir/delete-sidecar.txt.meta.json".toPath()))
-        }
+    fun deletionTombstonesRecord() = runTest {
+        val target = info("deleted.txt")
+        assertTrue(store.put(target, byteArrayOf(1)).isOk)
+        assertTrue(store.delete(target).value)
+        assertTrue(store.get(target).isErr)
+        assertFalse(Files.exists(root.resolve("legacy/deleted.txt")))
+    }
 
     @Test
     fun putNoOverwriteFails() =
@@ -263,53 +384,31 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun copyWorks() =
-        runTest {
-            val src = info("copy-src.txt")
-            val dst = info("copy-dst.txt")
-            store.put(src, "copy data".encodeToByteArray())
-
-            val result = store.copy(src, dst)
-            assertTrue(result.isOk)
-
-            assertTrue(store.exists(src).let { it.isOk && it.value })
-            assertEquals(
-                "copy data",
-                store
-                    .get(dst)
-                    .value.data
-                    .decodeToString(),
-            )
-        }
+    fun copyWorks() = runTest {
+        val src = info("copy-src.txt"); val dst = info("copy-dst.txt")
+        assertTrue(store.put(src, byteArrayOf(1)).isOk)
+        assertTrue(store.put(dst, byteArrayOf(9)).isOk)
+        assertTrue(store.copy(src, dst).isOk)
+        assertTrue(store.exists(src).value); assertTrue(store.exists(dst).value)
+        assertTrue(store.get(dst).value.data.contentEquals(byteArrayOf(1)))
+    }
 
     @Test
-    fun moveWorks() =
-        runTest {
-            val src = info("move-src.txt")
-            val dst = info("move-dst.txt")
-            store.put(src, "move data".encodeToByteArray())
-
-            val result = store.move(src, dst)
-            assertTrue(result.isOk)
-
-            assertTrue(store.exists(src).let { it.isOk && !it.value })
-            assertEquals(
-                "move data",
-                store
-                    .get(dst)
-                    .value.data
-                    .decodeToString(),
-            )
-        }
+    fun moveWorks() = runTest {
+        val src = info("move-src.txt"); val dst = info("move-dst.txt")
+        assertTrue(store.put(src, byteArrayOf(1)).isOk)
+        assertTrue(store.move(src, dst).isOk)
+        assertFalse(store.exists(src).value); assertTrue(store.exists(dst).value)
+        assertTrue(store.get(dst).value.data.contentEquals(byteArrayOf(1)))
+    }
 
     @Test
-    fun autoCreateDirectories() =
-        runTest {
-            val r = info("deep/nested/dir/file.txt")
-            val result = store.put(r, "deep".encodeToByteArray())
-            assertTrue(result.isOk)
-            assertTrue(fakeFs.exists("$rootDir/deep/nested/dir/file.txt".toPath()))
-        }
+    fun autoCreateDirectories() = runTest {
+        val target = info("deep/nested/file.txt")
+        assertTrue(store.put(target, byteArrayOf(1)).isOk)
+        assertTrue(store.get(target).isOk)
+        assertFalse(Files.exists(root.resolve("legacy/deep")))
+    }
 
     @Test
     fun putIfAbsentSucceedsForNewBlob() =
@@ -338,37 +437,24 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun deletePrefixRemovesMatchingFiles() =
-        runTest {
-            store.put(info("prefix-del/a.txt"), "a".encodeToByteArray())
-            store.put(info("prefix-del/b.txt"), "b".encodeToByteArray())
-            store.put(info("other-dir/c.txt"), "c".encodeToByteArray())
-
-            val result = store.deletePrefix(info("prefix-del"))
-            assertTrue(result.isOk)
-            assertTrue(result.value >= 2, "should delete at least the 2 matching files")
-
-            val existsA = store.exists(info("prefix-del/a.txt"))
-            assertTrue(existsA.isOk && !existsA.value)
-
-            val existsC = store.exists(info("other-dir/c.txt"))
-            assertTrue(existsC.isOk && existsC.value)
-        }
+    fun deletePrefixRemovesMatchingFiles() = runTest {
+        assertTrue(store.put(info("prefix/a"), byteArrayOf(1)).isOk)
+        assertTrue(store.put(info("prefix/b"), byteArrayOf(2)).isOk)
+        repeat(260) { assertTrue(store.put(info("prefix-other/$it"), byteArrayOf(3)).isOk) }
+        assertEquals(2, store.deletePrefix(info("prefix")).value)
+        assertFalse(store.exists(info("prefix/a")).value)
+        assertTrue(store.exists(info("prefix-other/0")).value)
+    }
 
     @Test
-    fun deletePrefixReturnsZeroForNoMatches() =
-        runTest {
-            store.put(info("keep/a.txt"), "a".encodeToByteArray())
-
-            val result = store.deletePrefix(info("nonexistent-prefix"))
-            assertTrue(result.isOk)
-            assertEquals(0, result.value)
-        }
+    fun deletePrefixReturnsZeroForNoMatches() = runTest {
+        assertEquals(0, store.deletePrefix(info("missing")).value)
+    }
 
     @Test
     fun listWithEmptyStoreReturnsEmptyList() =
         runTest {
-            val result = store.list(BlobInfo())
+            val result = store.list(BlobInfo(storeId = "test"))
             assertTrue(result.isOk)
             assertTrue(result.value.descriptors.isEmpty())
         }
@@ -395,24 +481,12 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun copyPreservesSidecarMetadata() =
-        runTest {
-            val src = info("copy-meta-src.json")
-            val dst = info("copy-meta-dst.json")
-            store.put(src.copy(contentType = "application/json"), """{"a":1}""".encodeToByteArray())
-
-            val copyResult = store.copy(src, dst)
-            assertTrue(copyResult.isOk)
-
-            val srcMeta = "$rootDir/copy-meta-src.json.meta.json".toPath()
-            val dstMeta = "$rootDir/copy-meta-dst.json.meta.json".toPath()
-            assertTrue(fakeFs.exists(srcMeta), "source sidecar should still exist")
-            assertTrue(fakeFs.exists(dstMeta), "destination sidecar should exist after copy")
-
-            val statResult = store.stat(dst)
-            assertTrue(statResult.isOk)
-            assertEquals("application/json", statResult.value.contentType)
-        }
+    fun copyPreservesContentType() = runTest {
+        val src = info("copy.json").copy(contentType = "application/json")
+        assertTrue(store.put(src, byteArrayOf(1)).isOk)
+        assertTrue(store.copy(src, info("copy-target.json")).isOk)
+        assertEquals("application/json", store.stat(info("copy-target.json")).value.contentType)
+    }
 
     @Test
     fun binaryDataIntegrity() =
@@ -446,26 +520,20 @@ class FileSystemBlobStoreTest {
         }
 
     @Test
-    fun nestedDirectoryCreationOnCopy() =
-        runTest {
-            val src = info("flat-file.txt")
-            val dst = info("deep/nested/dir/copied-file.txt")
-            store.put(src, "nested copy".encodeToByteArray())
-
-            val result = store.copy(src, dst)
-            assertTrue(result.isOk)
-            assertTrue(fakeFs.exists("$rootDir/deep/nested/dir/copied-file.txt".toPath()))
-        }
+    fun nestedDirectoryCreationOnCopy() = runTest {
+        val src = info("flat.txt"); val dst = info("deep/nested/copy.txt")
+        assertTrue(store.put(src, byteArrayOf(1)).isOk)
+        assertTrue(store.copy(src, dst).isOk)
+        assertTrue(store.exists(dst).value)
+    }
 
     @Test
-    fun putWithoutContentTypePersistsRevisionSidecar() =
-        runTest {
-            val r = info("no-sidecar.txt")
-            store.put(r, "data".encodeToByteArray())
-
-            val metaPath = "$rootDir/no-sidecar.txt.meta.json".toPath()
-            assertTrue(fakeFs.exists(metaPath), "revision sidecar is required for conditional writes")
-        }
+    fun putWithoutContentTypePersistsRevision() = runTest {
+        val target = info("record")
+        assertEquals(1L, store.put(target, byteArrayOf(1)).value.revision)
+        assertEquals(1L, store.stat(target).value.revision)
+        assertFalse(Files.exists(root.resolve("legacy/record.meta.json")))
+    }
 
     @Test
     fun overwriteExistingBlobChangesContent() =
@@ -497,9 +565,19 @@ class FileSystemBlobStoreTest {
 }
 
 class FileSystemBlobStoreContractTest : BlobStoreContract() {
+    private var root: java.nio.file.Path? = null
     override fun createStore(): BlobStore {
-        val fs = FakeFileSystem()
-        fs.createDirectories("/contract".toPath())
-        return FileSystemBlobStore("/contract", fileSystem = fs)
+        val directory = Files.createTempDirectory("prepared-blob-contract")
+        root = directory
+        val legacy = Files.createDirectory(directory.resolve("legacy")).toRealPath()
+        val atomic = Files.createDirectory(directory.resolve("atomic")).toRealPath()
+        val receipt = com.sphereon.data.store.blob.FileSystemAtomicLayoutRef(legacy.toString(), atomic.toString(), "contract", "a".repeat(64))
+        JvmAtomicBlobDatabase(atomic.resolve("blobs.sqlite").toString()).use {
+            it.initialize(AtomicBlobLayout(receipt.legacyRootDir, receipt.atomicRootDir, receipt.migrationId, receipt.manifestSha256), emptyList())
+        }
+        return SqliteAtomicBlobStore(receipt)
+    }
+    @AfterTest fun cleanupPreparedContract() {
+        root?.let { directory -> Files.walk(directory).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } } }
     }
 }

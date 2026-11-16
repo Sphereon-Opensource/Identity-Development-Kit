@@ -39,6 +39,7 @@ import kotlinx.serialization.json.JsonObject
  */
 class FakeVerifySdJwtVcCommand(
     private val accept: Boolean = true,
+    private val verifiedPayload: (String) -> JsonObject = { JsonObject(emptyMap()) },
 ) : VerifySdJwtVcCommand {
     var lastVerified: String? = null
         private set
@@ -50,11 +51,12 @@ class FakeVerifySdJwtVcCommand(
     override suspend fun execute(args: VerifySdJwtVcArgs): IdkResult<SdJwtVcVerificationResult, IdkError> {
         lastVerified = args.sdJwt
         return if (accept) {
-            val emptyPayload = SdJwtPayload(JsonObject(emptyMap()), JsonObject(emptyMap()))
+            val payload = verifiedPayload(args.sdJwt)
+            val emptyPayload = SdJwtPayload(payload, payload)
             Ok(
                 SdJwtVcVerificationResult(
                     sdJwt = SdJwt(jwt = JwsCompact(args.sdJwt), header = JsonObject(emptyMap()), payload = emptyPayload),
-                    vct = "test-vct",
+                    vct = (payload["vct"] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: "test-vct",
                     typeMetadata = null,
                     issuerMetadata = null,
                 ),

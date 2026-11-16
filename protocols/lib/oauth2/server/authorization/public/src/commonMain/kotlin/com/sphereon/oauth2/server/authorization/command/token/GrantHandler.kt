@@ -83,7 +83,8 @@ object GrantHandlerKeys {
  *                    token request; handlers use it for durable audit attribution.
  * @property resolvedClientId the client id confirmed by client authentication; for grants that
  *                            authenticate via mTLS or attestation this is the resolved id, not
- *                            the raw `client_id` form parameter.
+ *                            the raw `client_id` form parameter. `null` when an anonymous OID4VCI 1.0
+ *                            §6.1 pre-authorized code request identified no client.
  * @property proofJkt JWK thumbprint from the verified DPoP proof (RFC 9449 §4) when the request
  *                    presented a proof; `null` otherwise. Handlers cross-check this against the
  *                    grant-specific binding (auth-code's `dpop_jkt` commitment, refresh-token
@@ -102,7 +103,7 @@ object GrantHandlerKeys {
 data class GrantContext(
     val tokenRequest: TokenRequestData,
     val tenantId: String,
-    val resolvedClientId: String,
+    val resolvedClientId: String?,
     val clientInstanceKeyJkt: String? = null,
     val proofJkt: String?,
     val certThumbprintS256: String?,
@@ -110,4 +111,10 @@ data class GrantContext(
     val serverConfig: OAuth2ServerInstanceConfig,
     val walletInstanceAttestation: WalletInstanceAttestationEvidence? = null,
     val clientAuthorization: com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthorization? = null,
+    /**
+     * How the token endpoint verified the client. [ClientAuthenticationMethod.NONE] for an anonymous request (for example a
+     * pre-authorized code redeemed without client authentication): then [resolvedClientId] is only what the request
+     * claimed, not an authenticated identity. `null` when the caller did not record it.
+     */
+    val clientAuthenticationMethod: com.sphereon.oauth2.common.model.ClientAuthenticationMethod? = null,
 )

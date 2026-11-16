@@ -17,6 +17,7 @@
 package com.sphereon.data.store.blob
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 
 /**
  * Registry that resolves [BlobStore] instances by scheme.
@@ -25,7 +26,8 @@ import com.sphereon.core.compat.JsExportCompat
  */
 @JsExportCompat
 interface BlobStoreRegistry {
-    fun resolve(config: BlobStoreConfigBase): BlobStore
+    @JsExportIgnoreCompat
+    suspend fun resolve(config: BlobStoreConfigBase): BlobStore
 
     fun availableBackends(): List<String>
 }

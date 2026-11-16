@@ -102,7 +102,7 @@ data class ResolvedAuthorizationServer(
     val tokenEndpoint: String get() = metadata.tokenEndpoint
     val authorizationEndpoint: String? get() = metadata.authorizationEndpoint
     val pushedAuthorizationRequestEndpoint: String? get() = metadata.pushedAuthorizationRequestEndpoint
-    val interactiveAuthorizationEndpoint: String? get() = metadata.interactiveAuthorizationEndpoint
+    val authorizationChallengeEndpoint: String? get() = metadata.authorizationChallengeEndpoint
     val jwksUri: String? get() = metadata.jwksUri
 }
 
@@ -268,6 +268,22 @@ interface CreateCredentialRequestProofCommand : ServiceCommand<CreateCredentialR
 // RequestCredentialCommand
 // ============================================================================
 
+/**
+ * Receives the exact plaintext a Credential Response was parsed from: the HTTP response body, or
+ * the decrypted JWE plaintext when the response was encrypted. It is called once, only when the
+ * response parsed successfully. Callers that must keep an issuer's exact credential bytes (an
+ * `ldp_vc` credential is a JSON object inside this text) use it instead of re-serializing.
+ */
+fun interface CredentialResponseBodySink {
+    fun accept(plaintextBody: String)
+}
+
+/** A parsed Credential Response together with the exact plaintext it was parsed from, when known. */
+data class ReceivedCredentialResponse(
+    val response: CredentialResponse,
+    val plaintextBody: String?,
+)
+
 data class RequestCredentialArgs(
     val credentialEndpoint: String,
     val accessToken: String,
@@ -305,6 +321,8 @@ data class RequestCredentialArgs(
      * Content encryption algorithm for request encryption (e.g. "A256GCM").
      */
     val requestEncryptionEnc: String? = null,
+    /** Optional receiver of the exact plaintext the successful Credential Response was parsed from. */
+    val responseBodySink: CredentialResponseBodySink? = null,
 )
 
 interface RequestCredentialCommand : ServiceCommand<RequestCredentialArgs, CredentialResponse, IdkError> {
@@ -348,6 +366,8 @@ data class RequestDeferredCredentialArgs(
      * Content encryption algorithm for request encryption (e.g. "A256GCM").
      */
     val requestEncryptionEnc: String? = null,
+    /** Optional receiver of the exact plaintext the successful Credential Response was parsed from. */
+    val responseBodySink: CredentialResponseBodySink? = null,
 )
 
 interface RequestDeferredCredentialCommand : ServiceCommand<RequestDeferredCredentialArgs, CredentialResponse, IdkError> {

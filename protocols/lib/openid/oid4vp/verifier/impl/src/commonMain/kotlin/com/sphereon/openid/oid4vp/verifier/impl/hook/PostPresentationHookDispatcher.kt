@@ -15,7 +15,9 @@ import com.sphereon.core.api.log.Log
 import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.core.api.service.ServiceCommandRegistry
 import com.sphereon.core.api.service.SessionScopedCommandRegistry
+import com.sphereon.openid.oid4vp.verifier.hook.CallerSessionPostPresentationHookExecutor
 import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs
+import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookExecutor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -43,6 +45,8 @@ class PostPresentationHookDispatcher(
     private val sessionCommands: SessionScopedCommandRegistry,
     private val propertyResolver: PropertyResolver? = null,
     private val hookPointId: String = DEFAULT_HOOK_POINT,
+    /** Runs each selected hook; the default runs it in the caller's session. */
+    private val executor: PostPresentationHookExecutor = CallerSessionPostPresentationHookExecutor(),
 ) {
     suspend fun dispatch(
         args: PostPresentationHookArgs,
@@ -66,7 +70,7 @@ class PostPresentationHookDispatcher(
                     async {
                         runCatching {
                             @Suppress("UNCHECKED_CAST")
-                            (hook as ServiceCommand<PostPresentationHookArgs, *, *>).execute(args)
+                            executor.execute(hook as ServiceCommand<PostPresentationHookArgs, *, *>, args)
                         }.onFailure {
                             log.warn("post-presentation hook ${hook.commandId} failed: ${it.message}")
                         }

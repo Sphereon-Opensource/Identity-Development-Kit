@@ -121,14 +121,14 @@ data class VerifyTransactionDataResult(
 /**
  * Command to verify transaction data against presentations.
  *
- * OpenID4VP 1.0 Section 7.4:
+ * OpenID4VP 1.0 Final Section 8.4 and Appendix B.3.3.1:
  * "If transaction_data was sent in the Authorization Request, the Verifier MUST
  * verify that the Wallet has correctly included transaction_data_hashes in the
  * presentation."
  *
  * This command:
  * 1. Parses the transaction data entries
- * 2. For each entry, finds matching credentials by credential_ids
+ * 2. For each entry, finds exactly one authorizing credential alternative by credential_ids
  * 3. Computes hash of the original encoded transaction data
  * 4. Verifies the hash exists in the credential's transaction_data_hashes
  */

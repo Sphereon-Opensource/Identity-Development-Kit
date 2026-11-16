@@ -122,6 +122,23 @@ data class SessionTranscript(
         }
 
         /**
+         * Build the SessionTranscript of an OID4VCI 1.1 Interactive Authorization presentation: null
+         * DeviceEngagementBytes and EReaderKeyBytes, and the [OID4VCIIAEHandover] of [challengeEndpoint] (without the
+         * `ia:` prefix), [nonce] and, for `ia_post.jwt`, the verifier encryption-key [jwkThumbprint].
+         */
+        @JsStatic
+        @JvmStatic
+        fun fromOid4vciInteractiveAuthorization(
+            challengeEndpoint: String,
+            nonce: String,
+            jwkThumbprint: ByteArray?,
+        ): SessionTranscript =
+            SessionTranscript(
+                handover = OID4VCIIAEHandover.fromInputs(challengeEndpoint, nonce, jwkThumbprint) as Handover<*, CborItem<*>>,
+                original = null,
+            )
+
+        /**
          * Build the ISO/IEC TS 18013-7 Annex B OID4VP handover.
          *
          * This is intentionally a separate factory from [fromOid4vpClientIdAndResponseUri].
@@ -305,6 +322,42 @@ data class OID4VPDCAPIHandover(
             require(nonce.isNotBlank()) { "OID4VP DC API handover requires nonce" }
             require(jwkThumbprint == null || jwkThumbprint.size == 32) { "OID4VP DC API JWK thumbprint must be 32 bytes" }
             return OID4VPDCAPIHandover(origin, nonce, jwkThumbprint)
+        }
+    }
+}
+
+/**
+ * OID4VCI 1.1 Interactive Authorization handover ("Interactive Authorization Binding" for `mso_mdoc`): the mdoc is
+ * presented to an Authorization Challenge Endpoint rather than an OID4VP response URI.
+ *
+ * `OpenID4VCIIAEHandover = ["OpenID4VCIIAEHandover", sha256(CBOR([iae, nonce, jwkThumbprint]))]`, where `iae` is the
+ * Authorization Challenge Endpoint without the `ia:` prefix, `nonce` the request nonce, and `jwkThumbprint` the RFC 7638
+ * SHA-256 thumbprint of the verifier's response-encryption key for `ia_post.jwt` and null for `ia_post`. Its
+ * SessionTranscript has null DeviceEngagementBytes and EReaderKeyBytes.
+ */
+@JsExportCompat
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("OID4VCIIAEHandover", exact = true)
+data class OID4VCIIAEHandover(
+    val challengeEndpoint: String,
+    val nonce: String,
+    /** Raw 32-byte RFC 7638 thumbprint for ia_post.jwt; null for ia_post. */
+    val jwkThumbprint: ByteArray?,
+) : Handover<OID4VCIIAEHandover, CborArray<CborItem<*>>>() {
+    override fun equals(other: Any?): Boolean =
+        other is OID4VCIIAEHandover && challengeEndpoint == other.challengeEndpoint && nonce == other.nonce &&
+            (jwkThumbprint?.contentEquals(other.jwkThumbprint ?: return false) ?: (other.jwkThumbprint == null))
+
+    override fun hashCode(): Int = 31 * (31 * challengeEndpoint.hashCode() + nonce.hashCode()) + (jwkThumbprint?.contentHashCode() ?: 0)
+
+    companion object {
+        @JsStatic
+        @JvmStatic
+        fun fromInputs(challengeEndpoint: String, nonce: String, jwkThumbprint: ByteArray?): OID4VCIIAEHandover {
+            require(challengeEndpoint.startsWith("https://")) { "OID4VCI IA handover requires the https Authorization Challenge Endpoint without the ia: prefix" }
+            require(nonce.isNotBlank()) { "OID4VCI IA handover requires nonce" }
+            require(jwkThumbprint == null || jwkThumbprint.size == 32) { "OID4VCI IA JWK thumbprint must be 32 bytes" }
+            return OID4VCIIAEHandover(challengeEndpoint, nonce, jwkThumbprint)
         }
     }
 }

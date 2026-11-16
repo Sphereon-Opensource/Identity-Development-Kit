@@ -323,6 +323,10 @@ class JwtProofVerifier(
                 keyId = effectiveKid ?: kid?.takeIf { isDidKid },
                 algorithm = alg,
                 keyAttestation = keyAttestationEvidence,
+                // Only the DID-kid branch resolved the DID and verified the signature with its key.
+                verifiedHolderDid =
+                    kid?.takeIf { isDidKid && !(x5cHeader != null && x5cHeader.isNotEmpty()) }
+                        ?.substringBefore('#')?.substringBefore('?')?.substringBefore('/'),
             ),
         )
     }
@@ -413,40 +417,14 @@ class JwtProofVerifier(
         return leftThumbprint == thumbprint(right)
     }
 
+    /**
+     * Resolves the DID `kid` to the public key of its verification method, requiring that method to
+     * be in the DID's `authentication` relationship (see [resolveAuthenticationMethodKey]). The
+     * proof signature has been verified with this key by the JWS command, so the DID counts as proven.
+     */
     private suspend fun resolveDidKidKey(kid: String): IdkResult<Pair<JsonElement, String?>, IdkError> {
-        // For did:jwk, the JWK is base64url-embedded in the DID itself. Decode that JWK
-        // VERBATIM (preserving the wallet's exact field order) rather than round-tripping
-        // through our Kotlin `Jwk` data class. Some wallets re-derive the did:jwk from
-        // cnf.jwk to cross-check it against cnf.kid — a field-order change would produce
-        // a different did:jwk string and make the wallet report "credential was issued
-        // for a key that was not in the credential request".
-        if (kid.startsWith("did:jwk:")) {
-            decodeDidJwkEmbedded(kid)?.let { embedded ->
-                // did:jwk embeds the public JWK directly — no private material possible,
-                // no filtering needed. Pass through verbatim to preserve the wallet's
-                // exact byte encoding (field order, member set).
-                return Ok(embedded to kid)
-            }
-            // Malformed did:jwk — fall through to the generic resolver, which will produce
-            // a precise error for the caller.
-        }
-
-        val didOpts =
-            com.sphereon.crypto.resolution.extern
-                .ExternalIdentifierDidOpts(identifier = kid)
-        val resolved =
-            externalIdentifierResolver.resolve(didOpts).getOrElse {
-                return Err(IdkError.fromString(code = "invalid_proof", message = "Invalid JWT proof: failed to resolve kid '$kid': ${it.message}"))
-            }
-        val resolvedKey =
-            resolved.keyInfo.key as? com.sphereon.crypto.core.jose.Jwk
-                ?: return Err(IdkError.fromString(code = "invalid_proof", message = "Invalid JWT proof: resolved key from '$kid' is not a JWK"))
-        // A DID document will never expose private key material, so we pass the
-        // resolved JWK through as-is — no defensive private-parameter filtering.
-        val publicJwk =
-            resolvedKey.toJsonObject() as? JsonObject
-                ?: return Err(IdkError.fromString(code = "invalid_proof", message = "Invalid JWT proof: resolved key from '$kid' did not serialize to a JWK object"))
-        return Ok(publicJwk to kid)
+        val key = resolveAuthenticationMethodKey(externalIdentifierResolver, kid).getOrElse { return Err(it) }
+        return Ok(key to kid)
     }
 
     /**

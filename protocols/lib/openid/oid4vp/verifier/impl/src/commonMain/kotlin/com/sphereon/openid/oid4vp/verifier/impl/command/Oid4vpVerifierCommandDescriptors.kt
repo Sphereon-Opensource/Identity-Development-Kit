@@ -35,6 +35,8 @@ import com.sphereon.openid.oid4vp.verifier.impl.ParseAuthorizationResponseComman
 import com.sphereon.openid.oid4vp.verifier.impl.RetrieveAuthorizationResponseCommandImpl
 import com.sphereon.openid.oid4vp.verifier.impl.ValidateAuthorizationResponseCommandImpl
 import com.sphereon.openid.oid4vp.verifier.impl.VerifyHolderBindingCommandImpl
+import com.sphereon.openid.oid4vp.verifier.iae.CreateIaeVerifierRequestCommand
+import com.sphereon.openid.oid4vp.verifier.iae.VerifyIaePresentationCommand
 import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.IntoMap
 import dev.zacsweers.metro.Provides
@@ -73,4 +75,13 @@ interface Oid4vpVerifierCommandDescriptors {
     @Provides @IntoMap
     @StringKey(CreateAuthorizationRequestCommand.COMMAND_ID)
     fun createAuthorizationRequest(impl: CreateAuthorizationRequestCommandImpl): ServiceCommand<*, *, *> = impl
+
+    // Registered so the Interactive Authorization requester's workload session resolves its own instance.
+    @Provides @IntoMap
+    @StringKey(CreateIaeVerifierRequestCommand.COMMAND_ID)
+    fun createIaeVerifierRequest(command: CreateIaeVerifierRequestCommand): ServiceCommand<*, *, *> = command
+
+    @Provides @IntoMap
+    @StringKey(VerifyIaePresentationCommand.COMMAND_ID)
+    fun verifyIaePresentation(command: VerifyIaePresentationCommand): ServiceCommand<*, *, *> = command
 }

@@ -9,11 +9,27 @@ import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
+import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
+import dev.zacsweers.metro.ContributesTo
+import dev.zacsweers.metro.Provides
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+
+/**
+ * Binds the nullable [IssuerKeyIdResolver] key that [GetIssuerMetadataEndpointCommandImpl] declares
+ * to the session's resolver. Metro treats `IssuerKeyIdResolver?` as its own key, so without this the
+ * parameter silently kept its `null` default and every issuer with a `jwk-thumbprint` credential
+ * configuration answered its metadata with "Credential signing public key is unavailable". The issuer
+ * format handlers already require the non-null resolver, so it is present wherever this module is.
+ */
+@ContributesTo(SessionScope::class)
+interface IssuerMetadataSigningKeyResolverBindings {
+    @Provides
+    fun provideOptionalIssuerKeyIdResolver(resolver: IssuerKeyIdResolver): IssuerKeyIdResolver? = resolver
+}
 
 /** Public credential keys for thumbprint references; names are resolved by the issuer configuration. */
 internal suspend fun issuerThumbprintSigningJwks(

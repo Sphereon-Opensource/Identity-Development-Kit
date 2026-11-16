@@ -385,7 +385,7 @@ class VcdmJwtConfiguredInlineJwkE2ETest {
         DcqlCredentialQuery(
             id = QUERY_ID,
             format = version.format.value,
-            meta = w3cVcMeta(listOf("VerifiableCredential", version.credentialType)),
+            meta = w3cVcMeta(expandedTestTypeValues(version.credentialType)),
         )
 
     private fun assertCredentialShape(
@@ -464,7 +464,7 @@ class VcdmJwtConfiguredInlineJwkE2ETest {
         val credentialTyp: String,
     ) {
         V11(CredentialFormat.JWT_VC_JSON, "VCDM 1.1", "ConfiguredInlineJwkVcdm11Credential", "https://www.w3.org/2018/credentials/v1", "JWT"),
-        V20(CredentialFormat.JWT_VC_JSON_LD, "VCDM 2.0", "ConfiguredInlineJwkVcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
+        V20(CredentialFormat.VC_JWT, "VCDM 2.0", "ConfiguredInlineJwkVcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
     }
 
     private companion object {

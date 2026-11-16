@@ -87,7 +87,9 @@ class ResponseCodeProtectionTest {
         val clock: MutableClock,
     )
 
-    private fun createFixture(): TestFixture {
+    private fun createFixture(
+        acceptanceGate: com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceGate? = null,
+    ): TestFixture {
         val testContext = Oid4vpVerifierTestContext("response-code-test", this)
         val execution = testContext.execution
         val clock = MutableClock(startEpochMillis = 1_000_000L)
@@ -113,6 +115,8 @@ class ResponseCodeProtectionTest {
                 validateAuthorizationResponseCommand = validateCommand,
                 authorizationSessionStore = authorizationSessionStore,
                 responseCodeStore = store,
+                postPresentationHookExecutor = com.sphereon.openid.oid4vp.verifier.hook.CallerSessionPostPresentationHookExecutor(),
+                acceptanceGate = acceptanceGate,
             )
         val retrieveCommand =
             RetrieveAuthorizationResponseCommandImpl(
@@ -191,6 +195,55 @@ class ResponseCodeProtectionTest {
                 "Expected query param response_code per OID4VP spec, got: ${response.redirectUri}",
             )
             assertTrue(response.expiresAt > f.clock.now().toEpochMilliseconds())
+        }
+
+    private fun gateArgs(state: String) =
+        HandleDirectPostResponseArgs(
+            responseParams = mapOf("vp_token" to """{"gift":["eyJhbGciOiJFUzI1NiJ9.payload.sig"]}""", "state" to state),
+            originalRequest =
+                AuthorizationRequest(
+                    clientId = "https://shop.example.com",
+                    redirectUri = "https://shop.example.com/callback",
+                    state = state,
+                ),
+            dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(id = "gift", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:gift")))),
+            redirectUri = "https://shop.example.com/callback",
+            verifierId = "shop-verifier",
+            dcqlQueryId = "redeem-gift",
+        )
+
+    @Test
+    fun `an acceptance gate refusal fails the direct_post and stores no response`() =
+        runTest {
+            val seen = mutableListOf<com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceRequest>()
+            val f =
+                createFixture { request ->
+                    seen += request
+                    Ok(com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptance.Refuse("credential_already_redeemed", "This gift card was already redeemed"))
+                }
+            val args = gateArgs("gate-refused")
+            f.persistAuthorizationSession(args, instanceId = "verifier-instance-gate-refused")
+
+            val result = f.handleCommand.handleDirectPostResponse(args)
+
+            assertTrue(result.isErr, "a refused presentation is not accepted")
+            assertEquals("credential_already_redeemed", result.error.code)
+            val request = seen.single()
+            assertEquals("shop-verifier", request.verifierId)
+            assertEquals("redeem-gift", request.queryId)
+            assertEquals("https://shop.example.com", request.verifierClientId)
+        }
+
+    @Test
+    fun `an accepting gate leaves the direct_post unchanged`() =
+        runTest {
+            val f = createFixture { Ok(com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptance.Accept) }
+            val args = gateArgs("gate-accepted")
+            f.persistAuthorizationSession(args, instanceId = "verifier-instance-gate-accepted")
+
+            val response = f.handleCommand.handleDirectPostResponse(args).getOrThrow()
+
+            assertTrue(response.redirectUri.startsWith("https://shop.example.com/callback?response_code="))
         }
 
     @Test

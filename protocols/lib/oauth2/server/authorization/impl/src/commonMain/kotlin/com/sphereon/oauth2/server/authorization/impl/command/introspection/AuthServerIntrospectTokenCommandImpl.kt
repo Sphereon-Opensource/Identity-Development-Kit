@@ -48,6 +48,9 @@ import kotlin.native.ObjCName
 import kotlin.time.Clock
 
 import dev.zacsweers.metro.ExposeImplBinding
+import com.sphereon.oauth2.server.authorization.command.IAE_GRANT_ID
+import com.sphereon.oauth2.server.authorization.command.IAE_VERIFIED_CREDENTIAL_DIGEST
+import com.sphereon.oauth2.server.authorization.command.IaeIntrospectionGrantAuthorizer
 /**
  * Implementation of IntrospectTokenCommand
  *
@@ -104,6 +107,7 @@ class AuthServerIntrospectTokenCommandImpl(
     private val configProvider: OAuth2ServersConfigProvider,
     private val internalClientAuthorizer: InternalIntrospectionClientAuthorizer,
     private val eventService: SessionEventService? = null,
+    private val iaeGrantAuthorizer: IaeIntrospectionGrantAuthorizer? = null,
 ) : TypedServiceCommandAdapter<IntrospectTokenArgs, TokenIntrospectionResponse, IdkError>(
         commandId = IntrospectTokenCommand.COMMAND_ID,
         execution = execution,
@@ -299,6 +303,13 @@ class AuthServerIntrospectTokenCommandImpl(
                     return Ok(TokenIntrospectionResponse(active = false))
                 }
 
+                // The Interactive Authorization grant facts go only to the internal caller the authorizer admits.
+                val includeIaeGrant =
+                    isInternalClient &&
+                        iaeGrantAuthorizer
+                            ?.allows(callerClientId, tokenData.audience, tokenData.issuer, tokenData.scope)
+                            ?.getOrElse { false } == true
+
                 // Token is active - build introspection response. RFC 7662 §2.2 + RFC 7800 §3:
                 // surface `cnf.jkt` (RFC 9449 §6) and `cnf.x5t#S256` (RFC 8705 §3.1) so the
                 // resource server can enforce sender constraints before accepting the token.
@@ -321,7 +332,7 @@ class AuthServerIntrospectTokenCommandImpl(
                         additionalClaims =
                             if (isInternalClient) {
                                 buildJsonObject {
-                                    putClaims(tokenData.additionalData, reservedClaims = emptySet())
+                                    putClaims(iaeClaimsForIntrospection(tokenData.additionalData, includeIaeGrant), reservedClaims = emptySet())
                                 }
                             } else {
                                 emptyMap()
@@ -375,7 +386,8 @@ class AuthServerIntrospectTokenCommandImpl(
                         additionalClaims =
                             if (isInternalClient) {
                                 buildJsonObject {
-                                    putClaims(tokenData.additionalData, reservedClaims = emptySet())
+                                    // A refresh token never carries the Interactive Authorization grant facts out.
+                                    putClaims(iaeClaimsForIntrospection(tokenData.additionalData, authorized = false), reservedClaims = emptySet())
                                 }
                             } else {
                                 emptyMap()
@@ -406,3 +418,9 @@ class AuthServerIntrospectTokenCommandImpl(
             JwtConfirmation(jkt = dpopJkt, certificateThumbprintS256 = certThumbprintS256)
         }
 }
+
+private val iaeGrantClaims = setOf(IAE_GRANT_ID, IAE_VERIFIED_CREDENTIAL_DIGEST)
+
+/** Stored token metadata for an internal caller, without the Interactive Authorization grant facts unless [authorized]. */
+internal fun iaeClaimsForIntrospection(input: Map<String, Any>, authorized: Boolean): Map<String, Any> =
+    if (authorized) input else input.filterKeys { it !in iaeGrantClaims }

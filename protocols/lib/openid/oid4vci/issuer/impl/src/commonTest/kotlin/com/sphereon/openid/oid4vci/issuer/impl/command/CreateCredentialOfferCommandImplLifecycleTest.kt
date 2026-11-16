@@ -15,6 +15,7 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs
+import com.sphereon.openid.oid4vci.issuer.command.nothingWritten
 import com.sphereon.openid.oid4vci.common.model.CredentialOffer
 import com.sphereon.openid.oid4vci.issuer.store.CredentialOfferStore
 import com.sphereon.openid.oid4vci.issuer.config.CredentialIssuancePolicyConfig
@@ -23,6 +24,7 @@ import com.sphereon.openid.oid4vci.issuer.impl.lifecycle.OfferLifecycleInitializ
 import com.sphereon.openid.oid4vci.issuer.impl.testAuthorizationSnapshot
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
+import com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciOfferLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciOfferLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
@@ -87,6 +89,54 @@ class CreateCredentialOfferCommandImplLifecycleTest {
             state = "opaque-workflow-state",
             authorizationPolicySnapshot = testAuthorizationSnapshot(instanceId),
         )
+
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    @Test
+    fun staleExpectedDesignRefusesBeforeLifecycleOrSessionWrites() = runTest {
+        val store = RecordingSessionStore()
+        val hook = RecordingLifecycleHook()
+        val id = kotlin.uuid.Uuid.random()
+        val selector = com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector { _, _ ->
+            Ok(com.sphereon.data.store.credential.design.IssuanceDesignVersion(id, 4))
+        }
+        val command = CreateCredentialOfferCommandImpl(execution = TestSessionExecution(), asBridge = NoOpAsBridge(),
+            offerStore = NoOpOfferStore(), sessionStore = store, issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+            lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = hook), issuanceDesignVersionSelector = selector)
+        val input = sampleArgs().copy(expectedDesignSelections = mapOf("PID" to com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.Pinned(id.toString(), 3)))
+        val result = command.execute(input)
+        assertTrue(result.isErr)
+        assertTrue(store.created.isEmpty())
+        assertNull(hook.offerArgs)
+    }
+
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    @Test
+    fun expectedNoDesignRejectsNewPublicationBeforeAnyOfferWrites() = runTest {
+        val store = RecordingSessionStore()
+        val hook = RecordingLifecycleHook()
+        val selector = com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector { _, _ ->
+            Ok(com.sphereon.data.store.credential.design.IssuanceDesignVersion(kotlin.uuid.Uuid.random(), 1))
+        }
+        val command = CreateCredentialOfferCommandImpl(execution = TestSessionExecution(), asBridge = NoOpAsBridge(),
+            offerStore = NoOpOfferStore(), sessionStore = store, issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+            lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = hook), issuanceDesignVersionSelector = selector)
+        val input = sampleArgs().copy(expectedDesignSelections = mapOf("PID" to com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.NoDesign))
+        assertTrue(command.execute(input).isErr)
+        assertTrue(store.created.isEmpty())
+        assertNull(hook.offerArgs)
+    }
+
+    @Test
+    fun matchingNoDesignIsPersistedExplicitlyInSession() = runTest {
+        val store = RecordingSessionStore()
+        val selector = com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector { _, _ -> Ok(null) }
+        val command = CreateCredentialOfferCommandImpl(execution = TestSessionExecution(), asBridge = NoOpAsBridge(),
+            offerStore = NoOpOfferStore(), sessionStore = store, issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+            lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = RecordingLifecycleHook()), issuanceDesignVersionSelector = selector)
+        val selection = com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.NoDesign
+        assertTrue(command.execute(sampleArgs().copy(expectedDesignSelections = mapOf("PID" to selection))).isOk)
+        assertEquals(selection, store.created.single().designSelections?.get("PID"))
+    }
 
     @Test
     fun ordinaryOfferInitializationErrorPreventsSessionGrantAndOfferWrites() =
@@ -167,6 +217,58 @@ class CreateCredentialOfferCommandImplLifecycleTest {
             assertTrue(hook.phases.all { it.correlationId == "corr-1" })
             assertEquals("https://operator.example/callback", sessionStore.created.first().callback?.url)
             assertEquals("opaque-workflow-state", sessionStore.created.first().state)
+        }
+
+    private fun commandWith(hook: RecordingLifecycleHook, sessionStore: RecordingSessionStore) =
+        CreateCredentialOfferCommandImpl(
+            execution = TestSessionExecution(),
+            asBridge = NoOpAsBridge(),
+            offerStore = NoOpOfferStore(),
+            sessionStore = sessionStore,
+            issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+            lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = hook),
+        )
+
+    @Test
+    fun trustedContextReachesTheHookSeparatelyFromCallerFields() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1")
+            val trusted = OfferTrustedContext(mapOf("extension.scope" to JsonPrimitive("server")))
+
+            val out = commandWith(hook, RecordingSessionStore()).execute(sampleArgs().copy(trustedContext = trusted))
+
+            assertTrue(out.isOk)
+            assertEquals(trusted, hook.offerArgs?.trustedContext)
+            assertNull(hook.offerArgs?.initialFields?.get("extension.scope"))
+        }
+
+    @Test
+    fun reservedKeysInCallerLifecycleFieldsAreRefusedBeforeAnyWrite() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1")
+            val sessionStore = RecordingSessionStore()
+            val args = sampleArgs().copy(initialLifecycleFields = mapOf("__sphereon.connector.scope" to JsonPrimitive("forged")))
+
+            val out = commandWith(hook, sessionStore).execute(args)
+
+            assertTrue(out.isErr)
+            assertTrue(out.error.nothingWritten)
+            assertNull(hook.offerArgs)
+            assertTrue(sessionStore.created.isEmpty())
+        }
+
+    @Test
+    fun reservedKeysInPreSeededAttributesAreRefusedBeforeAnyWrite() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1")
+            val sessionStore = RecordingSessionStore()
+            val args = sampleArgs().copy(preSeededAttributes = mapOf("__sphereon.deferral.override" to JsonPrimitive("forged")))
+
+            val out = commandWith(hook, sessionStore).execute(args)
+
+            assertTrue(out.isErr)
+            assertNull(hook.offerArgs)
+            assertTrue(sessionStore.created.isEmpty())
         }
 
     @Test

@@ -30,6 +30,9 @@ data class BlobStoreCapabilities(
     val supportsRevisions: Boolean = false,
     val supportsConditionalWrites: Boolean = false,
     val supportsConditionalDelete: Boolean = false,
+    val supportsAtomicBatch: Boolean = false,
+    /** Backend can access protected owner paths through the trusted in-process seam. */
+    val supportsProtectedOwnerAccess: Boolean = false,
     val supportsStreamingRead: Boolean = false,
     val supportsStreamingWrite: Boolean = false,
     val supportsRangeReads: Boolean = false,

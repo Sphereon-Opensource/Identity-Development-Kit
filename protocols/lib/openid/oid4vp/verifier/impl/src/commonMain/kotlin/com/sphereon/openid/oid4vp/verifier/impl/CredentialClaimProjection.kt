@@ -71,6 +71,8 @@ internal fun sdJwtClaimProjection(payload: JsonObject): CredentialClaimProjectio
 internal class AcceptedCredential(
     val matched: MatchedCredential,
     val queryRoot: JsonObject,
+    /** The DID holder the presentation proof authenticated and this credential is bound to, if any. */
+    val authenticatedHolder: String? = null,
 )
 
 /**

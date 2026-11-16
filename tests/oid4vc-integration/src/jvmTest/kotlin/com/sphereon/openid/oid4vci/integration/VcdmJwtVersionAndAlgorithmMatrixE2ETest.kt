@@ -69,7 +69,7 @@ class VcdmJwtVersionAndAlgorithmMatrixE2ETest {
     fun vcdm11AndVcdm20UseDistinctWrappersAndMediaTypeHeaders() =
         runTest {
             val v11 = issue(CredentialFormat.JWT_VC_JSON, SignatureAlgorithm.ECDSA_SHA256, "matrix-v11-es256")
-            val v20 = issue(CredentialFormat.JWT_VC_JSON_LD, SignatureAlgorithm.ECDSA_SHA256, "matrix-v20-es256")
+            val v20 = issue(CredentialFormat.VC_JWT, SignatureAlgorithm.ECDSA_SHA256, "matrix-v20-es256")
 
             val c11 = assertNotNull(VcdmClassifier.classifyCompactJws(v11.jwt).getOrNull())
             assertEquals(VcdmVersion.V1_1, c11.document.version)
@@ -81,7 +81,7 @@ class VcdmJwtVersionAndAlgorithmMatrixE2ETest {
             val c20 = assertNotNull(VcdmClassifier.classifyCompactJws(v20.jwt).getOrNull())
             assertEquals(VcdmVersion.V2_0, c20.document.version)
             assertEquals(VcdmDocumentKind.CREDENTIAL, c20.document.kind)
-            assertEquals(CredentialFormat.JWT_VC_JSON_LD, c20.credentialFormat)
+            assertEquals(CredentialFormat.VC_JWT, c20.credentialFormat)
             assertFalse(c20.rawPayload.containsKey("vc"))
             assertFalse(c20.rawPayload.containsKey("vp"))
             assertEquals("vc+jwt", c20.protectedHeader["typ"]?.jsonPrimitive?.content)
@@ -92,8 +92,8 @@ class VcdmJwtVersionAndAlgorithmMatrixE2ETest {
     fun crossVersionQueriesAndWrapperContextConfusionFailClosed() =
         runTest {
             val v11 = issue(CredentialFormat.JWT_VC_JSON, SignatureAlgorithm.ECDSA_SHA256, "matrix-cross-v11")
-            val v20 = issue(CredentialFormat.JWT_VC_JSON_LD, SignatureAlgorithm.ECDSA_SHA256, "matrix-cross-v20")
-            assertFormatMismatch(v11.jwt, CredentialFormat.JWT_VC_JSON_LD)
+            val v20 = issue(CredentialFormat.VC_JWT, SignatureAlgorithm.ECDSA_SHA256, "matrix-cross-v20")
+            assertFormatMismatch(v11.jwt, CredentialFormat.VC_JWT)
             assertFormatMismatch(v20.jwt, CredentialFormat.JWT_VC_JSON)
 
             val v20MissingContext = rewritePayload(v20.jwt) { JsonObject(it.toMutableMap().apply { remove("@context") }) }
@@ -115,7 +115,7 @@ class VcdmJwtVersionAndAlgorithmMatrixE2ETest {
             val algorithms = listOf(SignatureAlgorithm.ECDSA_SHA256, SignatureAlgorithm.RSA_SHA256)
             for (algorithm in algorithms) {
                 val joseAlgorithm = assertNotNull(algorithm.jose)
-                val artifact = issue(CredentialFormat.JWT_VC_JSON_LD, algorithm, "matrix-${joseAlgorithm.value.lowercase()}")
+                val artifact = issue(CredentialFormat.VC_JWT, algorithm, "matrix-${joseAlgorithm.value.lowercase()}")
                 assertEquals(joseAlgorithm.value, jwtHeader(artifact.jwt)["alg"]?.jsonPrimitive?.content)
                 assertTrue(verifyRaw(artifact.jwt, artifact.publicKey), "${joseAlgorithm.value} issuer signature must verify")
             }

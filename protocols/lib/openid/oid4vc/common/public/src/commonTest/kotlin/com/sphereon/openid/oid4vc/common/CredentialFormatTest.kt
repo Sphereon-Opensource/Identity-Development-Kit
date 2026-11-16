@@ -22,6 +22,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -49,6 +50,16 @@ class CredentialFormatTest {
     }
 
     @Test
+    fun jadesSealedFileFormatIsNotAnOid4vcWireFormat() {
+        assertEquals("\"jades_vc_json\"", json.encodeToString(CredentialFormat.JADES_VC_JSON))
+        assertEquals(CredentialFormat.JADES_VC_JSON, CredentialFormat.fromValue("jades_vc_json"))
+        assertFalse(CredentialFormat.JADES_VC_JSON.isOid4vcWireFormat)
+        assertNull(CredentialFormat.fromValueLenient("jades_vc_json"))
+        assertFalse(CredentialFormat.isKnownFormat("jades_vc_json"))
+        assertTrue(CredentialFormat.entries.filter { it != CredentialFormat.JADES_VC_JSON }.all { it.isOid4vcWireFormat })
+    }
+
+    @Test
     fun fromValueExactMatch() {
         assertEquals(CredentialFormat.SD_JWT_VC, CredentialFormat.fromValue("dc+sd-jwt"))
         assertEquals(CredentialFormat.W3C_VC_SD_JWT, CredentialFormat.fromValue("vc+sd-jwt"))
@@ -66,8 +77,10 @@ class CredentialFormatTest {
         assertEquals(CredentialFormat.W3C_VC_SD_JWT, CredentialFormat.fromValueLenient("application/vc+sd-jwt"))
         assertNull(CredentialFormat.fromValueLenient("sd-jwt"))
         assertNull(CredentialFormat.fromValueLenient("sd_jwt"))
-        assertEquals(CredentialFormat.MSO_MDOC, CredentialFormat.fromValueLenient("mdoc"))
-        assertEquals(CredentialFormat.JWT_VC_JSON, CredentialFormat.fromValueLenient("jwt_vc"))
+        assertNull(CredentialFormat.fromValueLenient("mdoc"))
+        assertNull(CredentialFormat.fromValueLenient("jwt_vc"))
+        assertNull(CredentialFormat.fromValueLenient("my_jwt_vc_json_thing"))
+        assertNull(CredentialFormat.fromValueLenient("mdoc_something"))
         assertNull(CredentialFormat.fromValueLenient("jwt_vp"))
         assertNull(CredentialFormat.fromValueLenient("jwt_vp_json"))
         assertEquals(CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.fromValueLenient("jwt_vc_json-ld"))
@@ -84,7 +97,7 @@ class CredentialFormatTest {
         // Compact JWS formats require a strict VCDM classification; three dots alone are not enough.
         assertEquals(CredentialFormat.JWT_VC_JSON, CredentialFormatDetector.detect(v1Credential()))
         assertNull(CredentialFormatDetector.detect(v1Presentation()))
-        assertEquals(CredentialFormat.JWT_VC_JSON_LD, CredentialFormatDetector.detect(v2Credential()))
+        assertEquals(CredentialFormat.VC_JWT, CredentialFormatDetector.detect(v2Credential()))
         assertNull(CredentialFormatDetector.detect(v2Presentation()))
         // mDoc (long string, no dots)
         assertEquals(CredentialFormat.MSO_MDOC, CredentialFormatDetector.detect("omdkb2NUeXBlaW9yZy5pc28xODAxMy41LjEubURMdmVyc2lvbjE"))
@@ -151,9 +164,101 @@ class CredentialFormatTest {
     }
 
     @Test
+    fun vcdm2MediaTypeIdentifiersParseExactlyAndAsApplicationMediaTypes() {
+        assertEquals("\"vc\"", json.encodeToString(CredentialFormat.VC))
+        assertEquals("\"vc+jwt\"", json.encodeToString(CredentialFormat.VC_JWT))
+        assertEquals("\"vc+cose\"", json.encodeToString(CredentialFormat.VC_COSE))
+        for ((id, format) in listOf(
+            "vc" to CredentialFormat.VC,
+            "vc+jwt" to CredentialFormat.VC_JWT,
+            "vc+sd-jwt" to CredentialFormat.W3C_VC_SD_JWT,
+            "vc+cose" to CredentialFormat.VC_COSE,
+            "dc+sd-jwt" to CredentialFormat.SD_JWT_VC,
+        )) {
+            assertEquals(format, CredentialFormat.fromValue(id))
+            assertEquals(format, CredentialFormat.fromValueLenient(id))
+            assertEquals(format, CredentialFormat.fromValueLenient("application/$id"))
+            assertEquals(format, CredentialFormat.fromValueLenient("Application/${id.uppercase()}"))
+        }
+        assertNull(CredentialFormat.fromValue("application/vc"))
+        assertNull(CredentialFormat.fromValueLenient("application/ldp_vc"))
+        assertNull(CredentialFormat.fromValueLenient("application/jwt_vc_json"))
+        assertNull(CredentialFormat.fromValueLenient("application/mso_mdoc"))
+        assertNull(CredentialFormat.fromValueLenient("application/vc+ld+json"))
+    }
+
+    @Test
+    fun vcSdJwtNeverMatchesDcSdJwt() {
+        assertFalse("vc+sd-jwt".matchesCredentialFormat(CredentialFormat.SD_JWT_VC))
+        assertFalse("application/vc+sd-jwt".matchesCredentialFormat(CredentialFormat.SD_JWT_VC))
+        assertFalse("dc+sd-jwt".matchesCredentialFormat(CredentialFormat.W3C_VC_SD_JWT))
+        assertFalse("application/dc+sd-jwt".matchesCredentialFormat(CredentialFormat.W3C_VC_SD_JWT))
+        assertTrue("application/vc+sd-jwt".matchesCredentialFormat(CredentialFormat.W3C_VC_SD_JWT))
+        assertTrue("application/dc+sd-jwt".matchesCredentialFormat(CredentialFormat.SD_JWT_VC))
+        assertNotEquals(CredentialFormat.fromValueLenient("vc+sd-jwt"), CredentialFormat.fromValueLenient("dc+sd-jwt"))
+    }
+
+    @Test
+    fun vcdmVersionFollowsTheIdentifier() {
+        for (format in listOf(CredentialFormat.JWT_VC_JSON, CredentialFormat.LDP_VC, CredentialFormat.JWT_VC_JSON_LD)) {
+            assertEquals("1.1", format.vcdmVersion, "$format")
+            assertTrue(format.isVcdm)
+            assertTrue(format.isCompatibleWithVcdmVersion("1.1"))
+            assertFalse(format.isCompatibleWithVcdmVersion("2.0"), "$format must refuse VCDM 2.0")
+        }
+        for (format in listOf(CredentialFormat.VC, CredentialFormat.VC_JWT, CredentialFormat.W3C_VC_SD_JWT, CredentialFormat.VC_COSE)) {
+            assertEquals("2.0", format.vcdmVersion, "$format")
+            assertTrue(format.isVcdm)
+            assertTrue(format.isCompatibleWithVcdmVersion("2.0"))
+            assertFalse(format.isCompatibleWithVcdmVersion("1.1"), "$format must refuse VCDM 1.1")
+        }
+        for (format in listOf(CredentialFormat.SD_JWT_VC, CredentialFormat.MSO_MDOC, CredentialFormat.JADES_VC_JSON)) {
+            assertNull(format.vcdmVersion, "$format")
+            assertFalse(format.isVcdm)
+        }
+    }
+
+    @Test
+    fun securingKindPerFormat() {
+        assertEquals(CredentialSecuring.DATA_INTEGRITY, CredentialFormat.LDP_VC.securing)
+        assertEquals(CredentialSecuring.DATA_INTEGRITY, CredentialFormat.VC.securing)
+        assertEquals(CredentialSecuring.JOSE, CredentialFormat.JWT_VC_JSON.securing)
+        assertEquals(CredentialSecuring.JOSE, CredentialFormat.JWT_VC_JSON_LD.securing)
+        assertEquals(CredentialSecuring.JOSE, CredentialFormat.VC_JWT.securing)
+        assertEquals(CredentialSecuring.SD_JWT, CredentialFormat.W3C_VC_SD_JWT.securing)
+        assertEquals(CredentialSecuring.SD_JWT, CredentialFormat.SD_JWT_VC.securing)
+        assertEquals(CredentialSecuring.COSE, CredentialFormat.VC_COSE.securing)
+        assertEquals(CredentialSecuring.MSO_MDOC, CredentialFormat.MSO_MDOC.securing)
+        assertEquals(CredentialSecuring.JADES, CredentialFormat.JADES_VC_JSON.securing)
+    }
+
+    @Test
+    fun securingPredicatesCoverVcdm2Formats() {
+        assertTrue(CredentialFormat.VC.isDataIntegrity)
+        assertTrue(CredentialFormat.LDP_VC.isDataIntegrity)
+        assertFalse(CredentialFormat.VC_JWT.isDataIntegrity)
+        assertFalse(CredentialFormat.VC_COSE.isDataIntegrity)
+
+        assertTrue(CredentialFormat.VC_JWT.isJwt)
+        assertTrue(CredentialFormat.VC_JWT.isCompactJws)
+        assertTrue(CredentialFormat.VC_JWT.isJwtVc)
+        assertTrue(CredentialFormat.VC_JWT.usesTrustedHolderAuthentication)
+        assertFalse(CredentialFormat.VC_JWT.isSdJwt)
+        for (format in listOf(CredentialFormat.VC, CredentialFormat.VC_COSE)) {
+            assertFalse(format.isJwt)
+            assertFalse(format.isCompactJws)
+            assertFalse(format.isJwtVc)
+            assertFalse(format.isSdJwt)
+            assertFalse(format.isMdoc)
+        }
+        assertTrue(CredentialFormat.W3C_VC_SD_JWT.isSdJwt)
+    }
+
+    @Test
     fun isKnownFormat() {
         assertTrue(CredentialFormat.isKnownFormat("dc+sd-jwt"))
-        assertTrue(CredentialFormat.isKnownFormat("mdoc"))
+        assertFalse(CredentialFormat.isKnownFormat("mdoc"))
+        assertTrue(CredentialFormat.isKnownFormat("mso_mdoc"))
         assertFalse(CredentialFormat.isKnownFormat("totally_unknown"))
     }
 

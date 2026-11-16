@@ -140,7 +140,7 @@ class ClaimsMappingServiceImpl(
         ).asResult()
     }
 
-    override suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<Map<String, JsonElement>, IdkError> {
+    override suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<List<com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim>, IdkError> {
         val resolver =
             resolvers.find { it.supports(credential.format) }
                 ?: return Err(

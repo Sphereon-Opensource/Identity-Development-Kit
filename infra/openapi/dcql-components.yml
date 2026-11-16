@@ -158,6 +158,8 @@ components:
         - $ref: "#/components/schemas/DcqlJwtVcJsonCredentialQuery"
         - $ref: "#/components/schemas/DcqlJwtVcJsonLdCredentialQuery"
         - $ref: "#/components/schemas/DcqlLdpVcCredentialQuery"
+        - $ref: "#/components/schemas/DcqlVcCredentialQuery"
+        - $ref: "#/components/schemas/DcqlVcJwtCredentialQuery"
         - $ref: "#/components/schemas/DcqlExtensionCredentialQuery"
       description: OpenID4VP 1.0 Final Credential Query, discriminated by Credential Format Identifier.
       example:
@@ -311,6 +313,10 @@ components:
                 $ref: "#/components/schemas/DcqlClaimQuery"
 
     DcqlJwtVcJsonLdCredentialQuery:
+      description: >-
+        W3C VCDM 1.1 credential secured as a JWT with JSON-LD processing (`jwt_vc_json-ld`). `meta.type_values`
+        is required. A 1.1 `jwt_vc_json` JWT is indistinguishable by bytes, so a holder may answer this query
+        with one. VCDM 2.0 credentials are queried with `vc` or `vc+jwt`, never with this format.
       allOf:
         - $ref: "#/components/schemas/DcqlCredentialQueryCommon"
         - type: object
@@ -346,6 +352,49 @@ components:
               items:
                 $ref: "#/components/schemas/DcqlClaimQuery"
 
+    DcqlVcCredentialQuery:
+      description: >-
+        W3C VCDM 2.0 credential secured with Data Integrity (media type `application/vc`, format `vc`).
+        `meta.type_values` is required. VCDM 1.1 Data Integrity credentials are queried with `ldp_vc`.
+      allOf:
+        - $ref: "#/components/schemas/DcqlCredentialQueryCommon"
+        - type: object
+          required: [format, meta]
+          properties:
+            format:
+              type: string
+              enum: [vc]
+            meta:
+              $ref: "#/components/schemas/DcqlW3cVcMeta"
+            claims:
+              type: array
+              nullable: true
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/DcqlClaimQuery"
+
+    DcqlVcJwtCredentialQuery:
+      description: >-
+        W3C VCDM 2.0 credential secured with VC-JOSE-COSE as a JWT (media type `application/vc+jwt`, format
+        `vc+jwt`). `meta.type_values` is required. VCDM 1.1 JWT credentials are queried with `jwt_vc_json` or
+        `jwt_vc_json-ld`.
+      allOf:
+        - $ref: "#/components/schemas/DcqlCredentialQueryCommon"
+        - type: object
+          required: [format, meta]
+          properties:
+            format:
+              type: string
+              enum: [vc+jwt]
+            meta:
+              $ref: "#/components/schemas/DcqlW3cVcMeta"
+            claims:
+              type: array
+              nullable: true
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/DcqlClaimQuery"
+
     DcqlExtensionCredentialQuery:
       allOf:
         - $ref: "#/components/schemas/DcqlCredentialQueryCommon"
@@ -356,7 +405,7 @@ components:
               type: string
               minLength: 1
               not:
-                enum: [dc+sd-jwt, mso_mdoc, jwt_vc_json, jwt_vc_json-ld, ldp_vc]
+                enum: [dc+sd-jwt, mso_mdoc, jwt_vc_json, jwt_vc_json-ld, ldp_vc, vc, vc+jwt]
               pattern: '^(?!jwt_vp_json$|ldp_vp$).+'
             meta:
               type: object
@@ -554,15 +603,9 @@ components:
           $ref: '#/components/schemas/ChannelRef'
         generatedClaimPaths:
           type: array
-          description: >
-            The wire claim paths emitted for this credential query, in order. Each path is
-            a flat list of wire segments; a segment may itself contain dots (for example an
-            mdoc namespace).
+          description: Canonical typed wire paths emitted for this credential query, in order.
           items:
-            type: array
-            items:
-              type: string
-          example: [[given_name], [family_name]]
+            $ref: './credential-design-components.yml#/components/schemas/DesignClaimPath'
         format:
           $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
         vct:

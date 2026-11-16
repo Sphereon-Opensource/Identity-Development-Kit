@@ -6,7 +6,6 @@
 
 package com.sphereon.wallet.interaction.impl
 
-import com.sphereon.wallet.interaction.WalletInteractionActivityProjection
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
@@ -45,8 +44,6 @@ class InMemoryWalletInteractionSessionStore(
 ) : WalletInteractionSessionStore {
     private val sessions = mutableMapOf<WalletInteractionSessionId, WalletInteractionStoredSession>()
     private val eventHistory = mutableMapOf<WalletInteractionSessionId, MutableList<WalletInteractionStateEvent>>()
-    private val activityHistory = mutableMapOf<WalletInteractionSessionId, WalletInteractionActivityProjection>()
-    private val activitySequenceByWalletUnit = mutableMapOf<String, Long>()
     private val tasks = mutableMapOf<WalletInteractionSessionId, WalletInteractionTaskProjection>()
 
     override suspend fun save(session: WalletInteractionStoredSession) {
@@ -59,11 +56,6 @@ class InMemoryWalletInteractionSessionStore(
         if (events.lastOrNull()?.revision != event.revision || events.lastOrNull()?.state != event.state) {
             events.add(event)
             liveEventBus.publish(event)
-        }
-        if (session.state.terminal && activityHistory[session.sessionId]?.status != session.state.status) {
-            val sequence = (activitySequenceByWalletUnit[session.state.walletUnitId] ?: 0L) + 1L
-            activitySequenceByWalletUnit[session.state.walletUnitId] = sequence
-            activityHistory[session.sessionId] = session.state.toTestActivityProjection(sequence)
         }
     }
 
@@ -90,38 +82,6 @@ class InMemoryWalletInteractionSessionStore(
             .sortedWith(compareByDescending<WalletInteractionTaskProjection> { it.updatedAtEpochSeconds }.thenBy { it.sessionId })
             .take(limit)
 
-    override suspend fun listActivity(
-        walletUnitId: String,
-        afterSequence: Long?,
-        limit: Int,
-    ): List<WalletInteractionActivityProjection> =
-        activityHistory.values
-            .asSequence()
-            .filter { it.walletUnitId == walletUnitId && (afterSequence == null || it.sequence > afterSequence) }
-            .sortedBy { it.sequence }
-            .take(limit)
-            .toList()
-
     private fun WalletInteractionState.toEvent(): WalletInteractionStateEvent =
         WalletInteractionStateEvent(sessionId = sessionId, revision = revision, state = this)
-
-    private fun WalletInteractionState.toTestActivityProjection(sequence: Long): WalletInteractionActivityProjection =
-        WalletInteractionActivityProjection(
-            sequence = sequence,
-            recordedAtEpochSeconds = activity?.metadata?.get("recordedAtEpochSeconds")?.toLongOrNull()
-                ?: kotlin.time.Clock.System.now().epochSeconds,
-            sessionId = sessionId.value,
-            walletUnitId = walletUnitId,
-            flowKind = flowKind,
-            status = status,
-            counterparty = counterparty,
-            credentialRecordIds = when (flowKind) {
-                com.sphereon.wallet.interaction.WalletInteractionFlowKind.CredentialReceive ->
-                    receivedCredentialPreview.mapTo(linkedSetOf()) { it.id }
-                com.sphereon.wallet.interaction.WalletInteractionFlowKind.CredentialPresent,
-                com.sphereon.wallet.interaction.WalletInteractionFlowKind.AttendedPresent,
-                -> disclosure?.selectedCredentialIds.orEmpty().toSet()
-                null -> emptySet()
-            },
-        )
 }

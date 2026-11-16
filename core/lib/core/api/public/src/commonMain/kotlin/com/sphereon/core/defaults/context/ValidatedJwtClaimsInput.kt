@@ -11,6 +11,7 @@
 package com.sphereon.core.defaults.context
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.api.session.currentTimeMillis
 import com.sphereon.di.context.BasicSecuredDetails
 import com.sphereon.di.context.PrincipalInput
 import com.sphereon.di.context.SecuredTenantContextDetails
@@ -78,12 +79,13 @@ fun ValidatedJwtClaimsInput.toSecuredDetails(): SecuredTenantContextDetails? {
     val jwt = claimsInput.rawToken ?: return null
     val claims = claimsInput.claims
 
-    fun epochMillis(claim: String): Long? = (claims[claim] as? JsonPrimitive)?.content?.toLongOrNull()?.let { it * MILLIS_PER_SECOND }
+    fun epochMillis(claim: String): Long? = (claims[claim] as? JsonPrimitive)?.content?.toLongOrNull()
+        ?.takeIf { it >= 0 && it <= Long.MAX_VALUE / MILLIS_PER_SECOND }?.let { it * MILLIS_PER_SECOND }
     val issuer = (claims["iss"] as? JsonPrimitive)?.takeIf { it.isString }?.content
     val validFrom = epochMillis("nbf") ?: epochMillis("iat")
     val validUntil = epochMillis("exp")
     return if (issuer != null && validFrom != null && validUntil != null) {
-        BasicSecuredDetails(jwt = jwt, iss = issuer, validFrom = validFrom, validUntil = validUntil)
+        ValidatedAccessTokenDetails(BasicSecuredDetails(jwt = jwt, iss = issuer, validFrom = validFrom, validUntil = validUntil))
     } else if (issuer != null) {
         BasicSecuredDetails(jwt = jwt, iss = issuer)
     } else {
@@ -92,3 +94,11 @@ fun ValidatedJwtClaimsInput.toSecuredDetails(): SecuredTenantContextDetails? {
 }
 
 private const val MILLIS_PER_SECOND = 1_000L
+
+/** Retains [markValidated]'s trusted server assertion; this is not a cryptographic verifier. */
+private class ValidatedAccessTokenDetails(details: SecuredTenantContextDetails) : SecuredTenantContextDetails by details
+
+/** True only for a complete, currently valid projection of a trusted validated-token input. */
+fun SecuredTenantContextDetails.hasValidatedAccessToken(): Boolean =
+    this is ValidatedAccessTokenDetails && iss.isNotBlank() && jwt.isNotBlank() &&
+        currentTimeMillis().let { now -> validFrom <= now && now < validUntil }

@@ -50,6 +50,7 @@ import com.sphereon.mdoc.transfer.reader.Handover
 import com.sphereon.mdoc.transfer.reader.NfcHandover
 import com.sphereon.mdoc.transfer.reader.OID4VPHandover
 import com.sphereon.mdoc.transfer.reader.OID4VPDCAPIHandover
+import com.sphereon.mdoc.transfer.reader.OID4VCIIAEHandover
 import com.sphereon.mdoc.transfer.reader.QrHandover
 import com.sphereon.mdoc.transfer.reader.ReaderAuthentication
 import com.sphereon.mdoc.transfer.reader.RestApiHandover
@@ -509,6 +510,24 @@ private fun encodeHandoverItem(value: Handover<*, CborItem<*>>): CborItem<*> =
             )
         }
 
+        is OID4VCIIAEHandover -> {
+            // OID4VCI 1.1 mso_mdoc Interactive Authorization Binding:
+            // OpenID4VCIIAEHandover = ["OpenID4VCIIAEHandover", SHA-256(CBOR([iae, nonce, thumbprint|null]))]
+            val handoverInfoBytes =
+                cborArray {
+                    add(value.challengeEndpoint)
+                    add(value.nonce)
+                    if (value.jwkThumbprint != null) add(value.jwkThumbprint) else addNull()
+                }.encode()
+            val handoverInfoHash = hash(handoverInfoBytes, DigestAlg.SHA256)
+            CborArray(
+                mutableListOf(
+                    CborString("OpenID4VCIIAEHandover"),
+                    CborByteString(handoverInfoHash),
+                ),
+            )
+        }
+
         else -> {
             throw IllegalArgumentException("Unsupported handover type: ${value::class.simpleName}")
         }
@@ -558,7 +577,7 @@ private fun decodeArrayHandover(item: CborArray<CborItem<*>>): Handover<*, CborI
     // NFC encodes byte strings (or nil) in both slots, so the type tag of element 0 is the
     // unambiguous discriminator: text string => OID4VP, byte string => NFC.
     val first = item.value[0]
-    if (first is CborString && first.value in setOf("OpenID4VPHandover", "OpenID4VPDCAPIHandover")) {
+    if (first is CborString && first.value in setOf("OpenID4VPHandover", "OpenID4VPDCAPIHandover", "OpenID4VCIIAEHandover")) {
         // Decoding a §B.2.6 handover from CBOR alone cannot recover the original
         // handoverInfo inputs (`client_id`, `nonce`, `jwkThumbprint`, `response_uri`) —
         // they were SHA-256-hashed and discarded by the encoder per spec. This codec

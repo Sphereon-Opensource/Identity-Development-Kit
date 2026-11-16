@@ -20,7 +20,9 @@ package com.sphereon.data.store.credential.design.impl.persistence
 
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
+import com.sphereon.data.store.credential.design.impl.DefaultCredentialDesignService.Companion.CREDENTIAL_DESIGN_STORE_ID_KEY
 import com.sphereon.data.store.credential.design.model.DesignBinding
 import com.sphereon.data.store.credential.design.model.DesignBindingKey
 import com.sphereon.data.store.credential.design.model.DesignFilter
@@ -46,7 +48,10 @@ import kotlin.uuid.Uuid
 @ContributesBinding(SessionScope::class, binding = binding<IssuerDesignRepository>())
 class BlobStoreIssuerDesignRepository(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : IssuerDesignRepository {
+    private fun designStoreId(): String = storeIds.requireStoreId(CREDENTIAL_DESIGN_STORE_ID_KEY)
+
     private val json = BlobStoreJson
 
     private fun metaPath(id: Uuid): String = "vc-designs/_meta/issuers/$id/record.json"
@@ -57,7 +62,7 @@ class BlobStoreIssuerDesignRepository(
         tenantId: String,
         id: Uuid,
     ): IssuerDesignRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        val result = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = metaPathById(id), tenantId = tenantId))
         if (result.isErr) {
             return null
         }
@@ -89,11 +94,11 @@ class BlobStoreIssuerDesignRepository(
     override suspend fun create(record: IssuerDesignRecord): IssuerDesignRecord {
         val data = json.encodeToString(record).encodeToByteArray()
         blobService.storeBlob(
-            target = BlobInfo(path = metaPath(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPath(record.id), tenantId = record.tenantId),
             data = data,
         )
         blobService.storeBlob(
-            target = BlobInfo(path = metaPathById(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPathById(record.id), tenantId = record.tenantId),
             data = data,
         )
         return record
@@ -108,15 +113,15 @@ class BlobStoreIssuerDesignRepository(
         id: Uuid,
     ): Boolean {
         val existing = findById(tenantId, id) ?: return false
-        blobService.deleteBlob(BlobInfo(path = metaPath(existing.id), tenantId = tenantId))
-        blobService.deleteBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = designStoreId(), path = metaPath(existing.id), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = designStoreId(), path = metaPathById(id), tenantId = tenantId))
         return true
     }
 
     private suspend fun findAllRecords(tenantId: String): List<IssuerDesignRecord> {
         val listResult =
             blobService.listBlobs(
-                BlobInfo(path = "vc-designs/_meta/issuers/", tenantId = tenantId),
+                BlobInfo(storeId = designStoreId(), path = "vc-designs/_meta/issuers/", tenantId = tenantId),
                 ListOptions(prefix = "vc-designs/_meta/issuers/", recursive = true, maxResults = 1000),
             )
         if (listResult.isErr) {
@@ -129,7 +134,7 @@ class BlobStoreIssuerDesignRepository(
             if (!path.endsWith("/record.json") || path.contains("/_by-id/")) {
                 continue
             }
-            val blob = blobService.getBlob(BlobInfo(path = path, tenantId = tenantId))
+            val blob = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = path, tenantId = tenantId))
             if (blob.isErr) {
                 continue
             }

@@ -98,7 +98,11 @@ data class WalletAttestationSigningRequest(
     val x5c: List<String> = emptyList(),
     val providerId: String? = null,
     val keyId: String? = null,
+    /** Backend-owned OAuth context; a remote value alone does not grant signing authority. */
+    val oauthClientBinding: WalletOid4vciClientBinding? = null,
 ) {
+    override fun toString(): String = "WalletAttestationSigningRequest([redacted])"
+
     override fun equals(other: Any?): Boolean =
         other is WalletAttestationSigningRequest &&
             algorithm == other.algorithm &&
@@ -107,7 +111,8 @@ data class WalletAttestationSigningRequest(
             signingInput.contentEquals(other.signingInput) &&
             x5c == other.x5c &&
             providerId == other.providerId &&
-            keyId == other.keyId
+            keyId == other.keyId &&
+            oauthClientBinding == other.oauthClientBinding
 
     override fun hashCode(): Int {
         var result = algorithm.hashCode()
@@ -117,6 +122,7 @@ data class WalletAttestationSigningRequest(
         result = 31 * result + x5c.hashCode()
         result = 31 * result + (providerId?.hashCode() ?: 0)
         result = 31 * result + (keyId?.hashCode() ?: 0)
+        result = 31 * result + (oauthClientBinding?.hashCode() ?: 0)
         return result
     }
 }

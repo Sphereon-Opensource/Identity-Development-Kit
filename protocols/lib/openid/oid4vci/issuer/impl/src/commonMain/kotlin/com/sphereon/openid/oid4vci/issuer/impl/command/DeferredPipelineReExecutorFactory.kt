@@ -66,6 +66,8 @@ class DeferredPipelineReExecutorFactory(
         val federationEntityResolver: IssuerFederationEntityResolver? = null,
         /** The design version issuance uses; null for an unversioned design store. */
         val issuanceDesignVersionSelector: IssuanceDesignVersionSelector? = null,
+        val governedContentValidatorFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatorFactory? = null,
+        val governedCredentialTransformerFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformerFactory? = null,
     )
 
     /**
@@ -88,6 +90,8 @@ class DeferredPipelineReExecutorFactory(
             credentialDesignService = formatDispatch.credentialDesignService,
             federationEntityResolver = formatDispatch.federationEntityResolver,
             issuanceDesignVersionSelector = formatDispatch.issuanceDesignVersionSelector,
+            governedContentValidatorFactory = formatDispatch.governedContentValidatorFactory,
+            governedCredentialTransformerFactory = formatDispatch.governedCredentialTransformerFactory,
             tenantIdProvider = tenantIdProvider,
             businessModeProvider = businessModeProvider,
         )

@@ -45,8 +45,8 @@ import kotlin.time.Duration.Companion.hours
  * - **IntegrityPinning** verifies a configured SHA-256 pin (over the JCS-
  *   canonicalized content) on every non-built-in document, including cache
  *   hits. The
- *   default-bound [IntegrityPinResolver] is [NoOpIntegrityPinResolver],
- *   which pins nothing; an EDK or VDX layer can replace it via Metro's
+ *   default-bound [IntegrityPinResolver] is [ContributedContextIntegrityPinResolver],
+ *   which pins only contributed contexts; an upper layer can replace it via Metro's
  *   `replaces` semantics to introduce tenant-configured pinning.
  * - **Http** is the lazy network terminator using the IDK
  *   [HttpClientFactory] with `enableHttpCache = true`, content negotiation
@@ -113,10 +113,13 @@ class DefaultLinkedDataDocumentLoader(
 }
 
 /**
- * Secure default: only the immutable bundled context set is resolvable.
- * Deployments that intentionally trust additional contexts must replace this
- * binding with an explicitly configured policy (and should configure pins for
- * those documents as well).
+ * Secure default: only the immutable bundled context set and the contexts
+ * contributed through the `Set<ContributedJsonLdContext>` multibinding are
+ * resolvable, pin-only contributions included (they may be fetched and are then
+ * verified against their pin). Every other IRI is refused. Deployments that
+ * intentionally trust additional contexts must replace this binding with an
+ * explicitly configured policy (and should configure pins for those documents
+ * as well).
  */
 @Inject
 @SingleIn(AppScope::class)
@@ -124,21 +127,35 @@ class DefaultLinkedDataDocumentLoader(
 class BuiltInOnlyJsonLdDocumentLoadingPolicy(
     builtInRegistry: BuiltInContextRegistry,
 ) : JsonLdDocumentLoadingPolicy {
-    private val allowed = builtInRegistry.listIris().toSet()
+    private val allowed = builtInRegistry.listIris() + builtInRegistry.contributedPins().keys
 
     override suspend fun isAllowed(iri: String): Boolean = iri in allowed
 }
 
 /**
- * Default-bound no-op [IntegrityPinResolver]: no pin is configured for any
- * IRI, so [IntegrityPinningLinkedDataDocumentLoader] passes everything
- * through. Replace via Metro's `replaces` mechanism to introduce real
- * pinning, e.g. a `ConfigService`-backed resolver that reads
- * `jsonld.context.pins.*` entries.
+ * Default-bound [IntegrityPinResolver]: returns the pin of a contributed
+ * context (see [ContributedJsonLdContext]) and null for every other IRI, so
+ * bundled and unpinned IRIs behave as before. Replace via Metro's `replaces`
+ * mechanism to introduce other pinning, e.g. a `ConfigService`-backed resolver
+ * that reads `jsonld.context.pins.*` entries.
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(scope = SessionScope::class, binding = binding<IntegrityPinResolver>())
+class ContributedContextIntegrityPinResolver(
+    builtInRegistry: BuiltInContextRegistry,
+) : IntegrityPinResolver {
+    private val pins = builtInRegistry.contributedPins()
+
+    override suspend fun pinFor(iri: String): String? = pins[iri]
+}
+
+/**
+ * [IntegrityPinResolver] that pins nothing, so
+ * [IntegrityPinningLinkedDataDocumentLoader] passes everything through. It is
+ * not bound by default; use it where an explicit resolver is required and no
+ * pinning is wanted.
+ */
 class NoOpIntegrityPinResolver : IntegrityPinResolver {
     override suspend fun pinFor(iri: String): String? = null
 }

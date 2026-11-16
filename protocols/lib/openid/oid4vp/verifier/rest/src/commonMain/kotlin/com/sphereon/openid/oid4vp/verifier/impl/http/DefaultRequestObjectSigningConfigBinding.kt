@@ -1,12 +1,9 @@
 package com.sphereon.openid.oid4vp.verifier.impl.http
 
-import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.di.session.SessionScope
-import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.verifier.impl.ConfigDrivenRequestObjectSigningConfig
 import com.sphereon.openid.oid4vp.verifier.impl.config.RegistryBackedOid4vpVerifierConfigProvider
 import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
-import com.sphereon.openid.oid4vp.verifier.requesturi.VerifierSignerBinding
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -36,13 +33,4 @@ class DefaultRequestObjectSigningConfigBinding
     @Inject
     constructor(
         private val delegate: RegistryBackedOid4vpVerifierConfigProvider,
-    ) : RequestObjectSigningConfig {
-        override val enabled: Boolean get() = delegate.enabled
-        override val includeIss: Boolean get() = delegate.includeIss
-        override val audience: String get() = delegate.audience
-        override val expirationSeconds: Long get() = delegate.expirationSeconds
-
-        override suspend fun resolveSigningKey(): KeyInfoType<*> = delegate.resolveSigningKey()
-
-        override suspend fun resolveSignerBinding(scheme: ClientIdScheme?): VerifierSignerBinding? = delegate.resolveSignerBinding(scheme)
-    }
+    ) : RequestObjectSigningConfig by delegate

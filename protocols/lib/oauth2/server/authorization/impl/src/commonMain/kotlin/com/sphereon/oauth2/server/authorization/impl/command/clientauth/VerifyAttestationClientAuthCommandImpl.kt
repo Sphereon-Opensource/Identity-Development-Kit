@@ -196,7 +196,7 @@ class VerifyAttestationClientAuthCommandImpl(
                 ?: return Err(AuthorizationServerError.InvalidClientAttestation(details = "Missing exp in attestation JWT"))
 
         // Use sub as client_id when no explicit client_id was supplied.
-        val resolvedClientId = args.clientId.ifEmpty { attSub }
+        val resolvedClientId = args.clientId?.takeIf(String::isNotBlank) ?: attSub
 
         // 3. Look up client registration. Per HAIP §4.4.1 the wallet attestation `sub` is shared
         // across wallet instances of the same Wallet Provider — it MAY not match a pre-registered

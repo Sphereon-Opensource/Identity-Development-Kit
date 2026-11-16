@@ -40,6 +40,8 @@ data class CreateCredentialDesignInput
         val credentialType: CredentialTypeDescriptor? = null,
         /** Config-level default deferred-issuance policy. See [CredentialDesignRecord.deferral]. */
         val deferral: CredentialDesignDeferralPolicy? = null,
+        /** Extension members kept as supplied. See [CredentialDesignRecord.extensions]; on update, absent keeps them. */
+        val extensions: JsonObject? = null,
     )
 
 @JsExportCompat
@@ -58,6 +60,8 @@ data class UpdateCredentialDesignInput
         val credentialType: CredentialTypeDescriptor? = null,
         /** Config-level default deferred-issuance policy. See [CredentialDesignRecord.deferral]. */
         val deferral: CredentialDesignDeferralPolicy? = null,
+        /** Extension members kept as supplied. See [CredentialDesignRecord.extensions]; on update, absent keeps them. */
+        val extensions: JsonObject? = null,
     )
 
 @JsExportCompat
@@ -137,6 +141,10 @@ data class ImportExternalDesignInput
         val alias: String? = null,
         val sourceUrl: String,
         val sourceType: DesignSourceType,
+        /** Explicit design-owned identity for credential imports; absent for entity imports. */
+        val credentialType: CredentialTypeDescriptor? = null,
+        /** Configuration key in the source issuer metadata, independent of destination bindings. */
+        val sourceConfigurationId: String? = null,
     )
 
 @JsExportCompat

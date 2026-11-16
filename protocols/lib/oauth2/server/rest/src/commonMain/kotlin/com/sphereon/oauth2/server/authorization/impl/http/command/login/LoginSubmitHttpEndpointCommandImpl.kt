@@ -59,6 +59,9 @@ import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import com.sphereon.core.api.time.nowAtMicroseconds
+import com.sphereon.oauth2.server.authorization.time.OAUTH2_ARTIFACT_CLOCK
+import dev.zacsweers.metro.Named
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
@@ -84,7 +87,11 @@ class LoginSubmitHttpEndpointCommandImpl(
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
     private val secureRandom: SecureRandom,
     private val configProvider: OAuth2ServersConfigProvider,
-    private val clock: Clock,
+    /**
+     * The clock the durable login-session store also reads. That store refuses a session minted or
+     * authenticated in its future, and the wall clock can run ahead of this monotonic clock.
+     */
+    @param:Named(OAUTH2_ARTIFACT_CLOCK) private val clock: Clock,
     private val auditEmitter: OAuth2AuditEmitter,
     private val csrfTokenizer: LoginCsrfTokenizer,
     private val baseUrlResolver: OAuth2ServerBaseUrlResolver,
@@ -233,14 +240,16 @@ class LoginSubmitHttpEndpointCommandImpl(
                 }
         val sub = authenticatedUser.userId
 
-        val now = clock.now()
+        val now = clock.nowAtMicroseconds()
         val session = configProvider.serverConfig.session
         val loginSessionId = secureRandom.newToken()
         val record =
             OidcLoginSession(
                 sessionId = loginSessionId,
                 sub = sub,
-                authTime = authenticatedUser.authenticatedAt,
+                // The provider stamps authentication from its own wall clock. Authentication completed
+                // before this session is minted, so a later stamp is only clock skew: cap it at now.
+                authTime = minOf(authenticatedUser.authenticatedAt, now),
                 authMethod = authenticatedUser.authenticationMethod,
                 createdAt = now,
                 absoluteExpiresAt = now + session.absoluteTtlSeconds.seconds,

@@ -81,6 +81,13 @@ data class ResolvedOid4vpRequest(
     val verifierAttestations: List<VerifierAttestation>? = null,
     /** Protocol error retained after client authentication, before any credential disclosure. */
     val authorizationError: AuthorizationErrorResponse? = null,
+    /**
+     * The OID4VCI 1.1 Interactive Authorization endpoint this request came from, set only by the wallet that posted to
+     * it. The presentation is then bound to this endpoint (`ia:` audiences, `OpenID4VCIIAEHandover`) rather than to the
+     * verifier `client_id`, and the request must use `ia_post` or `ia_post.jwt` and list the endpoint origin in
+     * `expected_origins`.
+     */
+    val interactiveAuthorizationEndpoint: String? = null,
 )
 
 /**
@@ -274,6 +281,16 @@ sealed interface SubmissionResult {
     @Serializable
     data class DigitalCredential(
         val data: JsonObject,
+    ) : SubmissionResult
+
+    /**
+     * The `openid4vp_response` of an OID4VCI 1.1 Interactive Authorization follow-up request (`ia_post`: the
+     * authorization response parameters; `ia_post.jwt`: `response` holding the encrypted response). The wallet posts it
+     * to the Interactive Authorization endpoint itself; the holder sends nothing.
+     */
+    @Serializable
+    data class InteractiveAuthorization(
+        val openid4vpResponse: JsonObject,
     ) : SubmissionResult
 
     /**

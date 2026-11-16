@@ -19,12 +19,14 @@ package com.sphereon.data.store.blob.impl
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.conf.PropertyKeyNormalizerImpl
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.log.Logger
 import com.sphereon.core.events.SessionEventService
 import com.sphereon.data.store.blob.digest.DigestAlg
 import com.sphereon.data.store.blob.digest.hash
+import com.sphereon.data.store.blob.BlobBatchOperation
 import com.sphereon.data.store.blob.BlobByteSource
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobEventCategories
@@ -92,12 +94,10 @@ class DefaultBlobService(
 ) : BlobService {
     private val log: Logger = execution.log
 
-    private val casCache = mutableMapOf<String, DefaultContentAddressableBlobStore>()
 
     private fun emitInfoString(info: BlobInfoType): String {
         val path = info.path ?: "<no-path>"
-        val store = info.storeId ?: defaultStoreId()
-        return "$store://$path"
+        return "${info.storeId}://$path"
     }
 
     private suspend fun emitBlobEvent(
@@ -118,7 +118,7 @@ class DefaultBlobService(
                     .payload(
                         buildJsonObject {
                             put("ref", emitInfoString(info))
-                            put("storeId", info.storeId ?: defaultStoreId())
+                            put("storeId", info.storeId)
                             put("path", info.path ?: "")
                             if (sizeBytes != null) {
                                 put("sizeBytes", sizeBytes)
@@ -137,17 +137,18 @@ class DefaultBlobService(
         }
     }
 
-    override fun defaultStoreId(): String {
-        val ids = blobStoreService.getStoreIds()
-        require(ids.isNotEmpty()) { "No blob stores configured. Add at least one blob store in properties (blob.stores.<id>.type=...)" }
-        return ids.first()
+    override suspend fun getCapabilities(storeId: String): BlobStoreCapabilities {
+        val capabilities = resolveStore(storeId).capabilities
+        return capabilities.copy(supportsAtomicBatch = capabilities.supportsAtomicBatch && retentionPolicyService.supportsAtomicBlobBatch)
     }
 
-    override fun getCapabilities(storeId: String?): BlobStoreCapabilities = resolveStore(storeId).capabilities
+    /**
+     * The configured store a request names. There is no default store: a blank or unconfigured store
+     * id is a caller or configuration error.
+     */
+    private fun resolveStoreId(storeId: String): String = requireConfiguredStoreId(storeId, blobStoreService.getStoreIds())
 
-    private fun resolveStoreId(storeId: String?): String = storeId ?: defaultStoreId()
-
-    private fun resolveStore(storeId: String?): BlobStore {
+    private suspend fun resolveStore(storeId: String): BlobStore {
         val id = resolveStoreId(storeId)
         return blobStoreService.getStore(id)
     }
@@ -186,7 +187,7 @@ class DefaultBlobService(
                 .random()
                 .toString()
         val scopedPath = BlobTenantScope.scopePath(logicalPath, tenantId)
-        return info.copy(path = scopedPath, storeId = info.storeId ?: configuredStoreId)
+        return info.copy(path = scopedPath, storeId = configuredStoreId)
     }
 
     /**
@@ -237,30 +238,61 @@ class DefaultBlobService(
         )
     }
 
-    private fun getCas(
-        storeId: String?,
+    private suspend fun getCas(
+        storeId: String,
         tenantId: String,
     ): ContentAddressableBlobStore {
         val id = resolveStoreId(storeId)
-        val key = "$id/$tenantId"
-        return casCache
-            .getOrPut(key) {
-                val store = blobStoreService.getStore(id)
-                DefaultContentAddressableBlobStore(
-                    blobStore = store,
-                    storeId = id,
-                    tenantPrefix = tenantId,
-                )
-            }.also {
-                // Simple eviction: if cache grows too large, clear oldest entries
-                if (casCache.size > MAX_CAS_CACHE_SIZE) {
-                    val keysToRemove = casCache.keys.take(casCache.size - MAX_CAS_CACHE_SIZE)
-                    keysToRemove.forEach { k -> casCache.remove(k) }
-                }
-            }
+        val store = blobStoreService.getStore(id)
+        return DefaultContentAddressableBlobStore(
+            blobStore = store,
+            storeId = id,
+            tenantPrefix = tenantId,
+        )
     }
 
     // -- Standard CRUD --
+
+    override suspend fun atomicBatch(operations: List<BlobBatchOperation>): IdkResult<List<BlobDescriptor>, IdkError> {
+        if (operations.isEmpty()) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Empty blob batch"))
+        val first = operations.first().target
+        val tenant = first.tenantId ?: "default"
+        val storeId = resolveStoreId(first.storeId)
+        if (operations.any { (it.target.tenantId ?: "default") != tenant || resolveStoreId(it.target.storeId) != storeId || it.target.path == null })
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Blob batch must use one tenant and store with explicit paths"))
+        if (operations.any { it.target.metadata.isNotEmpty() || it.target.opts.isNotEmpty() || (it is BlobBatchOperation.Put && it.options.digestAlgorithm != null) })
+            return Err(BlobStoreError.Unsupported("atomicBatch metadata or digest").toIdkError())
+        if (!retentionPolicyService.supportsAtomicBlobBatch)
+            return Err(BlobStoreError.Unsupported("atomicBatch retention policy").toIdkError())
+        val scoped = operations.map { operation ->
+            val target = tenantScopedInfo(operation.target, tenant, storeId)
+            when (operation) {
+                is BlobBatchOperation.Put -> operation.copy(target = target)
+                is BlobBatchOperation.Delete -> operation.copy(target = target)
+            }
+        }
+        if (scoped.map { it.target.path }.distinct().size != scoped.size)
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Duplicate blob batch path"))
+        val store = resolveStore(storeId)
+        if (!store.capabilities.supportsAtomicBatch) return Err(BlobStoreError.Unsupported("atomicBatch").toIdkError())
+        // Retention is checked before the transaction, as for conditional delete. The exact
+        // revision condition is rechecked inside the transaction so a changed blob cannot be deleted.
+        val guarded = scoped.toMutableList()
+        for ((index, operation) in scoped.withIndex()) {
+            if (operation !is BlobBatchOperation.Delete) continue
+            val stat = store.stat(operation.target)
+            if (stat.isErr && stat.error.code != "BLOB_NOT_FOUND") return Err(stat.error)
+            if (stat.isOk) {
+                val allowed = retentionPolicyService.canDelete(operation.target, stat.value.metadata)
+                if (allowed.isErr) return Err(allowed.error)
+                if (!allowed.value) return Err(BlobStoreError.PermissionDenied("Blob is under retention and cannot be deleted: ${operation.target.path}").toIdkError())
+                val revision = stat.value.revision ?: return Err(BlobStoreError.Unsupported("atomicBatch retention without revisions").toIdkError())
+                if (operation.options.expectedRevision == null) guarded[index] = operation.copy(options = operation.options.copy(expectedRevision = revision))
+            }
+        }
+        val result = store.atomicBatch(guarded)
+        return if (result.isErr) Err(result.error) else Ok(result.value.map { unscopeForCaller(it, tenant, storeId) })
+    }
 
     override suspend fun storeBlob(
         target: BlobInfo,
@@ -766,7 +798,28 @@ class DefaultBlobService(
         val blobService: BlobService
     }
 
-    companion object {
-        private const val MAX_CAS_CACHE_SIZE = 100
+}
+
+/**
+ * Returns [storeId] when it names one of the configured [ids]. Every blob request names its store;
+ * a blank or unknown store id is refused with the configured ids in the message.
+ *
+ * A store id is a configuration key, and configuration keys are read back normalized
+ * (`blob-stores: wallet-interaction:` lists the store as `wallet.interaction`), while the store's
+ * configuration is found under either spelling. The id is therefore compared in its normalized form.
+ * The id the request used is returned unchanged, because stored blobs are keyed by it.
+ */
+internal fun requireConfiguredStoreId(
+    storeId: String,
+    ids: Array<String>,
+): String {
+    require(storeId.isNotBlank()) {
+        "A blob request must name its store. Configured blob stores: ${ids.sorted()}"
     }
+    val normalizer = PropertyKeyNormalizerImpl.Default
+    val requested = normalizer.normalize(storeId)
+    require(storeId in ids || ids.any { normalizer.normalize(it) == requested }) {
+        "Blob store '$storeId' is not configured. Configured blob stores: ${ids.sorted()} (blob.stores.<id>.type=...)"
+    }
+    return storeId
 }

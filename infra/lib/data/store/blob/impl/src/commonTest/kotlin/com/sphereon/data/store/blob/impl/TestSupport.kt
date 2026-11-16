@@ -62,7 +62,7 @@ class TestBlobStoreService(
 
     override fun getStoreConfig(storeId: String): BlobStoreConfigBase = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String): BlobStore = store
+    override suspend fun getStore(storeId: String): BlobStore = store
 }
 
 /**
@@ -142,7 +142,7 @@ class TestSessionEventService : SessionEventService {
 /**
  * Creates a test [DefaultBlobService] backed by in-memory stores.
  */
-fun createTestBlobService(): DefaultBlobService {
+fun createTestBlobService(decorateStore: (BlobStore) -> BlobStore = { it }): DefaultBlobService {
     val blobBackingStorage = InMemoryBlobBackingStorageImpl()
     val blobFactory = InMemoryBlobStoreFactoryImpl(blobBackingStorage)
     val blobConfig = InMemoryBlobStoreConfig(id = "memory")
@@ -155,7 +155,7 @@ fun createTestBlobService(): DefaultBlobService {
 
     val kvStoreService = TestKvStoreService(kvStore)
     val metadataIndex = KvBlobMetadataIndex(kvStoreService)
-    val blobStoreService = TestBlobStoreService(memoryStore)
+    val blobStoreService = TestBlobStoreService(decorateStore(memoryStore))
 
     return DefaultBlobService(
         blobStoreService = blobStoreService,

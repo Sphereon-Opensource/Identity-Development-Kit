@@ -14,6 +14,7 @@ import com.sphereon.wallet.interaction.WalletInteractionAction
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
 import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.WalletNestedPresentationExecutionResult
 
 interface Oid4vciIssuanceExecutor {
     suspend fun requestCredential(
@@ -54,6 +55,27 @@ interface Oid4vciIssuanceExecutor {
         context: WalletInteractionContext,
         state: WalletInteractionState,
     ): Oid4vciIssuerNotificationResult = Oid4vciIssuerNotificationResult.NotSupported
+
+    /**
+     * The holder declined the presentation an Interactive Authorization asked for. The wallet answers the
+     * Authorization Challenge Endpoint with an OpenID4VP Authorization Error Response (`access_denied`) in
+     * `openid4vp_response`, so the authorization server ends that authorization session (OpenID4VCI 1.1 §6.2.1.1).
+     * Best effort: the interaction is cancelled whatever the server answers.
+     */
+    suspend fun declineInteractiveAuthorization(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+    ): Oid4vciIssuerNotificationResult = Oid4vciIssuerNotificationResult.NotSupported
+
+    /**
+     * The holder-key signatures of the presentation an Interactive Authorization asked for, for the selection in
+     * [action], prepared so the holder approves exactly those before anything is signed. Empty when none need approval.
+     */
+    suspend fun prepareInteractiveAuthorizationPresentation(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletNestedPresentationExecutionResult<List<WalletApprovalOperation>> = WalletNestedPresentationExecutionResult.Success(emptyList())
 
     companion object {
         val notConfigured: Oid4vciIssuanceExecutor =

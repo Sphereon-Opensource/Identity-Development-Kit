@@ -175,6 +175,7 @@ internal class HandleCredentialRequestHarness(
             boundUsageToken = if (bound) boundToken else null,
             authorizationPolicySnapshot = snapshot,
             lifecycleCorrelationId = if (lifecycleHook != null) "correlation-1" else null,
+            designSelections = mapOf(CONFIG_ID to com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.NoDesign),
             createdAt = 1,
             expiresAt = Long.MAX_VALUE / 4,
         )
@@ -312,6 +313,11 @@ internal class HandleCredentialRequestHarness(
             authorizationPolicyProvider = noPolicy,
             authorizationServerSelection = noSelection,
             lifecycleHook = lifecycleHook,
+            issuerControllerDocumentUrlResolver =
+                object : com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocumentUrlResolver {
+                    override suspend fun resolve(): IdkResult<String, IdkError> =
+                        Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "The issuer has no canonical HTTPS controller URL"))
+                },
             clock = Clock.System,
             preSigningReservation = Provider<PreSigningReservation> { reservation },
         )

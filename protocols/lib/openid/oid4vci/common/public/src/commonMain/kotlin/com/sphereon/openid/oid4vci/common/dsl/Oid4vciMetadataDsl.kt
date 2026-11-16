@@ -379,7 +379,8 @@ class CredentialConfigurationBuilder(
         // `display` and `claims` are NOT top-level members of the credential configuration
         // object — they live inside `credential_metadata`, for EVERY Credential Format.
         // The §A.x format profiles only ADD format-specific members (`vct` for dc+sd-jwt,
-        // `doctype` for mso_mdoc, `credential_definition` for jwt_vc_json/ldp_vc) "in addition
+        // `doctype` for mso_mdoc, `credential_definition` for jwt_vc_json, jwt_vc_json-ld, ldp_vc and the VCDM 2.0
+        // formats vc and vc+jwt) "in addition
         // to those defined in (#credential-issuer-parameters)"; none of them defines a
         // top-level `claims` or `display`. The spec's own normative examples — all named
         // `credential_metadata_<format>.json` — place both `display` and `claims` under

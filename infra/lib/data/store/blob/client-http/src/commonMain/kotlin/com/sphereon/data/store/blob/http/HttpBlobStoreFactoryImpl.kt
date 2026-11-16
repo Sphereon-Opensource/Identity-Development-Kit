@@ -75,6 +75,9 @@ class HttpBlobStoreFactoryImpl(
         require(typedConfig.baseUrl.isNotBlank()) {
             "HTTP blob store config '${config.id}' must have a non-blank 'baseUrl'"
         }
+        require(typedConfig.remoteStoreId.isNotBlank()) {
+            "HTTP blob store config '${config.id}' must name the remote store in 'blob.stores.${config.id}.remoteStoreId'"
+        }
 
         val httpClient = createHttpClient(typedConfig)
         val client =

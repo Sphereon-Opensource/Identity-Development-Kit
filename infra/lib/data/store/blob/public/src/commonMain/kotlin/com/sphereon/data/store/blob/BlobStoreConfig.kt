@@ -124,6 +124,50 @@ data class InMemoryBlobStoreConfig(
     override val backendId: String = BlobStoreBackends.MEMORY
 }
 
+/** A durable reference produced by an explicit legacy-to-atomic filesystem migration. */
+@Serializable
+@JsExportCompat
+data class FileSystemAtomicLayoutRef(
+    val legacyRootDir: String,
+    val atomicRootDir: String,
+    val migrationId: String,
+    val manifestSha256: String,
+    val excludedPrefixes: List<String> = emptyList(),
+) {
+    init {
+        require(legacyRootDir.isNotBlank() && atomicRootDir.isNotBlank() && migrationId.isNotBlank())
+        require(manifestSha256.matches(Regex("[0-9a-f]{64}"))) { "Filesystem layout manifest hash must be SHA-256 hex" }
+        require(excludedPrefixes == excludedPrefixes.distinct().sorted())
+        require(excludedPrefixes.all { prefix -> prefix.isNotBlank() && !prefix.startsWith('/') && !prefix.contains('\\') && !prefix.contains(':') && !prefix.contains('\u0000') && prefix.split('/').all { it.isNotBlank() && it != "." && it != ".." } })
+    }
+}
+
+/** Explicit owner-selected preparation inputs; no target or journal is inferred from a legacy root. */
+@Serializable
+@JsExportCompat
+data class FileSystemAtomicPreparation(
+    val targetRootDir: String,
+    val ownerJournalPath: String,
+    val migrationId: String,
+    val excludedPrefixes: List<String> = emptyList(),
+    val allowCreateEmpty: Boolean = false,
+    /** Existing legacy locations that require explicit operator ownership review before first preparation. */
+    val legacyReviewPaths: List<String> = emptyList(),
+) {
+    init {
+        require(targetRootDir.isNotBlank() && ownerJournalPath.isNotBlank())
+        require(migrationId.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+        require(excludedPrefixes.distinct().size == excludedPrefixes.size)
+        require(legacyReviewPaths.all { it.isNotBlank() })
+        require(excludedPrefixes.all { prefix -> prefix.isNotEmpty() && !prefix.startsWith('/') && !prefix.contains('\\') && !prefix.contains(':') && !prefix.contains('\u0000') && prefix.split('/').all { it.isNotBlank() && it != "." && it != ".." } })
+    }
+}
+
+class FileSystemOwnershipReviewRequiredException(val paths: List<String>) :
+    IllegalStateException("Legacy locations require an explicit ownership mapping") {
+    val code: String = "FILESYSTEM_OWNERSHIP_REVIEW_REQUIRED"
+}
+
 /**
  * Filesystem blob store configuration.
  *
@@ -152,6 +196,10 @@ data class FileSystemBlobStoreConfig(
     @SerialName("autoCreateDirs")
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     val autoCreateDirs: Boolean = true,
+    /** Null identifies persisted legacy input; atomic mode requires an explicit migration receipt. */
+    val atomicLayout: FileSystemAtomicLayoutRef? = null,
+    /** Explicit migration settings; the owner journal is durable and separate from ConfigService. */
+    val atomicPreparation: FileSystemAtomicPreparation? = null,
 ) : AbstractBlobStoreConfig(),
     BlobStoreConfigBase {
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)

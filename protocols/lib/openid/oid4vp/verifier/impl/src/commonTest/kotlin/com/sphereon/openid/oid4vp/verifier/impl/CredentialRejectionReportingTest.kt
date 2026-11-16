@@ -199,6 +199,10 @@ class CredentialRejectionReportingTest {
                     .DefaultBuiltInContextRegistry(),
             )
         return ValidateAuthorizationResponseCommandImpl(
+            parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
+            verifyTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.VerifyTransactionDataCommandImpl(
+                com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution), testContext.execution,
+            ),
             execution = testContext.execution,
             authorizationSessionStore = authorizationSessionStore,
             businessAuthorizations = emptySet(),
@@ -223,6 +227,9 @@ class CredentialRejectionReportingTest {
             vcdmDataIntegrityVerifier = UnusedVcdmDataIntegrityVerifier,
             credentialStatusVerifiers = setOf(statusVerifier),
             credentialTrustValidators = emptySet(),
+            coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
+            coseCryptoService = com.sphereon.crypto.core.CoseCryptoServiceImpl(),
+            identifierService = (testContext.session.graph as com.sphereon.crypto.resolution.IdentifierService.Graph).identifierService,
         ).validateAuthorizationResponse(args)
     }
 }

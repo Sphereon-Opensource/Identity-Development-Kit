@@ -792,6 +792,44 @@ class DefaultHttpAdapterDispatcherTest {
             assertEquals("/.well-known/openid-configuration/acme", capturedPath)
         }
 
+    @Test
+    fun leadingSlugPeelNeverConsumesWellKnownSegmentsSoTheWellKnownRouteIsSelected() =
+        runTest {
+            // A protocol adapter with a deeper base path and a one-segment issuer route must not win
+            // `/.well-known/<name>/oid4vci/<issuer>` by peeling `.well-known/<name>` as two tenant slugs.
+            val protocolMount =
+                HttpAdapterMount(
+                    serverPrefix = "",
+                    adapterBasePath = "/oid4vci",
+                    tenantPathPolicy = TenantPathPolicy.LeadingSlug(maxDepth = 2),
+                )
+            val metadataMount = HttpAdapterMount(serverPrefix = "", adapterBasePath = "/")
+            val catalog =
+                createCatalog(
+                    setOf(
+                        TestDescriptorProvider(
+                            id = "PROTOCOL",
+                            mount = protocolMount,
+                            endpoints = listOf(HttpEndpointDescriptor(HttpMethod.GET, "/oid4vci/{issuerId}")),
+                        ),
+                        TestDescriptorProvider(
+                            id = "METADATA",
+                            mount = metadataMount,
+                            endpoints =
+                                listOf(HttpEndpointDescriptor(HttpMethod.GET, "/.well-known/openid-credential-issuer/{issuerPath...}")),
+                        ),
+                    ),
+                )
+            val selector = DefaultHttpAdapterRouteSelector(catalog)
+
+            val wellKnown = selector.select("GET", "/.well-known/openid-credential-issuer/oid4vci/acme", null)
+            assertEquals("METADATA", (wellKnown as? HttpAdapterRouteSelection.Selected)?.match?.adapterId, "selection: $wellKnown")
+
+            // A slug-shaped leading tenant segment is still peeled for the protocol route.
+            val tenantProtocol = selector.select("GET", "/acme/oid4vci/acme-issuer", null)
+            assertEquals("PROTOCOL", (tenantProtocol as? HttpAdapterRouteSelection.Selected)?.match?.adapterId, "selection: $tenantProtocol")
+        }
+
     // ========== Specificity scoring tests ==========
 
     @Test

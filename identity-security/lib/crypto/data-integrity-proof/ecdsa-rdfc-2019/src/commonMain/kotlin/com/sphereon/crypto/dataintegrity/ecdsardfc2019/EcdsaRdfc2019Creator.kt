@@ -17,6 +17,8 @@ import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.kms.KeyManagerService
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureArgs
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
 import com.sphereon.crypto.dataintegrity.cryptosuite.DataIntegrityCryptosuiteCreator
 import com.sphereon.crypto.dataintegrity.model.DataIntegrityProof
 import com.sphereon.crypto.dataintegrity.model.ProofOptions
@@ -28,6 +30,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.JsonObject
+import kotlinx.coroutines.CancellationException
 
 /** W3C VC-DI ECDSA `ecdsa-rdfc-2019` Add Proof implementation. */
 @Inject
@@ -35,6 +38,7 @@ import kotlinx.serialization.json.JsonObject
 @ContributesIntoSet(SessionScope::class, binding = binding<DataIntegrityCryptosuiteCreator>())
 class EcdsaRdfc2019Creator(
     private val keyManagerService: KeyManagerService,
+    private val createRawSignatureCommand: CreateRawSignatureCommand,
     private val linkedDataDocumentLoader: LinkedDataDocumentLoader,
 ) : DataIntegrityCryptosuiteCreator {
     override val cryptosuiteId: String = EcdsaRdfc2019Cryptosuite.ID
@@ -56,6 +60,8 @@ class EcdsaRdfc2019Creator(
                 ),
             ).getOrElse { return Err(it) }.key
                 ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "ECDSA signing key", message = "Signing key '${options.signingKeyRef}' was not resolved"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EcdsaRdfc2019Creator: signing key resolution failed: ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }
@@ -69,18 +75,24 @@ class EcdsaRdfc2019Creator(
         val proofConfig = options.toEcdsaRdfc2019ProofConfig()
         val hashData = try {
             EcdsaRdfc2019Cryptosuite.hashData(jsonLdProcessor, unsecuredDocument, proofConfig, curve)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EcdsaRdfc2019Creator: JSON-LD/RDFC transformation failed: ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }
         val signature = try {
-            keyManagerService.createRawSignature(
-                KeyInfo<KeyType>(
+            createRawSignatureCommand.execute(CreateRawSignatureArgs(
+                keyInfo = KeyInfo<KeyType>(
                     alias = options.signingKeyRef,
+                    // Sign in the custody the key read resolved, not by searching configured providers by alias.
+                    providerId = managedKey.providerId,
                     signatureAlgorithm = if (curve == JwaCurve.P_256) SignatureAlgorithm.ECDSA_SHA256 else SignatureAlgorithm.ECDSA_SHA384,
                 ),
-                hashData,
+                input = hashData,
                 requireX5Chain = false,
-            )
+            )).getOrElse { return Err(it) }.signature
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EcdsaRdfc2019Creator: signing failed for key '${options.signingKeyRef}': ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }

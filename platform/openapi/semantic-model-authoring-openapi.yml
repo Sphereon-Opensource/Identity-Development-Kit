@@ -190,6 +190,40 @@ paths:
         '404':
           description: Not found
 
+  /data-domains/{dataDomainId}/revisions/diff:
+    parameters:
+      - $ref: '#/components/parameters/DataDomainId'
+    get:
+      tags: [DataDomain]
+      summary: Compare two exact revisions of a data domain
+      description: >-
+        Lists the typed component changes from one exact revision to another. Either order is allowed; equal
+        revisions return no changes. Components are matched by their own keys (entity and relationship names,
+        attribute paths, schema binding ids, language tags, extension names), not by list position, and compared
+        by the owner's canonical content digest.
+      operationId: diffDataDomainRevisions
+      x-command-id: model.data-domain.diff-revisions
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: to
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: Typed changes between the two revisions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataDomainRevisionDiff'
+        '400':
+          description: Missing or invalid revision number
+        '404':
+          description: A revision does not exist for this tenant
+
   /data-domains/{dataDomainId}/revisions/{revision}:
     parameters:
       - $ref: '#/components/parameters/DataDomainId'
@@ -301,6 +335,31 @@ paths:
         '404':
           description: Not found or not published
 
+  /data-domains/{dataDomainId}/revisions/{revision}/preview:
+    parameters:
+      - $ref: '#/components/parameters/DataDomainId'
+      - $ref: '#/components/parameters/DataDomainRevision'
+    get:
+      tags: [DataDomain]
+      summary: Preview the composed content of an exact revision in any lifecycle
+      description: >-
+        Composes one exact revision as stored, whether it is a draft or sealed, published or not. No publication
+        is required. A draft has a null contentHash; a sealed revision returns its stored contentHash. Downstream
+        pins keep using the published composed read.
+      operationId: previewDataDomainRevisionComposed
+      x-command-id: model.data-domain.preview-revision-composed
+      responses:
+        '200':
+          description: Composed content of the exact revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DataDomainComposedRevision'
+        '400':
+          description: Invalid revision number
+        '404':
+          description: The revision does not exist for this tenant
+
   /data-domains/{dataDomainId}/revisions/{revision}/validation:
     parameters:
       - $ref: '#/components/parameters/DataDomainId'
@@ -308,6 +367,10 @@ paths:
     get:
       tags: [DataDomain]
       summary: Validate the exact revision content
+      description: >-
+        Lists every structural violation (severity ERROR) and every publication-floor gap (severity WARNING) of the
+        exact revision as typed issues with a stable code and a JSON pointer. A refused draft save or publication
+        carries the message of the first such issue.
       operationId: getDataDomainRevisionValidation
       x-command-id: model.data-domain.get-revision-validation
       responses:
@@ -714,6 +777,11 @@ paths:
       responses:
         '200':
           description: Data product.
+          headers:
+            ETag:
+              description: Draft compare-and-set token of the current head; send it back in `If-Match` on a draft edit. Absent when `version` selects an exact retained version.
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -733,6 +801,11 @@ paths:
         Partial update of a DRAFT data product. Each field is optional; a null (or absent) field leaves the
         corresponding value unchanged. The object model reference, lifecycle status and version are not
         editable here. Updating a PUBLISHED data product is a conflict.
+
+        `If-Match` must carry the `ETag` of the data product the edit is based on. When another edit has
+        changed the data product since, the update is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -742,6 +815,9 @@ paths:
       responses:
         '200':
           description: Updated data product.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -756,6 +832,8 @@ paths:
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
           $ref: './common-components.yml#/components/responses/Conflict'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
     delete:
@@ -788,6 +866,9 @@ paths:
       description: |
         Replaces the data product's `selected` entries wholesale. Overrides are untouched; an override whose
         `(roleRef, path)` is no longer selected is rejected by validation. The data product must be in DRAFT.
+        `If-Match` must carry the data product's current `ETag`; a stale one is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -797,6 +878,9 @@ paths:
       responses:
         '200':
           description: Updated data product.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -811,6 +895,8 @@ paths:
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
           $ref: './common-components.yml#/components/responses/Conflict'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -822,6 +908,12 @@ paths:
       summary: Toggle data product status (draft <-> published)
       operationId: setDataProductStatus
       x-command-id: model.data-product.set-status-endpoint
+      description: |
+        `If-Match` must carry the `ETag` of the data product the caller reviewed. When another edit has changed it
+        since, the transition is refused with 412 and nothing is written. Requesting the current status is a no-op
+        that returns the data product unchanged.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -831,6 +923,9 @@ paths:
       responses:
         '200':
           description: Data product after the lifecycle transition.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -843,6 +938,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -996,6 +1093,11 @@ paths:
       responses:
         '200':
           description: Object model.
+          headers:
+            ETag:
+              description: Draft compare-and-set token of the current head; send it back in `If-Match` on a draft edit. Absent when `version` selects an exact retained version.
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -1015,6 +1117,11 @@ paths:
         Partial update of an object model's mutable metadata (name, description). Each field is optional; a
         null (or absent) field leaves the corresponding value unchanged. Domain refs, roles,
         relationships, overrides, version and status have their own endpoints.
+
+        `If-Match` must carry the `ETag` of the object model the edit is based on. When another edit
+        has changed the object model since, the update is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1024,6 +1131,9 @@ paths:
       responses:
         '200':
           description: Updated object model.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1036,6 +1146,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
     delete:
@@ -1069,6 +1181,9 @@ paths:
         Replaces the whole domain-ref set wholesale. The reconstructed object model enforces the
         at-most-one-ref-per-data-domain invariant and that roles and relationships still reference
         referenced data domains.
+        `If-Match` must carry the object model's current `ETag`; a stale one is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1078,6 +1193,9 @@ paths:
       responses:
         '200':
           description: Object model with the new domain refs.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1090,6 +1208,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -1105,6 +1225,9 @@ paths:
         Replaces the declared role set wholesale. The reconstructed object model validates role-id
         uniqueness and that overrides still reference declared roles and roles reference referenced
         data domains.
+        `If-Match` must carry the object model's current `ETag`; a stale one is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1114,6 +1237,9 @@ paths:
       responses:
         '200':
           description: Object model with the new roles.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1126,6 +1252,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -1141,6 +1269,9 @@ paths:
         Replaces the selected data-domain relationship set wholesale. The reconstructed object model validates
         that each relationship references a data domain the object model refers to and resolves to a real data-domain
         relationship whose ends are bound by the object model's roles.
+        `If-Match` must carry the object model's current `ETag`; a stale one is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1150,6 +1281,9 @@ paths:
       responses:
         '200':
           description: Object model with the new relationships.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1162,6 +1296,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -1177,6 +1313,9 @@ paths:
         Replaces the narrow-only per-attribute override set wholesale. The reconstructed object model
         validates that each override references a declared role; the data-domain-aware widening check
         rejects any override that would widen rather than narrow the data-domain attribute.
+        `If-Match` must carry the object model's current `ETag`; a stale one is refused with 412 and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1186,6 +1325,9 @@ paths:
       responses:
         '200':
           description: Object model with the new overrides.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1198,6 +1340,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -1234,6 +1378,12 @@ paths:
       summary: Toggle object model status (draft <-> published)
       operationId: setObjectModelStatus
       x-command-id: model.object.set-status-endpoint
+      description: |
+        `If-Match` must carry the `ETag` of the object model the caller reviewed. When another edit has changed it
+        since, the transition is refused with 412 and nothing is written. Requesting the current status is a no-op
+        that returns the object model unchanged.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1243,6 +1393,9 @@ paths:
       responses:
         '200':
           description: Object model after the status transition.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1255,6 +1408,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -1623,6 +1778,13 @@ paths:
       summary: Replace a verifiable-credential definition's content
       operationId: updateVerifiableCredentialChannel
       x-command-id: model.channel.update-credential-endpoint
+      description: |
+        Replaces the content of a DRAFT verifiable-credential channel and moves it to the next version.
+        `If-Match` must carry the `ETag` of the channel the edit is based on (from the channel read or the
+        previous edit). When another edit has changed the channel since, the replacement is refused with 412
+        and nothing is written.
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
       requestBody:
         required: true
         content:
@@ -1632,6 +1794,9 @@ paths:
       responses:
         '200':
           description: Updated verifiable-credential definition, returned as a channel envelope.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
           content:
             application/json:
               schema:
@@ -1644,9 +1809,49 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '412':
+          description: Precondition failed
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
+  /channels/credentials/{channelId}/publication:
+    parameters:
+      - $ref: '#/components/parameters/ChannelId'
+    put:
+      tags: [CredentialChannel]
+      summary: Set a verifiable-credential channel's publication state
+      description: >-
+        Publishing is the channel owner's review gate. It validates the retained channel version against exactly the
+        data product version it pins and requires the data domain, object model and data product chain to be published,
+        then freezes the channel against edits. Unpublishing returns it to DRAFT. `If-Match` must carry the `ETag` of
+        the channel the caller reviewed; when another edit has changed it since, the change is refused with 412 and
+        nothing is written. Requesting the current state is a no-op that returns the channel unchanged.
+      operationId: publishVerifiableCredentialChannel
+      x-command-id: model.channel.publish-credential-endpoint
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishVerifiableCredentialChannelInput'
+      responses:
+        '200':
+          description: The channel with its updated publication state, as a channel envelope.
+          headers:
+            ETag:
+              $ref: '#/components/headers/DraftETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChannelEnvelope'
+        '400': { $ref: './common-components.yml#/components/responses/ValidationError' }
+        '401': { $ref: './common-components.yml#/components/responses/Unauthorized' }
+        '403': { $ref: './common-components.yml#/components/responses/Forbidden' }
+        '404': { $ref: './common-components.yml#/components/responses/NotFound' }
+        '412': { description: Precondition failed }
+        '500': { $ref: './common-components.yml#/components/responses/Error' }
   /channels/oid4vci:
     post:
       tags: [Oid4vciChannel]
@@ -1782,6 +1987,11 @@ paths:
       responses:
         '200':
           description: The channel, as a channel envelope.
+          headers:
+            ETag:
+              description: Draft compare-and-set token of the channel; send it back in `If-Match` on a draft edit.
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -2102,6 +2312,13 @@ components:
       schema:
         type: string
       description: Opaque compare-and-set token returned only in the ETag header. Required for every compare-and-set mutation.
+  headers:
+    DraftETag:
+      description: >-
+        Draft compare-and-set token of the object model, data product or channel after this edit. Send it
+        back in `If-Match` on the next draft edit; it changes on every edit, independently of the snapshot version.
+      schema:
+        type: string
   schemas:
     ModelLifecycleStatus:
       $ref: './semantic-model-authoring-components.yml#/components/schemas/ModelLifecycleStatus'
@@ -2146,6 +2363,8 @@ components:
         overrides: []
         description: "Given and family name of the employee only"
       properties:
+        creationRequest:
+          $ref: '#/components/schemas/OwnerCreationRequest'
         name:
           type: string
         objectModelRef:
@@ -2329,6 +2548,9 @@ components:
     DataDomainPageResponse:
       $ref: './semantic-model-authoring-components.yml#/components/schemas/DataDomainPageResponse'
 
+    OwnerCreationRequest:
+      $ref: './semantic-model-authoring-components.yml#/components/schemas/OwnerCreationRequest'
+
     CreateDataDomainInput:
       $ref: './semantic-model-authoring-components.yml#/components/schemas/CreateDataDomainInput'
 
@@ -2346,6 +2568,9 @@ components:
 
     DataDomainRevisionPageResponse:
       $ref: './semantic-model-authoring-components.yml#/components/schemas/DataDomainRevisionPageResponse'
+
+    DataDomainRevisionDiff:
+      $ref: './semantic-model-authoring-components.yml#/components/schemas/DataDomainRevisionDiff'
 
     SemanticAttributeUsage:
       $ref: './semantic-model-authoring-components.yml#/components/schemas/SemanticAttributeUsage'
@@ -2431,6 +2656,8 @@ components:
           - dataDomainId: "9f2c1b3e-7a44-4c1e-8b0a-2d6f5e9c1a77"
             revision: 3
       properties:
+        creationRequest:
+          $ref: '#/components/schemas/OwnerCreationRequest'
         name:
           type: string
         description:
@@ -2763,6 +2990,14 @@ components:
         status:
           $ref: '#/components/schemas/ModelLifecycleStatus'
 
+    PublishVerifiableCredentialChannelInput:
+      type: object
+      description: Desired publication state for a verifiable-credential channel.
+      required: [published]
+      properties:
+        published:
+          type: boolean
+
     PublishFormChannelInput:
       type: object
       description: Desired publication state for a FORM channel.
@@ -2847,7 +3082,13 @@ components:
           items:
             $ref: '#/components/schemas/ChannelFieldMapping'
         credentialFormat:
-          $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
+          description: |
+            The OpenID4VC wire format the channel issues in. A verifiable-credential channel is issued over
+            OID4VCI, so a format that is never offered over OpenID4VC, such as the file-import-only
+            `jades_vc_json` (a JAdES-sealed Europass credential), is refused with a validation error on create
+            and on replace.
+          allOf:
+            - $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
         vct:
           type: string
           nullable: true
@@ -2891,6 +3132,27 @@ components:
           description: |
             Optional version-pinned reference to a credential-branding overlay. Wallet display derives
             from the bound data product's i18n overlays and this branding; the definition holds no card metadata.
+        fixedClaimValues:
+          type: array
+          default: []
+          description: |
+            Values the channel fixes for every credential it issues, keyed by the typed wire path of one of
+            its `claimMappings`: content of the credential type (for example the award's learning outcomes and
+            their alignments), the same for every recipient. Recipient values are supplied at issuance. They
+            are reviewed and published with the channel, included in its digest and carried into a design
+            created from it. On save each value must fit the claim it fixes, and every concept must be a member
+            of its exact pinned vocabulary revision; the save is refused otherwise, and when the tenant has no
+            vocabulary index that can check membership.
+          items:
+            $ref: './semantic-model-authoring-components.yml#/components/schemas/FixedClaimValueAssignment'
+        vcType:
+          type: string
+          nullable: true
+          description: |
+            The W3C VC type that names an `ldp_vc` (VCDM 1.1) or `vc` (VCDM 2.0) credential next to
+            `VerifiableCredential`, for example `OpenBadgeCredential`. With `jsonLdContexts` it is the credential's
+            wire identity; a design is created from an `ldp_vc` or `vc` channel only when both are set. Unused for
+            other formats.
 
     Oid4vciIssuanceChannelInput:
       type: object

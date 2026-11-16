@@ -9,6 +9,7 @@ package com.sphereon.credential.claims.mapper.impl.resolver
 
 import com.sphereon.cbor.CborItem
 import com.sphereon.core.api.Err
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.decodeFromBase64Url
@@ -17,7 +18,6 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.credential.claims.mapper.api.error.ClaimMappingErrors
 import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
 import com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim
-import com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaimResolver
 import com.sphereon.mdoc.data.device.DataElementIdentifier
 import com.sphereon.mdoc.data.device.IssuerSigned
 import com.sphereon.mdoc.data.device.IssuerSignedCborCodec
@@ -38,17 +38,10 @@ import kotlinx.serialization.json.JsonPrimitive
 @ContributesIntoSet(AppScope::class, binding = binding<CredentialClaimResolver>())
 class MdocClaimResolver(
     private val issuerSignedCborCodec: IssuerSignedCborCodec,
-) : TypedCredentialClaimResolver {
+) : CredentialClaimResolver {
     override val supportedFormats: Set<CredentialFormat> = setOf(CredentialFormat.MSO_MDOC)
 
     override suspend fun extractAllClaims(
-        credential: String,
-        format: CredentialFormat,
-        disclosedClaims: JsonObject?,
-    ): IdkResult<Map<String, JsonElement>, IdkError> =
-        decodeClaims(credential, format)
-
-    override suspend fun extractAllClaimsWithPaths(
         credential: String,
         format: CredentialFormat,
         disclosedClaims: JsonObject?,
@@ -61,13 +54,13 @@ class MdocClaimResolver(
     override suspend fun extractClaims(
         credential: String,
         format: CredentialFormat,
-        claimPaths: List<List<String>>,
+        claimPaths: List<com.sphereon.data.store.credential.design.model.DesignClaimPath>,
         disclosedClaims: JsonObject?,
-    ): IdkResult<Map<String, JsonElement>, IdkError> {
-        val decoded = decodeClaims(credential, format)
+    ): IdkResult<List<TypedCredentialClaim>, IdkError> {
+        val decoded = decodeIssuerSigned(credential, format)
         if (decoded.isErr) return Err(decoded.error)
-        val requested = claimPaths.map(::claimPathKey).toSet()
-        return Ok(decoded.value.filterKeys(requested::contains))
+        val requested = claimPaths.filter { it.size == 2 && it.all { segment -> segment is ClaimPathSegment.Property } }.toSet()
+        return Ok(decoded.value.toTypedClaims().filter { it.path in requested })
     }
 
     override suspend fun extractClaim(
@@ -81,15 +74,6 @@ class MdocClaimResolver(
         if (decoded.isErr) return Err(decoded.error)
         val item = decoded.value.getIssuerSignedItem(NameSpace(claimPath[0]), DataElementIdentifier(claimPath[1]))
         return Ok(item?.elementValue?.toJsonElement())
-    }
-
-    private fun decodeClaims(
-        credential: String,
-        format: CredentialFormat,
-    ): IdkResult<Map<String, JsonElement>, IdkError> {
-        val decoded = decodeIssuerSigned(credential, format)
-        if (decoded.isErr) return Err(decoded.error)
-        return Ok(decoded.value.toClaims())
     }
 
     private fun decodeIssuerSigned(
@@ -109,17 +93,13 @@ class MdocClaimResolver(
         return Ok(decoded.value.value)
     }
 
-    private fun IssuerSigned.toClaims(): Map<String, JsonElement> =
-        toTypedClaims()
-            .associateTo(linkedMapOf()) { claim -> claimPathKey(claim.path) to claim.value }
-
     private fun IssuerSigned.toTypedClaims(): List<TypedCredentialClaim> =
         getAllIssuerSignedItems()
             .orEmpty()
             .flatMap { (namespace, items) ->
                 items.map { item ->
                     TypedCredentialClaim(
-                        path = listOf(namespace.toString(), item.elementIdentifier.toString()),
+                        path = listOf(ClaimPathSegment.Property(namespace.toString()), ClaimPathSegment.Property(item.elementIdentifier.toString())),
                         value = item.elementValue.toJsonElement(),
                     )
                 }
@@ -138,7 +118,6 @@ class MdocClaimResolver(
         )
 }
 
-private fun claimPathKey(path: List<String>): String = path.joinToString(".")
 
 private fun Any?.toJsonElement(): JsonElement = when (this) {
     null -> JsonNull

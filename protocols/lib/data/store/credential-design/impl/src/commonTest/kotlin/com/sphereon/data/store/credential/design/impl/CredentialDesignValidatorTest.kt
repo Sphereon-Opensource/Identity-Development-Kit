@@ -16,6 +16,7 @@
 
 package com.sphereon.data.store.credential.design.impl
 
+import com.sphereon.data.store.credential.design.command.ImportExternalDesignArgs
 import com.sphereon.data.store.credential.design.command.CreateCredentialDesignArgs
 import com.sphereon.data.store.credential.design.command.CreateIssuerDesignArgs
 import com.sphereon.data.store.credential.design.command.CreateRenderVariantArgs
@@ -31,6 +32,9 @@ import com.sphereon.data.store.credential.design.model.CredentialDesignRecord
 import com.sphereon.data.store.credential.design.model.CredentialDesignValidationConfig
 import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
 import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
+import com.sphereon.data.store.credential.design.model.DesignEntityType
+import com.sphereon.data.store.credential.design.model.DesignSourceType
+import com.sphereon.data.store.credential.design.model.ImportExternalDesignInput
 import com.sphereon.data.store.credential.design.model.DesignBinding
 import com.sphereon.data.store.credential.design.model.DesignHostingMode
 import com.sphereon.data.store.credential.design.model.EntityLocaleDesign
@@ -38,6 +42,7 @@ import com.sphereon.data.store.credential.design.model.LocalizedCredentialDispla
 import com.sphereon.data.store.credential.design.model.RenderVariantKind
 import com.sphereon.data.store.credential.design.model.ResolveCredentialDesignInput
 import com.sphereon.data.store.credential.design.model.VctHostingMode
+import com.sphereon.data.store.credential.design.validation.importExternalDesignValidator
 import com.sphereon.data.store.credential.design.validation.createCredentialDesignValidator
 import com.sphereon.data.store.credential.design.validation.createIssuerDesignValidator
 import com.sphereon.data.store.credential.design.validation.createRenderVariantValidator
@@ -52,6 +57,55 @@ import kotlin.time.Clock
 
 class CredentialDesignValidatorTest {
     private val defaultConfig = CredentialDesignValidationConfig()
+
+    @Test
+    fun credentialImportRequiresExplicitCanonicalTypeBeforeFetching() {
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(credentialConfigurationId = "test")),
+            sourceUrl = "https://example.com/design",
+            sourceType = DesignSourceType.MANUAL_IMPORT,
+        )
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input)) is Invalid)
+    }
+
+    @Test
+    fun credentialImportRequiresMatchingExplicitType() {
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(vct = "urn:example:pid")),
+            sourceUrl = "https://example.com/design",
+            sourceType = DesignSourceType.MANUAL_IMPORT,
+            credentialType = sdJwtType("urn:example:pid"),
+        )
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input)) is Valid)
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input.copy(credentialType = sdJwtType("urn:other")))) is Invalid)
+    }
+
+    @Test
+    fun oid4vciImportRequiresIndependentSourceConfigurationKey() {
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(credentialConfigurationId = "destination")),
+            sourceUrl = "https://example.com/issuer",
+            sourceType = DesignSourceType.OID4VCI_CREDENTIAL_CONFIGURATION,
+            credentialType = sdJwtType("https://example.com/Award"),
+        )
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input)) is Invalid)
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input.copy(sourceConfigurationId = "award_sdjwt"))) is Valid)
+    }
+
+    @Test
+    fun issuerImportDoesNotRequireCredentialType() {
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.ISSUER,
+            bindings = listOf(DesignBinding(issuerId = "issuer")),
+            sourceUrl = "https://example.com/design",
+            sourceType = DesignSourceType.MANUAL_IMPORT,
+        )
+        assertTrue(importExternalDesignValidator(ImportExternalDesignArgs("tenant", input)) is Valid)
+    }
+
 
     private fun sdJwtType(vct: String) = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = vct)
 

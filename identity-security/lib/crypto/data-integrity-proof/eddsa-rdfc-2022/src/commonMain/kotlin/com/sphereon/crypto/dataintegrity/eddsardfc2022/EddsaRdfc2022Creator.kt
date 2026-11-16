@@ -16,6 +16,8 @@ import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.kms.KeyManagerService
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureArgs
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
 import com.sphereon.crypto.dataintegrity.cryptosuite.DataIntegrityCryptosuiteCreator
 import com.sphereon.crypto.dataintegrity.model.DataIntegrityProof
 import com.sphereon.crypto.dataintegrity.model.ProofOptions
@@ -27,6 +29,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.JsonObject
+import kotlinx.coroutines.CancellationException
 
 /** W3C VC-DI-EDDSA `eddsa-rdfc-2022` Add Proof implementation. */
 @Inject
@@ -34,6 +37,7 @@ import kotlinx.serialization.json.JsonObject
 @ContributesIntoSet(SessionScope::class, binding = binding<DataIntegrityCryptosuiteCreator>())
 class EddsaRdfc2022Creator(
     private val keyManagerService: KeyManagerService,
+    private val createRawSignatureCommand: CreateRawSignatureCommand,
     private val linkedDataDocumentLoader: LinkedDataDocumentLoader,
 ) : DataIntegrityCryptosuiteCreator {
     override val cryptosuiteId: String = EddsaRdfc2022Cryptosuite.ID
@@ -55,6 +59,8 @@ class EddsaRdfc2022Creator(
                 ),
             ).getOrElse { return Err(it) }.key
                 ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "Ed25519 signing key", message = "Signing key '${options.signingKeyRef}' was not resolved"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EddsaRdfc2022Creator: signing key resolution failed: ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }
@@ -68,15 +74,20 @@ class EddsaRdfc2022Creator(
         val proofConfig = options.toEddsaRdfc2022ProofConfig()
         val hashData = try {
             EddsaRdfc2022Cryptosuite.hashData(jsonLdProcessor, unsecuredDocument, proofConfig)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EddsaRdfc2022Creator: JSON-LD/RDFC transformation failed: ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }
         val signature = try {
-            keyManagerService.createRawSignature(
-                KeyInfo<KeyType>(alias = options.signingKeyRef, signatureAlgorithm = SignatureAlgorithm.ED25519),
-                hashData,
+            createRawSignatureCommand.execute(CreateRawSignatureArgs(
+                // Sign in the custody the key read resolved, not by searching configured providers by alias.
+                keyInfo = KeyInfo<KeyType>(alias = options.signingKeyRef, providerId = managedKey.providerId, signatureAlgorithm = SignatureAlgorithm.ED25519),
+                input = hashData,
                 requireX5Chain = false,
-            )
+            )).getOrElse { return Err(it) }.signature
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EddsaRdfc2022Creator: signing failed for key '${options.signingKeyRef}': ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }

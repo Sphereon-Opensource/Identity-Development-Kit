@@ -30,6 +30,18 @@ plugins {
     alias(sphereonplug.plugins.org.jetbrains.kotlin.npm.publish.org.jetbrains.kotlin.npm.publish.gradle.plugin) apply false
 }
 
+apply(from = rootProject.file("../gradle/idk-js-lock-profile.gradle.kts"))
+
+if (System.getenv("IDK_JS_LOCK_PROFILE")?.trim()?.lowercase() == "local-source") {
+    plugins.withType<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsRootPlugin> {
+        extensions.configure<org.jetbrains.kotlin.gradle.targets.js.npm.NpmExtension> {
+            val lockDirectory = rootProject.extensions.extraProperties.get("idkJsLockProfileLockDirectory")
+                as String
+            lockFileDirectory.set(rootProject.layout.projectDirectory.dir(lockDirectory))
+        }
+    }
+}
+
 allprojects {
     group = "com.sphereon.idk"
 }

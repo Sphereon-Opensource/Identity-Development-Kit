@@ -17,9 +17,12 @@
 
 package com.sphereon.credential.claims.mapper.impl.resolver
 
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
+
 import com.sphereon.openid.oid4vp.common.CredentialFormat
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -160,16 +163,16 @@ class SdJwtClaimResolverTest {
                     format = CredentialFormat.SD_JWT_VC,
                     claimPaths =
                         listOf(
-                            listOf("given_name"),
-                            listOf("family_name"),
+                            listOf(ClaimPathSegment.Property("given_name")),
+                            listOf(ClaimPathSegment.Property("family_name")),
                         ),
                     disclosedClaims = disclosedClaims,
                 )
 
             assertTrue(result.isOk)
             assertEquals(2, result.value.size)
-            assertEquals(JsonPrimitive("John"), result.value["given_name"])
-            assertEquals(JsonPrimitive("Doe"), result.value["family_name"])
+            assertEquals(JsonPrimitive("John"), result.value.single { it.path == listOf(ClaimPathSegment.Property("given_name")) }.value)
+            assertEquals(JsonPrimitive("Doe"), result.value.single { it.path == listOf(ClaimPathSegment.Property("family_name")) }.value)
         }
 
     @Test
@@ -186,16 +189,16 @@ class SdJwtClaimResolverTest {
                     format = CredentialFormat.SD_JWT_VC,
                     claimPaths =
                         listOf(
-                            listOf("given_name"),
-                            listOf("email"), // Does not exist
+                            listOf(ClaimPathSegment.Property("given_name")),
+                            listOf(ClaimPathSegment.Property("email")), // Does not exist
                         ),
                     disclosedClaims = disclosedClaims,
                 )
 
             assertTrue(result.isOk)
             assertEquals(1, result.value.size)
-            assertEquals(JsonPrimitive("John"), result.value["given_name"])
-            assertFalse(result.value.containsKey("email"))
+            assertEquals(JsonPrimitive("John"), result.value.single { it.path == listOf(ClaimPathSegment.Property("given_name")) }.value)
+            assertFalse(result.value.any { it.path == listOf(ClaimPathSegment.Property("email")) })
         }
 
     @Test
@@ -217,9 +220,9 @@ class SdJwtClaimResolverTest {
 
             assertTrue(result.isOk)
             assertTrue(result.value.size >= 3)
-            assertEquals(JsonPrimitive("John"), result.value["given_name"])
-            assertEquals(JsonPrimitive("Doe"), result.value["family_name"])
-            assertEquals(JsonPrimitive("john@example.com"), result.value["email"])
+            assertEquals(JsonPrimitive("John"), result.value.single { it.path == listOf(ClaimPathSegment.Property("given_name")) }.value)
+            assertEquals(JsonPrimitive("Doe"), result.value.single { it.path == listOf(ClaimPathSegment.Property("family_name")) }.value)
+            assertEquals(JsonPrimitive("john@example.com"), result.value.single { it.path == listOf(ClaimPathSegment.Property("email")) }.value)
         }
 
     @Test
@@ -246,4 +249,25 @@ class SdJwtClaimResolverTest {
         assertEquals("claims", path[2])
         assertEquals("name", path[3])
     }
+    @Test
+    fun typedExtractionPreservesLiteralPropertiesAndArrayIndices() = runTest {
+        val payload = kotlinx.serialization.json.Json.parseToJsonElement("""{"a.b":"literal","a":{"b":"nested"},"items":[{"name":"first"}]}""").jsonObject
+        val claims = resolver.extractAllClaims("", CredentialFormat.SD_JWT_VC, payload).value.associate { it.path to it.value }
+        fun p(name: String) = com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property(name)
+        assertEquals(JsonPrimitive("literal"), claims[listOf(p("a.b"))])
+        assertEquals(JsonPrimitive("nested"), claims[listOf(p("a"), p("b"))])
+        assertEquals(JsonPrimitive("first"), claims[listOf(p("items"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Index(0), p("name"))])
+    }
+
+    @Test
+    fun typedSelectionDistinguishesNumericPropertyAndArrayIndex() = runTest {
+        val payload = kotlinx.serialization.json.Json.parseToJsonElement("""{"0":"property","items":["index"],"a.b":"literal","a":{"b":"nested"}}""").jsonObject
+        val paths = listOf(listOf(ClaimPathSegment.Property("0")), listOf(ClaimPathSegment.Property("items"), ClaimPathSegment.Index(0)),
+            listOf(ClaimPathSegment.Property("a.b")), listOf(ClaimPathSegment.Property("a"), ClaimPathSegment.Property("b")))
+        val values = resolver.extractClaims("", CredentialFormat.SD_JWT_VC, paths, payload).value.associate { it.path to it.value }
+        assertEquals(listOf("property", "index", "literal", "nested").map { JsonPrimitive(it) }, paths.map { values[it] })
+        val wildcard = resolver.extractClaims("", CredentialFormat.SD_JWT_VC, listOf(listOf(ClaimPathSegment.Property("items"), ClaimPathSegment.AnyArrayElement)), payload).value
+        assertEquals(listOf(ClaimPathSegment.Property("items"), ClaimPathSegment.Index(0)), wildcard.single().path)
+    }
+
 }

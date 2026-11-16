@@ -17,6 +17,7 @@
 package com.sphereon.openid.oid4vci.common.validation
 
 import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
+import com.sphereon.openid.oid4vci.common.model.CredentialDefinition
 import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.openid.oid4vci.common.model.ProofTypeSupported
 import io.konform.validation.Invalid
@@ -47,6 +48,36 @@ class IssuerMetadataValidatorTest {
     fun validMetadataPasses() {
         val result = issuerMetadataValidator(validMetadata())
         assertTrue(result is Valid, "Valid issuer metadata should pass validation")
+    }
+
+    private fun metadataWith(format: String, vararg contexts: String) =
+        validMetadata().copy(
+            credentialConfigurationsSupported =
+                mapOf(
+                    "Config" to CredentialConfigurationSupported(
+                        format = format,
+                        credentialDefinition = CredentialDefinition(type = listOf("VerifiableCredential", "Example"), context = contexts.toList()),
+                    ),
+                ),
+        )
+
+    @Test
+    fun vcdmFormatIdentifiersMustMatchTheVersionOfTheirBaseContext() {
+        val v11 = "https://www.w3.org/2018/credentials/v1"
+        val v20 = "https://www.w3.org/ns/credentials/v2"
+        val extension = "https://example.org/ctx/v1"
+        // VCDM 1.1 identifiers.
+        for (format in listOf("ldp_vc", "jwt_vc_json-ld", "jwt_vc_json")) {
+            assertTrue(issuerMetadataValidator(metadataWith(format, v11, extension)) is Valid, "$format carries VCDM 1.1")
+            assertTrue(issuerMetadataValidator(metadataWith(format, v20, extension)) is Invalid, "$format must refuse a VCDM 2.0 context")
+        }
+        // VCDM 2.0 identifiers.
+        for (format in listOf("vc", "vc+jwt", "vc+sd-jwt", "vc+cose")) {
+            assertTrue(issuerMetadataValidator(metadataWith(format, v20, extension)) is Valid, "$format carries VCDM 2.0")
+            assertTrue(issuerMetadataValidator(metadataWith(format, v11, extension)) is Invalid, "$format must refuse a VCDM 1.1 context")
+        }
+        // A format that does not pin a VCDM version is unaffected by the contexts in its definition.
+        assertTrue(issuerMetadataValidator(metadataWith("dc+sd-jwt", v20)) is Valid)
     }
 
     @Test

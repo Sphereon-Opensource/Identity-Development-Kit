@@ -114,6 +114,58 @@ class ConfigAwareClientRegistryTest {
         }
 
     @Test
+    fun theReservedAnonymousPreAuthorizedClientIdIsRefusedFromConfigurationAndRegistration() =
+        runTest {
+            val reserved = com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess.CLIENT_ID
+            fun registry(properties: Map<String, String>): ConfigAwareClientRegistry {
+                val secrets = resolvingOpaqueSecrets(emptyMap())
+                val execution = TestSessionExecution(TypeAwarePrincipalConfigService(properties = properties, normalizeKeys = true))
+                return ConfigAwareClientRegistry(
+                    execution = execution,
+                    backingStorage = InMemoryOAuth2BackingStorageImpl(),
+                    configBinder = OAuth2ClientsConfigBinder(execution, secrets),
+                    asInstanceIdProvider =
+                        object : OAuth2ServerInstanceIdProvider {
+                            override fun currentAsInstanceId(): String? = null
+                        },
+                    serversConfigProvider = TestOAuth2ServersConfigProvider(OAuth2ServersConfig()),
+                    opaqueInternalClientSecretVerifier = lazyOf(DefaultOpaqueInternalClientSecretVerifier(secrets)),
+                    clientRegistrationStore = InMemoryClientRegistrationStore(),
+                    clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
+                    externalClientSources = lazyOf(emptySet()),
+                )
+            }
+
+            // Static configuration that claims the reserved id fails closed.
+            val configured =
+                registry(
+                    mapOf(
+                        "oauth2.clients.impostor.client-id" to reserved,
+                        "oauth2.clients.impostor.client-type" to "public",
+                        "oauth2.clients.impostor.token-endpoint-auth-method" to "none",
+                        "oauth2.clients.impostor.grant-types" to "authorization_code",
+                    ),
+                ).getClient(reserved)
+            assertTrue(configured.isErr, "configuration may not claim the reserved client id")
+            assertEquals("invalid_client_metadata", configured.error.code)
+
+            // Administrative or dynamic registration is refused with invalid_client_metadata (RFC 7591 §3.2.2).
+            val clean = registry(emptyMap())
+            val registered =
+                clean.registerClient(
+                    ClientRegistration(
+                        clientId = reserved,
+                        clientType = ClientType.PUBLIC,
+                        grantTypes = listOf(GrantType.AUTHORIZATION_CODE),
+                        tokenEndpointAuthMethod = ClientAuthenticationMethod.NONE,
+                    ),
+                )
+            assertTrue(registered.isErr)
+            assertEquals("invalid_client_metadata", registered.error.code)
+            assertNull(clean.getClient(reserved).value)
+        }
+
+    @Test
     fun clientIdTokenSigningAlgorithmIsBoundFromConfiguration() =
         runTest {
             val configService =

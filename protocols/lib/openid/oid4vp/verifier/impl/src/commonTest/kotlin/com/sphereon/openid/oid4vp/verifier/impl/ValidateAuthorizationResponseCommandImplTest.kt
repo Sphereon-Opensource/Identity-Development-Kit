@@ -24,6 +24,8 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.encodeToBase64
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.dataintegrity.resolution.TrustedVerificationMethod
 import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
@@ -33,6 +35,8 @@ import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.crypto.resolution.IdentifierOptsOrResult
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierCidOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
 import com.sphereon.oauth2.common.model.AuthorizationRequest
 import com.sphereon.openid.oid4vc.common.CredentialFormat
@@ -52,6 +56,8 @@ import com.sphereon.openid.oid4vp.verifier.CredentialTrustValidation
 import com.sphereon.openid.oid4vp.verifier.CredentialValidationRejectionReason
 import com.sphereon.openid.oid4vp.verifier.CredentialIssuerRef
 import com.sphereon.openid.oid4vp.verifier.CredentialTrustValidationMode
+import com.sphereon.openid.oid4vp.verifier.CredentialIssuerAuthenticationLookup
+import com.sphereon.openid.oid4vp.verifier.CredentialIssuerControllerClaim
 import com.sphereon.openid.oid4vp.verifier.HolderBindingResult
 import com.sphereon.openid.oid4vp.verifier.Oid4vpCredentialTrustValidationArgs
 import com.sphereon.openid.oid4vp.verifier.Oid4vpCredentialTrustValidator
@@ -63,6 +69,7 @@ import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.VerifyHolderBindingArgs
 import com.sphereon.openid.oid4vp.verifier.VerifyHolderBindingCommand
 import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationResolution
+import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationPurpose
 import com.sphereon.openid.oid4vp.verifier.CredentialTypeMatcher
 import com.sphereon.openid.oid4vp.verifier.impl.testutil.CountingTypeMetadataCommand
 import com.sphereon.openid.oid4vp.verifier.impl.testutil.Oid4vpVerifierTestContext
@@ -111,6 +118,168 @@ class ValidateAuthorizationResponseCommandImplTest {
         assertEquals(JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(false), kotlinx.serialization.json.JsonNull)), claims["items"])
         assertEquals(JsonPrimitive("001"), claims["reference"])
         assertEquals(JsonPrimitive("true"), claims["text"])
+    }
+
+    @Test
+    fun transactionDataValidHashIsAccepted() = runTest {
+        assertTrue(validateTransactionResponse().valid)
+    }
+
+    @Test
+    fun transactionDataModifiedHashIsRejected() = runTest {
+        val result = validateTransactionResponse(hashValue = "changed")
+        assertFalse(result.valid)
+        assertTrue(result.errors.any { it.contains("transaction", ignoreCase = true) })
+    }
+
+    @Test
+    fun transactionDataMissingHashesAreRejected() = runTest {
+        assertFalse(validateTransactionResponse(includeHashes = false).valid)
+    }
+
+    @Test
+    fun transactionDataWrongCredentialBindingIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(transactionCredentialId = "different_credential").valid)
+    }
+
+    @Test
+    fun transactionDataWrongAlgorithmIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(responseAlgorithm = "sha-512").valid)
+    }
+
+    @Test
+    fun transactionDataExplicitAlgorithmRequiresResponseAlgorithm() = runTest {
+        assertFalse(validateTransactionResponse(explicitRequestAlgorithm = true, responseAlgorithm = null).valid)
+    }
+
+    @Test
+    fun transactionDataImplicitAlgorithmAllowsAbsentResponseAlgorithm() = runTest {
+        assertTrue(validateTransactionResponse(responseAlgorithm = null).valid)
+    }
+
+    @Test
+    fun transactionDataMalformedHashArrayIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(malformedHashes = true).valid)
+    }
+
+    @Test
+    fun transactionDataMalformedRequestIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(malformedRequest = true).valid)
+    }
+
+    @Test
+    fun transactionDataMalformedEntryMembersAreRejected() = runTest {
+        for (entry in listOf(
+            """{"type":[],"credential_ids":["identity_credential"]}""",
+            """{"type":42,"credential_ids":["identity_credential"]}""",
+            """{"type":"payment","credential_ids":[42]}""",
+            """{"type":"payment","credential_ids":["identity_credential"],"transaction_data_hashes_alg":[42]}""",
+        )) {
+            assertFalse(validateTransactionResponse(requestEntryOverride = entry).valid)
+        }
+    }
+
+    @Test
+    fun transactionDataEmptyRequestArrayIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(emptyTransactionData = true).valid)
+    }
+
+    @Test
+    fun transactionDataWithoutRequiredHolderBindingIsRejected() = runTest {
+        assertFalse(validateTransactionResponse(requireHolderBinding = false).valid)
+    }
+
+    @Test
+    fun transactionDataUsesPersistedRequestRatherThanCallerRequest() = runTest {
+        assertFalse(validateTransactionResponse(hashValue = "changed", omitCallerTransactionData = true).valid)
+    }
+
+    @Test
+    fun transactionDataOnlyOneAlternativeCredentialMustAuthorize() = runTest {
+        assertTrue(validateTransactionResponse(secondCredential = true).valid)
+    }
+
+    @Test
+    fun transactionDataLaterAlternativeCanAuthorize() = runTest {
+        assertTrue(validateTransactionResponse(secondCredential = true, selectSecondCredential = true).valid)
+    }
+
+    @Test
+    fun transactionDataMultipleAlternativeAuthorizationsAreRejected() = runTest {
+        assertFalse(validateTransactionResponse(secondCredential = true, bothCredentialsAuthorize = true).valid)
+    }
+
+    private suspend fun validateTransactionResponse(
+        hashValue: String? = null,
+        includeHashes: Boolean = true,
+        responseAlgorithm: String? = "sha-256",
+        explicitRequestAlgorithm: Boolean = false,
+        transactionCredentialId: String = "identity_credential",
+        malformedHashes: Boolean = false,
+        malformedRequest: Boolean = false,
+        requestEntryOverride: String? = null,
+        emptyTransactionData: Boolean = false,
+        requireHolderBinding: Boolean = true,
+        omitCallerTransactionData: Boolean = false,
+        secondCredential: Boolean = false,
+        selectSecondCredential: Boolean = false,
+        bothCredentialsAuthorize: Boolean = false,
+    ): com.sphereon.openid.oid4vp.verifier.ValidationResult {
+        val transactionJson = buildJsonObject {
+            put("type", "payment")
+            putJsonArray("credential_ids") {
+                add(JsonPrimitive(transactionCredentialId))
+                if (secondCredential) add(JsonPrimitive("second_credential"))
+            }
+            if (explicitRequestAlgorithm) putJsonArray("transaction_data_hashes_alg") { add(JsonPrimitive("sha-256")) }
+            put("amount", "100.00")
+        }
+        val encoded = (requestEntryOverride ?: transactionJson.toString()).encodeToByteArray().encodeToBase64Url()
+        val expectedHash = com.sphereon.crypto.core.generic.hash(
+            encoded.encodeToByteArray(), com.sphereon.crypto.core.generic.DigestAlg.SHA256,
+        ).encodeToBase64Url()
+        fun presentation(withHashes: Boolean): String {
+            val payload = buildJsonObject {
+                put("nonce", "nonce123")
+                put("aud", "https://verifier.example.com")
+                if (withHashes) putJsonArray("transaction_data_hashes") {
+                    if (malformedHashes) add(JsonPrimitive(42)) else add(JsonPrimitive(hashValue ?: expectedHash))
+                }
+                responseAlgorithm?.let { put("transaction_data_hashes_alg", it) }
+            }
+            val issuerPayload = """{"vct":"urn:test:identity","iss":"https://issuer.example"}"""
+                .encodeToByteArray().encodeToBase64Url()
+            return "eyJhbGciOiJFUzI1NiJ9.$issuerPayload.signature~eyJhbGciOiJFUzI1NiJ9.${payload.toString().encodeToByteArray().encodeToBase64Url()}.signature"
+        }
+        val query = DcqlQuery(credentials = buildList {
+            add(DcqlCredentialQuery(id = "identity_credential", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:identity"), require_cryptographic_holder_binding = requireHolderBinding))
+            if (secondCredential) add(DcqlCredentialQuery(id = "second_credential", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:identity")))
+        })
+        val persistedRequest = AuthorizationRequest(
+            clientId = "https://verifier.example.com", state = "state123",
+            additionalParameters = mapOf("transaction_data" to if (malformedRequest) JsonPrimitive(42) else JsonArray(if (emptyTransactionData) emptyList() else listOf(JsonPrimitive(encoded)))),
+        )
+        val presentations = buildMap {
+            put("identity_credential", listOf(presentation(includeHashes && !selectSecondCredential)))
+            if (secondCredential) put("second_credential", listOf(presentation(selectSecondCredential || bothCredentialsAuthorize)))
+        }
+        val args = ValidateAuthorizationResponseArgs(
+            parsedResponse = ParsedAuthorizationResponse(vpToken = vpTokenOf(presentations), state = "state123", rawVpToken = ""),
+            originalRequest = if (omitCallerTransactionData) persistedRequest.copy(additionalParameters = emptyMap()) else persistedRequest,
+            dcqlQuery = query, expectedNonce = "nonce123",
+        )
+        val store = TestAuthorizationSessionStore()
+        val validation = validateWithPersistedSession(
+            args, instanceId = "transaction-verifier", persistedAuthorizationRequest = persistedRequest,
+            authorizationSessionStore = store,
+        ).getOrElse { error("Unexpected command error: $it") }
+        val stored = assertNotNull(store.get("state123").getOrNull())
+        assertEquals(validation.valid, stored.validationResult?.valid)
+        assertEquals(
+            if (validation.valid) AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED else AuthorizationSessionStatus.ERROR,
+            stored.status,
+        )
+        return validation
     }
 
     @Test
@@ -891,8 +1060,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "dpp",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -982,8 +1151,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                             ),
                         ),
                 )
@@ -1030,8 +1199,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1077,8 +1246,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1137,8 +1306,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                 credentials = listOf(
                     DcqlCredentialQuery(
                         id = "credential",
-                        format = "jwt_vc_json-ld",
-                        meta = JsonObject(emptyMap()),
+                        format = "vc+jwt",
+                        meta = vcdm11CredentialMeta(),
                         require_cryptographic_holder_binding = false,
                     ),
                 ),
@@ -1185,8 +1354,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1517,8 +1686,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                             credentialId = "urn:uuid:v20-credential",
                             jwtId = "urn:uuid:not-the-v20-credential",
                         ),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "v20-jti-id-mismatch",
                 )
             assertTrue(v20CredentialIdMismatch.contains("jti", ignoreCase = true), v20CredentialIdMismatch)
@@ -1527,8 +1696,8 @@ class ValidateAuthorizationResponseCommandImplTest {
             val v20SubjectIdMismatch =
                 rejectionErrors(
                     presentation = validUnsignedVcLdJwt(jwtSubjectId = "did:example:not-the-credential-subject"),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "v20-sub-subject-id-mismatch",
                 )
             assertTrue(v20SubjectIdMismatch.contains("sub", ignoreCase = true), v20SubjectIdMismatch)
@@ -1544,8 +1713,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1644,8 +1813,8 @@ class ValidateAuthorizationResponseCommandImplTest {
             val futureVcdm2 =
                 validateCredential(
                     presentation = validUnsignedVcLdJwt(validFrom = "2099-01-01T00:00:00Z"),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "temporal-v2-valid-from-future",
                 )
             assertTrue(futureVcdm2.contains("not yet valid", ignoreCase = true))
@@ -1680,8 +1849,8 @@ class ValidateAuthorizationResponseCommandImplTest {
             val futureIat =
                 validateCredential(
                     presentation = validUnsignedVcLdJwt(jwtTimeClaims = "\"iat\":4102444800,"),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "temporal-v2-iat-future",
                 )
             assertTrue(futureIat.contains("iat", ignoreCase = true))
@@ -1690,8 +1859,8 @@ class ValidateAuthorizationResponseCommandImplTest {
             val futureNbf =
                 validateCredential(
                     presentation = validUnsignedVcLdJwt(jwtTimeClaims = "\"nbf\":4102444800,"),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "temporal-v2-nbf-future",
                 )
             assertTrue(futureNbf.contains("nbf", ignoreCase = true))
@@ -1700,8 +1869,8 @@ class ValidateAuthorizationResponseCommandImplTest {
             val expiredExp =
                 validateCredential(
                     presentation = validUnsignedVcLdJwt(jwtTimeClaims = "\"exp\":1700000000,"),
-                    format = "jwt_vc_json-ld",
-                    metadata = JsonObject(emptyMap()),
+                    format = "vc+jwt",
+                    metadata = vcdm11CredentialMeta(),
                     state = "temporal-v2-exp-past",
                 )
             assertTrue(expiredExp.contains("exp", ignoreCase = true))
@@ -1717,8 +1886,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1769,8 +1938,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1843,8 +2012,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         credentials = listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1901,8 +2070,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -1961,8 +2130,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -2014,8 +2183,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "credential",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                                 require_cryptographic_holder_binding = false,
                             ),
                         ),
@@ -2066,8 +2235,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                         listOf(
                             DcqlCredentialQuery(
                                 id = "presentation",
-                                format = "jwt_vc_json-ld",
-                                meta = JsonObject(emptyMap()),
+                                format = "vc+jwt",
+                                meta = vcdm11CredentialMeta(),
                             ),
                         ),
                 )
@@ -2206,8 +2375,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                 credentials = listOf(
                     DcqlCredentialQuery(
                         id = "presentation",
-                        format = "jwt_vc_json-ld",
-                        meta = JsonObject(emptyMap()),
+                        format = "vc+jwt",
+                        meta = vcdm11CredentialMeta(),
                     ),
                 ),
             )
@@ -2249,22 +2418,28 @@ class ValidateAuthorizationResponseCommandImplTest {
         state: String,
         children: String,
         holder: String = "did:example:alice",
-        queryFormat: String = "jwt_vc_json-ld",
+        queryFormat: String = "vc+jwt",
         requireHolderBinding: Boolean = true,
+        admittedCredentialIssuerControllers: Set<String> = setOf("did:example:issuer"),
     ) = validateWithPersistedSession(
         args = vcdm2PresentationArgs(state, validUnsignedVcdm2VpJwt(children, holder = holder), queryFormat, requireHolderBinding),
         instanceId = "verifier-instance-$state",
         verifyHolderBindingCommand = RecordingHolderBindingCommand(),
         verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
         vcdmDataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf()),
+        admittedCredentialIssuerControllers = admittedCredentialIssuerControllers,
     )
 
     @Test
     fun `DID holder VP is accepted when every child credential names the holder as subject`() =
         runTest {
-            val children = "[${vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, validVcdm2ChildCredential("alice"))},${dataIntegrityCredential("alice")}]"
+            val children = "[${vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, validVcdm2ChildCredential("alice"))},${admittedHttpsDataIntegrityCredential("alice")}]"
 
-            val result = validateDidHolderVp("did-holder-bound-children", children)
+            val result = validateDidHolderVp(
+                "did-holder-bound-children",
+                children,
+                admittedCredentialIssuerControllers = setOf("did:example:issuer", "https://issuer.example/alice"),
+            )
 
             assertIs<Ok<*>>(result)
             assertTrue(result.value.valid, "children bound to the DID holder must verify: ${result.value.errors}")
@@ -2286,9 +2461,14 @@ class ValidateAuthorizationResponseCommandImplTest {
     @Test
     fun `DID holder VP rejects a direct Data Integrity child issued to another subject even beside a bound child`() =
         runTest {
-            val children = "[${vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, validVcdm2ChildCredential("alice"))},${dataIntegrityCredential("bob")}]"
+            val children = "[${vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, validVcdm2ChildCredential("alice"))},${admittedHttpsDataIntegrityCredential("bob")}]"
 
-            val result = validateDidHolderVp("did-holder-one-unbound-di-child", children, queryFormat = "ldp_vc")
+            val result = validateDidHolderVp(
+                "did-holder-one-unbound-di-child",
+                children,
+                queryFormat = "vc",
+                admittedCredentialIssuerControllers = setOf("did:example:issuer", "https://issuer.example/bob"),
+            )
 
             assertIs<Ok<*>>(result)
             assertFalse(result.value.valid)
@@ -2425,6 +2605,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                     expectedNonce = "nonce-v1",
                 ),
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("did:example:issuer"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
             )
@@ -2477,8 +2658,9 @@ class ValidateAuthorizationResponseCommandImplTest {
 
             val result =
                 validateWithPersistedSession(
-                    args = vcdm2PresentationArgs(state, validUnsignedVcdm2VpJwt(children), "ldp_vc"),
+                    args = vcdm2PresentationArgs(state, validUnsignedVcdm2VpJwt(children), "vc"),
                     instanceId = "verifier-instance-$state",
+                    admittedCredentialIssuerControllers = setOf("https://issuer.example/direct-di-child"),
                     verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                     verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                     vcdmDataIntegrityVerifier = dataIntegrityVerifier,
@@ -2488,7 +2670,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             assertTrue(result.value.valid, "actual child format should satisfy DCQL: ${result.value.errors}")
             val matches = result.value.matchedCredentials
             assertEquals(listOf<Any?>("current-child", "direct-di-child"), matches.map { it.disclosedClaims["name"] })
-            assertEquals(CredentialFormat.LDP_VC, matches.last().credentialFormat)
+            assertEquals(CredentialFormat.VC, matches.last().credentialFormat)
             assertTrue(matches.all { it.presentationFormat == PresentationFormat.JWT_VP_JSON })
             assertEquals(1, dataIntegrityVerifier.calls.size)
         }
@@ -2509,8 +2691,9 @@ class ValidateAuthorizationResponseCommandImplTest {
 
         val thrown = kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> {
             validateWithPersistedSession(
-                args = vcdm2PresentationArgs(state, presentation, "ldp_vc"),
+                args = vcdm2PresentationArgs(state, presentation, "vc"),
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/cancelled-di"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 vcdmDataIntegrityVerifier = verifier,
             )
@@ -2528,8 +2711,9 @@ class ValidateAuthorizationResponseCommandImplTest {
             val dataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf())
 
             val result = validateWithPersistedSession(
-                args = vcdm2PresentationArgs(state, presentation, "ldp_vc"),
+                args = vcdm2PresentationArgs(state, presentation, "vc"),
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/mixed-jose-di"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 vcdmDataIntegrityVerifier = dataIntegrityVerifier,
             )
@@ -2618,6 +2802,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             val result = validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("did:example:issuer"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                 vcdmDataIntegrityVerifier = dataIntegrityVerifier,
@@ -2668,6 +2853,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                     expectedNonce = "nonce-v1",
                 ),
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("did:example:issuer"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                 vcdmDataIntegrityVerifier = dataIntegrityVerifier,
@@ -2697,8 +2883,9 @@ class ValidateAuthorizationResponseCommandImplTest {
             val state = "v2-j4-invalid-json-child"
             val dataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf())
             val result = validateWithPersistedSession(
-                args = vcdm2PresentationArgs(state, validUnsignedVcdm2VpJwt("[$invalidChild]"), "ldp_vc"),
+                args = vcdm2PresentationArgs(state, validUnsignedVcdm2VpJwt("[$invalidChild]"), "vc"),
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/invalid"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                 vcdmDataIntegrityVerifier = dataIntegrityVerifier,
@@ -2754,8 +2941,8 @@ class ValidateAuthorizationResponseCommandImplTest {
                     credentials = listOf(
                         DcqlCredentialQuery(
                             id = "credential",
-                            format = "jwt_vc_json-ld",
-                            meta = JsonObject(emptyMap()),
+                            format = "vc+jwt",
+                            meta = vcdm11CredentialMeta(),
                             require_cryptographic_holder_binding = false,
                         ),
                     ),
@@ -2841,8 +3028,8 @@ class ValidateAuthorizationResponseCommandImplTest {
         runTest {
             val state = "ldp-vp-nested-children"
             val events = mutableListOf<String>()
-            val first = dataIntegrityCredential("first", subjectId = "did:example:holder")
-            val second = dataIntegrityCredential("second", subjectId = "did:example:holder")
+            val first = admittedHttpsDataIntegrityCredential("first", "did:example:holder")
+            val second = admittedHttpsDataIntegrityCredential("second", "did:example:holder")
             val verificationMethodResolutionPolicy = VerificationMethodResolutionPolicy.of(
                 listOf(
                     TrustedVerificationMethod(
@@ -2850,12 +3037,6 @@ class ValidateAuthorizationResponseCommandImplTest {
                         identifierOpts = ExternalIdentifierDidOpts("did:example:holder"),
                         controller = "did:example:holder",
                         authorizedProofPurposes = setOf(ProofPurpose.AUTHENTICATION),
-                    ),
-                    TrustedVerificationMethod(
-                        reference = "did:example:issuer#key",
-                        identifierOpts = ExternalIdentifierDidOpts("did:example:issuer"),
-                        controller = "did:example:issuer",
-                        authorizedProofPurposes = setOf(ProofPurpose.ASSERTION_METHOD),
                     ),
                 ),
             )
@@ -2878,7 +3059,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                     state = state,
                 ),
                 dcqlQuery = DcqlQuery(
-                    credentials = listOf(DcqlCredentialQuery("presentation", "ldp_vc", vcdm11CredentialMeta())),
+                    credentials = listOf(DcqlCredentialQuery("presentation", "vc", vcdm11CredentialMeta())),
                 ),
                 expectedNonce = "nonce-vp",
                 verificationMethodResolutionPolicy = verificationMethodResolutionPolicy,
@@ -2887,6 +3068,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             val result = validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/first", "https://issuer.example/second"),
                 credentialTrustValidators = setOf(OrderedTrustValidator(events, trusted = true)),
                 verifyHolderBindingCommand = AlwaysValidHolderBindingCommand,
                 vcdmDataIntegrityVerifier = dataIntegrityVerifier,
@@ -2898,7 +3080,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             val matches = result.value.matchedCredentials
             assertEquals(listOf<Any?>("first", "second"), matches.map { it.disclosedClaims["name"] })
             assertEquals(listOf("https://issuer.example/first", "https://issuer.example/second"), matches.map { it.issuer?.issuer })
-            assertTrue(matches.all { it.presentationFormat == PresentationFormat.LDP_VP && it.credentialFormat == CredentialFormat.LDP_VC })
+            assertTrue(matches.all { it.presentationFormat == PresentationFormat.LDP_VP && it.credentialFormat == CredentialFormat.VC })
             val outerProof = dataIntegrityVerifier.calls.first()
             assertEquals(ProofPurpose.AUTHENTICATION, outerProof.expectedProofPurpose)
             assertEquals("did:example:holder", outerProof.expectedController)
@@ -2906,9 +3088,17 @@ class ValidateAuthorizationResponseCommandImplTest {
             assertEquals("nonce-vp", outerProof.expectedChallenge)
             assertTrue(outerProof.requireDomainAndChallenge)
             assertEquals(3, dataIntegrityVerifier.calls.size)
-            dataIntegrityVerifier.calls.forEach { call ->
-                assertSame(verificationMethodResolutionPolicy, call.verificationMethodResolutionPolicy)
-            }
+            val issuerProofs = dataIntegrityVerifier.calls.drop(1)
+            val firstIssuer = "https://issuer.example/first"
+            val secondIssuer = "https://issuer.example/second"
+            val issuerKeyThumbprint = generateJwkThumbprint(testIssuerPublicJwk())
+            val firstMethod = "$firstIssuer#key-$issuerKeyThumbprint"
+            val secondMethod = "$secondIssuer#key-$issuerKeyThumbprint"
+            assertEquals(listOf(firstIssuer, secondIssuer), issuerProofs.map { it.expectedController })
+            assertNotNull(issuerProofs[0].verificationMethodResolutionPolicy.entry(firstMethod))
+            assertNull(issuerProofs[0].verificationMethodResolutionPolicy.entry(secondMethod))
+            assertNotNull(issuerProofs[1].verificationMethodResolutionPolicy.entry(secondMethod))
+            assertNull(issuerProofs[1].verificationMethodResolutionPolicy.entry(firstMethod))
         }
 
     @Test
@@ -2937,7 +3127,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                     state = state,
                 ),
                 dcqlQuery = DcqlQuery(
-                    credentials = listOf(DcqlCredentialQuery("presentation", "ldp_vc", vcdm11CredentialMeta())),
+                    credentials = listOf(DcqlCredentialQuery("presentation", "vc", vcdm11CredentialMeta())),
                 ),
                 expectedNonce = "nonce-vp",
             )
@@ -2945,6 +3135,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             val result = validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/holderless"),
                 vcdmDataIntegrityVerifier = verifier,
             )
 
@@ -2972,7 +3163,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                     state = state,
                 ),
                 dcqlQuery = DcqlQuery(
-                    credentials = listOf(DcqlCredentialQuery("presentation", "ldp_vc", vcdm11CredentialMeta())),
+                    credentials = listOf(DcqlCredentialQuery("presentation", "vc", vcdm11CredentialMeta())),
                 ),
                 expectedNonce = "nonce-vp",
             )
@@ -3033,7 +3224,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                                 listOf(
                                     DcqlCredentialQuery(
                                         id = "presentation",
-                                        format = "ldp_vc",
+                                        format = "vc",
                                         meta = vcdm11CredentialMeta(),
                                     ),
                                 ),
@@ -3058,6 +3249,191 @@ class ValidateAuthorizationResponseCommandImplTest {
         }
 
     @Test
+    fun `eager issuer JWK produces only its exact HTTPS assertion policy`() {
+        val issuer = "https://issuer.example/credentials"
+        val key = Jwk.fromJsonObject(buildJsonObject {
+            put("kty", "EC")
+            put("crv", "P-256")
+            put("x", "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU")
+            put("y", "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0")
+        })
+        val admitted = TrustedAuthenticationResolution(
+            controller = issuer,
+            identifier = ExternalIdentifierJwkOpts(key),
+            purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+        )
+        val method = "$issuer#key-${generateJwkThumbprint(key)}"
+        val policy = admittedCredentialIssuerPolicy(issuer, listOf(admitted), VerificationMethodResolutionPolicy.empty())
+        val entry = assertNotNull(policy.entry(method))
+        assertEquals(issuer, entry.controller)
+        assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), entry.authorizedProofPurposes)
+        assertEquals(key, assertIs<ExternalIdentifierCidOpts>(entry.identifierOpts).admittedPublicKey)
+        assertNull(admittedCredentialIssuerPolicy("https://other.example", listOf(admitted), VerificationMethodResolutionPolicy.empty()).entry(method))
+        val holder = admitted.copy(purpose = TrustedAuthenticationPurpose.HOLDER)
+        assertNull(admittedCredentialIssuerPolicy(issuer, listOf(holder), VerificationMethodResolutionPolicy.empty()).entry(method))
+    }
+
+    @Test
+    fun `admitted https issuer JWK becomes exact assertion-only policy for a bare Data Integrity credential`() =
+        runTest {
+            val state = "ldp-vc-https-issuer-policy"
+            val issuer = "https://issuer.example/credentials"
+            val admittedJwk = buildJsonObject {
+                put("kty", "EC")
+                put("crv", "P-256")
+                put("x", "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU")
+                put("y", "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0")
+                put("kid", "issuer-signing-key")
+            }
+            val admittedPublicJwk = Jwk.fromJsonObject(JsonObject(admittedJwk - "kid"))
+            val verificationMethod = "$issuer#key-${generateJwkThumbprint(admittedPublicJwk)}"
+            val lookups = mutableListOf<String>()
+            val admittedLookup = CredentialIssuerAuthenticationLookup { requestedIssuer ->
+                lookups += requestedIssuer
+                if (requestedIssuer != issuer) {
+                    Ok(null)
+                } else {
+                    Ok(
+                        TrustedAuthenticationResolution(
+                            controller = issuer,
+                            purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                            controllerClaim = CredentialIssuerControllerClaim.ISSUER,
+                            credentialIssuerPublicKeys = listOf(admittedPublicJwk),
+                        ),
+                    )
+                }
+            }
+            val credential = dataIntegrityCredential("https-issuer").let { original ->
+                JsonObject(original + ("issuer" to JsonPrimitive(issuer)) +
+                    ("proof" to JsonObject((original["proof"] as JsonObject) + ("verificationMethod" to JsonPrimitive(verificationMethod)))))
+            }
+            val args = ValidateAuthorizationResponseArgs(
+                parsedResponse = ParsedAuthorizationResponse(
+                    vpToken = VpToken(mapOf("credential" to listOf(credential))),
+                    state = state,
+                    rawVpToken = "{}",
+                ),
+                originalRequest = AuthorizationRequest(
+                    clientId = "https://verifier.example.com",
+                    redirectUri = "https://verifier.example.com/callback",
+                    state = state,
+                ),
+                dcqlQuery = DcqlQuery(
+                    credentials = listOf(
+                        DcqlCredentialQuery(
+                            id = "credential",
+                            format = "vc",
+                            meta = vcdm11CredentialMeta(),
+                            require_cryptographic_holder_binding = false,
+                        ),
+                    ),
+                ),
+                expectedNonce = "nonce-not-used-for-bare-vc",
+                credentialIssuerAuthenticationLookup = admittedLookup,
+            )
+            val verifier = RecordingDataIntegrityVerifier(mutableListOf())
+
+            val result = validateWithPersistedSession(
+                args = args,
+                instanceId = "verifier-instance-$state",
+                vcdmDataIntegrityVerifier = verifier,
+            )
+
+            assertIs<Ok<*>>(result)
+            assertTrue(result.value.valid, "the fake cryptographic verifier accepts this admitted credential")
+            assertEquals(listOf(issuer), lookups, "the HTTPS issuer is selected for persisted-trust lookup")
+            val issuerProof = verifier.calls.single()
+            assertEquals(issuer, issuerProof.expectedController)
+            assertEquals(ProofPurpose.ASSERTION_METHOD, issuerProof.expectedProofPurpose)
+            val admittedMethod = assertNotNull(
+                issuerProof.verificationMethodResolutionPolicy.entry(verificationMethod),
+                "the admitted HTTPS issuer key must be available to Data Integrity verification",
+            )
+            assertEquals(issuer, admittedMethod.controller)
+            assertEquals(setOf(ProofPurpose.ASSERTION_METHOD), admittedMethod.authorizedProofPurposes)
+            val cidOptions = assertIs<ExternalIdentifierCidOpts>(admittedMethod.identifierOpts)
+            assertEquals(issuer, cidOptions.controllerDocumentUrl)
+            assertEquals(verificationMethod, cidOptions.verificationMethodId)
+            assertEquals(admittedPublicJwk, cidOptions.admittedPublicKey)
+        }
+
+    @Test
+    fun `bare Data Integrity issuer lookup rejects material for another controller or purpose`() =
+        runTest {
+            val issuer = "https://issuer.example/credentials"
+            val jwk = buildJsonObject {
+                put("kty", "EC")
+                put("crv", "P-256")
+                put("x", "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU")
+                put("y", "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0")
+                put("kid", "issuer-signing-key")
+            }
+            val admittedPublicJwk = Jwk.fromJsonObject(JsonObject(jwk - "kid"))
+            val verificationMethod = "$issuer#key-${generateJwkThumbprint(admittedPublicJwk)}"
+            val untrustedResults = listOf(
+                TrustedAuthenticationResolution(
+                    controller = "https://other.example/credentials",
+                    trustedJwks = buildJsonObject { putJsonArray("keys") { add(jwk) } },
+                    purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                ),
+                TrustedAuthenticationResolution(
+                    controller = issuer,
+                    trustedJwks = buildJsonObject { putJsonArray("keys") { add(jwk) } },
+                    purpose = TrustedAuthenticationPurpose.HOLDER,
+                ),
+            )
+
+            untrustedResults.forEachIndexed { index, untrusted ->
+                val state = "ldp-vc-untrusted-issuer-lookup-$index"
+                val lookups = mutableListOf<String>()
+                val lookup = CredentialIssuerAuthenticationLookup { requestedIssuer ->
+                    lookups += requestedIssuer
+                    Ok(untrusted)
+                }
+                val credential = dataIntegrityCredential("untrusted-$index").let { original ->
+                    JsonObject(original + ("issuer" to JsonPrimitive(issuer)) +
+                        ("proof" to JsonObject((original["proof"] as JsonObject) + ("verificationMethod" to JsonPrimitive(verificationMethod)))))
+                }
+                val args = ValidateAuthorizationResponseArgs(
+                    parsedResponse = ParsedAuthorizationResponse(
+                        vpToken = VpToken(mapOf("credential" to listOf(credential))),
+                        state = state,
+                        rawVpToken = "{}",
+                    ),
+                    originalRequest = AuthorizationRequest(
+                        clientId = "https://verifier.example.com",
+                        redirectUri = "https://verifier.example.com/callback",
+                        state = state,
+                    ),
+                    dcqlQuery = DcqlQuery(
+                        credentials = listOf(
+                            DcqlCredentialQuery(
+                                id = "credential",
+                                format = "vc",
+                                meta = vcdm11CredentialMeta(),
+                                require_cryptographic_holder_binding = false,
+                            ),
+                        ),
+                    ),
+                    expectedNonce = "nonce-not-used-for-bare-vc",
+                    credentialIssuerAuthenticationLookup = lookup,
+                )
+                val verifier = RecordingDataIntegrityVerifier(mutableListOf())
+
+                val result = validateWithPersistedSession(
+                    args = args,
+                    instanceId = "verifier-instance-$state",
+                    vcdmDataIntegrityVerifier = verifier,
+                )
+
+                assertIs<Ok<*>>(result)
+                assertEquals(listOf(issuer), lookups)
+                assertFalse(result.value.valid, "issuer lookup results with mismatched controller or holder purpose must be rejected before proof verification")
+                assertTrue(verifier.calls.isEmpty(), "unadmitted issuer keys must not reach the Data Integrity verifier")
+            }
+        }
+
+    @Test
     fun shouldPropagateCancellationFromDirectDataIntegrityCredential() = runTest {
         val state = "ldp-vc-cancelled-credential"
         val args = ValidateAuthorizationResponseArgs(
@@ -3072,7 +3448,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                 state = state,
             ),
             dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(
-                id = "credential", format = "ldp_vc", meta = vcdm11CredentialMeta(),
+                id = "credential", format = "vc", meta = vcdm11CredentialMeta(),
                 require_cryptographic_holder_binding = false,
             ))),
             expectedNonce = "nonce-not-used-for-bare-vc",
@@ -3086,11 +3462,131 @@ class ValidateAuthorizationResponseCommandImplTest {
         }
 
         val thrown = kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> {
-            validateWithPersistedSession(args, "verifier-instance-$state", vcdmDataIntegrityVerifier = verifier)
+            validateWithPersistedSession(
+                args,
+                "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/bare"),
+                vcdmDataIntegrityVerifier = verifier,
+            )
         }
         assertEquals(1, calls)
         assertEquals("Direct Data Integrity verification cancelled", thrown.message)
     }
+
+    private fun bareDataIntegrityArgs(state: String, credential: JsonObject, queryFormat: String): ValidateAuthorizationResponseArgs =
+        ValidateAuthorizationResponseArgs(
+            parsedResponse = ParsedAuthorizationResponse(
+                vpToken = VpToken(mapOf("credential" to listOf(credential))),
+                state = state,
+                rawVpToken = "{}",
+            ),
+            originalRequest = AuthorizationRequest(
+                clientId = "https://verifier.example.com",
+                redirectUri = "https://verifier.example.com/callback",
+                state = state,
+            ),
+            dcqlQuery = DcqlQuery(
+                credentials = listOf(
+                    DcqlCredentialQuery(
+                        id = "credential",
+                        format = queryFormat,
+                        meta = vcdm11CredentialMeta(),
+                        require_cryptographic_holder_binding = false,
+                    ),
+                ),
+            ),
+            expectedNonce = "nonce-not-used-for-bare-vc",
+        )
+
+    @Test
+    fun dataIntegrityCredentialOfVersion20IsRefusedUnderLdpVcAndVersion11UnderVc() =
+        runTest {
+            val v20 = dataIntegrityCredential("bare-v20")
+            val v11 = JsonObject(
+                v20 + ("@context" to buildJsonArray { add(JsonPrimitive("https://www.w3.org/2018/credentials/v1")) }),
+            )
+            for ((state, credential, format) in listOf(
+                Triple("di-v20-under-ldp-vc", v20, "ldp_vc"),
+                Triple("di-v11-under-vc", v11, "vc"),
+            )) {
+                val verifier = RecordingDataIntegrityVerifier(mutableListOf())
+                val result = validateWithPersistedSession(
+                    args = bareDataIntegrityArgs(state, credential, format),
+                    instanceId = "verifier-instance-$state",
+                    admittedCredentialIssuerControllers = setOf("https://issuer.example/bare-v20"),
+                    vcdmDataIntegrityVerifier = verifier,
+                )
+
+                assertIs<Ok<*>>(result)
+                assertFalse(result.value.valid, "$state must be refused")
+                assertTrue(result.value.errors.any { it.contains("does not match the VCDM") }, result.value.errors.toString())
+                assertTrue(verifier.calls.isEmpty(), "a format/version mismatch is refused before any proof is verified")
+            }
+        }
+
+    @Test
+    fun dataIntegrityCredentialOfVersion20IsReportedAsFormatVc() =
+        runTest {
+            val state = "di-v20-under-vc"
+            val result = validateWithPersistedSession(
+                args = bareDataIntegrityArgs(state, dataIntegrityCredential("bare-v20"), "vc"),
+                instanceId = "verifier-instance-$state",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/bare-v20"),
+                vcdmDataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf()),
+            )
+
+            assertIs<Ok<*>>(result)
+            assertTrue(result.value.valid, "bare vc should verify: ${result.value.errors}")
+            assertEquals(CredentialFormat.VC, result.value.matchedCredentials.single().credentialFormat)
+        }
+
+    @Test
+    fun vcdm20SdJwtQueriesAreRefusedByNameAndCoseQueriesNeverAcceptADataIntegrityObject() =
+        runTest {
+            for (format in listOf("vc+sd-jwt", "vc+cose")) {
+                val state = "refused-" + format.replace('+', '-')
+                val base = bareDataIntegrityArgs(state, dataIntegrityCredential("bare-v20"), "vc")
+                val result = validateWithPersistedSession(
+                    args = base.copy(
+                        dcqlQuery = DcqlQuery(
+                            credentials = listOf(DcqlCredentialQuery(id = "credential", format = format, meta = vcdm11CredentialMeta())),
+                        ),
+                    ),
+                    instanceId = "verifier-instance-$state",
+                    admittedCredentialIssuerControllers = setOf("https://issuer.example/bare-v20"),
+                )
+
+                assertIs<Ok<*>>(result)
+                assertFalse(result.value.valid, format)
+                if (format == "vc+sd-jwt") {
+                    assertTrue(result.value.errors.any { it.contains(format) && it.contains("not supported") }, result.value.errors.toString())
+                } else {
+                    // vc+cose is verified only as an EnvelopedVerifiableCredential child of a vp+jwt.
+                    assertTrue(result.value.errors.any { it.contains("requires a Data Integrity format") }, result.value.errors.toString())
+                }
+            }
+        }
+
+    @Test
+    fun compactVcdm20CredentialIsRefusedUnderJwtVcJsonLd() =
+        runTest {
+            val state = "v20-jwt-under-jwt-vc-json-ld"
+            val base = bareDataIntegrityArgs(state, JsonObject(emptyMap()), "jwt_vc_json-ld")
+            val result = validateWithPersistedSession(
+                args = base.copy(
+                    parsedResponse = ParsedAuthorizationResponse(
+                        vpToken = vpTokenOf("credential", validVcdm2ChildCredential("compact-v20")),
+                        state = state,
+                        rawVpToken = "{}",
+                    ),
+                ),
+                instanceId = "verifier-instance-$state",
+            )
+
+            assertIs<Ok<*>>(result)
+            assertFalse(result.value.valid)
+            assertTrue(result.value.errors.any { it.contains("does not match the submitted credential") }, result.value.errors.toString())
+        }
 
     @Test
     fun `ldp_vc bare credential uses assertion proof semantics when holder binding is not requested`() =
@@ -3116,7 +3612,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                                 listOf(
                                     DcqlCredentialQuery(
                                         id = "credential",
-                                        format = "ldp_vc",
+                                        format = "vc",
                                         meta = vcdm11CredentialMeta(),
                                         require_cryptographic_holder_binding = false,
                                     ),
@@ -3130,6 +3626,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                 validateWithPersistedSession(
                     args = args,
                     instanceId = "verifier-instance-$state",
+                    admittedCredentialIssuerControllers = setOf("https://issuer.example/bare"),
                     vcdmDataIntegrityVerifier = dataIntegrityVerifier,
                 )
 
@@ -3250,7 +3747,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                 ),
                 dcqlQuery = DcqlQuery(
                     credentials = listOf(
-                        DcqlCredentialQuery("presentation", "jwt_vc_json-ld", JsonObject(emptyMap())),
+                        DcqlCredentialQuery("presentation", "vc+jwt", vcdm11CredentialMeta()),
                     ),
                 ),
                 expectedNonce = "caller-supplied-nonce",
@@ -3386,7 +3883,7 @@ class ValidateAuthorizationResponseCommandImplTest {
     private fun vcdm2PresentationArgs(
         state: String,
         presentation: String,
-        queryFormat: String = "jwt_vc_json-ld",
+        queryFormat: String = "vc+jwt",
         requireHolderBinding: Boolean = true,
     ): ValidateAuthorizationResponseArgs =
         ValidateAuthorizationResponseArgs(
@@ -3532,6 +4029,22 @@ class ValidateAuthorizationResponseCommandImplTest {
             }
         }
 
+    private fun issuerAuthenticationLookupFor(controllers: Set<String>): CredentialIssuerAuthenticationLookup =
+        CredentialIssuerAuthenticationLookup { requestedController ->
+            if (requestedController !in controllers) {
+                Ok<TrustedAuthenticationResolution?>(null)
+            } else {
+                Ok(
+                    TrustedAuthenticationResolution(
+                        controller = requestedController,
+                        trustedJwks = testTrustedJwks(),
+                        purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                        controllerClaim = CredentialIssuerControllerClaim.ISSUER,
+                    ),
+                )
+            }
+        }
+
     private fun dataIntegrityCredential(name: String, subjectId: String = "did:example:$name"): JsonObject = buildJsonObject {
         putJsonArray("@context") { add(JsonPrimitive("https://www.w3.org/ns/credentials/v2")) }
         putJsonArray("type") { add(JsonPrimitive("VerifiableCredential")) }
@@ -3539,6 +4052,24 @@ class ValidateAuthorizationResponseCommandImplTest {
         putJsonObject("credentialSubject") { put("id", subjectId); put("name", name) }
         putJsonObject("proof") { put("type", "DataIntegrityProof"); put("cryptosuite", "eddsa-jcs-2022"); put("proofPurpose", "assertionMethod"); put("verificationMethod", "did:example:issuer#key"); put("proofValue", "zproof"); put("created", "2026-08-25T12:00:00Z") }
     }
+
+    private fun admittedHttpsDataIntegrityCredential(name: String, subjectId: String = "did:example:$name"): JsonObject {
+        val issuer = "https://issuer.example/$name"
+        val method = "$issuer#key-${generateJwkThumbprint(testIssuerPublicJwk())}"
+        val original = dataIntegrityCredential(name, subjectId)
+        return JsonObject(
+            original + (
+                "proof" to JsonObject(
+                    (original["proof"] as JsonObject) + ("verificationMethod" to JsonPrimitive(method)),
+                )
+            ),
+        )
+    }
+
+    private fun testIssuerPublicJwk(): Jwk =
+        Jwk.fromJsonObject(
+            JsonObject(((testTrustedJwks()["keys"] as JsonArray).single() as JsonObject) - "kid"),
+        )
 
     private fun holderlessDataIntegrityPresentation(
         child: JsonObject,
@@ -4108,6 +4639,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-$instance",
+                    admittedCredentialIssuerControllers = setOf("did:example:issuer"),
                 verifyHolderBindingCommand = RecordingHolderBindingCommand(),
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                 credentialTypeMatcher = matcher,
@@ -4396,6 +4928,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                 verifyJwsCommand = FixedVerifyJwsCommand(valid = true),
                 vcdmDataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf()),
                 credentialTypeMatcher = matcher,
+                admittedCredentialIssuerControllers = setOf("did:example:issuer"),
             )
         assertIs<Ok<*>>(result)
         return result.value
@@ -4464,7 +4997,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                             listOf(
                                 DcqlCredentialQuery(
                                     id = "credential",
-                                    format = "ldp_vc",
+                                    format = "vc",
                                     meta = buildJsonObject { putJsonArray("type_values") { add(JsonArray(types.map(::JsonPrimitive))) } },
                                     require_cryptographic_holder_binding = false,
                                 ),
@@ -4476,6 +5009,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-$instance",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/bare"),
                 vcdmDataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf()),
                 credentialTypeMatcher = matcher,
             )
@@ -4532,6 +5066,7 @@ class ValidateAuthorizationResponseCommandImplTest {
         presentation: JsonObject,
         instance: String,
         matcher: CredentialTypeMatcher = testCredentialTypeMatcher(),
+        admittedCredentialIssuerControllers: Set<String> = emptySet(),
     ): com.sphereon.openid.oid4vp.verifier.ValidationResult {
         val state = "state-$instance"
         val args =
@@ -4549,7 +5084,7 @@ class ValidateAuthorizationResponseCommandImplTest {
                             listOf(
                                 DcqlCredentialQuery(
                                     id = "presentation",
-                                    format = "ldp_vc",
+                                    format = "vc",
                                     meta =
                                         buildJsonObject {
                                             putJsonArray("type_values") {
@@ -4566,6 +5101,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             validateWithPersistedSession(
                 args = args,
                 instanceId = "verifier-$instance",
+                admittedCredentialIssuerControllers = admittedCredentialIssuerControllers,
                 vcdmDataIntegrityVerifier = RecordingDataIntegrityVerifier(mutableListOf(), authenticatedControllers = setOf("did:example:holder")),
                 credentialTypeMatcher = matcher,
             )
@@ -4578,7 +5114,11 @@ class ValidateAuthorizationResponseCommandImplTest {
         runTest {
             val presentation = v2Presentation(v2TypedChild("one", "IdentityCredential"), v2TypedChild("two", "IdentityCredential"))
 
-            val validation = validateDataIntegrityPresentation(presentation, "dip-all-match")
+            val validation = validateDataIntegrityPresentation(
+                presentation,
+                "dip-all-match",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/one", "https://issuer.example/two"),
+            )
 
             assertTrue(validation.valid, validation.errors.toString())
         }
@@ -4614,7 +5154,11 @@ class ValidateAuthorizationResponseCommandImplTest {
         runTest {
             val inner = v2Presentation(v2TypedChild("one", "IdentityCredential"), v2TypedChild("two", "IdentityCredential"))
 
-            val validation = validateDataIntegrityPresentation(v2Presentation(inner), "dip-nested-right")
+            val validation = validateDataIntegrityPresentation(
+                v2Presentation(inner),
+                "dip-nested-right",
+                admittedCredentialIssuerControllers = setOf("https://issuer.example/one", "https://issuer.example/two"),
+            )
 
             assertTrue(validation.valid, validation.errors.toString())
         }
@@ -4660,6 +5204,10 @@ class ValidateAuthorizationResponseCommandImplTest {
                     .DefaultBuiltInContextRegistry(),
             )
         return ValidateAuthorizationResponseCommandImpl(
+            parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
+            verifyTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.VerifyTransactionDataCommandImpl(
+                com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution), testContext.execution,
+            ),
             execution = testContext.execution,
             authorizationSessionStore = authorizationSessionStore,
             verifyHolderBindingCommand = verifyHolderBindingCommand,
@@ -4684,6 +5232,9 @@ class ValidateAuthorizationResponseCommandImplTest {
             credentialTrustValidators = credentialTrustValidators,
             businessAuthorizations = emptySet(),
             credentialTypeMatcher = credentialTypeMatcher,
+            coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
+            coseCryptoService = com.sphereon.crypto.core.CoseCryptoServiceImpl(),
+            identifierService = (testContext.session.graph as com.sphereon.crypto.resolution.IdentifierService.Graph).identifierService,
         )
     }
 
@@ -4703,6 +5254,7 @@ class ValidateAuthorizationResponseCommandImplTest {
         persistedDcqlQuery: DcqlQuery = args.dcqlQuery,
         credentialTypeMatcher: CredentialTypeMatcher = testCredentialTypeMatcher(),
         authorizationSessionStore: TestAuthorizationSessionStore = TestAuthorizationSessionStore(),
+        admittedCredentialIssuerControllers: Set<String> = emptySet(),
     ): IdkResult<com.sphereon.openid.oid4vp.verifier.ValidationResult, IdkError> {
         val correlationState = requireNotNull(args.originalRequest.state) { "Test authorization request must have correlation state" }
         val now = Clock.System.now().toEpochMilliseconds()
@@ -4721,7 +5273,9 @@ class ValidateAuthorizationResponseCommandImplTest {
                                             mapOf(
                                                 "jwt_vc_json" to VpFormatInfo(algValuesSupported = listOf("ES256")),
                                                 "jwt_vc_json-ld" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+                                                "vc+jwt" to VpFormatInfo(algValuesSupported = listOf("ES256")),
                                                 "ldp_vc" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+                                                "vc" to VpFormatInfo(algValuesSupported = listOf("ES256")),
                                             ),
                                     ),
                                 )),
@@ -4749,6 +5303,24 @@ class ValidateAuthorizationResponseCommandImplTest {
         assertIs<Ok<*>>(persistedSession)
         assertEquals(instanceId, persistedSession.value?.instanceId)
 
+        val directDidAdmissions = admittedCredentialIssuerControllers
+            .filter { it.startsWith("did:") }
+            .filterNot { controller -> args.trustedAuthentications.any { it.controller == controller } }
+            .map { controller ->
+                TrustedAuthenticationResolution(
+                    controller = controller,
+                    identifier = ExternalIdentifierDidOpts(controller),
+                    purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                    controllerClaim = CredentialIssuerControllerClaim.ISSUER,
+                )
+            }
+        val httpsIssuerControllers = admittedCredentialIssuerControllers.filterNot { it.startsWith("did:") }.toSet()
+        val argsWithIssuerAdmission = args.copy(
+            trustedAuthentications = args.trustedAuthentications + directDidAdmissions,
+            credentialIssuerAuthenticationLookup = args.credentialIssuerAuthenticationLookup
+                ?: httpsIssuerControllers.takeIf { it.isNotEmpty() }?.let(::issuerAuthenticationLookupFor),
+        )
+
         return createTestCommand(
             credentialStatusVerifiers = credentialStatusVerifiers,
             credentialTrustValidators = credentialTrustValidators,
@@ -4757,7 +5329,7 @@ class ValidateAuthorizationResponseCommandImplTest {
             verifyJwsCommand = verifyJwsCommand,
             vcdmDataIntegrityVerifier = vcdmDataIntegrityVerifier,
             credentialTypeMatcher = credentialTypeMatcher,
-        ).validateAuthorizationResponse(args)
+        ).validateAuthorizationResponse(argsWithIssuerAdmission)
     }
 }
 

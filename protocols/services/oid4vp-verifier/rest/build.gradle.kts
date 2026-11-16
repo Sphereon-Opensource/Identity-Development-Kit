@@ -58,6 +58,7 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-universal-public:$version" else project(":lib-openid-oid4vp-universal-public"))
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-universal-impl:$version" else project(":lib-openid-oid4vp-universal-impl"))
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-common-public:$version" else project(":lib-openid-oid4vp-common-public"))
+                implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-common-impl:$version" else project(":lib-openid-oid4vp-common-impl"))
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-dcql:$version" else project(":lib-openid-oid4vp-dcql"))
                 // DCQL store: KvDcqlQueryConfigurationStore binding (required by THIS
                 // standalone server's own graph) + admin ServiceCommands + REST surface. A

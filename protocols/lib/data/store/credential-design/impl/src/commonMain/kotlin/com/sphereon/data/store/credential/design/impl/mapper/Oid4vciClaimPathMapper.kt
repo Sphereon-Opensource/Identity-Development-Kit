@@ -22,7 +22,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Maps between credential-design's [DesignClaimPath] and OID4VCI 1.1 (Appendix C)
@@ -38,7 +37,10 @@ object Oid4vciClaimPathMapper {
         designPath.map { segment ->
             when (segment) {
                 is ClaimPathSegment.Property -> JsonPrimitive(segment.name)
-                is ClaimPathSegment.Index -> JsonPrimitive(segment.index)
+                is ClaimPathSegment.Index -> {
+                    require(segment.index >= 0) { "Claim path indexes must be nonnegative" }
+                    JsonPrimitive(segment.index)
+                }
                 ClaimPathSegment.AnyArrayElement -> JsonNull
             }
         }
@@ -50,14 +52,15 @@ object Oid4vciClaimPathMapper {
                     ClaimPathSegment.AnyArrayElement
                 }
 
-                else -> {
-                    val intVal = element.jsonPrimitive.intOrNull
-                    if (intVal != null) {
-                        ClaimPathSegment.Index(intVal)
-                    } else {
-                        ClaimPathSegment.Property(element.jsonPrimitive.content)
+                is JsonPrimitive -> {
+                    if (element.isString) ClaimPathSegment.Property(element.content)
+                    else {
+                        val index = element.intOrNull
+                        require(index != null && index >= 0) { "Claim path indexes must be nonnegative Int values" }
+                        ClaimPathSegment.Index(index)
                     }
                 }
+                else -> throw IllegalArgumentException("Claim path components must be strings, nonnegative integers or null")
             }
         }
 }

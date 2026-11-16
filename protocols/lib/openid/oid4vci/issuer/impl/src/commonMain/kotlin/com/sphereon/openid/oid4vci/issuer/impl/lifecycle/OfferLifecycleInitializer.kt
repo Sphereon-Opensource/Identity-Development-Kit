@@ -56,6 +56,7 @@ class OfferLifecycleInitializer(
                         authorizationCodeGrant = args.authorizationCodeGrant,
                         txCodeRequired = args.txCodeRequired,
                         initialFields = args.combinedInitialLifecycleFields(args.preSeededAttributes.orEmpty()),
+                        trustedContext = args.trustedContext,
                         boundUsageToken = args.boundUsageToken,
                     ),
                 ).getOrElse { return Err(it) }

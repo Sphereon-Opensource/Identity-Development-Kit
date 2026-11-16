@@ -11,6 +11,7 @@ import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JwkUse
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs
@@ -36,6 +37,10 @@ import com.sphereon.wallet.interaction.WalletInteractionAction
 import com.sphereon.wallet.interaction.WalletInteractionDiagnostics
 import com.sphereon.wallet.interaction.WalletInteractionInput
 import com.sphereon.wallet.interaction.WalletInteractionStatus
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationProvenance
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResolver
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletSecurityGate
 import com.sphereon.wallet.interaction.impl.DefaultWalletInteractionEngine
@@ -59,6 +64,8 @@ import dev.zacsweers.metro.ContributesTo
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -185,6 +192,10 @@ class WalletInteractionOid4vciRealProtocolE2ETest {
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.scopeBinding", "TENANT")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.type", "memory")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.scopeBinding", "TENANT")
+            DefaultPrincipalMapPropertySource.addProperty("wallet.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("credential-design.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("schema-registry.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("asset.store-id", "default")
             // A correlation id is claimed on this store, which the deployment must declare. A memory store is private to its
             // process, so the claim is refused unless the deployment states that one process serves it, as this test does.
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.oid4vci.rest.sessions.type", "memory")
@@ -195,6 +206,7 @@ class WalletInteractionOid4vciRealProtocolE2ETest {
 
     private val ctx = Oid4vciTestContext(this, credentialConfigurationIds = listOf(CREDENTIAL_CONFIG_ID))
     private val issuerUrl = "https://issuer.example.com"
+    private var issuerPublicJwk: Jwk? = null
     private val json =
         Json {
             ignoreUnknownKeys = true
@@ -412,8 +424,30 @@ class WalletInteractionOid4vciRealProtocolE2ETest {
             securityGate = WalletSecurityGate.allow,
             launchAuthorities = setOf(integrationLaunchAuthority()),
             adapters = listOf(adapter),
+            issuerAuthenticationResolver = pinnedIssuerAuthenticationResolver(),
             diagnostics = WalletInteractionDiagnostics.none,
         )
+    }
+
+    /**
+     * Credential issuer trust is explicit: the wallet stores an SD-JWT VC only after verifying it
+     * against admitted issuer keys, so this test admits the issuer's generated signing key.
+     */
+    private fun pinnedIssuerAuthenticationResolver(): WalletIssuerAuthenticationResolver {
+        val publicJwk = assertNotNull(issuerPublicJwk, "the issuer signing key must be generated before the wallet engine")
+        val publishedJwk = publicJwk.copy(kid = generateJwkThumbprintUri(publicJwk)).toJsonObject()
+        return object : WalletIssuerAuthenticationResolver {
+            override suspend fun resolve(input: WalletIssuerAuthenticationRequest): WalletIssuerAuthenticationResult? =
+                if (input.counterparty.identifier == issuerUrl) {
+                    WalletIssuerAuthenticationResult(
+                        issuer = issuerUrl,
+                        trustedJwks = JsonObject(mapOf("keys" to JsonArray(listOf(publishedJwk)))),
+                        provenance = listOf(WalletIssuerAuthenticationProvenance("test-pinned-jwks", "generated:$ISSUER_SIGNING_KEY_ALIAS")),
+                    )
+                } else {
+                    null
+                }
+        }
     }
 
     /**
@@ -550,6 +584,7 @@ class WalletInteractionOid4vciRealProtocolE2ETest {
             result.isOk,
             "Issuer signing key generation should succeed: ${if (result.isErr) result.error.message.defaultMessage else ""}",
         )
+        issuerPublicJwk = assertNotNull(result.value.keyPair?.jose?.publicJwk, "the issuer signing key must expose its public JWK")
         ctx.registerIssuerSigningKey(ISSUER_SIGNING_KEY_ALIAS)
     }
 }

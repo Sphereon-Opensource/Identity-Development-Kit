@@ -443,7 +443,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"dcql_query\": {\n    \"credentials\": [\n      {\n        \"id\": \"test_credential\",\n        \"format\": \"vc+sd-jwt\",\n        \"meta\": {\n          \"vct_values\": [\"{{base_url}}/public/schema/vct/TestCredential\"]\n        },\n        \"claims\": [\n          { \"path\": [\"given_name\"] },\n          { \"path\": [\"family_name\"] },\n          { \"path\": [\"email\"] }\n        ]\n      }\n    ]\n  },\n  \"qr_code\": {\n    \"size\": 300\n  }\n}",
+              "raw": "{\n  \"dcql_query\": {\n    \"credentials\": [\n      {\n        \"id\": \"test_credential\",\n        \"format\": \"dc+sd-jwt\",\n        \"meta\": {\n          \"vct_values\": [\"{{base_url}}/public/schema/vct/TestCredential\"]\n        },\n        \"claims\": [\n          { \"path\": [\"given_name\"] },\n          { \"path\": [\"family_name\"] },\n          { \"path\": [\"email\"] }\n        ]\n      }\n    ]\n  },\n  \"qr_code\": {\n    \"size\": 300\n  }\n}",
               "description": "Uses the collection base_url variable for the VCT value."
             },
             "url": "{{base_url}}/oid4vp/backend/auth/requests"

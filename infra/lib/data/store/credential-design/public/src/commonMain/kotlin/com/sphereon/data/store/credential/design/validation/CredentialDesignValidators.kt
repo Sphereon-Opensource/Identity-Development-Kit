@@ -34,6 +34,8 @@ import com.sphereon.data.store.credential.design.model.CredentialDesignRefreshCo
 import com.sphereon.data.store.credential.design.model.CredentialDesignValidationConfig
 import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
 import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
+import com.sphereon.data.store.credential.design.model.DesignEntityType
+import com.sphereon.data.store.credential.design.model.DesignSourceType
 import com.sphereon.data.store.credential.design.model.DesignBinding
 import com.sphereon.data.store.credential.design.model.ImportExternalDesignInput
 import com.sphereon.data.store.credential.design.model.LocalizedCredentialDisplay
@@ -82,6 +84,7 @@ fun createCredentialDesignValidator(config: CredentialDesignValidationConfig) =
             }
             CreateCredentialDesignInput::claims { maxItems(config.maxClaimsPerDesign) }
             CreateCredentialDesignInput::claims onEach {
+                ClaimPresentation::path { constrain("array indices must be nonnegative") { path -> path.all { it !is ClaimPathSegment.Index || it.index >= 0 } } }
                 ClaimPresentation::entryCodes ifPresent {
                     maxItems(config.maxEntryCodesPerClaim) hint "too many entry codes"
                 }
@@ -155,6 +158,15 @@ val importExternalDesignValidator =
         ImportExternalDesignArgs::input {
             ImportExternalDesignInput::bindings { minItems(1) hint "at least one binding is required" }
             run {
+                constrain("OID4VCI credential imports require a source configuration ID") { input ->
+                    input.entityType != DesignEntityType.CREDENTIAL ||
+                        input.sourceType != DesignSourceType.OID4VCI_CREDENTIAL_CONFIGURATION ||
+                        !input.sourceConfigurationId.isNullOrBlank()
+                }
+                constrain("credential imports require a canonical credentialType matching all binding hints") { input ->
+                    input.entityType != DesignEntityType.CREDENTIAL ||
+                        input.credentialType?.let { hasRequiredCredentialTypeValue(it) && input.bindings.all { binding -> bindingMatchesCredentialType(binding, it) } } == true
+                }
                 constrain("HOSTED VCT bindings require vct or credentialConfigurationId") { input ->
                     input.bindings.all(::hasHostedVctSeed)
                 }
@@ -194,6 +206,9 @@ val credentialDesignRecordValidator =
             }
         }
         CredentialDesignRecord::bindings { minItems(1) }
+        CredentialDesignRecord::claims onEach {
+            ClaimPresentation::path { constrain("array indices must be nonnegative") { path -> path.all { it !is ClaimPathSegment.Index || it.index >= 0 } } }
+        }
         CredentialDesignRecord::displays { minItems(1) }
         CredentialDesignRecord::displays onEach {
             LocalizedCredentialDisplay::locale { minLength(2) }
@@ -292,6 +307,6 @@ private fun bindingMatchesCredentialType(
     if (!binding.vct.isNullOrBlank() && binding.vct != type.vct) return false
     if (!binding.docType.isNullOrBlank() && binding.docType != type.docType) return false
     if (!binding.type.isNullOrBlank() && binding.type != type.type) return false
-    if (!binding.context.isNullOrBlank() && binding.context != type.context) return false
+    if (!binding.context.isNullOrEmpty() && type.context !in binding.context) return false
     return true
 }

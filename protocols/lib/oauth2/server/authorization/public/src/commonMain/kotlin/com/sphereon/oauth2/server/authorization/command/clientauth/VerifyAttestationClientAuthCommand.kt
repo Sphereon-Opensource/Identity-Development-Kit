@@ -25,8 +25,8 @@ import com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthentica
  * Arguments for verifying attestation-based client authentication
  * (draft-ietf-oauth-attestation-based-client-auth-07).
  *
- * @property clientId The `client_id` presented on the request, possibly empty when the request
- *   identifies the client implicitly through the attestation `sub` claim.
+ * @property clientId The `client_id` presented on the request; `null` when the request identifies
+ *   the client implicitly through the attestation `sub` claim.
  * @property attestationJwt Compact-serialized client attestation JWT (`OAuth-Client-Attestation`
  *   header value).
  * @property popJwt Compact-serialized PoP JWT signed by the client instance key
@@ -35,7 +35,7 @@ import com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthentica
  *   one of the acceptable PoP `aud` values.
  */
 data class VerifyAttestationClientAuthArgs(
-    val clientId: String,
+    val clientId: String?,
     val attestationJwt: String,
     val popJwt: String,
     val tokenEndpointUrl: String,

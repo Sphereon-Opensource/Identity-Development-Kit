@@ -18,6 +18,7 @@ package com.sphereon.data.store.blob
 
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 
 /**
  * Factory for creating [BlobStore] instances from configuration.
@@ -29,6 +30,13 @@ import com.sphereon.core.compat.JsExportCompat
 @JsExportCompat
 interface BlobStoreFactory {
     val backendId: String
+
+    /** Prepare any durable owner state before returning a usable backend. */
+    @JsExportIgnoreCompat
+    suspend fun prepare(
+        config: BlobStoreConfigBase,
+        execution: SessionExecution? = null,
+    ): BlobStore = create(config, execution)
 
     fun create(
         config: BlobStoreConfigBase,

@@ -38,6 +38,7 @@ import com.sphereon.di.context.NoOpSessionContext
 import com.sphereon.di.session.SessionContext
 import com.sphereon.di.session.SessionContextManager
 import com.sphereon.ktor.http.client.provider.HttpClientEngineType
+import io.ktor.client.engine.mock.respond
 import com.sphereon.ktor.http.client.provider.HttpClientFactory
 import com.sphereon.ktor.http.client.provider.HttpClientOptions
 import com.sphereon.oauth2.client.command.CreatePkceArgs
@@ -460,6 +461,104 @@ class AuthCodeFlowTest {
                 assertEquals(listOf(JsonPrimitive("credential-detail")), authorizationDetails)
                 assertEquals(JsonPrimitive("state-2"), additionalParameters["issuer_state"])
             }
+        }
+
+    private fun codeExchange(applyResult: ClientAuthenticationResult): Triple<ExchangeAuthorizationCodeCommandImpl, RecordingApplyClientAuthenticationCommand, RecordingExchangeTokenCommand> {
+        val apply = RecordingApplyClientAuthenticationCommand(result = applyResult)
+        val exchange = RecordingExchangeTokenCommand(response = TokenResponse(accessToken = "access", tokenType = "DPoP"))
+        return Triple(ExchangeAuthorizationCodeCommandImpl(makeExecution(), apply, exchange), apply, exchange)
+    }
+
+    @Test
+    fun aPublicClientNamesItselfWhenRedeemingTheCode() =
+        runTest {
+            val (command, apply, exchange) = codeExchange(ClientAuthenticationResult(headers = emptyMap(), bodyParameters = mapOf("client_id" to "wallet-client")))
+
+            val result =
+                command.execute(
+                    ExchangeAuthorizationCodeArgs(
+                        tokenEndpoint = "https://as.example/token",
+                        code = "code-1",
+                        codeVerifier = "verifier-1",
+                        redirectUri = "https://wallet.example/cb",
+                        clientId = "wallet-client",
+                        dpopProofJwt = "dpop-proof",
+                    ),
+                )
+
+            assertTrue(result.isOk, "Expected Ok but got: ${result.errorOrNull()}")
+            assertEquals(ClientAuthenticationConfig.None("wallet-client"), apply.receivedArgs?.config)
+            with(assertNotNull(exchange.receivedArgs).request) {
+                assertEquals("wallet-client", clientId)
+                assertEquals(ClientAuthenticationMethod.NONE, tokenEndpointAuthMethod)
+            }
+        }
+
+    @Test
+    fun anAttestedClientIsNamedByItsAttestationNotAsAPublicClient() =
+        runTest {
+            val (command, apply, exchange) = codeExchange(ClientAuthenticationResult(headers = emptyMap(), bodyParameters = emptyMap()))
+
+            command.execute(
+                ExchangeAuthorizationCodeArgs(
+                    tokenEndpoint = "https://as.example/token",
+                    code = "code-1",
+                    codeVerifier = "verifier-1",
+                    redirectUri = "https://wallet.example/cb",
+                    clientId = "wallet-client",
+                    clientAttestationJwt = "client-attestation",
+                    clientAttestationPopJwt = "client-attestation-pop",
+                ),
+            )
+
+            assertNull(apply.receivedArgs, "no public-client authentication is applied next to an attestation")
+            with(assertNotNull(exchange.receivedArgs).request) {
+                assertNull(tokenEndpointAuthMethod)
+                assertEquals("client-attestation", additionalHeaders["OAuth-Client-Attestation"])
+            }
+        }
+
+    private suspend fun iaeInitialForm(issuerState: String?): io.ktor.http.Parameters {
+        var form: io.ktor.http.Parameters? = null
+        val factory =
+            object : HttpClientFactory {
+                override fun createClient(options: HttpClientOptions): io.ktor.client.HttpClient =
+                    io.ktor.client.HttpClient(
+                        io.ktor.client.engine.mock.MockEngine { request ->
+                            form = (request.body as io.ktor.client.request.forms.FormDataContent).formData
+                            respond(
+                                content = """{"authorization_code":"code-1"}""",
+                                status = io.ktor.http.HttpStatusCode.OK,
+                                headers = io.ktor.http.headersOf(io.ktor.http.HttpHeaders.ContentType, "application/json"),
+                            )
+                        },
+                    )
+
+                override fun isSupportedOptions(options: HttpClientOptions): Boolean = true
+
+                override fun getEngineTypesSupported(): List<HttpClientEngineType> = listOf(HttpClientEngineType.CIO)
+
+                override fun getEngineTypeDefault(): HttpClientEngineType = HttpClientEngineType.CIO
+            }
+        com.sphereon.openid.oid4vci.holder.impl.InitiateIaeCommandImpl(makeExecution(), factory).execute(
+            InitiateIaeArgs(
+                iaeEndpoint = "https://as.example/iae",
+                clientId = "wallet-client",
+                redirectUri = "https://wallet.example/cb",
+                interactionTypesSupported = listOf("openid4vp_presentation"),
+                codeChallenge = "challenge",
+                codeChallengeMethod = "S256",
+                issuerState = issuerState,
+            ),
+        )
+        return assertNotNull(form, "the initial request was sent")
+    }
+
+    @Test
+    fun theInteractiveAuthorizationRequestCarriesTheOffersIssuerState() =
+        runTest {
+            assertEquals("offer-state-1", iaeInitialForm("offer-state-1")["issuer_state"])
+            assertNull(iaeInitialForm(null)["issuer_state"])
         }
 
     @Test

@@ -38,7 +38,11 @@ enum class ClientAuthenticationEndpoint {
  */
 data class VerifyClientAuthenticationArgs(
     val clientAuthentication: ClientAuthenticationConfig,
-    val clientId: String,
+    /**
+     * The client the request identifies. `null` only with [ClientAuthenticationConfig.Anonymous]; every other
+     * method without a client id is refused with `invalid_client`.
+     */
+    val clientId: String?,
     val tokenEndpointUrl: String,
     val endpoint: ClientAuthenticationEndpoint = ClientAuthenticationEndpoint.OTHER,
 )
@@ -67,7 +71,8 @@ data class VerifiedClientAuthorization(
  * Result of successful client authentication verification.
  */
 data class VerifiedClientAuthentication(
-    val clientId: String,
+    /** The verified client. `null` only for an anonymous request that identified no client. */
+    val clientId: String?,
     val method: ClientAuthenticationMethod,
     val clientInstanceKey: Jwk? = null,
     val walletInstanceAttestation: WalletInstanceAttestationEvidence? = null,

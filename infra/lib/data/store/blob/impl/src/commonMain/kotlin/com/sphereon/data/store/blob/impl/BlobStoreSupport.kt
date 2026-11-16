@@ -74,6 +74,19 @@ private val BlobStorePropertyNameAliases =
     mapOf(
         "scopebinding" to "scopeBinding",
         "rootdir" to "rootDir",
+        "atomicrootdir" to "atomicRootDir",
+        "targetrootdir" to "targetRootDir",
+        "target.root.dir" to "targetRootDir",
+        "ownerjournalpath" to "ownerJournalPath",
+        "owner.journal.path" to "ownerJournalPath",
+        "migrationid" to "migrationId",
+        "migration.id" to "migrationId",
+        "excludedprefixes" to "excludedPrefixes",
+        "excluded.prefixes" to "excludedPrefixes",
+        "allowcreateempty" to "allowCreateEmpty",
+        "allow.create.empty" to "allowCreateEmpty",
+        "legacyreviewpaths" to "legacyReviewPaths",
+        "legacy.review.paths" to "legacyReviewPaths",
         "root.dir" to "rootDir",
         "autocreatedirs" to "autoCreateDirs",
         "auto.create.dirs" to "autoCreateDirs",
@@ -107,7 +120,7 @@ class BlobStoreConfigBinderImpl(
             idFieldName = "id",
             keyNormalizer = keyNormalizer,
             keyDenormalizer = CamelCaseKeyDenormalizerImpl(),
-            nestedPrefixAliases = mapOf("auth" to "auth", "ui" to "ui"),
+            nestedPrefixAliases = mapOf("auth" to "auth", "ui" to "ui", "atomicpreparation" to "atomicPreparation", "atomic.preparation" to "atomicPreparation"),
             propertyNameAliases = BlobStorePropertyNameAliases,
         )
 
@@ -184,14 +197,9 @@ class BlobStoreConfigBinderImpl(
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("BlobStoreManager", exact = true)
 interface BlobStoreManager : BlobStoreRegistry {
-    fun createFromBlobStoreConfig(config: BlobStoreConfigBase): BlobStore
+    suspend fun prepareStore(config: BlobStoreConfigBase, execution: SessionExecution? = null): BlobStore
 
-    fun createFromBlobStoreConfig(
-        config: BlobStoreConfigBase,
-        execution: SessionExecution?,
-    ): BlobStore
-
-    fun createFromProperties(
+    suspend fun createFromProperties(
         configService: ConfigService,
         execution: SessionExecution?,
     ): Set<BlobStore>
@@ -213,34 +221,22 @@ class BlobStoreManagerImpl(
 ) : BlobStoreManager {
     private val factories = factories.filter { it.backendId != NoOpBlobStoreFactoryImpl.BACKEND_ID }.toSet()
 
-    override fun createFromBlobStoreConfig(config: BlobStoreConfigBase): BlobStore = createFromBlobStoreConfig(config, null)
-
-    override fun createFromBlobStoreConfig(
-        config: BlobStoreConfigBase,
-        execution: SessionExecution?,
-    ): BlobStore {
-        require(factories.isNotEmpty()) {
-            "No BlobStoreFactory implementations found. Add at least one blob backend module (memory, filesystem, etc)."
-        }
-        val factory =
-            factories.firstOrNull { it.backendId.equals(config.backendId, ignoreCase = true) }
-                ?: throw IllegalArgumentException(
-                    "No BlobStoreFactory found for backendId '${config.backendId}'. Available: ${factories.map { it.backendId }.distinct().sorted()}",
-                )
-        return factory.create(config, execution)
+    override suspend fun prepareStore(config: BlobStoreConfigBase, execution: SessionExecution?): BlobStore {
+        val factory = factories.firstOrNull { it.backendId.equals(config.backendId, ignoreCase = true) }
+            ?: throw IllegalArgumentException("No BlobStoreFactory found for backendId '${config.backendId}'")
+        return factory.prepare(config, execution)
     }
 
-    override fun createFromProperties(
+    override suspend fun createFromProperties(
         configService: ConfigService,
         execution: SessionExecution?,
-    ): Set<BlobStore> =
-        binder
-            .getBlobStoreConfigs(configService)
-            .map {
-                createFromBlobStoreConfig(it, execution)
-            }.toSet()
+    ): Set<BlobStore> {
+        val configs = binder.getBlobStoreConfigs(configService)
+        validateFilesystemOwnership(configs)
+        return configs.map { prepareStore(it, execution) }.toSet()
+    }
 
-    override fun resolve(config: BlobStoreConfigBase): BlobStore = createFromBlobStoreConfig(config)
+    override suspend fun resolve(config: BlobStoreConfigBase): BlobStore = prepareStore(config, null)
 
     override fun availableBackends(): List<String> = factories.map { it.backendId }.distinct().sorted()
 }
@@ -256,7 +252,7 @@ interface BlobStoreService {
 
     fun getStoreConfig(storeId: String): BlobStoreConfigBase
 
-    fun getStore(storeId: String): BlobStore
+    suspend fun getStore(storeId: String): BlobStore
 
     @OptIn(ExperimentalObjCName::class)
     @ObjCName("BlobStoreServiceGraph", exact = true)
@@ -281,9 +277,65 @@ class BlobStoreServiceImpl(
 
     override fun getStoreConfig(storeId: String): BlobStoreConfigBase = binder.getBlobStoreConfig(config, storeId)
 
-    override fun getStore(storeId: String): BlobStore {
+    override suspend fun getStore(storeId: String): BlobStore {
+        val configs = binder.getBlobStoreConfigs(config)
+        validateFilesystemOwnership(configs)
         val storeConfig = getStoreConfig(storeId)
-        return manager.createFromBlobStoreConfig(storeConfig, execution)
+        return manager.prepareStore(storeConfig, execution)
+    }
+}
+
+/** Nested filesystem sources need an explicit ownership boundary before either is migrated. */
+internal fun validateFilesystemOwnership(configs: Array<BlobStoreConfigBase>) {
+    val stores = configs.filterIsInstance<com.sphereon.data.store.blob.FileSystemBlobStoreConfig>()
+    fun normalize(path: String): String {
+        val value = path.replace('\\', '/').trimEnd('/')
+        require(value.isNotBlank() && !value.contains('\u0000') && value.split('/').none { it == "." || it == ".." }) { "Filesystem ownership paths must be normalized" }
+        // Drive and UNC paths are case-insensitive; POSIX paths remain case-sensitive.
+        return if (value.matches(Regex("^[A-Za-z]:(/.*)?$")) || value.startsWith("//")) value.lowercase() else value
+    }
+    fun inside(path: String, root: String) = path == root || path.startsWith("$root/")
+    for (store in stores) {
+        val prep = store.atomicPreparation ?: continue
+        val target = normalize(prep.targetRootDir)
+        val journal = normalize(prep.ownerJournalPath)
+        for (source in stores) {
+            val root = normalize(source.rootDir)
+            require(!inside(target, root) && !inside(root, target) && !inside(journal, root)) {
+                "Filesystem preparation paths for '${store.id}' overlap source '${source.id}'"
+            }
+        }
+        require(!inside(journal, target)) { "Filesystem owner journal must be outside its target" }
+    }
+    val preparations = stores.mapNotNull { it.atomicPreparation }
+    require(preparations.map { normalize(it.targetRootDir) }.distinct().size == preparations.size) { "Filesystem targets must be distinct" }
+    require(preparations.map { normalize(it.ownerJournalPath) }.distinct().size == preparations.size) { "Filesystem owner journals must be distinct" }
+    for (i in preparations.indices) for (j in i + 1 until preparations.size) {
+        val a = normalize(preparations[i].targetRootDir)
+        val b = normalize(preparations[j].targetRootDir)
+        require(!inside(a, b) && !inside(b, a)) { "Filesystem targets must not overlap" }
+        require(!inside(normalize(preparations[i].ownerJournalPath), b) && !inside(normalize(preparations[j].ownerJournalPath), a)) {
+            "Filesystem owner journals must not be inside another target"
+        }
+    }
+    for (i in stores.indices) for (j in i + 1 until stores.size) {
+        val first = stores[i]
+        val second = stores[j]
+        val a = normalize(first.rootDir)
+        val b = normalize(second.rootDir)
+        fun prepared(store: com.sphereon.data.store.blob.FileSystemBlobStoreConfig) = store.atomicPreparation != null || store.atomicLayout != null
+        if (!prepared(first) && !prepared(second)) continue
+        require(a != b) { "Filesystem stores '${first.id}' and '${second.id}' share a source root" }
+        val parent = when {
+            b.startsWith("$a/") -> first to b.removePrefix("$a/")
+            a.startsWith("$b/") -> second to a.removePrefix("$b/")
+            else -> null
+        } ?: continue
+        require(prepared(first) && prepared(second)) { "Overlapping filesystem stores require explicit preparation for both owners" }
+        val exclusions = parent.first.atomicPreparation?.excludedPrefixes ?: parent.first.atomicLayout?.excludedPrefixes.orEmpty()
+        require(exclusions.any { it == parent.second }) {
+            "Filesystem store '${parent.first.id}' must explicitly exclude nested source '${parent.second}'"
+        }
     }
 }
 

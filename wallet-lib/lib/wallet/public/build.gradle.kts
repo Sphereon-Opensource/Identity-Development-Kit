@@ -50,6 +50,7 @@ kotlin {
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-party-public:$version" else project(":lib-data-store-party-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vc-common-public:$version" else project(":lib-openid-oid4vc-common-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vci-common-public:$version" else project(":lib-openid-oid4vci-common-public"))
+                api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-credential-design-public:$version" else project(":lib-data-store-credential-design-public"))
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
             }
         }

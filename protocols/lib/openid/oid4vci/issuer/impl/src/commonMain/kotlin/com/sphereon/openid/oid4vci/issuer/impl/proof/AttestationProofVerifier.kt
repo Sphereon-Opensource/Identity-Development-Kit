@@ -55,6 +55,7 @@ class AttestationProofVerifier(
     private val keyAttestationVerifier: KeyAttestationVerifier,
     private val issuerConfigProvider: Oid4vciIssuerConfigProvider,
     private val nonceManager: NonceManager,
+    private val externalIdentifierResolver: com.sphereon.crypto.resolution.extern.MultiExternalIdentifierService,
 ) : ProofVerifier {
     override val supportedProofType: String = "attestation"
 
@@ -145,6 +146,10 @@ class AttestationProofVerifier(
                     ),
                 )
 
+        // A DID kid on the attested key is only reported as the holder DID when it resolves, is in the
+        // DID's authentication relationship and names the attested key. Otherwise the proof is refused.
+        val verifiedHolderDid = verifyAttestedKeyDid(externalIdentifierResolver, firstAttestedKey).getOrElse { return Err(it) }
+
         return Ok(
             VerifiedProof(
                 holderBindingKey = holderBindingKey,
@@ -152,6 +157,7 @@ class AttestationProofVerifier(
                 keyId = firstAttestedKey.kid,
                 algorithm = firstAttestedKey.alg?.value,
                 keyAttestation = validated.keyAttestation,
+                verifiedHolderDid = verifiedHolderDid,
             ),
         )
     }

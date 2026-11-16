@@ -17,6 +17,7 @@
 package com.sphereon.openid.oid4vp.holder.validation
 
 import com.sphereon.oauth2.common.model.AuthorizationRequest
+import com.sphereon.openid.oid4vp.common.InteractiveAuthorizationBinding
 import io.konform.validation.Validation
 import io.konform.validation.constraints.minLength
 import io.konform.validation.constraints.pattern
@@ -57,6 +58,9 @@ val validateOid4vpAuthorizationRequest =
             when {
                 directPost -> !responseUri.isNullOrBlank() && req.redirectUri == null
                 req.responseMode in setOf("dc_api", "dc_api.jwt") -> true
+                // OID4VCI 1.1 Interactive Authorization: the response travels in the follow-up request to the
+                // Interactive Authorization endpoint, so neither URI is used; that binding is checked separately.
+                InteractiveAuthorizationBinding.isInteractiveAuthorizationResponseMode(req.responseMode) -> true
                 else -> !req.redirectUri.isNullOrBlank()
             }
         }
@@ -90,8 +94,8 @@ val validateOid4vpAuthorizationRequest =
 
         // Validate response_mode if present (should be direct_post, direct_post.jwt for OID4VP)
         AuthorizationRequest::responseMode ifPresent {
-            pattern("direct_post(\\.jwt)?|dc_api(\\.jwt)?|fragment|query".toRegex()) hint
-                "response_mode must be 'direct_post', 'direct_post.jwt', 'dc_api', 'dc_api.jwt', 'fragment', or 'query'"
+            pattern("direct_post(\\.jwt)?|dc_api(\\.jwt)?|ia_post(\\.jwt)?|fragment|query".toRegex()) hint
+                "response_mode must be 'direct_post', 'direct_post.jwt', 'dc_api', 'dc_api.jwt', 'ia_post', 'ia_post.jwt', 'fragment', or 'query'"
         }
 
         // Validate client_id_scheme if present

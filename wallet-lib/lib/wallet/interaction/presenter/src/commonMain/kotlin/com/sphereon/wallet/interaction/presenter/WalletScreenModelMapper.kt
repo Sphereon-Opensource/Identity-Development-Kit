@@ -13,6 +13,7 @@ import com.sphereon.wallet.interaction.WalletCounterpartySummary
 import com.sphereon.wallet.interaction.WalletCredentialBranding
 import com.sphereon.wallet.interaction.WalletCredentialPreview
 import com.sphereon.wallet.interaction.WalletSecurityChallengeKind
+import com.sphereon.wallet.interaction.WalletSealChainTrust
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
 import com.sphereon.wallet.interaction.WalletTrustSourceType
 import com.sphereon.wallet.interaction.WalletTrustStatus
@@ -333,8 +334,11 @@ private fun WalletCounterpartySummary?.toPresentation(trust: com.sphereon.wallet
                 },
             // Authoritative organisation data, such as a Federation Entity Statement, takes precedence over
             // self-declared metadata (OpenID4VP 1.0 section 5.1).
+            // The wallet's own contact name comes first: once the wallet knows a party, the holder
+            // sees the name of that contact on every later interaction.
             displayName =
-                attested?.name
+                this.contactName?.takeIf(String::isNotBlank)
+                    ?: attested?.name
                     ?: this.displayName.takeIf { this.displayNameSource != null }
                     ?: trust?.takeIf { it.status == WalletTrustStatus.TRUSTED }?.sources?.firstNotNullOfOrNull { it.displayName?.takeIf(String::isNotBlank) }
                     ?: this.displayName,
@@ -442,6 +446,7 @@ private fun com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary?.toPr
                         },
                     links = WalletTrustChainLinksPresentation.valueOf(chain.links.name),
                     trustMarks = chain.trustMarks,
+                    verifiedMarks = chain.verifiedMarks.map { com.sphereon.wallet.interaction.presenter.contracts.WalletVerifiedTrustMarkPresentation(it.type, it.issuer, it.subject, it.logoUri, it.displayName, it.issuerDisplayName) },
                 )
             },
         organisation = this?.takeIf { it.status == WalletTrustStatus.TRUSTED }?.organisation?.toPresentation(),
@@ -465,7 +470,7 @@ private fun WalletCredentialBranding.toFace(issuer: WalletCounterpartySummary?):
         credentialId = null,
         configurationId = credentialConfigurationId,
         name = name,
-        issuerName = issuer?.displayName,
+        issuerName = issuer?.contactName?.takeIf(String::isNotBlank) ?: issuer?.displayName,
         description = description,
         logoUri = logoUri,
         backgroundImageUri = backgroundImageUri,
@@ -513,7 +518,7 @@ private fun WalletCredentialPreview.toPresentation(): WalletCredentialReviewPres
                 credentialId = id,
                 configurationId = branding?.credentialConfigurationId,
                 name = branding?.name ?: name,
-                issuerName = issuer?.displayName,
+                issuerName = issuer?.contactName?.takeIf(String::isNotBlank) ?: issuer?.displayName,
                 description = branding?.description,
                 logoUri = branding?.logoUri ?: if (branding == null) issuer?.logoUri else null,
                 backgroundImageUri = branding?.backgroundImageUri,
@@ -522,6 +527,30 @@ private fun WalletCredentialPreview.toPresentation(): WalletCredentialReviewPres
                 status = null,
             ),
         info = claims.map { it.toPresentation() },
+        receipt = receipt?.let { stored ->
+            WalletCredentialReceiptPresentation(
+                sha256 = stored.sha256,
+                receivedThroughFileImport = stored.channel == com.sphereon.wallet.interaction.WalletCredentialReceiptChannel.FILE_IMPORT,
+                credentialConfigurationId = stored.credentialConfigurationId,
+                profileId = stored.profile?.id,
+                profileVersion = stored.profile?.version,
+                profileFullyValidated = stored.profile?.let { it.validation == com.sphereon.wallet.interaction.WalletProfileValidationLevel.FULL },
+                profileNotes = stored.profile?.notes.orEmpty(),
+                receivedAt = stored.receivedAt,
+                sealSignatureValid = stored.seal?.signatureValid,
+                sealChainTrust =
+                    stored.seal?.let {
+                        when (it.chainTrust) {
+                            WalletSealChainTrust.TRUSTED -> WalletSealChainTrustPresentation.TRUSTED
+                            WalletSealChainTrust.UNTRUSTED -> WalletSealChainTrustPresentation.UNTRUSTED
+                            WalletSealChainTrust.NOT_EVALUATED -> WalletSealChainTrustPresentation.NOT_EVALUATED
+                        }
+                    },
+                sealTrustSource = stored.seal?.trustSource,
+                sealSigningTime = stored.seal?.signingTime,
+                sealLevel = stored.seal?.level,
+            )
+        },
     )
 
 private fun com.sphereon.wallet.interaction.WalletClaimDescriptor.toPresentation() =

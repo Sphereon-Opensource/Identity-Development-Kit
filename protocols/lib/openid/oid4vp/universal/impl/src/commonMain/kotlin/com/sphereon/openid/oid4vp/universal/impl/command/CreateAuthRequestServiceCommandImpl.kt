@@ -41,6 +41,8 @@ import com.sphereon.openid.oid4vc.common.QrCodeService
 import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.dcql.store.DcqlQueryResolver
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationContext
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationHook
 import com.sphereon.openid.oid4vp.universal.CreateAuthRequestServiceCommand
 import com.sphereon.openid.oid4vp.universal.CreateAuthorizationRequestInput
 import com.sphereon.openid.oid4vp.universal.CreateAuthorizationRequestOutput
@@ -94,6 +96,12 @@ internal suspend fun <T> withRequestedVerifierInstance(
         if (previous == null) provider.clearCurrentInstanceId() else provider.setCurrentInstanceId(previous)
     }
 }
+/** Runs the optional creation hook; a failure refuses the request. */
+internal suspend fun runCreationHook(
+    hook: AuthorizationRequestCreationHook?,
+    context: AuthorizationRequestCreationContext,
+): IdkError? = hook?.beforeCreate(context)?.let { if (it.isErr) it.error else null }
+
 internal const val SUPPORTED_RESPONSE_TYPE: String = "vp_token"
 
 internal fun claimedAuthorizationState(operationId: String): String =
@@ -164,6 +172,7 @@ class CreateAuthRequestServiceCommandImpl(
     private val requestUriHandler: RequestUriHandler,
     private val responseEncryptionKeyConfig: ResponseEncryptionKeyConfig,
     private val kms: KeyManagerService,
+    private val creationHook: AuthorizationRequestCreationHook? = null,
 ) : TypedServiceCommandAdapter<CreateAuthorizationRequestInput, CreateAuthorizationRequestOutput, IdkError>(
         commandId = CreateAuthRequestServiceCommand.COMMAND_ID,
         execution = execution,
@@ -438,6 +447,20 @@ class CreateAuthRequestServiceCommandImpl(
         val effectiveClientMetadata =
             clientMetadataConfig?.clientMetadata ?: buildOid4vpClientMetadata(jarmKey, dcqlQuery.credentials.map { it.format })
 
+        // The request does not exist yet: the extension point runs once here, for every way a request is created.
+        runCreationHook(
+            creationHook,
+            AuthorizationRequestCreationContext(
+                tenantId = execution.tenantId,
+                verifierId = input.verifierId,
+                queryId = input.queryId,
+                queryVersion = resolvedQuery?.version?.toString(),
+                templateId = input.templateId,
+                correlationId = correlationId,
+                operationId = input.operationId,
+            ),
+        )?.let { return Err(it) }
+
         val createArgs =
             CreateAuthorizationRequestArgs(
                 instanceId = instanceId,
@@ -469,6 +492,7 @@ class CreateAuthRequestServiceCommandImpl(
                 // was configured.
                 ttlSeconds = input.ttlSeconds,
                 credentialStatusPolicies = input.credentialStatusPolicies,
+                transactionData = input.transactionData,
                 operationFingerprint = operationFingerprint,
                 templateRevision = input.templateRevision,
             )

@@ -58,6 +58,7 @@ interface Oid4vciIssuerPublicUrlResolver {
         issuerConfigProvider: Oid4vciIssuerConfigProvider,
         restConfigProvider: Oid4vciRestConfigProvider,
     ): IdkResult<Oid4vciIssuerPublicUrls, IdkError>
+
 }
 
 @Inject

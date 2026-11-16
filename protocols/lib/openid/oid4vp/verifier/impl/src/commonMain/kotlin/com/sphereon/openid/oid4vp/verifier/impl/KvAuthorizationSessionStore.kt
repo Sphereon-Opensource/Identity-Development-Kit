@@ -293,6 +293,7 @@ class KvAuthorizationSessionStore(
         // OID4VP §7.2 post-completion destination. Stored beside the request rather than inside
         // it: the request object cannot carry `redirect_uri` for the direct_post modes.
         val directPostResponseRedirectUri: String? = null,
+        val iaeChallengeEndpoint: String? = null,
         val boundInvitationToken: String? = null,
         val postPresentationHookAllowList: List<String>? = null,
         val credentialStatusPolicies: Map<String, CredentialStatusPolicy>? = null,
@@ -332,6 +333,7 @@ class KvAuthorizationSessionStore(
                 validationResult = validationResult?.toPublic(),
                 callback = callback?.toPublic(),
                 directPostResponseRedirectUri = directPostResponseRedirectUri,
+                iaeChallengeEndpoint = iaeChallengeEndpoint,
                 boundInvitationToken = boundInvitationToken,
                 postPresentationHookAllowList = postPresentationHookAllowList,
                 credentialStatusPolicies = credentialStatusPolicies,
@@ -598,6 +600,7 @@ class KvAuthorizationSessionStore(
                     },
                 callback = value.callback?.let(AuthorizationSessionCallbackEntry::fromPublic),
                 directPostResponseRedirectUri = value.directPostResponseRedirectUri,
+                iaeChallengeEndpoint = value.iaeChallengeEndpoint,
                 boundInvitationToken = value.boundInvitationToken,
                 postPresentationHookAllowList = value.postPresentationHookAllowList,
                 credentialStatusPolicies = value.credentialStatusPolicies,

@@ -89,7 +89,6 @@ class PasswordGrantHandlerImpl(
         clientAuthorization: VerifiedClientAuthorization?,
     ): IdkResult<TokenResponse, IdkError> {
         val passwordParams = params as GrantParameters.Password
-        val tokenRequest = context.tokenRequest
         val applied = context.applied
         val proofJkt = context.proofJkt
         val certThumbprint = context.certThumbprintS256
@@ -98,24 +97,22 @@ class PasswordGrantHandlerImpl(
         if (passwordParams.username.isBlank() || passwordParams.password.isBlank()) {
             return errOf(AuthorizationServerError.InvalidRequest(details = "Missing required parameter: username or password"))
         }
-        if (tokenRequest.clientId.isBlank()) {
-            return errOf(AuthorizationServerError.InvalidClient(details = "Missing required parameter: client_id"))
-        }
+        val clientId = context.requireClientId().getOrElse { error -> return Err(error) }
 
-        if (authenticatedClientAuthorization != null && authenticatedClientAuthorization.clientId != tokenRequest.clientId) {
+        if (authenticatedClientAuthorization != null && authenticatedClientAuthorization.clientId != clientId) {
             return errOf(AuthorizationServerError.InvalidClient(details = "Authenticated client does not match requested client"))
         }
         val client =
             authenticatedClientAuthorization
                 ?: clientRegistry
-                    .getClient(tokenRequest.clientId)
+                    .getClient(clientId)
                     .getOrElse { error ->
                         return Err(IdkError.fromDTO(error))
                     }?.toVerifiedClientAuthorization()
                 ?: return errOf(AuthorizationServerError.InvalidClient(details = "Client not found"))
 
         if (GrantType.PASSWORD !in client.grantTypes) {
-            return errOf(AuthorizationServerError.UnauthorizedClient(clientId = tokenRequest.clientId))
+            return errOf(AuthorizationServerError.UnauthorizedClient(clientId = clientId))
         }
 
         val grantedScope = validateRequestedScope(passwordParams.scope, client.allowedScopes).getOrElse { error -> return Err(IdkError.fromDTO(error)) }
@@ -152,7 +149,7 @@ class PasswordGrantHandlerImpl(
                 .execute(
                     CreateAccessTokenArgs(
                         subject = subject,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         scope = grantedScope,
                         dpopJkt = proofJkt,
                         certificateThumbprintS256 = certThumbprint,
@@ -169,7 +166,7 @@ class PasswordGrantHandlerImpl(
                     .execute(
                         CreateRefreshTokenArgs(
                             subject = subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             scope = grantedScope,
                             dpopJkt = proofJkt,
                             authTime = authenticatedUser.authenticatedAt.epochSeconds,
@@ -205,7 +202,7 @@ class PasswordGrantHandlerImpl(
                     .execute(
                         CreateIdTokenArgs(
                             subject = subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             authTime = authenticatedUser.authenticatedAt.epochSeconds,
                             acr = authenticatedUser.acr,
                             amr = authenticatedUser.amr ?: listOf(PASSWORD_AMR),

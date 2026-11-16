@@ -10,11 +10,15 @@ import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
 import com.sphereon.data.store.blob.ListOptions
 
-/** Blob explorer adapter backed by a BlobService. Kept outside the reusable visual module. */
+/**
+ * Blob explorer adapter backed by a BlobService. Kept outside the reusable visual module.
+ *
+ * [storeId] names the configured blob store the explorer browses; the blob service has no default store.
+ */
 class BlobServiceDataSource(
     private val blobService: BlobService,
     private val tenantId: String,
-    private val storeId: String? = null,
+    private val storeId: String,
 ) : BlobExplorerDataSource {
     override val capabilities =
         BlobExplorerCapabilities(

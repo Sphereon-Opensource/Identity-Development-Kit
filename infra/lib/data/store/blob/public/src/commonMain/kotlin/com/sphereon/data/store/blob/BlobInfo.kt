@@ -45,7 +45,8 @@ import kotlin.native.ObjCName
 @ObjCName("BlobInfoType", exact = true)
 @JsExportCompat
 sealed interface BlobInfoType {
-    val storeId: String?
+    /** Configured store instance the blob lives in. Every reference names its store; there is no default store. */
+    val storeId: String
     val path: String?
     val tenantId: String?
     val contentType: String?
@@ -63,8 +64,8 @@ sealed interface BlobInfoType {
  * Serializable and safe to pass between layers, services, and over the wire.
  * Mirrors [KeyInfo] with `key = null`: just enough metadata to look up the blob at execution time.
  *
- * @param storeId Configured store instance ID (e.g., "sharepoint", "azure", "documents").
- *   Resolved from default if null.
+ * @param storeId Configured store instance ID (e.g., "sharepoint", "azure", "documents"). Required: the
+ *   blob service has no default store, so every reference names the store it targets.
  * @param path Blob path within the store. Null for server-assigned paths on write.
  * @param tenantId Tenant context. Resolved from session if null.
  * @param contentType Content type hint. Used when writing; informational when reading.
@@ -77,7 +78,7 @@ sealed interface BlobInfoType {
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("BlobInfo", exact = true)
 data class BlobInfo(
-    override val storeId: String? = null,
+    override val storeId: String,
     override val path: String? = null,
     override val tenantId: String? = null,
     override val contentType: String? = null,
@@ -182,7 +183,7 @@ data class ResolvedBlobInfo(
     val dataBase64: String,
     val descriptor: BlobDescriptor,
 ) : BlobInfoType {
-    override val storeId: String? get() = info.storeId ?: descriptor.storeId
+    override val storeId: String get() = info.storeId
     override val path: String? get() = info.path ?: descriptor.path
     override val tenantId: String? get() = info.tenantId
     override val contentType: String? get() = info.contentType ?: descriptor.contentType
@@ -257,7 +258,7 @@ data class ResolvedBlobInfo(
 @ObjCName("BlobIdentity", exact = true)
 @JsExportCompat
 data class BlobIdentity(
-    val storeId: String? = null,
+    val storeId: String,
     val path: String? = null,
     val tenantId: String? = null,
 ) {

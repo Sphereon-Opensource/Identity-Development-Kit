@@ -403,6 +403,7 @@ class CreateAuthorizationRequestCommandImplTest {
                 )
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     requestObjectSigningConfig = bindingConfig,
@@ -448,6 +449,7 @@ class CreateAuthorizationRequestCommandImplTest {
                 )
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     requestObjectSigningConfig = bindingConfig,
@@ -476,6 +478,7 @@ class CreateAuthorizationRequestCommandImplTest {
             val bindingConfig = StubSigningConfig(enabled = true, binding = null)
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     requestObjectSigningConfig = bindingConfig,
@@ -520,6 +523,7 @@ class CreateAuthorizationRequestCommandImplTest {
                 )
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     requestObjectSigningConfig = bindingConfig,
@@ -553,6 +557,7 @@ class CreateAuthorizationRequestCommandImplTest {
             val store = TestAuthorizationSessionStore()
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = store,
                     requestObjectSigningConfig =
@@ -590,6 +595,7 @@ class CreateAuthorizationRequestCommandImplTest {
             val store = TestAuthorizationSessionStore()
             val command =
                 CreateAuthorizationRequestCommandImpl(
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                     execution = testContext.execution,
                     authorizationSessionStore = store,
                     requestObjectSigningConfig =
@@ -705,6 +711,7 @@ class CreateAuthorizationRequestCommandImplTest {
 
     private fun createTestCommand(sessionStore: AuthorizationSessionStore): CreateAuthorizationRequestCommandImpl =
         CreateAuthorizationRequestCommandImpl(
+            parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
             execution = testContext.execution,
             authorizationSessionStore = sessionStore,
             requestObjectSigningConfig =

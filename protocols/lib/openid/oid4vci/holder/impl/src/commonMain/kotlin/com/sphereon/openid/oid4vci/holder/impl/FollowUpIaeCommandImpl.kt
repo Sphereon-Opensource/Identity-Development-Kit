@@ -18,7 +18,6 @@ package com.sphereon.openid.oid4vci.holder.impl
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
-import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
@@ -39,10 +38,7 @@ import dev.zacsweers.metro.binding
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Parameters
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 import dev.zacsweers.metro.ExposeImplBinding
 /**
@@ -120,48 +116,13 @@ class FollowUpIaeCommandImpl(
                     return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IAE response is not valid JSON: ${expected.message}", throwable = expected))
                 }
 
-            // Check for error field first (error response)
-            val errorField = body["error"]?.jsonPrimitive?.contentOrNull
-            if (errorField != null) {
-                val errorDescription = body["error_description"]?.jsonPrimitive?.contentOrNull
-                return Ok(IaeHolderResult.Error(error = errorField, errorDescription = errorDescription))
-            }
-
-            // Determine result type from status field
-            val status = body["status"]?.jsonPrimitive?.contentOrNull
-            when (status) {
-                "ok" -> {
-                    val code =
-                        body["code"]?.jsonPrimitive?.contentOrNull
-                            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IAE authorization code response missing 'code' field"))
-                    Ok(IaeHolderResult.AuthorizationCode(code = code))
-                }
-
-                "require_interaction" -> {
-                    val type =
-                        body["type"]?.jsonPrimitive?.contentOrNull
-                            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IAE interaction required response missing 'type' field"))
-                    val authSession =
-                        body["auth_session"]?.jsonPrimitive?.contentOrNull
-                            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IAE interaction required response missing 'auth_session' field"))
-                    val openid4vpRequest = body["openid4vp_request"]?.jsonObject
-                    val requestUri = body["request_uri"]?.jsonPrimitive?.contentOrNull
-                    val expiresIn = body["expires_in"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                    Ok(
-                        IaeHolderResult.InteractionRequired(
-                            type = type,
-                            authSession = authSession,
-                            openid4vpRequest = openid4vpRequest,
-                            requestUri = requestUri,
-                            expiresIn = expiresIn,
-                        ),
-                    )
-                }
-
-                else -> {
-                    Err(IdkError.fromString(message = "Unexpected IAE response status: $status", code = "IAE_UNEXPECTED_STATUS"))
-                }
-            }
+            // OID4VCI 1.1 IA: the HTTP status code and the body together decide the outcome.
+            IaeResponseParser.parse(
+                status = response.status.value,
+                body = body,
+                offeredInteractionTypes = applied.interactionTypesSupported,
+                previousAuthSession = applied.authSession,
+            )
         } catch (expected: Exception) {
             Err(
                 IdkError.fromString(

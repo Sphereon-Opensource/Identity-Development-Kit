@@ -57,7 +57,7 @@ internal suspend fun reserveCredentialStatus(
     val requiredSpec =
         when (context.credentialConfiguration.format) {
             CredentialFormat.SD_JWT_VC.value -> StatusListSpec.TOKEN_STATUS_LIST
-            CredentialFormat.JWT_VC_JSON.value -> StatusListSpec.BITSTRING_STATUS_LIST
+            CredentialFormat.JWT_VC_JSON.value, CredentialFormat.JWT_VC_JSON_LD.value -> StatusListSpec.BITSTRING_STATUS_LIST
             else -> null
         }
     if (requiredSpec != null && binding.spec != requiredSpec) {

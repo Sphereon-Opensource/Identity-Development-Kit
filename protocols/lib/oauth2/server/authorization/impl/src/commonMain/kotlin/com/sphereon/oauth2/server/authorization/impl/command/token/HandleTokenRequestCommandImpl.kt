@@ -125,7 +125,7 @@ class HandleTokenRequestCommandImpl(
             return Err(error)
         }
         val grantType = tokenRequest.grantType.value
-        val requestClientId = tokenRequest.clientId.takeIf(String::isNotBlank)
+        val requestClientId = tokenRequest.clientId?.takeIf(String::isNotBlank)
 
         // RFC 8693 exchanges run as one journey that authenticates the client itself. Route the
         // raw request before any proof or client-assertion replay state is consumed here.

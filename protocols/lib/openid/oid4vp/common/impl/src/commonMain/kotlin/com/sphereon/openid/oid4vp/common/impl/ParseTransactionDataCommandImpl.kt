@@ -36,10 +36,10 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import io.konform.validation.Invalid
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonPrimitive
 
 import dev.zacsweers.metro.ExposeImplBinding
 /**
@@ -86,7 +86,30 @@ class ParseTransactionDataCommandImpl(
         args: ParseTransactionDataArgs,
         applyDuring: (ParseTransactionDataArgs) -> ParseTransactionDataArgs,
     ): IdkResult<ParseTransactionDataResult, IdkError> {
-        val processedArgs = applyDuring(args)
+        val result = parseEntries(applyDuring(args))
+        if (result.isErr) {
+            val text = result.error.message.defaultMessage
+            val guard = when {
+                text.startsWith("Failed to decode transaction data at index ") -> "BASE64URL_INVALID"
+                text.startsWith("Failed to parse transaction data at index ") -> "JSON_INVALID"
+                "is not a JSON object" in text -> "NOT_OBJECT"
+                "is missing required 'type' field" in text -> "TYPE_MISSING"
+                "Transaction data type must not be empty" in text -> "TYPE_EMPTY"
+                "is missing required 'credential_ids' field" in text -> "CREDENTIAL_IDS_MISSING"
+                "credential_ids must contain strings" in text || "has invalid 'credential_ids' format" in text -> "CREDENTIAL_IDS_INVALID"
+                "At least one credential_id must be specified" in text || "All credential IDs must be non-empty" in text -> "CREDENTIAL_IDS_EMPTY"
+                "transaction_data_hashes_alg must contain strings" in text || "transaction_data_hashes_alg must be an array" in text ||
+                    "has invalid 'transaction_data_hashes_alg' format" in text -> "HASH_ALGORITHMS_INVALID"
+                "All hash algorithms must be supported" in text -> "HASH_ALGORITHM_UNSUPPORTED"
+                else -> "NATIVE_REFUSAL"
+            }
+            val code = result.error.code.takeIf { it.matches(Regex("[A-Za-z0-9_.-]{1,80}")) } ?: "UNCLASSIFIED"
+            log.warn("OID4VP_HOLDER_REQUEST_REFUSED stage=TX_PARSE guard=$guard code=$code")
+        }
+        return result
+    }
+
+    private suspend fun parseEntries(processedArgs: ParseTransactionDataArgs): IdkResult<ParseTransactionDataResult, IdkError> {
         val transactionData = processedArgs.transactionData
 
         if (transactionData.isEmpty()) {
@@ -101,7 +124,7 @@ class ParseTransactionDataCommandImpl(
                 try {
                     encoded.decodeFromBase64Url().decodeToString()
                 } catch (expected: Exception) {
-                    log.error("Failed to decode base64url transaction data at index $index: ${expected.message}")
+                    log.error("Failed to decode base64url transaction data at index $index")
                     return Err(
                         IdkError.ILLEGAL_ARGUMENT_ERROR(
                             message = "Failed to decode transaction data at index $index: Invalid base64url encoding",
@@ -120,7 +143,7 @@ class ParseTransactionDataCommandImpl(
                             ),
                         )
                 } catch (expected: Exception) {
-                    log.error("Failed to parse JSON transaction data at index $index: ${expected.message}")
+                    log.error("Failed to parse JSON transaction data at index $index")
                     return Err(
                         IdkError.ILLEGAL_ARGUMENT_ERROR(
                             message = "Failed to parse transaction data at index $index: Invalid JSON",
@@ -131,7 +154,7 @@ class ParseTransactionDataCommandImpl(
 
             // 3. Extract required fields
             val type =
-                jsonObject["type"]?.jsonPrimitive?.contentOrNull
+                (jsonObject["type"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                     ?: return Err(
                         IdkError.ILLEGAL_ARGUMENT_ERROR(
                             message = "Transaction data at index $index is missing required 'type' field",
@@ -140,7 +163,10 @@ class ParseTransactionDataCommandImpl(
 
             val credentialIds =
                 try {
-                    jsonObject["credential_ids"]?.jsonArray?.map { it.jsonPrimitive.content }
+                    (jsonObject["credential_ids"] as? JsonArray)?.map { value ->
+                        (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Transaction data at index $index credential_ids must contain strings"))
+                    }
                         ?: return Err(
                             IdkError.ILLEGAL_ARGUMENT_ERROR(
                                 message = "Transaction data at index $index is missing required 'credential_ids' field",
@@ -156,7 +182,12 @@ class ParseTransactionDataCommandImpl(
 
             val transactionDataHashesAlg =
                 try {
-                    jsonObject["transaction_data_hashes_alg"]?.jsonArray?.map { it.jsonPrimitive.content }
+                    jsonObject["transaction_data_hashes_alg"]?.let { element ->
+                        (element as? JsonArray)?.map { value ->
+                            (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                                ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Transaction data at index $index transaction_data_hashes_alg must contain strings"))
+                        } ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Transaction data at index $index transaction_data_hashes_alg must be an array"))
+                    }
                 } catch (expected: Exception) {
                     return Err(
                         IdkError.ILLEGAL_ARGUMENT_ERROR(

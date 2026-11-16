@@ -18,7 +18,9 @@ package com.sphereon.conf.yaml
 
 import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.conf.DefaultProtectionKeyParser
+import com.sphereon.core.api.conf.ListPropertySourceMetadata
 import com.sphereon.core.api.conf.ProtectedMutableMapPropertySource
+import com.sphereon.core.api.conf.PropertyKeyNormalizerImpl
 import com.sphereon.core.api.conf.ProtectionKeyParser
 import com.sphereon.core.api.conf.readClasspathResource
 import com.sphereon.di.Order
@@ -66,13 +68,22 @@ open class YamlPropertySourceImpl(
         order = Order.LOW.orderValue,
         keyParser = keyParser,
     ),
-    YamlPropertySource {
+    YamlPropertySource,
+    ListPropertySourceMetadata {
+    private var listPropertyRoots: Set<String> = emptySet()
+
     init {
-        val rawProperties = loadYaml(configLocation, profile, filePrefix, subPath)
-        for ((key, value) in rawProperties) {
+        val snapshot = loadYamlSnapshot(configLocation, profile, filePrefix, subPath, keyParser)
+        for ((key, value) in snapshot.properties) {
             addProperty(key, value)
         }
+        listPropertyRoots =
+            snapshot.listRoots
+                .map { root -> PropertyKeyNormalizerImpl.Default.normalize(keyParser.parse(root).canonicalKey) }
+                .toSet()
     }
+
+    override fun getListPropertyRoots(): Set<String> = listPropertyRoots
 
     companion object {
         fun loadYaml(
@@ -80,7 +91,20 @@ open class YamlPropertySourceImpl(
             profile: String,
             filePrefix: String,
             subPath: String?,
-        ): Map<String, Any> {
+        ): Map<String, Any> = loadYamlSnapshot(configLocation, profile, filePrefix, subPath, DefaultProtectionKeyParser).properties
+
+        private data class YamlSnapshot(
+            val properties: Map<String, Any>,
+            val listRoots: Set<String>,
+        )
+
+        private fun loadYamlSnapshot(
+            configLocation: Path,
+            profile: String,
+            filePrefix: String,
+            subPath: String?,
+            keyParser: ProtectionKeyParser,
+        ): YamlSnapshot {
             val basePath =
                 if (subPath != null) {
                     subPath.split("/").fold(configLocation) { parent, segment ->
@@ -95,20 +119,21 @@ open class YamlPropertySourceImpl(
                 }
 
             val properties = mutableMapOf<String, Any>()
+            val listRoots = mutableSetOf<String>()
             val load = Load(LoadSettings())
 
             // 1. Load base file from filesystem (.yml and .yaml)
             var baseFileExists = false
             for (extension in YML_EXTENSIONS) {
                 val baseFile = Path(basePath, "$filePrefix$extension")
-                if (loadYamlFromPath(load, baseFile, properties)) baseFileExists = true
+                if (loadYamlFromPath(load, baseFile, properties, listRoots, keyParser)) baseFileExists = true
             }
 
             // 2. Load profile override from filesystem
             if (profile != DEFAULT_PROFILE) {
                 for (extension in YML_EXTENSIONS) {
                     val profileFile = Path(basePath, "$filePrefix-$profile$extension")
-                    loadYamlFromPath(load, profileFile, properties)
+                    loadYamlFromPath(load, profileFile, properties, listRoots, keyParser)
                 }
             }
 
@@ -116,20 +141,20 @@ open class YamlPropertySourceImpl(
             if (!baseFileExists) {
                 for (extension in YML_EXTENSIONS) {
                     readClasspathResource("$filePrefix$extension")?.let { content ->
-                        parseYamlString(load, content, properties)
+                        parseYamlString(load, content, properties, listRoots, keyParser)
                     }
                 }
                 // Also try classpath profile override
                 if (profile != DEFAULT_PROFILE) {
                     for (extension in YML_EXTENSIONS) {
                         readClasspathResource("$filePrefix-$profile$extension")?.let { content ->
-                            parseYamlString(load, content, properties)
+                            parseYamlString(load, content, properties, listRoots, keyParser)
                         }
                     }
                 }
             }
 
-            return properties
+            return YamlSnapshot(properties, listRoots)
         }
 
         /**
@@ -141,6 +166,8 @@ open class YamlPropertySourceImpl(
             load: Load,
             path: Path,
             target: MutableMap<String, Any>,
+            listRoots: MutableSet<String>,
+            keyParser: ProtectionKeyParser,
         ): Boolean {
             if (!SystemFileSystem.exists(path)) {
                 return false
@@ -148,7 +175,7 @@ open class YamlPropertySourceImpl(
             // Closing the source releases the file handle as soon as the text is read; left to the
             // garbage collector, the handle keeps the file locked against deletion on Windows.
             val content = SystemFileSystem.source(path).buffered().use { it.readString() }
-            parseYamlString(load, content, target)
+            parseYamlString(load, content, target, listRoots, keyParser)
             return true
         }
 
@@ -156,10 +183,12 @@ open class YamlPropertySourceImpl(
             load: Load,
             content: String,
             target: MutableMap<String, Any>,
+            listRoots: MutableSet<String>,
+            keyParser: ProtectionKeyParser,
         ) {
             @Suppress("UNCHECKED_CAST")
             val data = load.loadOne(content) as? Map<String, Any> ?: return
-            flattenYaml("", data, target)
+            flattenYaml("", data, target, listRoots, keyParser)
         }
 
         @Suppress("UNCHECKED_CAST")
@@ -167,6 +196,8 @@ open class YamlPropertySourceImpl(
             prefix: String,
             map: Map<String, Any>,
             result: MutableMap<String, Any>,
+            listRoots: MutableSet<String>,
+            keyParser: ProtectionKeyParser,
         ) {
             for ((key, value) in map) {
                 val fullKey =
@@ -177,14 +208,19 @@ open class YamlPropertySourceImpl(
                     }
                 when (value) {
                     is Map<*, *> -> {
-                        flattenYaml(fullKey, value as Map<String, Any>, result)
+                        clearReplacedList(fullKey, result, listRoots, keyParser)
+                        flattenYaml(fullKey, value as Map<String, Any>, result, listRoots, keyParser)
                     }
 
                     is List<*> -> {
+                        val normalizedRoot = PropertyKeyNormalizerImpl.Default.normalize(keyParser.parse(fullKey).canonicalKey)
+                        removeListEntries(normalizedRoot, result, listRoots, keyParser)
+                        listRoots.add(normalizedRoot)
+                        if (value.isEmpty()) result[fullKey] = emptyList<Any>()
                         value.forEachIndexed { index, item ->
                             when (item) {
                                 is Map<*, *> -> {
-                                    flattenYaml("$fullKey[$index]", item as Map<String, Any>, result)
+                                    flattenYaml("$fullKey[$index]", item as Map<String, Any>, result, listRoots, keyParser)
                                 }
 
                                 else -> {
@@ -197,10 +233,48 @@ open class YamlPropertySourceImpl(
                     }
 
                     else -> {
+                        clearReplacedList(fullKey, result, listRoots, keyParser)
                         result[fullKey] = value
                     }
                 }
             }
+        }
+
+        private fun clearReplacedList(
+            key: String,
+            result: MutableMap<String, Any>,
+            listRoots: MutableSet<String>,
+            keyParser: ProtectionKeyParser,
+        ) {
+            val normalizedKey = PropertyKeyNormalizerImpl.Default.normalize(keyParser.parse(key).canonicalKey)
+            if (normalizedKey !in listRoots) return
+            removeListEntries(normalizedKey, result, listRoots, keyParser)
+        }
+
+        private fun removeListEntries(
+            root: String,
+            result: MutableMap<String, Any>,
+            listRoots: MutableSet<String>,
+            keyParser: ProtectionKeyParser,
+        ) {
+            result.keys.filter { candidate ->
+                val normalizedCandidate = PropertyKeyNormalizerImpl.Default.normalize(keyParser.parse(candidate).canonicalKey)
+                normalizedCandidate == root || isIndexedListDescendant(normalizedCandidate, root)
+            }.forEach(result::remove)
+            listRoots.removeAll { candidateRoot -> candidateRoot == root || isIndexedListDescendant(candidateRoot, root) }
+        }
+
+        private fun isIndexedListDescendant(
+            candidate: String,
+            root: String,
+        ): Boolean {
+            if (!candidate.startsWith(root)) return false
+            val rawSuffix = candidate.substring(root.length)
+            val suffix = if (rawSuffix.startsWith(".[")) rawSuffix.substring(1) else rawSuffix
+            if (!suffix.startsWith("[")) return false
+            val closeBracket = suffix.indexOf(']')
+            if (closeBracket <= 1 || !suffix.substring(1, closeBracket).all(Char::isDigit)) return false
+            return closeBracket == suffix.lastIndex || suffix[closeBracket + 1] == '.' || suffix[closeBracket + 1] == '['
         }
     }
 }

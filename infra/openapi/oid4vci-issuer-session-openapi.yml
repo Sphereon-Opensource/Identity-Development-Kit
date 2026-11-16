@@ -43,7 +43,9 @@ tags:
     description: Issuer backend credential-offer session management endpoints.
 
 paths:
-  /backend/credential/offers:
+  /instances/{instanceId}/backend/credential/offers:
+    parameters:
+      - $ref: '#/components/parameters/InstanceId'
     post:
       summary: Create a credential offer and its issuance session
       description: |
@@ -56,8 +58,9 @@ paths:
 
         Grant selection follows the request `grants`. When neither a pre-authorized nor an
         authorization code grant is given, a pre-authorized code grant is used by default. Supply a
-        `correlation_id` to use your own business key, otherwise the server generates one. This
-        endpoint is meant to be called from the issuer backend, not from a browser or wallet.
+        `correlation_id` to use your own business key and to make the call idempotent, otherwise the
+        server generates one. This endpoint is meant to be called from the issuer backend, not from a
+        browser or wallet.
       tags:
         - Backend
       operationId: createCredentialOffer
@@ -74,7 +77,6 @@ paths:
                 summary: Create a SD-JWT VC credential offer
                 description: Use the registered issuer and credential configuration from the matching guide. Retain the returned correlation_id and status_uri to track issuance; wallet protocol steps run outside the Developer Console.
                 value:
-                  issuer_id: issuer-main
                   credential_configuration_ids: [EuPid]
                   grants:
                     pre_authorized_code: {}
@@ -84,7 +86,6 @@ paths:
                 summary: Create a ISO mdoc credential offer
                 description: Use the registered issuer and credential configuration from the matching guide. Retain the returned correlation_id and status_uri to track issuance; wallet protocol steps run outside the Developer Console.
                 value:
-                  issuer_id: issuer-main
                   credential_configuration_ids: [Mdl]
                   grants:
                     pre_authorized_code: {}
@@ -94,18 +95,16 @@ paths:
                 summary: Create a W3C VCDM 1.1 JWT credential offer
                 description: Use the registered issuer and credential configuration from the matching guide. Retain the returned correlation_id and status_uri to track issuance; wallet protocol steps run outside the Developer Console.
                 value:
-                  issuer_id: issuer-main
                   credential_configuration_ids: [Vcdm11Jwt]
                   grants:
                     pre_authorized_code: {}
                   ttl_seconds: 600
                   uri_lifecycle: SINGLE_USE
-              createVcdm20JwtLdOffer:
-                summary: Create a W3C VCDM 2.0 JWT-JSON-LD credential offer
+              createVcdm20VcJwtOffer:
+                summary: Create a W3C VCDM 2.0 VC-JWT credential offer
                 description: Use the registered issuer and credential configuration from the matching guide. Retain the returned correlation_id and status_uri to track issuance; wallet protocol steps run outside the Developer Console.
                 value:
-                  issuer_id: issuer-main
-                  credential_configuration_ids: [Vcdm20JwtLd]
+                  credential_configuration_ids: [Vcdm20VcJwt]
                   grants:
                     pre_authorized_code: {}
                   ttl_seconds: 600
@@ -121,9 +120,17 @@ paths:
                 correlation_id: order-2026-000931
                 session_id: 123e4567-e89b-12d3-a456-426614174000
                 offer_uri: 'openid-credential-offer://?credential_offer_uri=https://issuer.example.com/api/oid4vci/v1/credentials/offers/abc123'
-                status_uri: 'https://issuer.example.com/api/oid4vci/v1/backend/credential/offers/order-2026-000931'
+                status_uri: 'https://issuer.example.com/api/oid4vci/v1/instances/3f9c2b64-6d2e-4a57-9c1a-0b7e5d8a1f42/backend/credential/offers/order-2026-000931'
                 qr_uri: data:image/png;base64,iVBORw0KGgoAAAANSUhEUg...
                 tx_code: '492817'
+        '400':
+          description: |
+            The request is invalid (`OID4VCI_REST_VALIDATION_ERROR` or `ILLEGAL_ARGUMENT_ERROR`, in `error.code`), for
+            example an empty `credential_configuration_ids`, or a `ttl_seconds` outside 1 to 31536000.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
         '401':
           description: Missing or invalid bearer credentials.
           content:
@@ -131,11 +138,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: Issuer, credential configuration, or other referenced parameter not found.
+          description: |
+            Issuer, credential configuration, or other referenced parameter not found. An `instanceId` that does not
+            exist and one that belongs to another tenant are answered in the same way.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            The `correlation_id` was used for a different request or already names a session created without a supplied
+            one (`error.code` `OID4VCI_CORRELATION_ID_CONFLICT`), or
+            an earlier attempt under it has an unknown outcome until its offer has expired (`error.code`
+            `OID4VCI_CORRELATION_ID_IN_DOUBT`). The first means the `correlation_id` must not be reused for this
+            request. The second means the same request can be repeated later, and no new `correlation_id` should be
+            minted while the earlier offer can still complete.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
         '500':
           description: Error creating the credential offer.
           content:
@@ -143,8 +164,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
-  /backend/credential/offers/{correlation_id}:
+  /instances/{instanceId}/backend/credential/offers/{correlation_id}:
     parameters:
+      - $ref: '#/components/parameters/InstanceId'
       - $ref: '#/components/parameters/CorrelationId'
     get:
       summary: Get credential offer session status
@@ -247,6 +269,9 @@ components:
           scopes: {}
 
   parameters:
+    InstanceId:
+      $ref: './oid4vci-issuer-session-components.yml#/components/parameters/InstanceId'
+
     CorrelationId:
       $ref: './oid4vci-issuer-session-components.yml#/components/parameters/CorrelationId'
 

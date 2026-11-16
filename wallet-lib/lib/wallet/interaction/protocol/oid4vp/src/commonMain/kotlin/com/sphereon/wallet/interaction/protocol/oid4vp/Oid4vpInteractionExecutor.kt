@@ -20,7 +20,7 @@ interface Oid4vpPresentationExecutor {
     suspend fun preparePresentation(
         context: WalletInteractionContext,
         state: WalletInteractionState,
-    ): Oid4vpPresentationPreparation = Oid4vpPresentationPreparation.Ready
+    ): Oid4vpPresentationPreparation = Oid4vpPresentationPreparation.Ready()
 
     suspend fun submitPresentation(
         context: WalletInteractionContext,
@@ -45,7 +45,10 @@ interface Oid4vpPresentationExecutor {
 
 sealed class Oid4vpPresentationPreparation {
     /** The presentation signs nothing the holder has to approve. */
-    data object Ready : Oid4vpPresentationPreparation()
+    data class Ready(
+        /** Holder key selected from the exact prepared credential set. */
+        val holderKeyRef: String? = null,
+    ) : Oid4vpPresentationPreparation()
 
     /** One approval of these holder-key signatures, on this wallet unit, before anything is signed. */
     data class ApprovalRequired(

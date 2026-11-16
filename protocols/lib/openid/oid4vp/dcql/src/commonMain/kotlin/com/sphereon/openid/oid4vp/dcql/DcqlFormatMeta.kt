@@ -34,8 +34,8 @@ import kotlinx.serialization.json.putJsonArray
  * Supported formats:
  * - SD-JWT VC (dc+sd-jwt)
  * - ISO mDoc (mso_mdoc)
- * - JWT VC JSON (jwt_vc_json)
- * - LDP VC (ldp_vc)
+ * - VCDM 1.1: JWT VC JSON (jwt_vc_json, jwt_vc_json-ld), LDP VC (ldp_vc)
+ * - VCDM 2.0: Data Integrity VC (vc), VC-JOSE-COSE JWS (vc+jwt)
  *
  * @see DcqlCredentialQuery.meta
  */

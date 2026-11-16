@@ -77,8 +77,8 @@ interface ClaimsMappingService {
      * - Displaying raw credential contents
      *
      * @param credential The credential to extract claims from
-     * @return Map of all claims in the credential, or error
+     * @return Claims with unambiguous typed paths, or error
      */
     @JsExportIgnoreCompat
-    suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<Map<String, JsonElement>, IdkError>
+    suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<List<com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim>, IdkError>
 }

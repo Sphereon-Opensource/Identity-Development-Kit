@@ -135,8 +135,16 @@ class DirectPostResponseEndpointCommandImpl(
         args: GenericHttpRequest,
         applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
     ): IdkResult<GenericHttpResponse, IdkError> {
-        val request = applyDuring(args)
+        val result = executeRequest(applyDuring(args))
+        if (result.isErr) {
+            val code = result.error.code.takeIf { candidate -> candidate.length in 1..80 &&
+                candidate.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "_.-" } } ?: "UNCLASSIFIED"
+            execution.log.warn("OID4VP_DIRECT_POST_REFUSED stage=endpoint code=$code")
+        }
+        return result
+    }
 
+    private suspend fun executeRequest(request: GenericHttpRequest): IdkResult<GenericHttpResponse, IdkError> {
         // Parse form-urlencoded body into response params
         val body = request.requireBody().getOrElse { return Err(it) }
         val responseParams = parseFormBody(body)
@@ -480,27 +488,39 @@ class DirectPostResponseEndpointCommandImpl(
             }.toMap()
     }
 
-    private fun urlDecode(value: String): String =
-        buildString {
-            var i = 0
-            while (i < value.length) {
-                when {
-                    value[i] == '%' && i + 2 < value.length -> {
-                        val hex = value.substring(i + 1, i + 3)
-                        append(hex.toInt(16).toChar())
-                        i += 3
-                    }
+    private fun urlDecode(value: String): String = decodeFormComponent(value)
+}
 
-                    value[i] == '+' -> {
-                        append(' ')
-                        i++
-                    }
+/**
+ * Decodes an `application/x-www-form-urlencoded` value. Percent-escapes are octets of the UTF-8 encoding (WHATWG URL,
+ * application/x-www-form-urlencoded), so they are collected as bytes and decoded together: decoding each escape as its
+ * own character would turn a multi-byte character (a Dutch `ë` in a credential) into two Latin-1 characters and break
+ * every proof computed over the presentation.
+ */
+internal fun decodeFormComponent(value: String): String {
+        val bytes = ArrayList<Byte>(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            val octet = if (c == '%' && i + 2 < value.length) value.substring(i + 1, i + 3).toIntOrNull(16) else null
+            when {
+                octet != null -> {
+                    bytes += octet.toByte()
+                    i += 3
+                }
 
-                    else -> {
-                        append(value[i])
-                        i++
-                    }
+                c == '+' -> {
+                    bytes += ' '.code.toByte()
+                    i++
+                }
+
+                else -> {
+                    // A literal character (unencoded non-ASCII included) contributes its own UTF-8 bytes.
+                    val end = if (c.isHighSurrogate() && i + 1 < value.length) i + 2 else i + 1
+                    value.substring(i, end).encodeToByteArray().forEach { bytes += it }
+                    i = end
                 }
             }
         }
+        return bytes.toByteArray().decodeToString()
 }

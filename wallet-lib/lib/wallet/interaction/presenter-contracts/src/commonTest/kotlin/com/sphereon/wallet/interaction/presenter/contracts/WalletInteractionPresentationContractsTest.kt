@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class WalletInteractionPresentationContractsTest {
     private val json = Json { encodeDefaults = true }
@@ -44,5 +45,22 @@ class WalletInteractionPresentationContractsTest {
         assertEquals("session-1", model.sessionId)
         assertFalse("IdkError" in transcript + failure)
         assertFalse("ktor" in transcript + failure)
+    }
+
+    @Test
+    fun credentialInfoAnnotationTextHasNeutralDisplayBounds() {
+        val maximum = WalletCredentialInfoAnnotation(
+            sectionId = "s".repeat(WalletCredentialInfoAnnotation.MAX_SECTION_ID_LENGTH),
+            title = "t".repeat(WalletCredentialInfoAnnotation.MAX_TITLE_LENGTH),
+            alternativeText = "a".repeat(WalletCredentialInfoAnnotation.MAX_ALTERNATIVE_TEXT_LENGTH),
+            languageTag = "l".repeat(WalletCredentialInfoAnnotation.MAX_LANGUAGE_TAG_LENGTH),
+        )
+        assertTrue(maximum.isWithinDisplayBounds())
+
+        assertFalse(WalletCredentialInfoAnnotation(sectionId = "s".repeat(WalletCredentialInfoAnnotation.MAX_SECTION_ID_LENGTH + 1)).isWithinDisplayBounds())
+        assertFalse(WalletCredentialInfoAnnotation(title = "t".repeat(WalletCredentialInfoAnnotation.MAX_TITLE_LENGTH + 1)).isWithinDisplayBounds())
+        assertFalse(WalletCredentialInfoAnnotation(alternativeText = "a".repeat(WalletCredentialInfoAnnotation.MAX_ALTERNATIVE_TEXT_LENGTH + 1)).isWithinDisplayBounds())
+        assertFalse(WalletCredentialInfoAnnotation(languageTag = "l".repeat(WalletCredentialInfoAnnotation.MAX_LANGUAGE_TAG_LENGTH + 1)).isWithinDisplayBounds())
+        assertFalse(WalletCredentialInfoAnnotation(title = " ").isWithinDisplayBounds())
     }
 }

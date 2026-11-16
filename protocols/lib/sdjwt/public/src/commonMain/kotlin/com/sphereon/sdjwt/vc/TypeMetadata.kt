@@ -18,8 +18,11 @@ package com.sphereon.sdjwt.vc
 
 import com.sphereon.core.compat.JsExportCompat
 import io.ktor.client.HttpClient
-import io.ktor.client.request.get
-import io.ktor.client.statement.readRawBytes
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.CancellationException
+import io.ktor.utils.io.readAvailable
 import io.ktor.http.isSuccess
 import kotlinx.serialization.json.Json
 
@@ -64,6 +67,10 @@ class UrlTypeMetadataResolver(
     private val httpClient: HttpClient,
     private val json: Json = Json { ignoreUnknownKeys = true },
 ) : TypeMetadataResolver {
+    // Clone the caller's configured client (including its egress policy) but do not
+    // automatically follow a redirect to an unchecked origin.
+    private val noRedirectClient = httpClient.config { followRedirects = false }
+
     override suspend fun resolve(vct: String): TypeMetadataResolutionResult {
         if (!supports(vct)) {
             return TypeMetadataResolutionResult.Failure(
@@ -72,44 +79,62 @@ class UrlTypeMetadataResolver(
         }
 
         return try {
-            val response = httpClient.get(vct)
-
-            if (!response.status.isSuccess()) {
-                return when (response.status.value) {
-                    404 -> {
-                        TypeMetadataResolutionResult.Failure(TypeMetadataResolutionError.NotFound)
-                    }
-
-                    else -> {
-                        TypeMetadataResolutionResult.Failure(
-                            TypeMetadataResolutionError.NetworkError(
-                                "HTTP ${response.status.value}: ${response.status.description}",
-                            ),
+            noRedirectClient.prepareGet(vct).execute { response ->
+                if (!response.status.isSuccess()) {
+                    response.bodyAsChannel().cancel(null)
+                    return@execute when (response.status.value) {
+                        404 -> TypeMetadataResolutionResult.Failure(TypeMetadataResolutionError.NotFound)
+                        else -> TypeMetadataResolutionResult.Failure(
+                            TypeMetadataResolutionError.NetworkError("HTTP ${response.status.value}: ${response.status.description}"),
                         )
                     }
                 }
+                val declared = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                if (declared != null && (declared < 0 || declared > MAX_TYPE_METADATA_BYTES)) {
+                    response.bodyAsChannel().cancel(null)
+                    return@execute TypeMetadataResolutionResult.Failure(TypeMetadataResolutionError.InvalidFormat("Type metadata exceeds the byte limit"))
+                }
+                val channel = response.bodyAsChannel()
+                val buffer = ByteArray(8 * 1024)
+                val chunks = mutableListOf<ByteArray>()
+                var total = 0
+                try {
+                    while (true) {
+                        val count = channel.readAvailable(buffer)
+                        if (count < 0) break
+                        if (count == 0) continue
+                        if (count > MAX_TYPE_METADATA_BYTES - total) {
+                            channel.cancel(null)
+                            return@execute TypeMetadataResolutionResult.Failure(TypeMetadataResolutionError.InvalidFormat("Type metadata exceeds the byte limit"))
+                        }
+                        chunks += buffer.copyOf(count)
+                        total += count
+                    }
+                } catch (failure: Throwable) {
+                    channel.cancel(null)
+                    throw failure
+                }
+                if (total == 0) return@execute TypeMetadataResolutionResult.Failure(TypeMetadataResolutionError.InvalidFormat("Empty response body"))
+                val body = ByteArray(total)
+                var offset = 0
+                for (chunk in chunks) { chunk.copyInto(body, offset); offset += chunk.size }
+                val metadata = json.decodeFromString<SdJwtVcTypeMetadata>(body.decodeToString())
+                TypeMetadataResolutionResult.Success(metadata, body)
             }
-
-            val body = response.readRawBytes()
-            if (body.isEmpty()) {
-                return TypeMetadataResolutionResult.Failure(
-                    TypeMetadataResolutionError.InvalidFormat("Empty response body"),
-                )
-            }
-
-            val metadata = json.decodeFromString<SdJwtVcTypeMetadata>(body.decodeToString())
-            TypeMetadataResolutionResult.Success(metadata, body)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             TypeMetadataResolutionResult.Failure(
                 TypeMetadataResolutionError.NetworkError(
-                    message = "Failed to resolve type metadata: ${expected.message}",
-                    cause = expected,
+                    message = "Failed to resolve type metadata: ${expected.message}", cause = expected,
                 ),
             )
         }
     }
 
     override fun supports(vct: String): Boolean = vct.startsWith("https://", ignoreCase = true)
+
+    private companion object { const val MAX_TYPE_METADATA_BYTES = 1024 * 1024 }
 }
 
 /**

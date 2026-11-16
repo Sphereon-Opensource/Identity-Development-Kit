@@ -15,6 +15,14 @@ kotlin {
             dependencies {
                 api(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-compat-annotations:$version" else project(":lib-core-compat-annotations"))
                 api(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-public:$version" else project(":lib-core-api-public"))
+                // Shared with protocol trust decisions; keep the credential type key below platform.
+                api(
+                    if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") {
+                        "com.sphereon.idk:lib-openid-oid4vp-common-public:$version"
+                    } else {
+                        project(":lib-openid-oid4vp-common-public")
+                    },
+                )
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.core)
             }
         }

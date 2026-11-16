@@ -12,6 +12,11 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.credential.claims.mapper.impl.mapper.ClaimsMappingServiceImpl
+import com.sphereon.credential.claims.mapper.impl.resolver.W3cVcClaimResolver
+import com.sphereon.jsonld.JsonLdError
+import com.sphereon.jsonld.loader.BuiltInContextLinkedDataDocumentLoader
+import com.sphereon.jsonld.loader.DefaultBuiltInContextRegistry
+import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
 import com.sphereon.credential.claims.mapper.impl.resolver.MdocClaimResolver
 import com.sphereon.credential.claims.mapper.impl.resolver.SdJwtClaimResolver
 import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
@@ -78,6 +83,7 @@ import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustResolver
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
 import com.sphereon.wallet.interaction.WalletCredentialRequirement
+import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletCredentialSelection
 import com.sphereon.wallet.interaction.WalletCredentialSelectionRequest
 import com.sphereon.wallet.interaction.WalletCredentialSetRequirement
@@ -88,6 +94,7 @@ import com.sphereon.wallet.interaction.WalletInteractionAction
 import com.sphereon.wallet.interaction.WalletInteractionCompletionTransport
 import com.sphereon.wallet.interaction.WalletInteractionActivityType
 import com.sphereon.wallet.interaction.WalletInteractionContext
+import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
 import com.sphereon.wallet.interaction.ProtocolExecutionOwner
 import com.sphereon.wallet.interaction.WalletInteractionFlowKind
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
@@ -129,6 +136,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
@@ -554,7 +562,9 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                         WalletEntryPoint.rawQr("openid4vp://?client_id=verifier"),
                     ).state
             val counterparty = requireNotNull(state.counterparty)
-            assertEquals("verifier", counterparty.displayName)
+            // The client_id is the identifier only: it is never stored as a name the verifier stated.
+            assertEquals("verifier", counterparty.identifier)
+            assertNull(counterparty.displayName)
             assertNull(counterparty.displayNameSource)
             assertNull(counterparty.detail)
             assertNull(counterparty.detail?.legalName)
@@ -1192,6 +1202,60 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
     }
 
     @Test
+    fun securityContextUsesOnlyExplicitHolderKeyAndNeverGuessesFromCredentialRecord() = runTest {
+        val base = walletCredentialRecord("pid-record", CredentialFormat.SD_JWT_VC,
+            setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")))
+        val second = base.instances.single().copy(id = "older-instance", holderKeyRef = KeyRef(alias = "other-holder"),
+            issuedAt = kotlin.time.Instant.DISTANT_PAST)
+        val resolver = WalletStoreOid4vpCredentialResolver(RecordingWalletCredentialStore(base.copy(instances = base.instances + second)))
+        val state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true)).copy(
+            disclosure = com.sphereon.wallet.interaction.WalletDisclosureSummary(selectedCredentialIds = listOf("pid-record")),
+        )
+        assertNull(resolver.resolve(walletContext(), state).keyRef,
+            "a selected record is not authority for choosing among its instance holder keys")
+        val explicit = walletContext(attributes = mapOf(Oid4vpPresentationSecurityAttributes.KEY_REF to "trusted-key-ref"))
+        assertEquals("trusted-key-ref", resolver.resolve(explicit, state).keyRef)
+    }
+
+    @Test
+    fun selectionProjectsFederationOnlyAuthorityWithoutClaimingTrustOutcome() {
+        val federation = com.sphereon.openid.oid4vp.dcql.DcqlTrustedAuthority("openid_federation", listOf("https://anchor.example"))
+        val other = com.sphereon.openid.oid4vp.dcql.DcqlTrustedAuthority("etsi_tl", listOf("https://example.org/list.xml"))
+        fun selection(authorities: List<com.sphereon.openid.oid4vp.dcql.DcqlTrustedAuthority>?) =
+            DcqlQuery(credentials = listOf(DcqlCredentialQuery(id = "identity", format = "dc+sd-jwt",
+                meta = sdJwtVcMeta("https://example.com/pid"), trusted_authorities = authorities)))
+                .toCredentialSelectionRequest(emptyMap()).requirements.single().requiresFederationAuthority
+        assertTrue(selection(listOf(federation)))
+        assertFalse(selection(null))
+        assertFalse(selection(listOf(federation, other)))
+        assertFalse(selection(listOf(other)))
+    }
+
+    @Test
+    fun trustedAuthorityIsRequiredBeforeConsentAndRecheckedOnShare() = runTest {
+        val store = RecordingWalletCredentialStore(walletCredentialRecord(
+            id = "pid-record", format = CredentialFormat.SD_JWT_VC,
+            typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+            raw = "raw-pid",
+        ))
+        var admitted = true
+        val resolver = WalletStoreOid4vpCredentialResolver(store, authorityMatcher = Oid4vpCredentialAuthorityMatcher { _, _, _ -> admitted })
+        val query = DcqlCredentialQuery(id = "identity", format = "dc+sd-jwt",
+            meta = sdJwtVcMeta("https://example.com/pid"),
+            trusted_authorities = listOf(com.sphereon.openid.oid4vp.dcql.DcqlTrustedAuthority("openid_federation", listOf("https://anchor.example"))))
+        val request = resolvedRequest(query)
+        assertEquals(listOf("pid-record"), resolver.candidateCredentialIds(walletContext(), request)["identity"])
+        admitted = false
+        assertEquals(emptyList(), resolver.candidateCredentialIds(walletContext(), request)["identity"])
+        kotlin.test.assertFailsWith<IllegalStateException> {
+            resolver.resolveSelectedCredentials(walletContext(), credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true)), request,
+                mapOf("identity" to listOf("pid-record")))
+        }
+        val absent = WalletStoreOid4vpCredentialResolver(store)
+        assertEquals(emptyList(), absent.candidateCredentialIds(walletContext(), request)["identity"])
+    }
+
+    @Test
     fun walletStoreCandidateResolverMatchesSdJwtVctWithoutOpeningBodies() =
         runTest {
             val store =
@@ -1463,8 +1527,16 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
-    fun walletStoreCandidateResolverMatchesW3cTypeValuesWithoutOpeningBodies() =
+    fun walletStoreCandidateResolverMatchesW3cTypeValuesOnTheExpandedTypes() =
         runTest {
+            // type_values carry the types after @context is applied (OpenID4VP 1.0 B.1.1), so the holder opens the body
+            // to expand the credential's own types: VerifiableCredential becomes its VCDM IRI, and EmployeeCredential,
+            // which the VCDM 1.1 context does not define, stays as written.
+            val vc =
+                """{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","EmployeeCredential"],""" +
+                    """"issuer":"https://issuer.example","credentialSubject":{"id":"https://holder.example/id"}}"""
+            val header = """{"alg":"ES256","typ":"JWT"}""".encodeToByteArray().encodeToBase64Url()
+            val payload = """{"vc":$vc}""".encodeToByteArray().encodeToBase64Url()
             val store =
                 RecordingWalletCredentialStore(
                     walletCredentialRecord(
@@ -1475,22 +1547,111 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                                 credentialTypeRef(CredentialFormat.JWT_VC_JSON, CredentialTypeRefKind.W3C_VC_TYPE, "VerifiableCredential"),
                                 credentialTypeRef(CredentialFormat.JWT_VC_JSON, CredentialTypeRefKind.W3C_VC_TYPE, "EmployeeCredential"),
                             ),
+                        raw = "$header.$payload.signature",
                     ),
                 )
             val resolver = WalletStoreOid4vpCredentialResolver(store)
-            val resolved =
+            val expanded =
                 resolvedRequest(
                     DcqlCredentialQuery(
                         id = "employee",
                         format = "jwt_vc_json",
-                        meta = w3cVcMeta(listOf("EmployeeCredential")),
+                        meta = w3cVcMeta(listOf("https://www.w3.org/2018/credentials#VerifiableCredential", "EmployeeCredential")),
+                    ),
+                )
+            val compact =
+                resolvedRequest(
+                    DcqlCredentialQuery(
+                        id = "employee",
+                        format = "jwt_vc_json",
+                        meta = w3cVcMeta(listOf("VerifiableCredential", "EmployeeCredential")),
                     ),
                 )
 
-            val candidates = resolver.candidateCredentialIds(context = walletContext(), resolvedRequest = resolved)
+            assertEquals(mapOf("employee" to listOf("employee-record")), resolver.candidateCredentialIds(walletContext(), expanded))
+            assertEquals(listOf("employee-record"), store.credentialReads)
+            assertEquals(mapOf("employee" to emptyList()), resolver.candidateCredentialIds(walletContext(), compact))
+        }
 
-            assertEquals(mapOf("employee" to listOf("employee-record")), candidates)
-            assertEquals(emptyList(), store.credentialReads)
+    /**
+     * Type expansion opens the credential inside the holder's own wallet, which is not a disclosure: matching a W3C
+     * query with `type_values` and a claim sends nothing anywhere. Every `@context` comes from the bundled loader, so
+     * the network-facing loader behind it is never asked, and no context IRI the loader sees carries a claim value.
+     */
+    @Test
+    fun walletStoreCandidateMatchingSendsNoClaimValueAndFetchesNothing() =
+        runTest {
+            val claimValue = "claim-value-7f3a9c"
+            val vc =
+                """{"@context":["https://www.w3.org/ns/credentials/v2","https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"],""" +
+                    """"type":["VerifiableCredential","OpenBadgeCredential"],"issuer":"https://issuer.example",""" +
+                    """"credentialSubject":{"id":"https://holder.example/id","name":"$claimValue","contact":[{"email":"synthetic@example.test"}]}}"""
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "badge-record",
+                        format = CredentialFormat.VC,
+                        typeRefs =
+                            setOf(
+                                credentialTypeRef(CredentialFormat.VC, CredentialTypeRefKind.W3C_VC_TYPE, "VerifiableCredential"),
+                                credentialTypeRef(CredentialFormat.VC, CredentialTypeRefKind.W3C_VC_TYPE, "OpenBadgeCredential"),
+                            ),
+                        raw = vc,
+                    ),
+                )
+            val network = mutableListOf<String>()
+            val outbound = LinkedDataDocumentLoader { iri ->
+                network += iri
+                Err(JsonLdError.LoadingDocumentFailed(iri, "network access is not allowed in this test"))
+            }
+            val requested = mutableListOf<String>()
+            val bundled = BuiltInContextLinkedDataDocumentLoader(DefaultBuiltInContextRegistry(), next = outbound)
+            val recordingLoader = LinkedDataDocumentLoader { iri ->
+                requested += iri
+                bundled.loadDocument(iri)
+            }
+            val claimResolvers: Set<com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver> = setOf(W3cVcClaimResolver())
+            val resolver =
+                WalletStoreOid4vpCredentialResolver(
+                    credentialStore = store,
+                    credentialClaimValuesResolver =
+                        WalletCredentialClaimValuesResolver(
+                            claimsMappingService = ClaimsMappingServiceImpl(claimResolvers),
+                            credentialClaimResolvers = claimResolvers,
+                        ),
+                    w3cTypeContextLoader = recordingLoader,
+                )
+            val query =
+                DcqlCredentialQuery(
+                    id = "badge",
+                    format = "vc",
+                    meta =
+                        w3cVcMeta(
+                            listOf(
+                                "https://www.w3.org/2018/credentials#VerifiableCredential",
+                                "https://purl.imsglobal.org/spec/vc/ob/vocab.html#OpenBadgeCredential",
+                            ),
+                        ),
+                    claims = listOf(
+                        DcqlClaimQuery(path = claimsPathPointer("credentialSubject", "name")),
+                        DcqlClaimQuery(path = ClaimsPathPointer(listOf(JsonPrimitive("credentialSubject"), JsonPrimitive("contact"), JsonPrimitive(0), JsonPrimitive("email")))),
+                    ),
+                )
+
+            val candidates = resolver.candidateCredentialIds(walletContext(), resolvedRequest(query))
+
+            assertEquals(mapOf("badge" to listOf("badge-record")), candidates)
+            for (index in listOf(JsonNull, JsonPrimitive(1), JsonPrimitive("0"))) {
+                val path = ClaimsPathPointer(listOf(JsonPrimitive("credentialSubject"), JsonPrimitive("contact"), index, JsonPrimitive("email")))
+                val candidateIds = resolver.candidateCredentialIds(
+                    walletContext(),
+                    resolvedRequest(query.copy(claims = listOf(DcqlClaimQuery(path = path)))),
+                )
+                assertEquals(mapOf("badge" to if (index == JsonNull) listOf("badge-record") else emptyList()), candidateIds)
+            }
+            assertEquals(emptyList(), network, "every context must come from the bundled loader")
+            assertTrue(requested.isNotEmpty(), "the holder expands the credential's types through its contexts")
+            assertTrue(requested.none { claimValue in it }, "no context request may carry a claim value: $requested")
         }
 
     @Test
@@ -1573,6 +1734,100 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun walletStoreResolverOffersAndSelectsAVcCoseCredentialForAVcCoseQuery() =
+        runTest {
+            val verificationMethod = "did:example:wallet-holder#key-1"
+            val document =
+                """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],""" +
+                    """"issuer":"https://issuer.example","credentialSubject":{"id":"did:example:wallet-holder","name":"Alice"}}"""
+            val raw = vcCoseWireValue(document)
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "employee-cose-record",
+                        format = CredentialFormat.VC_COSE,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.VC_COSE, CredentialTypeRefKind.W3C_VC_TYPE, "EmployeeCredential")),
+                        raw = raw,
+                        holderKid = verificationMethod,
+                    ),
+                    walletCredentialRecord(
+                        id = "employee-jwt-record",
+                        format = CredentialFormat.VC_JWT,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.VC_JWT, CredentialTypeRefKind.W3C_VC_TYPE, "EmployeeCredential")),
+                        holderKid = verificationMethod,
+                    ),
+                )
+            val claimResolvers: Set<com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver> = setOf(W3cVcClaimResolver())
+            val resolver =
+                WalletStoreOid4vpCredentialResolver(
+                    credentialStore = store,
+                    holderIdentityResolver = WalletHolderIdentityResolver { _, _ -> "did:example:wallet-holder" },
+                    holderVerificationMethodResolver =
+                        WalletHolderVerificationMethodResolver { _, _ ->
+                            WalletHolderVerificationMethod(
+                                value = verificationMethod,
+                                controller = "did:example:wallet-holder",
+                                kind = WalletHolderIdentifierKind.DID_VERIFICATION_METHOD,
+                                signingAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                            )
+                        },
+                    credentialClaimValuesResolver =
+                        WalletCredentialClaimValuesResolver(
+                            claimsMappingService = ClaimsMappingServiceImpl(claimResolvers),
+                            credentialClaimResolvers = claimResolvers,
+                        ),
+                )
+            val query =
+                DcqlCredentialQuery(
+                    id = "employee",
+                    format = "vc+cose",
+                    meta = w3cVcMeta(listOf("https://www.w3.org/2018/credentials#VerifiableCredential")),
+                    claims = listOf(DcqlClaimQuery(path = claimsPathPointer("credentialSubject", "name"))),
+                )
+
+            assertEquals(mapOf("employee" to listOf("employee-cose-record")), resolver.candidateCredentialIds(walletContext(), resolvedRequest(query)))
+            val missingClaim = query.copy(claims = listOf(DcqlClaimQuery(path = claimsPathPointer("credentialSubject", "degree"))))
+            assertEquals(mapOf("employee" to emptyList()), resolver.candidateCredentialIds(walletContext(), resolvedRequest(missingClaim)))
+
+            val selected =
+                resolver.resolveSelectedCredentials(
+                    context = walletContext(),
+                    state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true)),
+                    resolvedRequest = resolvedRequest(query),
+                    selectedCredentialIdsByRequirement = mapOf("employee" to listOf("employee-cose-record")),
+                ).single()
+
+            assertEquals(CredentialFormat.VC_COSE, selected.credentialFormat)
+            assertEquals(JsonPrimitive(raw), selected.presentation, "the stored COSE_Sign1 wire value is handed to the holder unchanged")
+            assertEquals("did:example:wallet-holder", selected.holderId)
+            assertEquals(verificationMethod, selected.holderVerificationMethod)
+            assertEquals(SignatureAlgorithm.ECDSA_SHA256, selected.holderSigningAlgorithm)
+            assertEquals(
+                com.sphereon.openid.oid4vp.holder.HolderJwtVpSigningIdentifier.DidVerificationMethod(verificationMethod),
+                selected.holderJwtVpSigningIdentifier,
+            )
+        }
+
+    private fun vcCoseWireValue(document: String): String {
+        val cose =
+            com.sphereon.crypto.core.cose.CoseSign1<Any>(
+                protectedHeader =
+                    com.sphereon.crypto.core.cose.CoseHeaderCbor(
+                        alg = com.sphereon.crypto.core.cose.CoseAlgorithm.ES256,
+                        contentType = com.sphereon.cbor.CborString(com.sphereon.openid.oid4vc.common.vcdm.VcCose.CONTENT_TYPE),
+                        kid = com.sphereon.cbor.CborByteString("https://issuer.example#key-1".encodeToByteArray()),
+                        typ = com.sphereon.cbor.CborString(com.sphereon.openid.oid4vc.common.vcdm.VcCose.MEDIA_TYPE),
+                    ),
+                unprotectedHeader = null,
+                payload = com.sphereon.cbor.CborByteString(document.encodeToByteArray()),
+                signature = com.sphereon.cbor.CborByteString(ByteArray(64) { 3 }),
+            )
+        val bytes = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl().encode(cose)
+        assertTrue(bytes.isOk)
+        return com.sphereon.openid.oid4vc.common.vcdm.VcCose.wireValue(bytes.value)
+    }
+
+    @Test
     fun walletStoreSelectedResolverChoosesDataIntegritySuiteFromExactKeyAlgorithmAndVerifierMetadata() =
         runTest {
             val verificationMethod = "https://holder.example/jwks#p256"
@@ -1580,8 +1835,8 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                 RecordingWalletCredentialStore(
                     walletCredentialRecord(
                         id = "employee-ldp-record",
-                        format = CredentialFormat.LDP_VC,
-                        typeRefs = setOf(credentialTypeRef(CredentialFormat.LDP_VC, CredentialTypeRefKind.W3C_VC_TYPE, "EmployeeCredential")),
+                        format = CredentialFormat.VC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.VC, CredentialTypeRefKind.W3C_VC_TYPE, "EmployeeCredential")),
                         raw = """{"@context":"https://www.w3.org/ns/credentials/v2","type":["VerifiableCredential","EmployeeCredential"],"issuer":"https://issuer.example","credentialSubject":{"id":"https://holder.example/id"}}""",
                         holderKid = verificationMethod,
                     ),
@@ -1601,13 +1856,13 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                         },
                 )
             val request =
-                resolvedRequest(DcqlCredentialQuery(id = "employee", format = "ldp_vc", meta = w3cVcMeta(listOf("EmployeeCredential"))))
+                resolvedRequest(DcqlCredentialQuery(id = "employee", format = "vc", meta = w3cVcMeta(listOf("EmployeeCredential"))))
                     .copy(
                         clientMetadata =
                             ClientMetadata(
                                 vpFormatsSupported =
                                     mapOf(
-                                        "ldp_vc" to
+                                        "vc" to
                                             VpFormatInfo(
                                                 proofTypeValues = listOf("DataIntegrityProof"),
                                                 cryptosuiteValues = listOf("eddsa-rdfc-2022", "ecdsa-rdfc-2019"),
@@ -2631,12 +2886,159 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun nestedPresentationExecutorParsesASignedRequestPassedByValueThroughTheVerifyingHolderParser() =
+        runTest {
+            val iaRequest =
+                RecordingOid4vpHolderService.defaultResolvedRequest().let { resolved ->
+                    resolved.copy(
+                        request =
+                            resolved.request.copy(
+                                responseMode = "ia_post",
+                                additionalParameters = mapOf("expected_origins" to JsonArray(listOf(JsonPrimitive("https://as.example")))),
+                            ),
+                    )
+                }
+            val holder = RecordingOid4vpHolderService(resolvedRequest = iaRequest)
+            val executor = Oid4vpNestedPresentationExecutor(holder, RecordingSelectedCredentialResolver(), preparedOnlyHolderBindingProvider, candidateResolver = nestedCandidates("identity" to listOf("cred-1")))
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("s1"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                    privateSessionStore = RecordingPrivateSessionStore(),
+                )
+            val state =
+                WalletInteractionState(
+                    sessionId = WalletInteractionSessionId("s1"),
+                    walletUnitId = "wallet",
+                    status = WalletInteractionStatus.CredentialSelection,
+                    flowKind = WalletInteractionFlowKind.CredentialPresent,
+                    protocol = WalletProtocol.OID4VP,
+                    adapterId = Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID,
+                )
+            val request =
+                WalletNestedPresentationRequest(
+                    protocol = WalletProtocol.OID4VP,
+                    interactionType = "urn:openid:dcp:ia:openid4vp_presentation",
+                    requestObject = buildJsonObject { put("request", JsonPrimitive("eyJhbGciOiJFUzI1NiJ9.e30.c2ln")) },
+                    interactiveAuthorizationEndpoint = "https://as.example/tenant/iae",
+                )
+
+            val result = executor.preparePresentation(context, state, request)
+
+            assertTrue(result is WalletNestedPresentationExecutionResult.Success)
+            assertEquals("openid4vp://?request=eyJhbGciOiJFUzI1NiJ9.e30.c2ln", holder.lastParsedRequestUri)
+        }
+
+    @Test
+    fun nestedPresentationSignsExactlyTheSelectionAndKeyBindingIatItsApprovalWasPreparedWith() =
+        runTest {
+            val iaRequest =
+                RecordingOid4vpHolderService.defaultResolvedRequest().let { resolved ->
+                    resolved.copy(
+                        request =
+                            resolved.request.copy(
+                                responseMode = "ia_post",
+                                additionalParameters = mapOf("expected_origins" to JsonArray(listOf(JsonPrimitive("https://as.example")))),
+                            ),
+                    )
+                }
+            val holder =
+                RecordingOid4vpHolderService(
+                    submissionResult = SubmissionResult.InteractiveAuthorization(buildJsonObject { put("vp_token", JsonPrimitive("vp")) }),
+                    resolvedRequest = iaRequest,
+                )
+            val prepared = mutableListOf<Long?>()
+            val applied = mutableListOf<Long?>()
+            val operations = listOf(WalletApprovalOperation(keyRef = "holder-key", operationHash = "sha256:kb-jwt"))
+            val binding =
+                object : Oid4vpSdJwtHolderBindingProvider {
+                    override suspend fun prepareHolderBinding(request: Oid4vpSdJwtHolderBindingRequest): IdkResult<List<WalletApprovalOperation>, IdkError> {
+                        prepared += request.issuedAtEpochSeconds
+                        return Ok(operations)
+                    }
+
+                    override suspend fun applyHolderBinding(request: Oid4vpSdJwtHolderBindingRequest): IdkResult<List<SelectedCredential>, IdkError> {
+                        applied += request.issuedAtEpochSeconds
+                        return Ok(request.selectedCredentials)
+                    }
+                }
+            val resolver = RecordingSelectedCredentialResolver()
+            val executor = Oid4vpNestedPresentationExecutor(holder, resolver, binding, candidateResolver = nestedCandidates("identity" to listOf("cred-1")))
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("s1"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                    privateSessionStore = RecordingPrivateSessionStore(),
+                )
+            val state =
+                WalletInteractionState(
+                    sessionId = WalletInteractionSessionId("s1"),
+                    walletUnitId = "wallet",
+                    status = WalletInteractionStatus.CredentialSelection,
+                    flowKind = WalletInteractionFlowKind.CredentialPresent,
+                    protocol = WalletProtocol.OID4VP,
+                    adapterId = Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID,
+                )
+            val request =
+                WalletNestedPresentationRequest(
+                    protocol = WalletProtocol.OID4VP,
+                    interactionType = "urn:openid:dcp:ia:openid4vp_presentation",
+                    requestObject =
+                        buildJsonObject {
+                            put("client_id", JsonPrimitive("verifier"))
+                            put("response_type", JsonPrimitive("vp_token"))
+                            put("response_mode", JsonPrimitive("ia_post"))
+                        },
+                    interactiveAuthorizationEndpoint = "https://as.example/tenant/iae",
+                )
+            assertTrue(executor.preparePresentation(context, state, request) is WalletNestedPresentationExecutionResult.Success)
+
+            val approval =
+                executor.preparePresentationApproval(context, state, WalletInteractionAction.selectCredentials(WalletCredentialSelection(mapOf("identity" to listOf("cred-1")))))
+
+            assertTrue(approval is WalletNestedPresentationExecutionResult.Success)
+            assertEquals(operations, approval.value)
+            val iat = assertNotNull(prepared.single())
+
+            // The approval action carries no selection; the kept selection and iat are used.
+            resolver.lastSelection = emptyMap()
+            val response = executor.createPresentationResponse(context, state, WalletInteractionAction.continueFlow())
+
+            assertTrue(response is WalletNestedPresentationExecutionResult.Success)
+            assertEquals(listOf<Long?>(iat), applied)
+            assertEquals(mapOf("identity" to listOf("cred-1")), resolver.lastSelection)
+        }
+
+    @Test
     fun nestedPresentationExecutorCreatesIaeResponseWithoutSubmittingToVerifier() =
         runTest {
             val privateStore = RecordingPrivateSessionStore()
-            val holder = RecordingOid4vpHolderService()
+            val endpoint = "https://as.example/tenant/iae"
+            val iaRequest =
+                RecordingOid4vpHolderService.defaultResolvedRequest().let { resolved ->
+                    resolved.copy(
+                        request =
+                            resolved.request.copy(
+                                responseMode = "ia_post",
+                                additionalParameters = mapOf("expected_origins" to JsonArray(listOf(JsonPrimitive("https://as.example")))),
+                            ),
+                    )
+                }
+            val holder =
+                RecordingOid4vpHolderService(
+                    submissionResult =
+                        SubmissionResult.InteractiveAuthorization(
+                            buildJsonObject {
+                                put("vp_token", JsonPrimitive("vp-token-secret"))
+                                put("state", JsonPrimitive("state"))
+                            },
+                        ),
+                    resolvedRequest = iaRequest,
+                )
             val resolver = RecordingSelectedCredentialResolver()
-            val executor = Oid4vpNestedPresentationExecutor(holder, resolver, preparedOnlyHolderBindingProvider)
+            val executor = Oid4vpNestedPresentationExecutor(holder, resolver, preparedOnlyHolderBindingProvider, candidateResolver = nestedCandidates("identity" to listOf("cred-1")))
             val context =
                 WalletInteractionContext(
                     sessionId = WalletInteractionSessionId("s1"),
@@ -2656,15 +3058,26 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             val request =
                 WalletNestedPresentationRequest(
                     protocol = WalletProtocol.OID4VP,
-                    interactionType = "urn:openid:dcp:iae:openid4vp_presentation",
+                    interactionType = "urn:openid:dcp:ia:openid4vp_presentation",
                     requestObject =
                         buildJsonObject {
                             put("client_id", JsonPrimitive("verifier"))
                             put("response_type", JsonPrimitive("vp_token"))
-                            put("response_mode", JsonPrimitive("iae_post"))
+                            put("response_mode", JsonPrimitive("ia_post"))
                             put("state", JsonPrimitive("state"))
                         },
+                    interactiveAuthorizationEndpoint = endpoint,
                 )
+
+            // Without the endpoint there is nothing to bind the presentation to.
+            assertTrue(executor.preparePresentation(context, state, request.copy(interactiveAuthorizationEndpoint = null)) is WalletNestedPresentationExecutionResult.Failed)
+
+            // A wallet that holds nothing the request asks for ends the interaction with a clear reason.
+            val unmatched =
+                Oid4vpNestedPresentationExecutor(holder, resolver, preparedOnlyHolderBindingProvider)
+                    .preparePresentation(context, state, request)
+            assertTrue(unmatched is WalletNestedPresentationExecutionResult.Failed)
+            assertEquals(WalletInteractionFailureCodes.OID4VP_SELECTION_UNSATISFIABLE, unmatched.code)
 
             val challengeResult = executor.preparePresentation(context, state, request)
 
@@ -2694,8 +3107,16 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                     ?.trim('"')
             )
             assertEquals(null, responseResult.value.response["code"])
-            assertEquals(0, holder.submitCalls)
+            // The holder shapes the openid4vp_response for the Interactive Authorization endpoint; it posts nothing itself.
+            assertEquals(1, holder.submitCalls)
+            assertEquals(endpoint, holder.submittedRequest?.interactiveAuthorizationEndpoint)
             assertEquals(mapOf("identity" to listOf("cred-1")), resolver.lastSelection)
+        }
+
+    private fun nestedCandidates(vararg byRequirement: Pair<String, List<String>>): Oid4vpCredentialCandidateResolver =
+        object : Oid4vpCredentialCandidateResolver {
+            override suspend fun candidateCredentialIds(context: WalletInteractionContext, resolvedRequest: ResolvedOid4vpRequest): Map<String, List<String>> =
+                byRequirement.toMap()
         }
 
     private fun context(securityGate: WalletSecurityGate): WalletInteractionContext =
@@ -2935,6 +3356,7 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         var errorSubmitCalls: Int = 0
         var submittedError: AuthorizationErrorResponse? = null
         var submitCalls: Int = 0
+        var submittedRequest: ResolvedOid4vpRequest? = null
         var submittedResponseMode: ResponseMode? = null
         var submittedJarmOptions: JarmOptions? = null
         var createdSelectedCredentials: List<SelectedCredential> = emptyList()
@@ -2995,13 +3417,14 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             jarmOptions: JarmOptions?,
         ): IdkResult<SubmissionResult, IdkError> {
             submitCalls += 1
+            submittedRequest = resolvedRequest
             submittedResponseMode = responseMode
             submittedJarmOptions = jarmOptions
             return submitError?.let { Err(it).asResult() } ?: Ok(submissionResult).asResult()
         }
 
         companion object {
-            private fun defaultResolvedRequest(): ResolvedOid4vpRequest {
+            fun defaultResolvedRequest(): ResolvedOid4vpRequest {
                 val authorizationRequest =
                     AuthorizationRequest(
                         clientId = "verifier",

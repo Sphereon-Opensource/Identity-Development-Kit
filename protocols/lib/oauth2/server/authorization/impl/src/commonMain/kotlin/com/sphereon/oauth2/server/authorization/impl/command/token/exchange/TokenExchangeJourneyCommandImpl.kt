@@ -168,11 +168,16 @@ class TokenExchangeJourneyCommandImpl(
         val tokenRequest = authenticator.parse(args, timings).getOrElse { return Err(it.asProtocolError()) }
         val parameters = tokenRequest.grantParameters as? GrantParameters.TokenExchange
             ?: return Err(AuthorizationServerError.ServerError(details = "Token exchange journey received a different grant type"))
+        // RFC 8693 §2.1: the exchanging client identifies itself as at any token endpoint request (RFC 6749 §3.2.1).
+        // Only the OID4VCI pre-authorized code grant may be redeemed anonymously.
+        val requestedClientId =
+            tokenRequest.clientId?.takeIf(String::isNotBlank)
+                ?: return Err(AuthorizationServerError.InvalidClient(details = "The token-exchange grant requires client_id"))
         val authenticated = authenticator.authenticate(args, tokenRequest, tenantId, timings).getOrElse { return Err(it.asProtocolError()) }
         val context = authenticated.context
         return Ok(
             ClientAuthenticatedExchange(
-                requestedClientId = tokenRequest.clientId,
+                requestedClientId = requestedClientId,
                 clientAuthorization = authenticated.clientAuthorization,
                 sender =
                     TokenExchangeSender(

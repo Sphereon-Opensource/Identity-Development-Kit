@@ -14,6 +14,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.openid.oid4vp.common.CredentialFormat
 import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
+import com.sphereon.openid.oid4vp.holder.presentationAudience
 import com.sphereon.openid.oid4vp.holder.SelectedCredential
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.sdjwt.SdJwtCodec
@@ -85,8 +86,10 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
     override suspend fun prepareHolderBinding(
         request: Oid4vpSdJwtHolderBindingRequest,
     ): IdkResult<List<WalletApprovalOperation>, IdkError> {
+        val transactionBindings = prepareTransactionDataBindings(request).getOrElse { return Err(it) }
         val nonce = request.request.request.nonce
-        val audience = request.request.verifierInfo.clientId
+        val audience = request.request.presentationAudience(CredentialFormat.SD_JWT_VC.value)
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP SD-JWT holder binding requires a presentation audience"))
         val operations = mutableListOf<WalletApprovalOperation>()
         for (credential in request.selectedCredentials) {
             val holderKeyAlias = credential.holderKeyRef
@@ -101,6 +104,7 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
                     nonce = nonce,
                     holderKeyAlias = holderKeyAlias,
                     issuedAtEpochSeconds = request.issuedAtEpochSeconds,
+                    transactionBinding = transactionBindings[credential.transactionCredentialId()],
                 ).getOrElse { return Err(it) }
             val prepared = secureComponentCryptoSurface.prepareSign(signing.signingRequest).getOrElse { return Err(it) }
             operations += WalletApprovalOperation(keyRef = signing.signingRequest.keyRef.keyRef ?: signing.signingRequest.keyRef.keyId, operationHash = prepared.digestBinding)
@@ -111,8 +115,10 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
     override suspend fun applyHolderBinding(
         request: Oid4vpSdJwtHolderBindingRequest,
     ): IdkResult<List<SelectedCredential>, IdkError> {
+        val transactionBindings = prepareTransactionDataBindings(request).getOrElse { return Err(it) }
         val nonce = request.request.request.nonce
-        val audience = request.request.verifierInfo.clientId
+        val audience = request.request.presentationAudience(CredentialFormat.SD_JWT_VC.value)
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP SD-JWT holder binding requires a presentation audience"))
         val bound = mutableListOf<SelectedCredential>()
         for (credential in request.selectedCredentials) {
             val holderKeyAlias = credential.holderKeyRef
@@ -134,6 +140,7 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
                     nonce = nonce,
                     holderKeyAlias = holderKeyAlias,
                     issuedAtEpochSeconds = request.issuedAtEpochSeconds,
+                    transactionBinding = transactionBindings[credential.transactionCredentialId()],
                 ).getOrElse { return Err(it) }
             val prepared = secureComponentCryptoSurface.prepareSign(signing.signingRequest).getOrElse { return Err(it) }
             val signature = secureComponentCryptoSurface.sign(prepared, signing.signingRequest).getOrElse { return Err(it) }
@@ -169,6 +176,7 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
         nonce: String,
         holderKeyAlias: String,
         issuedAtEpochSeconds: Long?,
+        transactionBinding: SdJwtTransactionBinding?,
     ): IdkResult<KeyBindingSigning, IdkError> {
         val attendedOperationBinding =
             operationBinding?.takeIf { it.isNotBlank() }
@@ -212,14 +220,20 @@ class SecureComponentOid4vpSdJwtHolderBindingProvider(
                 )
         verifyCredentialHolderKey(sdJwt.payload.undisclosedPayload, publicJwk).getOrElse { return Err(it) }
 
-        val keyBindingInput =
-            SdJwtPresentation.keyBindingInput(
+        val issuedAt = issuedAtEpochSeconds ?: Clock.System.now().epochSeconds
+        val keyBindingInput = if (transactionBinding == null) {
+            SdJwtPresentation.keyBindingInput(selection, audience, nonce, keyRef.algorithm, issuedAt)
+        } else {
+            SdJwtPresentation.keyBindingInputWithTransactionData(
                 selection = selection,
                 audience = audience,
                 nonce = nonce,
                 algorithm = keyRef.algorithm,
-                issuedAtEpochSeconds = issuedAtEpochSeconds ?: Clock.System.now().epochSeconds,
+                issuedAtEpochSeconds = issuedAt,
+                transactionDataHashes = transactionBinding.hashes,
+                transactionDataHashesAlg = transactionBinding.algorithm,
             )
+        }
         return Ok(
             KeyBindingSigning(
                 keyBindingInput = keyBindingInput,

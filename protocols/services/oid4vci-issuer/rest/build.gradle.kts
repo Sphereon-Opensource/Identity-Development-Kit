@@ -72,7 +72,7 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-blob-impl:$version" else project(":lib-data-store-blob-impl"))
                 implementation(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-blob-impl-memory:$version" else project(":lib-data-store-blob-impl-memory"))
 
-                // JSON-LD validation bindings — `VcLdJsonJwtFormatHandler` (in
+                // JSON-LD validation bindings — `VcLdJsonJwtFormatHandler` (the `vc+jwt` handler, in
                 // libOpenidOid4vciIssuerImpl) injects ValidateJsonLdContextServiceCommand
                 // and ValidateJsonLdSchemaServiceCommand. The standalone Ktor server's
                 // AppGraph in this module composes the full DI graph, so the binding

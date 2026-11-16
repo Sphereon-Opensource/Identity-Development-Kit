@@ -149,6 +149,24 @@ class SimpleParseTest {
             val request = (result as Ok).value
             assertEquals("test", request.clientId)
 
+            // OID4VCI 1.1 Interactive Authorization answers in the follow-up request to the challenge endpoint:
+            // ia_post and ia_post.jwt need no redirect_uri; another mode without one is still refused.
+            for (mode in listOf("ia_post", "ia_post.jwt")) {
+                val ia =
+                    command.parseAuthorizationRequest(
+                        requestUri = "openid4vp://?client_id=test&response_type=vp_token&response_mode=$mode&nonce=test123456",
+                        walletConfig = null,
+                    )
+                assertTrue(ia is Ok, "$mode without redirect_uri: $ia")
+                assertEquals(mode, (ia as Ok).value.responseMode)
+            }
+            val fragmentWithoutRedirect =
+                command.parseAuthorizationRequest(
+                    requestUri = "openid4vp://?client_id=test&response_type=vp_token&response_mode=fragment&nonce=test123456",
+                    walletConfig = null,
+                )
+            assertTrue(fragmentWithoutRedirect is com.sphereon.core.api.Err, fragmentWithoutRedirect.toString())
+
             val browserRequest =
                 command.parseDigitalCredentialsAuthorizationRequest(
                     request =

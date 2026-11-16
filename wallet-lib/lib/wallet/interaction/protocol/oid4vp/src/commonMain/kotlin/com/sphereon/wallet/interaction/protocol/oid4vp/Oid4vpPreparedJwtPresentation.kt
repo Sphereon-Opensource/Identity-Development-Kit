@@ -32,6 +32,7 @@ internal data class Oid4vpPreparedJwtPresentation(
     val mdocSigning: List<Oid4vpPreparedMdocSigning> = emptyList(),
     val baseOperationCount: Int = 0,
     val operations: List<WalletApprovalOperation>,
+    val dataIntegritySigning: List<Oid4vpPreparedDataIntegrityPresentation> = emptyList(),
     /** Unkeyed SHA-256 corruption detection, not authentication; persisted approval and HSM consumption remain authoritative. */
     val integrity: String = "",
 ) {
@@ -52,13 +53,24 @@ internal data class Oid4vpPreparedJwtPresentation(
             operationBinding == binding && resolvedRequest == request && selectedIds == ids &&
             selection == selectionFingerprint(credentials)) { "Prepared JWT presentation context changed" }
         require(now < expiresAt && issuedAt <= now && expiresAt <= issuedAt + 120) { "Prepared JWT presentation expired" }
-        require(prepared != null || mdocSigning.isNotEmpty())
+        val dataIntegrityProofs = dataIntegritySigning.flatMap { it.proofs }
+        require(prepared != null || mdocSigning.isNotEmpty() || dataIntegrityProofs.isNotEmpty())
+        require(dataIntegritySigning.all { it.proofs.isNotEmpty() })
+        require(dataIntegrityProofs.all { it.walletUnitId == walletUnitId && it.operationBinding == operationBinding })
+        require(
+            dataIntegritySigning.isEmpty() ||
+                dataIntegritySigning.flatMap { it.credentialIds }.sorted() ==
+                credentials.filter { it.credentialFormat?.isDataIntegrity == true }.map { it.credentialId }.sorted(),
+        ) { "Prepared Data Integrity presentations do not match the selected credentials" }
         require(prepared != null || signing.isEmpty())
         require(signing.map { it.request } == prepared?.presentations.orEmpty().map { it.signingRequest })
         require(signing.all { it.walletUnitId == walletUnitId && it.operationBinding == operationBinding })
         require(mdocSigning.map { it.signing.credentialId } == credentials.filter { it.credentialFormat?.isMdoc == true }.map { it.credentialId })
         require(baseOperationCount in 0..operations.size)
-        require(operations.drop(baseOperationCount) == mdocSigning.map { it.operation } + signing.map { it.approvalOperation() })
+        require(
+            operations.drop(baseOperationCount) ==
+                mdocSigning.map { it.operation } + signing.map { it.approvalOperation() } + dataIntegrityProofs.map { it.approvalOperation() },
+        )
         require(mdocSigning.all { it.walletUnitId == walletUnitId && it.operationBinding == operationBinding })
         require(mdocSigning.map { it.signing.credentialId }.distinct().size == mdocSigning.size)
         val recipientBindings = mdocSigning.mapNotNull { it.signing.recipientBinding }.distinct()
@@ -100,12 +112,18 @@ internal data class Oid4vpPreparedJwtPresentation(
 internal fun Oid4vpPreparedJwtSigning.approvalOperation(): WalletApprovalOperation =
     WalletApprovalOperation(keyRef = key.keyRef ?: key.keyId, operationHash = operationHash)
 
+internal fun Oid4vpPreparedDataIntegritySigning.approvalOperation(): WalletApprovalOperation =
+    WalletApprovalOperation(keyRef = key.keyRef ?: key.keyId, operationHash = operationHash)
+
 /**
  * The holder approval for these prepared signings, naming the one wallet account that owns their
  * keys; null when the prepared signings disagree on that account.
  */
 internal fun Oid4vpPreparedJwtPresentation.approvalRequired(): Oid4vpPresentationPreparation.ApprovalRequired? {
-    val accounts = (signing.map { it.walletAccountId } + mdocSigning.map { it.walletAccountId }).filterNotNull().distinct()
+    val accounts = (
+        signing.map { it.walletAccountId } + mdocSigning.map { it.walletAccountId } +
+            dataIntegritySigning.flatMap { it.proofs }.map { it.walletAccountId }
+    ).filterNotNull().distinct()
     if (accounts.size > 1) return null
     return Oid4vpPresentationPreparation.ApprovalRequired(operations, accounts.singleOrNull())
 }

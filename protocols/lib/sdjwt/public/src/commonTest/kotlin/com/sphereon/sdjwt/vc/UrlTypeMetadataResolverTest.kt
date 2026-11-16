@@ -20,6 +20,9 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import kotlinx.coroutines.CancellationException
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -98,4 +101,32 @@ class UrlTypeMetadataResolverTest {
 
             assertEquals(TypeMetadataResolutionError.UnsupportedVct("urn:example:pid"), failure.error)
         }
+    @Test
+    fun oversizedBodyIsRejectedWithoutTrustingContentLength() = runTest {
+        val body = ("{\"vct\":\"$vct\",\"padding\":\"" + "x".repeat(1_100_000) + "\"}").encodeToByteArray()
+        for (headers in listOf(headersOf(), headersOf("Content-Length", "1"), headersOf("Content-Length", "1100000"))) {
+            val client = HttpClient(MockEngine { respond(content = body, status = HttpStatusCode.OK, headers = headers) })
+            val failure = assertIs<TypeMetadataResolutionResult.Failure>(UrlTypeMetadataResolver(client).resolve(vct))
+            assertIs<TypeMetadataResolutionError.InvalidFormat>(failure.error)
+        }
+    }
+
+    @Test
+    fun cancellationIsPropagated() = runTest {
+        val client = HttpClient(MockEngine { throw CancellationException("cancelled") })
+        assertFailsWith<CancellationException> { UrlTypeMetadataResolver(client).resolve(vct) }
+    }
+
+    @Test
+    fun redirectsAreNotFollowedByMetadataResolver() = runTest {
+        var requests = 0
+        val client = HttpClient(MockEngine {
+            requests++
+            if (requests == 1) respond(content = ByteArray(0), status = HttpStatusCode.Found, headers = headersOf("Location", "https://redirect.example/metadata"))
+            else respond(content = """{"vct":"https://example.org/pid"}""".encodeToByteArray(), status = HttpStatusCode.OK)
+        })
+        assertIs<TypeMetadataResolutionResult.Failure>(UrlTypeMetadataResolver(client).resolve(vct))
+        assertEquals(1, requests)
+    }
+
 }

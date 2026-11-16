@@ -31,6 +31,7 @@ import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.impl.config.OAuth2ClientsConfigBinder
 import com.sphereon.oauth2.server.authorization.impl.config.OpaqueInternalClientRegistration
@@ -200,6 +201,10 @@ class ConfigAwareClientRegistry(
             }
             merged[clientId] = configured.registration
         }
+        // Static configuration may not claim the reserved anonymous pre-authorized client id either.
+        if (merged.keys.any(PreAuthorizedAnonymousAccess::isReservedClientId)) {
+            return Err(reservedClientIdRefusal("configured-client-set"))
+        }
         execution.log.debug(
             "VDX_OAUTH2_CLIENT_REGISTRY_TIMING stage=configured-client-set " +
                 "elapsedMs=${started.elapsedNow().inWholeMilliseconds} " +
@@ -300,7 +305,10 @@ class ConfigAwareClientRegistry(
         val stored = clientRegistrationStore.list(dynamicTenantId(), currentServerId(), limit = Int.MAX_VALUE)
         if (stored.isErr) return emptyMap()
         return stored.value
-            .filter { it.status == ClientRegistrationStatus.ACTIVE && !it.registration.isExpired() }
+            .filter {
+                it.status == ClientRegistrationStatus.ACTIVE && !it.registration.isExpired() &&
+                    !PreAuthorizedAnonymousAccess.isReservedClientId(it.clientId)
+            }
             .associate { it.clientId to it.toClientRegistration() }
     }
 
@@ -309,6 +317,8 @@ class ConfigAwareClientRegistry(
      * Asks every external source; a client that two sources both claim is ambiguous and is not resolved.
      */
     private suspend fun externalClient(clientId: String): IdkResult<ClientRegistration?, AuthorizationServerError.StorageError> {
+        // An imported or external registration never resolves the reserved anonymous pre-authorized client id.
+        if (PreAuthorizedAnonymousAccess.isReservedClientId(clientId)) return Ok(null)
         var found: ClientRegistration? = null
         for (source in externalClientSources.value) {
             val resolved = source.resolve(clientId)
@@ -327,6 +337,8 @@ class ConfigAwareClientRegistry(
     }
 
     private suspend fun dynamicClient(clientId: String): DurableClientLookup {
+        // A persisted row that claims the reserved anonymous pre-authorized client id (for example an import) never resolves.
+        if (PreAuthorizedAnonymousAccess.isReservedClientId(clientId)) return DurableClientLookup.Absent
         val stored = clientRegistrationStore.findByClientId(dynamicTenantId(), currentServerId(), clientId)
         if (stored.isErr) {
             return DurableClientLookup.Failed(
@@ -477,6 +489,7 @@ class ConfigAwareClientRegistry(
     }
 
     override suspend fun registerClient(registration: ClientRegistration): IdkResult<ClientRegistration, AuthorizationServerError.StorageError> {
+        if (PreAuthorizedAnonymousAccess.isReservedClientId(registration.clientId)) return Err(reservedClientIdRefusal("registerClient"))
         rejectDynamicExchangeAuthority("registerClient", registration)?.let { return Err(it) }
         val configured = configuredClients()
         if (configured.isErr) return Err(configured.error)

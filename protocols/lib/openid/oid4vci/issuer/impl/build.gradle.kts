@@ -55,11 +55,14 @@ kotlin {
                 api(projects.libSdjwtImpl)
 
                 // JSON-LD context + schema validation for VCDM 2.0 enveloped issuance
-                // (jwt_vc_json-ld). The public module supplies command contracts;
+                // (`vc+jwt`). The public module supplies command contracts;
                 // loader supplies the @ContributesBinding implementations + the
                 // bundled W3C/UNTP @context registry.
                 api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-jsonld-public:$version" else project(":lib-jsonld-public"))
                 implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-jsonld-loader:$version" else project(":lib-jsonld-loader"))
+                // JSON-LD expansion of prepared credentials (`ldp_vc` for VCDM 1.1, `vc` for VCDM 2.0): detects extension-context terms that alias
+                // server-controlled VCDM properties. The document loader is injected, never constructed here.
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-jsonld-processor:$version" else project(":lib-jsonld-processor"))
 
                 // W3C VC Data Integrity issuance (`ldp_vc`). The public contract supplies
                 // AddProofServiceCommand; the implementation and bundled default cryptosuite

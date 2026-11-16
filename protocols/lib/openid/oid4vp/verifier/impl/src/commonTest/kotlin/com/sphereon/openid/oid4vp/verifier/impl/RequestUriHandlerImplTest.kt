@@ -279,6 +279,29 @@ class RequestUriHandlerImplTest {
             )
         }
 
+    @Test
+    fun deploymentSignerResultAndRefusalNeverInvokeLegacySigner() = runTest {
+        for (refused in listOf(false, true)) {
+            val binding = VerifierSignerBinding.Did("did:web:verifier.example", "did:web:verifier.example#key")
+            var calls = 0
+            var captured: CreateSignedJarArgs? = null
+            val config = object : RequestObjectSigningConfig by EnabledSigningConfig(binding = binding, includeIss = false) {
+                override suspend fun signRequestObject(args: CreateSignedJarArgs): IdkResult<StringResult, IdkError>? {
+                    calls++; captured = args
+                    return if (refused) Err(IdkError.FORBIDDEN_ERROR(message = "deployment-signing-refused"))
+                        else Ok(StringResult("deployment.signed.jar"))
+                }
+            }
+            val store = TestAuthorizationSessionStore()
+            val correlation = preloadSession(store, "deployment-sign-$refused", binding.clientId)
+            val handler = RequestUriHandlerImpl(store, NeverCalledSignedJarCommand(testContext), config, Clock.System)
+            val result = handler.handleGet("/oid4vp/request-uri/$correlation")
+            assertEquals(1, calls)
+            assertEquals(binding.absoluteVerificationMethodId, assertNotNull(captured).kid)
+            if (refused) assertTrue(result.isErr) else assertEquals("deployment.signed.jar", result.getOrThrow().signedJar)
+        }
+    }
+
     private data class HandlerHarness(
         val handler: RequestUriHandlerImpl,
         val store: TestAuthorizationSessionStore,

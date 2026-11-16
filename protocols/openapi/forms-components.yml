@@ -266,12 +266,12 @@ components:
           nullable: true
           description: |
             Read-only. The resolved data product the form was published against, frozen at publish
-            time. Absent on DRAFT forms, which resolve against the current set; present on every
+            time. Absent on DRAFT forms, which resolve against the current data product; present on every
             PUBLISHED data-product-bound form, so a later revision of the data product cannot change what a
             live form renders, validates or submits.
 
             Server-assigned: a value supplied on create or update is ignored. Re-pinning a form to a
-            newer set version is done by creating a new form version and publishing it.
+            newer data product version is done by creating a new form version and publishing it.
 
     FormFieldSemanticBinding:
       type: object
@@ -288,11 +288,11 @@ components:
             - $ref: '#/components/schemas/DataProductRef'
           type: object
           description: |
-            The pinned set version this mapping resolves against. Must equal the form-level
+            The pinned data product version this mapping resolves against. Must equal the form-level
             `semanticBinding.dataProductRef`.
         roleRef:
           type: string
-          description: The role/profile reference selecting how the data product is traversed.
+          description: The role/object-model reference selecting how the data product is traversed.
         path:
           type: array
           description: Relationship traversal path to the bound entry.
@@ -325,7 +325,6 @@ components:
         fromFieldPath:
           allOf:
             - $ref: '#/components/schemas/AttributePath'
-          type: string
           description: The form field whose value supplies the key.
 
     FormSourceBinding:
@@ -380,13 +379,14 @@ components:
 
         How a form sources its field metadata is determined by `authoringMode`:
         `DATA_PRODUCT_BOUND` forms pin one published data product (via `semanticBinding.dataProductRef`,
-        mirrored by `dataProductId`) and inherit its metadata; `FREE_FORM` forms pin no set —
+        mirrored by `dataProductId`) and inherit its metadata; `FREE_FORM` forms pin no data product —
         `dataProductId` and `semanticBinding` are both absent — and author field shape directly.
       required:
         - id
         - tenantId
         - name
         - version
+        - numberSemanticsVersion
         - kind
         - authoringMode
         - content
@@ -402,6 +402,12 @@ components:
             so a reference to a form stays valid across every version of it.
         tenantId:
           type: string
+        creationRequestFingerprint:
+          type: string
+          nullable: true
+          readOnly: true
+          pattern: '^[0-9a-f]{64}$'
+          description: Server-derived identity of a reserved creation request; absent when the definition was created without a reserved identity.
         name:
           type: string
         version:
@@ -411,6 +417,12 @@ components:
           description: |
             Which version this representation carries. Assigned by the service and monotonic from 1;
             it is never supplied on create or update.
+        numberSemanticsVersion:
+          type: integer
+          format: int32
+          enum: [1, 2]
+          readOnly: true
+          description: Server-owned numeric semantics version. New definitions use exact-decimal v2; preexisting definitions remain approximate v1 until explicitly reauthored.
         description:
           type: string
           nullable: true
@@ -746,7 +758,7 @@ components:
 
         In a `DATA_PRODUCT_BOUND` form the path resolves against the form's pinned data product,
         which supplies the field's type, cardinality, and entry codes. In a `FREE_FORM` form there
-        is no set to resolve against and the field carries its own shape.
+        is no data product to resolve against and the field carries its own shape.
       required: [id, attributePath, sortOrder, validationRules]
       properties:
         id:
@@ -825,6 +837,18 @@ components:
           description: |
             Binding to an attribute source that supplies or looks up this field's value. Absent
             means the field is plain user input.
+        optionValueMode:
+          type: string
+          nullable: true
+          enum: [CODE, URI]
+          description: Encoding for a pinned vocabulary option source.
+        optionSourceKey:
+          type: string
+          nullable: true
+          minLength: 1
+          description: |
+            Registered dynamic option provider key; null means no form-level option source. The server
+            applies its nonblank validation and existing registered-key semantics.
 
     ResolvedForm:
       type: object
@@ -833,11 +857,16 @@ components:
         labels collapsed to the requested locale. Hidden fields, hidden steps, and
         unauthorized actions are omitted from this tree by construction, they never reach
         the client.
-      required: [id, formDefinitionId, name, kind, locale, steps]
+      required: [id, formDefinitionId, name, kind, locale, steps, numberSemanticsVersion]
       properties:
         id:
           type: string
           format: uuid
+        numberSemanticsVersion:
+          type: integer
+          format: int32
+          enum: [1, 2]
+          readOnly: true
         formDefinitionId:
           type: string
           format: uuid
@@ -999,6 +1028,45 @@ components:
           items:
             $ref: '#/components/schemas/ResolvedFormElement'
 
+    ResolvedOptionDomain:
+      oneOf:
+        - $ref: '#/components/schemas/InlineOptionSnapshot'
+        - $ref: '#/components/schemas/PinnedVocabularyOptionDomain'
+      discriminator:
+        propertyName: type
+        mapping:
+          inline_snapshot: '#/components/schemas/InlineOptionSnapshot'
+          pinned_vocabulary: '#/components/schemas/PinnedVocabularyOptionDomain'
+
+    InlineOptionSnapshot:
+      type: object
+      required: [type, codes]
+      properties:
+        type: { type: string, enum: [inline_snapshot] }
+        codes: { type: array, items: { type: string } }
+        scheme: { type: string, nullable: true }
+        available: { type: boolean, default: true }
+
+    PinnedVocabularyOptionDomain:
+      type: object
+      required: [type, vocabularyId, version, schemeUri, valueMode]
+      properties:
+        type: { type: string, enum: [pinned_vocabulary] }
+        vocabularyId: { type: string, format: uuid }
+        version: { type: string }
+        schemeUri: { type: string }
+        valueMode:
+          type: string
+          enum: [CODE, URI]
+          description: 'How an output boundary writes a selected concept: CODE writes the notation, URI writes the concept URI. Stored values always carry conceptUri and, when the concept has one, its notation as code.'
+        displayName:
+          type: string
+          minLength: 1
+          description: |
+            The vocabulary owner's name of the pinned revision, resolved with the pin, for display instead of the
+            vocabulary id and version. Display only; the pin is vocabularyId, version and schemeUri. Omitted when the
+            owner does not report a name.
+
     ResolvedFormField:
       type: object
       description: |
@@ -1010,14 +1078,36 @@ components:
         - attributePath
         - label
         - valueKind
+        - structureStatus
+        - semanticValueType
         - widgetHint
         - mandatory
         - cardinality
         - validationRules
+        - numberSemanticsVersion
         - accessMode
         - disqualificationBehavior
         - sortOrder
       properties:
+        structureStatus:
+          type: string
+          enum: [EXACT, REBIND_REQUIRED, FREE_FORM]
+        semanticValueType:
+          type: string
+          nullable: true
+          description: Exact semantic capture-base type as an OCA token, including array wrappers; null for free-form or rebind-required fields.
+        optionDomain:
+          allOf:
+            - $ref: '#/components/schemas/ResolvedOptionDomain'
+          nullable: true
+        members:
+          type: array
+          description: |
+            The members of an OBJECT field's value, in declaration order; absent for every other field. Each row of
+            the value is an object keyed by member name. A REFERENCE member's optionDomain is the pinned vocabulary
+            its concepts come from; search it with the session field options lookup at `<field path>.<member name>`.
+          items:
+            $ref: '#/components/schemas/ResolvedFormFieldMember'
         entryCodeOptionsAvailable:
           type: boolean
           default: true
@@ -1051,6 +1141,7 @@ components:
             type: string
         entryCodeLabels:
           type: object
+          description: For a pinned_vocabulary domain, keyed by concept URI; otherwise keyed by entry code.
           additionalProperties:
             type: string
         unit:
@@ -1068,6 +1159,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/FieldValidationRule'
+        numberSemanticsVersion:
+          type: integer
+          format: int32
+          enum: [1, 2]
+          readOnly: true
+          description: Numeric constraint comparison semantics inherited from the resolved definition.
         accessMode:
           $ref: '#/components/schemas/FieldAccessMode'
         visibilityCondition:
@@ -1124,6 +1221,7 @@ components:
         - $ref: '#/components/schemas/FieldValueDate'
         - $ref: '#/components/schemas/FieldValueDateTime'
         - $ref: '#/components/schemas/FieldValueObject'
+        - $ref: '#/components/schemas/FieldValueRecord'
         - $ref: '#/components/schemas/FieldValueCode'
         - $ref: '#/components/schemas/FieldValueMulti'
         - $ref: '#/components/schemas/FieldValueEvidenceRef'
@@ -1140,6 +1238,7 @@ components:
           Date: '#/components/schemas/FieldValueDate'
           DateTime: '#/components/schemas/FieldValueDateTime'
           Object: '#/components/schemas/FieldValueObject'
+          Record: '#/components/schemas/FieldValueRecord'
           Code: '#/components/schemas/FieldValueCode'
           Multi: '#/components/schemas/FieldValueMulti'
           EvidenceRef: '#/components/schemas/FieldValueEvidenceRef'
@@ -1160,6 +1259,26 @@ components:
         value:
           type: object
           additionalProperties: true
+
+    FieldValueRecord:
+      type: object
+      description: |
+        A typed recursive object for reviewed reusable OUTPUT values. Its members remain
+        tagged FieldValue variants in the stored form definition; at credential projection,
+        supported scalar leaves become their corresponding JSON values. Unlike Object, a
+        Record preserves exact decimal text in Number leaves. Opaque JSON numeric leaves are
+        not upgraded to exact Numbers.
+      required: [type, fields]
+      properties:
+        type:
+          type: string
+          enum: [Record]
+        fields:
+          type: object
+          minProperties: 1
+          maxProperties: 256
+          additionalProperties:
+            $ref: '#/components/schemas/FieldValue'
 
     FieldValueAbsent:
       type: object
@@ -1194,15 +1313,20 @@ components:
 
     FieldValueNumber:
       type: object
-      description: A numeric value.
+      description: |
+        An exact decimal lexeme for a Forms numeric answer. New inputs are decimal text, never a
+        JSON number (which JavaScript cannot preserve exactly). The server enforces at most 256
+        characters, 128 digits, and scale 128; exponent notation and negative zero are not accepted.
       required: [type, value]
       properties:
         type:
           type: string
           enum: [Number]
         value:
-          type: number
-          format: double
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^(?!-0(\.0+)?$)-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
 
     FieldValueBool:
       type: object
@@ -1241,17 +1365,28 @@ components:
 
     FieldValueCode:
       type: object
-      description: A coded value drawn from a controlled vocabulary (entry code / SKOS concept).
-      required: [type, code]
+      description: >-
+        A coded value: an inline entry code, or a concept selected from a pinned controlled vocabulary. For a vocabulary
+        concept the identity is conceptUri; code is the concept's notation and is absent for a concept without one. code
+        never holds a URI. At least one of code and conceptUri is present. How the value is written at an output
+        boundary (code, URI or both) is that boundary's choice.
+      required: [type]
       properties:
         type:
           type: string
           enum: [Code]
         code:
           type: string
+          minLength: 1
+          description: The inline entry code, or the concept's notation. Absent only for a vocabulary concept without a notation.
         scheme:
           type: string
           nullable: true
+        conceptUri:
+          type: string
+          nullable: true
+          minLength: 1
+          description: The concept URI. Required for every selection from a pinned vocabulary domain; it is the value's identity.
 
     FieldValueMulti:
       type: object
@@ -1381,8 +1516,10 @@ components:
           type: object
           nullable: true
           description: |
-            Raw presented credential payload. When non-null the credential bridge projects
-            claims onto form attributes and fills `receivedClaims` / `receivedClaimProvenance`.
+            The presented credential as the server read it from the verifier session, never the
+            client's copy. Its claims are projected onto form attributes and fill `receivedClaims` /
+            `receivedClaimProvenance`. On a completed action it carries the verifier's verdict in
+            `verification`, and a rejected credential carries an empty `claims` list.
         receivedClaimProvenance:
           type: object
           description: |
@@ -1625,6 +1762,15 @@ components:
           type: object
           additionalProperties:
             $ref: '#/components/schemas/FieldValue'
+        precisionUnknownNumberPaths:
+          type: array
+          readOnly: true
+          description: |
+            Server-owned field paths whose stored numeric values came from the historical
+            precision-losing v1 representation. Echoing this metadata does not authorize changing
+            the value or its precision provenance.
+          items:
+            type: string
         fieldErrors:
           type: object
           additionalProperties:
@@ -1853,7 +1999,7 @@ components:
       type: object
       description: |
         Client-oriented snapshot of a [FormSession]. Carries state, progress, allowed commands,
-        and revision. Snapshots omit raw field values, fetch the full session for those.
+        and revision. Each disclosed field carries its typed value and runtime state.
       required:
         - sessionId
         - tenantId
@@ -2009,17 +2155,28 @@ components:
 
     CredentialClaimPath:
       type: object
-      description: |
-        Path of a single claim inside a presented or issued credential. Stored as an
-        explicit list of segments so namespace-style claim keys (e.g. mDL `org.iso.18013.5.1`)
-        round-trip without ambiguity. Do NOT serialize as a dot-separated string.
+      description: Ordered typed claim path; properties, array indices and wildcards remain distinct.
       required: [segments]
       properties:
         segments:
           type: array
           minItems: 1
           items:
-            type: string
+            oneOf:
+              - type: object
+                required: [type, name]
+                properties:
+                  type: {type: string, enum: [property]}
+                  name: {type: string}
+              - type: object
+                required: [type, index]
+                properties:
+                  type: {type: string, enum: [index]}
+                  index: {type: integer, minimum: 0}
+              - type: object
+                required: [type]
+                properties:
+                  type: {type: string, enum: [any]}
 
     FormAttributeMapping:
       type: object
@@ -2028,7 +2185,8 @@ components:
       required: [attributePath, claimPath]
       properties:
         attributePath:
-          type: string
+          allOf:
+            - $ref: '#/components/schemas/AttributePath'
           description: The form attribute path this mapping references.
         claimPath:
           $ref: '#/components/schemas/CredentialClaimPath'
@@ -2043,6 +2201,118 @@ components:
         priority:
           type: integer
           default: 0
+        source:
+          allOf:
+            - $ref: '#/components/schemas/FormAttributeMappingSource'
+          default:
+            type: SESSION_FIELD
+          description: |
+            OUTPUT source selector. SESSION_FIELD is omitted in legacy persisted mappings and
+            remains the default. AUTHORED_VALUE is permitted only on a reviewed OUTPUT binding;
+            INPUT mappings must remain SESSION_FIELD.
+        codeProjection:
+          allOf:
+            - $ref: '#/components/schemas/OutputCodeProjection'
+          default: CODE
+          description: Claim form of coded values for an OUTPUT mapping. Omitted means CODE.
+        acceptedValues:
+          allOf:
+            - $ref: '#/components/schemas/FormAcceptedClaimValues'
+          description: >-
+            INPUT only. Values the presented credential must hold at claimPath; stated as the claim's DCQL
+            values (OpenID4VP 1.0 §6.3). Omitted: any value.
+
+    FormAcceptedClaimValues:
+      type: object
+      description: >-
+        Accepted values of one INPUT claim. A Code value names its pinned scheme and concept URI and is stated by
+        that URI; Text, Bool and whole Number values are stated as they are.
+      required: [values]
+      properties:
+        values:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/FieldValue'
+        vocabularyPins:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/AuthoredVocabularyPin'
+
+    FormAttributeMappingSource:
+      oneOf:
+        - $ref: '#/components/schemas/FormAttributeMappingSessionFieldSource'
+        - $ref: '#/components/schemas/FormAttributeMappingAuthoredValueSource'
+      discriminator:
+        propertyName: type
+        mapping:
+          SESSION_FIELD: '#/components/schemas/FormAttributeMappingSessionFieldSource'
+          AUTHORED_VALUE: '#/components/schemas/FormAttributeMappingAuthoredValueSource'
+
+    FormAttributeMappingSessionFieldSource:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [SESSION_FIELD]
+
+    FormCredentialBindingInputAttributeMapping:
+      allOf:
+        - $ref: '#/components/schemas/FormAttributeMapping'
+        - type: object
+          description: INPUT mappings always read claims into session fields.
+          properties:
+            source:
+              allOf:
+                - $ref: '#/components/schemas/FormAttributeMappingSessionFieldSource'
+              default:
+                type: SESSION_FIELD
+
+    FormAttributeMappingAuthoredValueSource:
+      type: object
+      required: [type, value]
+      properties:
+        type:
+          type: string
+          enum: [AUTHORED_VALUE]
+        value:
+          $ref: '#/components/schemas/FieldValue'
+        vocabularyPins:
+          type: array
+          maxItems: 256
+          description: |
+            Exact vocabulary revisions for every Code inside value. Each Code must carry a scheme
+            matching one pin and its concept URI. The Forms owner verifies membership against the
+            pinned revision when the definition is created, updated or published. Omitted when the
+            value holds no codes.
+          items:
+            $ref: '#/components/schemas/AuthoredVocabularyPin'
+
+    AuthoredVocabularyPin:
+      type: object
+      description: One exact vocabulary revision that authored coded values are drawn from.
+      required: [vocabularyId, version, schemeUri]
+      properties:
+        vocabularyId:
+          type: string
+          minLength: 1
+        version:
+          type: string
+          minLength: 1
+        schemeUri:
+          type: string
+          minLength: 1
+
+    OutputCodeProjection:
+      type: string
+      enum: [CODE, CONCEPT_URI, CONCEPT]
+      description: |
+        How a coded value is written into an OUTPUT claim. CODE writes the code string (the
+        default and the behaviour before this option existed). CONCEPT_URI writes the concept
+        URI. CONCEPT writes an object with code, conceptUri and scheme.
 
     FormCredentialBinding:
       oneOf:
@@ -2054,13 +2324,73 @@ components:
           INPUT: '#/components/schemas/FormCredentialBindingInput'
           OUTPUT: '#/components/schemas/FormCredentialBindingOutput'
 
+    EuropassOutputOptions:
+      type: object
+      nullable: true
+      description: |
+        How a `ProduceArtifact(EUROPASS_CREDENTIAL)` action seals and delivers the credential. Required
+        on the OUTPUT binding such an action selects. Every `*Field` is the attribute path of a field of the
+        same form. The seal key and certificate are never named here; they come from the tenant's seal
+        configuration. The recipient is always named: a Europass seal has no holder binding.
+      required: [recipientIdField]
+      properties:
+        recipientIdField:
+          type: string
+          description: Field whose value is the recipient's Person id, an absolute URI.
+        recipientEmailField:
+          type: string
+          nullable: true
+          description: |
+            Field that validates as an email address. Used when the party behind the Person id has no
+            verified primary email address. The address is kept on the delivery record only and never
+            enters the credential.
+        recipientGivenNameField:
+          type: string
+          nullable: true
+        recipientFamilyNameField:
+          type: string
+          nullable: true
+        recipientFullNameField:
+          type: string
+          nullable: true
+        formDefinitionId:
+          type: string
+          nullable: true
+          description: The published form definition id this Europass binding is pinned to. The action refuses a session frozen from another form.
+        formDefinitionVersion:
+          type: integer
+          nullable: true
+          description: The published form definition version this binding is pinned to.
+        sealConfigurationId:
+          type: string
+          nullable: true
+          description: Tenant seal configuration to seal with. Null selects the tenant default.
+        contextId:
+          type: string
+          nullable: true
+          description: Tenant Europass issuance context (issuer, awarding body, credential profile, display). Null selects the default.
+        retentionDays:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: Days the sealed file is kept. Null selects the platform default.
+        sendEmail:
+          type: boolean
+          default: false
+          description: Whether the download link is emailed to the recipient once the credential is stored.
+        locale:
+          type: string
+          nullable: true
+          description: Language of the email. Null selects the tenant default.
+
     FormCredentialBindingOutput:
       type: object
       description: |
         Output-credential binding. A `ProduceArtifact(CREDENTIAL)` step action selects the
-        OUTPUT binding by `bindingId` to map current session values onto a credential subject
-        and trigger issuance. `credentialConfigurationId` and `outputVocabularyId` are required.
-      required: [type, id, credentialType, credentialConfigurationId, outputVocabularyId, mappings]
+        OUTPUT binding by `bindingId` to map selected session fields or reviewed reusable authored
+        values onto a credential subject and trigger issuance. `credentialConfigurationId` is required. `outputVocabularyId`
+        is required for semantic mappings and may be absent for free-form claim mappings.
+      required: [type, id, credentialType, credentialConfigurationId, mappings]
       properties:
         type:
           type: string
@@ -2074,12 +2404,24 @@ components:
         outputVocabularyId:
           type: string
           format: uuid
+          nullable: true
         issuerId:
           type: string
           nullable: true
+        publishedDesign:
+          type: object
+          nullable: true
+          description: Exact published design selection for governed operator issuance; not authorization proof. Legacy raw bindings may be unpinned.
+          required: [designId, version]
+          properties:
+            designId: {type: string, format: uuid}
+            version: {type: integer, minimum: 1}
+        europass:
+          $ref: '#/components/schemas/EuropassOutputOptions'
         credentialFormat:
           allOf:
             - $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
+          type: string
           nullable: true
         acceptedVocabularyIds:
           type: array
@@ -2091,6 +2433,88 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/FormAttributeMapping'
+        derivedFromChannel:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/VerifiableCredentialChannelRef'
+          nullable: true
+          description: |
+            The verifiable-credential channel version this binding was derived from, `null` for a
+            binding authored by hand.
+
+    VerifiableCredentialChannelRef:
+      $ref: './semantic-model-authoring-components.yml#/components/schemas/VerifiableCredentialChannelRef'
+
+    FormCredentialBindingDirection:
+      type: string
+      description: |
+        Which credential direction a derived binding serves. `INPUT` maps claims of a presented
+        credential onto the form, `OUTPUT` maps form values onto the claims of an issued credential.
+      enum: [INPUT, OUTPUT]
+
+    DeriveFormCredentialBindingRequest:
+      type: object
+      description: |
+        Derives the binding `bindingId` from the version-pinned verifiable-credential channel, replacing an
+        earlier binding with the same id. `credentialConfigurationId` is required for `OUTPUT` and refused
+        for `INPUT`.
+      required: [bindingId, direction, channel]
+      properties:
+        bindingId:
+          type: string
+          minLength: 1
+          pattern: '\S'
+        direction:
+          $ref: '#/components/schemas/FormCredentialBindingDirection'
+        channel:
+          $ref: '#/components/schemas/VerifiableCredentialChannelRef'
+        credentialConfigurationId:
+          type: string
+          nullable: true
+          minLength: 1
+          pattern: '\S'
+
+    FormRegenerationConflictKind:
+      type: string
+      description: |
+        Why something could not be carried into a regenerated draft. `FIELD_REMOVED`: the channel no longer renders a
+        field that had been customised. `FIELD_TYPE_CHANGED`: a customised field now selects another data product
+        member, or a member of another value type or cardinality, so its changes were not applied. `OVERRIDE_DROPPED`:
+        a field that was optional is required by the new render. `CREDENTIAL_MAPPING_UNRESOLVED`: a credential mapping
+        names a claim or a field that no longer exists. `SOURCE_BINDING_TARGET_REMOVED`: a source binding sat on a field
+        the channel no longer renders. `ACTION_DROPPED`: an action the author put on a page is not in the new render, which
+        builds its pages from the channel alone.
+      enum: [FIELD_REMOVED, FIELD_TYPE_CHANGED, OVERRIDE_DROPPED, CREDENTIAL_MAPPING_UNRESOLVED, SOURCE_BINDING_TARGET_REMOVED, ACTION_DROPPED]
+
+    FormRegenerationConflict:
+      type: object
+      description: |
+        One thing regeneration could not carry over. `attributePath` names the subject of the loss: the path of a field,
+        the id of a credential binding that could not be derived again for `CREDENTIAL_MAPPING_UNRESOLVED`, or
+        `steps/<page name>` for `ACTION_DROPPED`.
+      required: [kind, attributePath, message]
+      properties:
+        kind:
+          $ref: '#/components/schemas/FormRegenerationConflictKind'
+        attributePath:
+          type: string
+        message:
+          type: string
+
+    FormRegenerationReport:
+      type: object
+      description: |
+        The regenerated draft, what could not be carried into it, and whether it still fits its pinned data product.
+      required: [definition, conflicts, compatibility]
+      properties:
+        definition:
+          $ref: '#/components/schemas/FormDefinition'
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/FormRegenerationConflict'
+        compatibility:
+          $ref: '#/components/schemas/FormSemanticCompatibility'
 
     PresentedCredentialClaim:
       type: object
@@ -2111,6 +2535,11 @@ components:
       type: object
       description: Set of claims extracted from a single presented credential.
       required: [credentialType, credentialFormat, claims]
+      not:
+        required: [verification]
+        properties:
+          claims: { minItems: 1 }
+          verification: { required: [rejection], properties: { rejection: { type: object } } }
       properties:
         bindingId:
           type: string
@@ -2127,13 +2556,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PresentedCredentialClaim'
+        verification:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/CredentialPresentationVerification'
+          nullable: true
+          description: |
+            The verifier's verdict on this credential, as the server read it from the verifier session.
+            A rejected credential carries a rejection here and an empty `claims` list.
 
     CredentialClaimProvenance:
       type: object
       description: |
         Provenance metadata attached to a form attribute value when it came from a verified
         credential presentation.
-      required: [bindingId, credentialType, credentialFormat, credentialId, claimPath]
+      required: [bindingId, credentialType, credentialFormat, credentialId, claimPath, verification]
       properties:
         bindingId:
           type: string
@@ -2150,6 +2587,72 @@ components:
           uniqueItems: true
           items:
             type: string
+        verification:
+          allOf:
+            - $ref: '#/components/schemas/CredentialPresentationVerification'
+          description: The verifier's verdict the value rests on. A locked field always names the verdict it came from.
+
+    CredentialPresentationVerification:
+      type: object
+      description: |
+        The verifier's verdict on one presented credential, as the server read it from the verifier
+        session. It wraps the verifier's own facts: `evidence` for a credential that verified, or
+        `rejection` for one the verifier discarded on credential-status grounds, exactly one of the
+        two. `evidence` is only ever carried for a credential the verifier accepted, so its status
+        evaluation is never REJECT. It holds no claims, no presentation, no trust diagnostics and no
+        status-list address.
+      required: [verifierCorrelationId, credentialQueryId, credentialType]
+      properties:
+        verifierCorrelationId:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: The verifier session the verdict was read from.
+        credentialQueryId:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: The DCQL credential query the credential answered.
+        credentialType:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: The credential type the request pinned.
+        credentialFormat:
+          type: string
+          allOf:
+            - $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
+          nullable: true
+          description: The format the verifier detected. Present with `evidence`, absent for a rejection.
+        evidence:
+          $ref: './oid4vp-universal-components.yml#/components/schemas/VerifiedCredentialEvidence'
+        rejection:
+          $ref: './oid4vp-universal-components.yml#/components/schemas/CredentialValidationRejection'
+      oneOf:
+        - required: [evidence, credentialFormat]
+        - required: [rejection]
+
+    CredentialVerificationTemplateRef:
+      type: object
+      description: |
+        A governed verifier template, pinned to one immutable revision, that an INPUT binding's
+        credential requests launch through instead of a query built from the binding's mappings.
+      required: [templateId, templateRevision, credentialQueryId]
+      properties:
+        templateId:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: The governed verifier template the binding's requests launch through.
+        templateRevision:
+          type: string
+          format: date-time
+          description: The immutable revision of the template the binding is pinned to.
+        credentialQueryId:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: The credential query in the template's DCQL query whose credential this binding maps.
 
     FieldValueProvenanceSource:
       type: string
@@ -2184,11 +2687,17 @@ components:
       enum: [CREDENTIAL_PRESENTATION, SERVER_POLICY]
 
     AttributePath:
-      type: string
+      type: array
+      minItems: 1
+      items:
+        type: string
+        minLength: 1
+        pattern: '^[^.]*$'
       description: |
-        Stringified attribute path (segments joined by `.`). E.g. `person.firstName` or
-        `address.street`. Treat as opaque on the wire; the semantic-attributes layer parses
-        and validates the segment structure.
+        Ordered attribute path segments on the default JSON wire, for example
+        `["person", "firstName"]`. The server additionally rejects blank segments.
+        Dotted paths are used separately for URL parameters and JSON object keys,
+        not for values serialized with the default AttributePath serializer.
 
     AttributeValueKind:
       type: string
@@ -2284,6 +2793,81 @@ components:
         unit:
           type: string
           nullable: true
+        members:
+          type: array
+          description: |
+            The members of an OBJECT field's value; only an OBJECT field may declare them. A value of the field is an
+            object (an array of objects when the field repeats) keyed by member name, with only declared members and
+            every mandatory one present.
+          items:
+            $ref: '#/components/schemas/FormFieldMemberShape'
+
+    FormFieldMemberShape:
+      type: object
+      description: |
+        One member of an OBJECT field's value. STRING, NUMBER, BOOLEAN and DATE members hold a JSON string, number,
+        boolean or ISO date. A REFERENCE member holds a concept of a pinned vocabulary as
+        `{conceptUri, scheme: {schemeUri, vocabularyId, vocabularyVersion}, relation?, labels?, notation?}`, where
+        `scheme` must be exactly the member's pin and `relation` is a SKOS mapping relation IRI (default exactMatch).
+        Its optionSourceKey names the pinned vocabulary; a reusable Form may leave it to be bound (a recipe binds it
+        server-side), and until then no value of the member validates.
+      required: [name, valueKind, widgetHint]
+      properties:
+        name:
+          type: string
+          description: The member's key in the value; no dots or whitespace.
+        valueKind:
+          type: string
+          enum: [STRING, NUMBER, BOOLEAN, DATE, REFERENCE]
+        widgetHint:
+          $ref: '#/components/schemas/AttributeWidgetHint'
+        labels:
+          type: object
+          description: Locale-keyed display labels.
+          additionalProperties:
+            type: string
+        descriptions:
+          type: object
+          description: Locale-keyed help text.
+          additionalProperties:
+            type: string
+        mandatory:
+          type: boolean
+          default: false
+        optionSourceKey:
+          type: string
+          nullable: true
+          description: The pinned vocabulary of a REFERENCE member.
+        optionValueMode:
+          type: string
+          nullable: true
+          enum: [CODE, URI]
+          description: How a REFERENCE member's options are offered.
+
+    ResolvedFormFieldMember:
+      type: object
+      description: One member of a resolved OBJECT field, with its label in the session locale.
+      required: [name, label, valueKind, widgetHint]
+      properties:
+        name:
+          type: string
+        label:
+          type: string
+        description:
+          type: string
+          nullable: true
+        valueKind:
+          type: string
+          enum: [STRING, NUMBER, BOOLEAN, DATE, REFERENCE]
+        widgetHint:
+          $ref: '#/components/schemas/AttributeWidgetHint'
+        mandatory:
+          type: boolean
+          default: false
+        optionDomain:
+          allOf:
+            - $ref: '#/components/schemas/ResolvedOptionDomain'
+          nullable: true
 
     FieldAccessMode:
       type: string
@@ -2321,9 +2905,13 @@ components:
 
     ArtifactKind:
       type: string
-      description: Kind of artifact a `ProduceArtifact` step action mints.
+      description: |
+        Kind of artifact a `ProduceArtifact` step action mints. `CREDENTIAL` offers an OID4VCI
+        credential to a wallet. `EUROPASS_CREDENTIAL` seals a Europass credential for a named
+        recipient and stores it as a downloadable file; it is not an OID4VCI offer.
       enum:
         - CREDENTIAL
+        - EUROPASS_CREDENTIAL
         - PDF
         - EVIDENCE
         - DOSSIER
@@ -2492,6 +3080,13 @@ components:
         errorMessage:
           type: string
           nullable: true
+        attemptId:
+          type: string
+          nullable: true
+          description: |
+            The attempt a started credential action is waiting on: the handle of its current
+            presentation request. A completion must name this attempt. Null for an action with no
+            such exchange.
 
     FieldValidationRule:
       description: |
@@ -2576,19 +3171,26 @@ components:
 
     FieldValidationRuleRange:
       type: object
-      description: The numeric field value must be within the specified `min`..`max` range.
+      description: |
+        The numeric field value must be within the specified `min`..`max` range. Bounds use the
+        same bounded decimal-text grammar as Number values (at most 256 characters, 128 digits,
+        and scale 128); exponent notation and negative zero are not accepted.
       required: [type]
       properties:
         type:
           type: string
           enum: [Range]
         min:
-          type: number
-          format: double
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^(?!-0(\.0+)?$)-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
           nullable: true
         max:
-          type: number
-          format: double
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^(?!-0(\.0+)?$)-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
           nullable: true
         message:
           type: string
@@ -2670,10 +3272,16 @@ components:
         [FieldValue] operands.
       oneOf:
         - $ref: '#/components/schemas/FieldConditionEquals'
+        - $ref: '#/components/schemas/FieldConditionNotEquals'
+        - $ref: '#/components/schemas/FieldConditionOneOf'
         - $ref: '#/components/schemas/FieldConditionNotEmpty'
+        - $ref: '#/components/schemas/FieldConditionIsEmpty'
         - $ref: '#/components/schemas/FieldConditionContains'
         - $ref: '#/components/schemas/FieldConditionGreaterThan'
+        - $ref: '#/components/schemas/FieldConditionGreaterOrEqual'
         - $ref: '#/components/schemas/FieldConditionLessThan'
+        - $ref: '#/components/schemas/FieldConditionLessOrEqual'
+        - $ref: '#/components/schemas/FieldConditionMatches'
         - $ref: '#/components/schemas/FieldConditionAnd'
         - $ref: '#/components/schemas/FieldConditionOr'
         - $ref: '#/components/schemas/FieldConditionNot'
@@ -2681,10 +3289,16 @@ components:
         propertyName: type
         mapping:
           Equals: '#/components/schemas/FieldConditionEquals'
+          NotEquals: '#/components/schemas/FieldConditionNotEquals'
+          OneOf: '#/components/schemas/FieldConditionOneOf'
           NotEmpty: '#/components/schemas/FieldConditionNotEmpty'
+          IsEmpty: '#/components/schemas/FieldConditionIsEmpty'
           Contains: '#/components/schemas/FieldConditionContains'
           GreaterThan: '#/components/schemas/FieldConditionGreaterThan'
+          GreaterOrEqual: '#/components/schemas/FieldConditionGreaterOrEqual'
           LessThan: '#/components/schemas/FieldConditionLessThan'
+          LessOrEqual: '#/components/schemas/FieldConditionLessOrEqual'
+          Matches: '#/components/schemas/FieldConditionMatches'
           And: '#/components/schemas/FieldConditionAnd'
           Or: '#/components/schemas/FieldConditionOr'
           Not: '#/components/schemas/FieldConditionNot'
@@ -2704,7 +3318,7 @@ components:
 
     FieldConditionNotEmpty:
       type: object
-      description: True when the field at `fieldPath` has any value other than `Absent`.
+      description: True for a non-absent value; blank text and empty multi-values are also empty.
       required: [type, fieldPath]
       properties:
         type:
@@ -2751,6 +3365,86 @@ components:
           $ref: '#/components/schemas/AttributePath'
         value:
           $ref: '#/components/schemas/FieldValue'
+
+    FieldConditionNotEquals:
+      type: object
+      description: The negation of Equals; an absent field differs from any concrete value.
+      required: [type, fieldPath, value]
+      properties:
+        type:
+          type: string
+          enum: [NotEquals]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+        value:
+          $ref: '#/components/schemas/FieldValue'
+
+    FieldConditionOneOf:
+      type: object
+      description: True when the field value equals any member of `values`.
+      required: [type, fieldPath, values]
+      properties:
+        type:
+          type: string
+          enum: [OneOf]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldValue'
+
+    FieldConditionIsEmpty:
+      type: object
+      description: True for an absent value, blank text, or an empty multi-value.
+      required: [type, fieldPath]
+      properties:
+        type:
+          type: string
+          enum: [IsEmpty]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+
+    FieldConditionGreaterOrEqual:
+      type: object
+      description: True when the numeric or temporal value at `fieldPath` is greater than or equal to `value`.
+      required: [type, fieldPath, value]
+      properties:
+        type:
+          type: string
+          enum: [GreaterOrEqual]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+        value:
+          $ref: '#/components/schemas/FieldValue'
+
+    FieldConditionLessOrEqual:
+      type: object
+      description: True when the numeric or temporal value at `fieldPath` is less than or equal to `value`.
+      required: [type, fieldPath, value]
+      properties:
+        type:
+          type: string
+          enum: [LessOrEqual]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+        value:
+          $ref: '#/components/schemas/FieldValue'
+
+    FieldConditionMatches:
+      type: object
+      description: |
+        True when the field's text value or code contains a match for `pattern`.
+        An invalid regular expression evaluates to false.
+      required: [type, fieldPath, pattern]
+      properties:
+        type:
+          type: string
+          enum: [Matches]
+        fieldPath:
+          $ref: '#/components/schemas/AttributePath'
+        pattern:
+          type: string
 
     FieldConditionAnd:
       type: object
@@ -2938,9 +3632,9 @@ components:
           type: string
           nullable: true
           description: |
-            Selects the OUTPUT credential binding when `artifactKind = CREDENTIAL`. Required
-            for credential artifacts; must be null for other artifact kinds until a
-            non-credential binding feature is designed.
+            Selects the OUTPUT credential binding when `artifactKind` is `CREDENTIAL` or
+            `EUROPASS_CREDENTIAL`. Required for those kinds; must be null for other artifact kinds
+            until a non-credential binding feature is designed.
         sideEffects:
           type: array
           default: []
@@ -3140,6 +3834,7 @@ components:
         credentialFormat:
           allOf:
             - $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
+          type: string
           nullable: true
         acceptedVocabularyIds:
           type: array
@@ -3150,7 +3845,23 @@ components:
         mappings:
           type: array
           items:
-            $ref: '#/components/schemas/FormAttributeMapping'
+            $ref: '#/components/schemas/FormCredentialBindingInputAttributeMapping'
+        verificationTemplate:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/CredentialVerificationTemplateRef'
+          nullable: true
+          description: |
+            When set, a request for this binding launches through this governed verifier template
+            instead of a query built from `mappings`.
+        derivedFromChannel:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/VerifiableCredentialChannelRef'
+          nullable: true
+          description: |
+            The verifiable-credential channel version this binding was derived from, `null` for a
+            binding authored by hand.
 
     FormAuthoringModePolicy:
       type: string
@@ -3170,7 +3881,7 @@ components:
       type: object
       description: |
         What form authoring this tenant may currently do. Read-only and ungated.
-      required: [semanticLicensed, modePolicy, allowedModes, publishedSetsAvailable]
+      required: [semanticLicensed, modePolicy, allowedModes, publishedDataProductsAvailable]
       properties:
         semanticLicensed:
           type: boolean
@@ -3187,11 +3898,11 @@ components:
             to fall back to free-form.
           items:
             $ref: '#/components/schemas/FormAuthoringMode'
-        publishedSetsAvailable:
+        publishedDataProductsAvailable:
           type: boolean
           description: |
             True only when a governed mode is offerable AND at least one published data product
-            exists. Prevents offering governed authoring into an empty set picker.
+            exists. Prevents offering governed authoring into an empty data product picker.
 
     ResolvedFieldGovernance:
       type: object
@@ -3372,15 +4083,15 @@ components:
     SemanticPaletteEntry:
       type: object
       description: |
-        One governed attribute available for authoring: the flat projection of an data-product member.
+        One governed attribute available for authoring: the flat projection of a data product member.
 
-        Identified by `(roleRef, path)`, never by `path` alone — a data product spanning several profile roles
+        Identified by `(roleRef, path)`, never by `path` alone — a data product spanning several object-model roles
         can expose the same leaf under each, with different labels, codes and governance.
       required: [roleRef, path, sourceEntity, valueKind, widgetHint, mandatory, externalCodeTable]
       properties:
         roleRef:
           type: string
-          description: The profile role this member is exposed under.
+          description: The object-model role this member is exposed under.
         path:
           type: array
           items:
@@ -3492,7 +4203,7 @@ components:
 
     FormSemanticViolationSelectionNotInDataProduct:
       type: object
-      description: The field names a `(roleRef, path)` selection the pinned set does not expose.
+      description: The field names a `(roleRef, path)` selection the pinned data product does not expose.
       required: [type, roleRef, path]
       properties:
         type:
@@ -3596,10 +4307,10 @@ components:
           type: array
           items:
             type: string
-        setMin:
+        dataProductMin:
           type: integer
           nullable: true
-        setMax:
+        dataProductMax:
           type: integer
           nullable: true
         formMin:
@@ -3638,7 +4349,7 @@ components:
 
     FormSemanticViolationUnpublishedDataProductVersion:
       type: object
-      description: A layer in the data product's catalog, profile and set chain is not published at the pinned version.
+      description: A layer in the data product's data domain, object model and data product chain is not published at the pinned version.
       required: [type, layer, id, version, status]
       properties:
         type:
@@ -3687,7 +4398,7 @@ components:
       type: object
       description: |
         A field with no explicit binding whose attribute path is exposed by two or more roles, so
-        the path alone does not identify one set member.
+        the path alone does not identify one data product member.
       required: [type, attributePath, roleRefs]
       properties:
         type:
@@ -3709,7 +4420,7 @@ components:
 
     FormSemanticViolationDuplicateSelection:
       type: object
-      description: Two or more fields bind to the same `(roleRef, path)` set member.
+      description: Two or more fields bind to the same `(roleRef, path)` data product member.
       required: [type, roleRef, path, fieldCount]
       properties:
         type:
@@ -3723,7 +4434,7 @@ components:
             type: string
         fieldCount:
           type: integer
-          description: How many fields bind to that set member.
+          description: How many fields bind to that data product member.
         authoringId:
           type: string
           nullable: true
@@ -3754,8 +4465,8 @@ components:
     FormSemanticViolationEmbeddedFormDataProductMismatch:
       type: object
       description: |
-        A governed form embeds a governed reusable form pinned to a different set, or to a different
-        version of the same set.
+        A governed form embeds a governed reusable form pinned to a different data product, or to a different
+        version of the same data product.
       required: [type, targetFormId, expectedDataProductId, expectedDataProductVersion]
       properties:
         type:
@@ -3790,8 +4501,8 @@ components:
     FormSemanticViolationFieldDataProductMismatch:
       type: object
       description: |
-        A field's binding names a different set version than the form is pinned to. Resolution keys on
-        `(roleRef, path)`, so the field still resolves against the pinned set while its declared
+        A field's binding names a different data product version than the form is pinned to. Resolution keys on
+        `(roleRef, path)`, so the field still resolves against the pinned data product while its declared
         provenance says otherwise.
       required: [type, attributePath, expectedDataProductId, expectedDataProductVersion, actualDataProductId, actualDataProductVersion]
       properties:
@@ -3823,11 +4534,15 @@ components:
 
     SemanticLayer:
       type: string
-      description: The layer of the semantic chain an `UnpublishedDataProductVersion` violation refers to.
+      description: |
+        The layer of the data domain, object model and data product publication chain an
+        `UnpublishedDataProductVersion` violation refers to. This Forms enum is distinct from
+        `SemanticLayer` in `enterprise-contract-components.yml`, which identifies the semantic
+        coordinate layers `CATALOG`, `PROFILE`, `ATTRIBUTE_SET` and `DEFINITION`.
       enum:
-        - CATALOG
-        - PROFILE
-        - SET
+        - DATA_DOMAIN
+        - OBJECT_MODEL
+        - DATA_PRODUCT
 
     CheckedSelection:
       type: object
@@ -3867,7 +4582,7 @@ components:
     FormSemanticCompatibilityCompatible:
       type: object
       description: |
-        The form is compatible with its pinned set. Carries the checked selections so a caller that
+        The form is compatible with its pinned data product. Carries the checked selections so a caller that
         records which governed attributes the form consumes does not have to re-derive them.
       required: [type, checkedSelections]
       properties:
@@ -3881,7 +4596,7 @@ components:
 
     FormSemanticCompatibilityIncompatible:
       type: object
-      description: The form is not compatible with its pinned set. Carries every reason why.
+      description: The form is not compatible with its pinned data product. Carries every reason why.
       required: [type, violations]
       properties:
         type:
@@ -3977,7 +4692,10 @@ components:
           type: string
         status:
           type: string
-          description: Lower-cased verification status as reported by the verifier.
+          description: >-
+            Lower-cased verification status as reported by the verifier. A credential the verifier
+            rejected reports `error` here with `received` false and the typed rejection on
+            `presentedCredential`.
           enum:
             - authorization_request_created
             - authorization_request_retrieved
@@ -3987,23 +4705,26 @@ components:
         received:
           type: boolean
           description: True once the wallet has presented and the presentation verified.
-        claims:
-          type: object
-          additionalProperties:
-            type: string
-          description: Flattened claims across every presented credential.
         error:
           type: string
           nullable: true
           description: |
-            Verifier-reported failure, when the exchange did not succeed. Explicitly `null` while
-            the exchange is still running.
+            A failure of the exchange itself, as the verifier reported it for a standalone field
+            request. A credential the verifier rejected is typed on `presentedCredential` instead.
+            Explicitly `null` while the exchange is still running.
         presentedCredential:
           type: object
           allOf:
             - $ref: '#/components/schemas/PresentedCredentialClaims'
           nullable: true
-          description: Explicitly `null` until the wallet has presented and the presentation verified.
+          description: |
+            The server's read of the credential a declared `RequestCredential` action received, the
+            same read completing the action performs: its actual format, the claims at the binding's
+            mapped paths and the verifier's evidence (`verification.evidence`) when it verified, or a
+            typed rejection (`verification.rejection`) and an empty `claims` list when the verifier
+            rejected it.
+            Explicitly `null` while the exchange runs, and for a standalone field request, which
+            records only a reference.
 
     DownloadEvidenceResponse:
       type: object
@@ -4025,3 +4746,155 @@ components:
           type: string
           format: byte
           description: Base64-encoded file content, the same representation it was uploaded in.
+
+    FormSubmissionRef:
+      type: object
+      description: |
+        The accepted submission of one form session, at the revision it committed at. A reference,
+        never a copy: the answers stay on the session under the form's own field policy.
+      required: [sessionId, revision]
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          description: The session revision the acceptance transaction committed.
+
+    FormSubmissionStatus:
+      type: object
+      description: |
+        What became of an accepted submission. Read from `GET /sessions/{sessionId}/submission`;
+        the submit route keeps answering with the `FormSession` it always did.
+
+        A session with no accepted submission is a 404, which is a different answer from a
+        submission that is accepted and owes nothing.
+      required: [submission]
+      properties:
+        submission:
+          $ref: '#/components/schemas/FormSubmissionRef'
+        deliveries:
+          type: array
+          description: |
+            One entry per connector the binding named, required first. Empty for a standalone
+            submission, which owes nothing and is complete on acceptance.
+          items:
+            $ref: '#/components/schemas/FormSubmissionDeliveryStatus'
+
+    FormSubmissionDeliveryStatus:
+      type: object
+      description: |
+        One connector's delivery and what that connector said about it. Carries no field values:
+        whoever may read a submission's status is a wider audience than the form's field policy
+        admits.
+      required: [deliveryId, connectorKey, required, outcome]
+      properties:
+        deliveryId:
+          type: string
+          description: |
+            Durable identity, derived only from values that survive a restart, so a recovery pass
+            addresses the operation a dead worker started rather than beginning a second one.
+        connectorKey:
+          type: string
+        required:
+          type: boolean
+          description: |
+            True for the one delivery that decides the submission. Optional observers can neither
+            block it nor each other.
+        outcome:
+          $ref: '#/components/schemas/FormSubmissionDeliveryOutcome'
+
+    FormSubmissionDeliveryOutcome:
+      description: |
+        What the consumer said. `Indeterminate` is not a failure: reporting it as one would tell a
+        caller the effect did not happen when it may have.
+      oneOf:
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomePending'
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomeProcessing'
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomeApplied'
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomeRejected'
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomeRetryable'
+        - $ref: '#/components/schemas/FormSubmissionDeliveryOutcomeIndeterminate'
+      discriminator:
+        propertyName: type
+        mapping:
+          Pending: '#/components/schemas/FormSubmissionDeliveryOutcomePending'
+          Processing: '#/components/schemas/FormSubmissionDeliveryOutcomeProcessing'
+          Applied: '#/components/schemas/FormSubmissionDeliveryOutcomeApplied'
+          Rejected: '#/components/schemas/FormSubmissionDeliveryOutcomeRejected'
+          Retryable: '#/components/schemas/FormSubmissionDeliveryOutcomeRetryable'
+          Indeterminate: '#/components/schemas/FormSubmissionDeliveryOutcomeIndeterminate'
+
+    FormSubmissionDeliveryOutcomePending:
+      type: object
+      description: Committed as intent. Nothing has been dispatched.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [Pending]
+
+    FormSubmissionDeliveryOutcomeProcessing:
+      type: object
+      description: The connector accepted the work and is still doing it. Not terminal, not a failure.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [Processing]
+
+    FormSubmissionDeliveryOutcomeApplied:
+      type: object
+      description: The effect happened. Authoritative and terminal.
+      required: [type, acknowledgementRef]
+      properties:
+        type:
+          type: string
+          enum: [Applied]
+        acknowledgementRef:
+          type: string
+          description: |
+            The consumer's own reference to what it did - a workflow update id, a case stream
+            version, a ticket revision.
+
+    FormSubmissionDeliveryOutcomeRejected:
+      type: object
+      description: The consumer refused, authoritatively and permanently.
+      required: [type, reasonCode, detail]
+      properties:
+        type:
+          type: string
+          enum: [Rejected]
+        reasonCode:
+          type: string
+          description: The consumer's own canonical reason, preserved rather than rewritten.
+        detail:
+          type: string
+
+    FormSubmissionDeliveryOutcomeRetryable:
+      type: object
+      description: The effect did not happen, and the same delivery may be attempted again later.
+      required: [type, reasonCode]
+      properties:
+        type:
+          type: string
+          enum: [Retryable]
+        reasonCode:
+          type: string
+
+    FormSubmissionDeliveryOutcomeIndeterminate:
+      type: object
+      description: |
+        Nobody can say. An authoritative lookup is owed; a lapsed lease is not evidence about a
+        consumer.
+      required: [type, reasonCode]
+      properties:
+        type:
+          type: string
+          enum: [Indeterminate]
+        reasonCode:
+          type: string
+        acknowledgementRef:
+          type: string
+          description: Reference to a committed part of the effect, when known; the remaining outcome is still unknown.

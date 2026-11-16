@@ -157,7 +157,7 @@ class OfficialW3cVcJoseCoseVerifierTest {
         val classification = VcdmClassifier.classifyCompactJws(generatedUnknownExtensionJws()).getOrThrow()
 
         assertEquals(VcdmDocumentKind.CREDENTIAL, classification.document.kind)
-        assertEquals(CredentialFormat.JWT_VC_JSON_LD, classification.credentialFormat)
+        assertEquals(CredentialFormat.VC_JWT, classification.credentialFormat)
         assertEquals(null, classification.presentationFormat)
         assertTrue(VcdmProfiles.v2_0.validateCredential(classification.document.json).valid)
         assertTrue(classification.document.json.containsKey("badExtension"))

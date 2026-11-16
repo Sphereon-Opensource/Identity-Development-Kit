@@ -65,6 +65,37 @@ class DcqlDslTest {
     }
 
     @Test
+    fun vcdmFormatsUseTheirVersionsIdentifiers() {
+        val query =
+            dcqlQuery {
+                credential("v11-jwt") { jwtVcJson { typeValues("VerifiableCredential", "A") } }
+                credential("v11-jwt-ld") { jwtVcJsonLd { typeValues("VerifiableCredential", "A") } }
+                credential("v11-di") { ldpVc { typeValues("VerifiableCredential", "A") } }
+                credential("v20-di") { vc { typeValues("VerifiableCredential", "A") } }
+                credential("v20-jwt") { vcJwt { typeValues("VerifiableCredential", "A") } }
+            }
+
+        assertEquals(
+            listOf("jwt_vc_json", "jwt_vc_json-ld", "ldp_vc", "vc", "vc+jwt"),
+            query.credentials.map { it.format },
+        )
+        assertEquals(setOf("type_values"), query.credentials.flatMap { it.meta.keys }.toSet())
+    }
+
+    @Test
+    fun vcdmFormatBuildersRequireTypeValues() {
+        assertFailsWith<IllegalArgumentException> { dcqlQuery { credential("q") { vc { } } } }
+        assertFailsWith<IllegalArgumentException> { dcqlQuery { credential("q") { vcJwt { } } } }
+    }
+
+    @Test
+    fun ietfSdJwtVcAndVcdm20SdJwtIdentifiersStayDistinct() {
+        assertEquals("dc+sd-jwt", DcqlFormats.SD_JWT_VC)
+        assertEquals("vc+sd-jwt", DcqlFormats.VC_SD_JWT)
+        assertEquals("vc+cose", DcqlFormats.VC_COSE)
+    }
+
+    @Test
     fun builderRequiresCredentialFormatAndMeta() {
         assertFailsWith<IllegalArgumentException> {
             dcqlQuery { credential("pid") { claim("given_name") } }

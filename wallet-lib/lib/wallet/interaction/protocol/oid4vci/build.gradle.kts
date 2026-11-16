@@ -50,6 +50,8 @@ kotlin {
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-public:$version" else project(":lib-crypto-core-public"))
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-oauth2-common-public:$version" else project(":lib-oauth2-common-public"))
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
+                // Secure random source for the wallet-generated Interactive Authorization PKCE verifier.
+                implementation(sphereonlib.dev.whyoleg.cryptography.random)
                 // SD-JWT VC verification command (sdjwt.vc.verify): the receiver verifies the
                 // issuer signature of an issued SD-JWT VC on receipt before storing it.
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-sdjwt-public:$version" else project(":lib-sdjwt-public"))
@@ -66,6 +68,13 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-blob-impl-memory:$version" else project(":lib-data-store-blob-impl-memory"))
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-kv-impl-memory:$version" else project(":lib-data-store-kv-impl-memory"))
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-core-events-impl:$version" else project(":lib-core-events-impl"))
+            }
+        }
+        val jvmTest by getting {
+            dependencies {
+                implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-sdjwt-impl:$version" else project(":lib-sdjwt-impl"))
+                implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-impl:$version" else project(":lib-crypto-core-impl"))
+                implementation(sphereonlib.io.mockk.mockk)
             }
         }
     }

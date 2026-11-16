@@ -149,4 +149,38 @@ class Oid4vciClaimPathMapperTest {
         val result = Oid4vciClaimPathMapper.toDesignPath(oid4vciPath)
         assertEquals(original, result)
     }
+    @Test
+    fun numericPropertyNamesRemainDistinctFromIndexes() {
+        val path = listOf(JsonPrimitive("0"), JsonPrimitive(0), JsonPrimitive("*"), JsonNull)
+        assertEquals(listOf(ClaimPathSegment.Property("0"), ClaimPathSegment.Index(0),
+            ClaimPathSegment.Property("*"), ClaimPathSegment.AnyArrayElement), Oid4vciClaimPathMapper.toDesignPath(path))
+    }
+
+    @Test
+    fun invalidWireComponentsAreRejectedInsteadOfBecomingProperties() {
+        for (component in listOf(JsonPrimitive(true), JsonPrimitive(-1), JsonPrimitive(0.5),
+            JsonPrimitive(2147483648L), kotlinx.serialization.json.JsonObject(emptyMap()))) {
+            kotlin.test.assertFailsWith<IllegalArgumentException> {
+                Oid4vciClaimPathMapper.toDesignPath(listOf(component))
+            }
+        }
+    }
+
+    @Test
+    fun canonicalSegmentDiscriminatorDoesNotDependOnContainingJsonCodec() {
+        val codec = kotlinx.serialization.json.Json { classDiscriminator = "channel" }
+        val encoded = codec.encodeToJsonElement(kotlinx.serialization.builtins.ListSerializer(ClaimPathSegment.serializer()),
+            listOf(ClaimPathSegment.Property("0"), ClaimPathSegment.Index(0), ClaimPathSegment.AnyArrayElement))
+        val expected = kotlinx.serialization.json.Json.parseToJsonElement(
+            """[{"type":"property","name":"0"},{"type":"index","index":0},{"type":"any"}]""")
+        assertEquals(expected, encoded)
+    }
+
+    @Test
+    fun negativeDesignIndexCannotBeExportedToProtocolMetadata() {
+        kotlin.test.assertFailsWith<IllegalArgumentException> {
+            Oid4vciClaimPathMapper.toOid4vciPath(listOf(ClaimPathSegment.Index(-1)))
+        }
+    }
+
 }

@@ -59,7 +59,7 @@ class HttpBlobServiceClientTest {
     private fun createConfig(baseUrl: String = "http://localhost:8080") =
         HttpBlobServiceClientConfig(
             baseUrl = baseUrl,
-            defaultStoreId = "test-store",
+            remoteStoreId = "test-store",
             auth =
                 HttpBlobAuthConfig(
                     mode = HttpBlobAuthMode.STATIC_TOKEN,
@@ -83,6 +83,19 @@ class HttpBlobServiceClientTest {
             execution = null,
             opaqueSecretResolver = opaqueSecretResolver,
         )
+    }
+
+    @Test
+    fun genericHttpNeverAdvertisesProtectedOwnerAccessEvenWhenRemoteClaimsIt() = runTest {
+        var requests = 0
+        val engine = MockEngine {
+            requests++
+            respond("""{"supportsProtectedOwnerAccess":true,"supportsAtomicBatch":true,"supportsRevisions":true,"supportsConditionalWrites":true}""", HttpStatusCode.OK, jsonHeaders)
+        }
+        val client = createClient(engine)
+        assertFalse(client.getCapabilities("test-store").supportsProtectedOwnerAccess)
+        assertFalse(HttpBlobStoreAdapter(client, "tenant").capabilities.supportsProtectedOwnerAccess)
+        assertEquals(0, requests)
     }
 
     @Test

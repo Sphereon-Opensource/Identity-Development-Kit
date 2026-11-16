@@ -37,7 +37,7 @@ class IssuerTenantAssetContentTest {
         try {
             val blobs = (ownerSession.graph as DefaultBlobService.Graph).blobService
             val stored = blobs.storeBlob(
-                BlobInfo(tenantId = "asset-owner", path = "assets/asset-owner/brand/by-hash/$hash", contentType = "image/png"),
+                BlobInfo(storeId = "memory", tenantId = "asset-owner", path = "assets/asset-owner/brand/by-hash/$hash", contentType = "image/png"),
                 bytes,
             )
             assertTrue(stored.isOk, "The issuer's actual memory blob backend must store the fixture")
@@ -92,6 +92,7 @@ class IssuerTenantAssetContentTest {
             "blob.stores.memory.type" to "memory",
             "blob.stores.memory.id" to "memory",
             "blob.stores.memory.scopeBinding" to "TENANT",
+            "asset.store-id" to "memory",
             "kv.stores.blob.metadata.type" to "memory",
             "kv.stores.blob.metadata.id" to "blob.metadata",
             "kv.stores.blob.metadata.scopeBinding" to "TENANT",

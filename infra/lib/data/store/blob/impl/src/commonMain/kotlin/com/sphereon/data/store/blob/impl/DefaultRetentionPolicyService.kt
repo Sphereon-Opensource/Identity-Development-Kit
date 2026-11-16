@@ -47,6 +47,7 @@ import kotlin.native.ObjCName
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("DefaultRetentionPolicyService", exact = true)
 class DefaultRetentionPolicyService : RetentionPolicyService {
+    override val supportsAtomicBlobBatch: Boolean = true
     override suspend fun canDelete(
         info: BlobInfo,
         metadata: BlobMetadata,

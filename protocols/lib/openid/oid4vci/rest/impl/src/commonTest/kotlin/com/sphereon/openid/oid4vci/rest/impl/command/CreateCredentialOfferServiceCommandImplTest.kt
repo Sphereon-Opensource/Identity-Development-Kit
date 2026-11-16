@@ -139,6 +139,37 @@ class CreateCredentialOfferServiceCommandImplTest {
         }
 
     @Test
+    fun executeRefusesReservedKeysFromTheCallerBeforeCreatingAnOffer() =
+        runTest {
+            val fixture = commandFixture(instanceId = issuerInstanceId)
+            val forged = mapOf("__sphereon.connector.scope" to kotlinx.serialization.json.JsonPrimitive("forged"))
+
+            val inFields = fixture.command.execute(CreateCredentialOfferInput(credentialConfigurationIds = listOf("PID"), initialConnectorFields = forged))
+            val inSubjectData = fixture.command.execute(CreateCredentialOfferInput(credentialConfigurationIds = listOf("PID"), credentialSubjectData = forged))
+
+            assertTrue(inFields.isErr)
+            assertTrue(inSubjectData.isErr)
+            assertEquals(null, fixture.createCommand.lastArgs)
+        }
+
+    @Test
+    fun executePassesTrustedContextOnlyFromServerCode() =
+        runTest {
+            val fixture = commandFixture(instanceId = issuerInstanceId)
+            val trusted = com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext(mapOf("extension.scope" to kotlinx.serialization.json.JsonPrimitive("server")))
+            val ambient = com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext(mapOf("extension.marker" to kotlinx.serialization.json.JsonPrimitive("ambient")))
+
+            val result =
+                kotlinx.coroutines.withContext(com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContextElement(ambient)) {
+                    fixture.command.execute(CreateCredentialOfferInput(credentialConfigurationIds = listOf("PID"), trustedContext = trusted))
+                }
+
+            assertTrue(result.isOk, "execute should succeed but was: $result")
+            assertEquals(trusted + ambient, fixture.createCommand.lastArgs?.trustedContext)
+            assertTrue(fixture.createCommand.lastArgs?.initialLifecycleFields?.isEmpty() == true)
+        }
+
+    @Test
     fun shouldBindTheIssuerInstanceTheCallerNamesOnlyForTheCall() =
         runTest {
             val fixture = commandFixture(instanceId = null)

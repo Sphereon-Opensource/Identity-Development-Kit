@@ -26,6 +26,7 @@ import com.sphereon.core.defaults.random.defaultSecureRandom
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.di.session.SessionScope
@@ -59,6 +60,10 @@ import com.sphereon.wallet.interaction.WalletInteractionClient
 import com.sphereon.wallet.interaction.WalletInteractionDiagnostics
 import com.sphereon.wallet.interaction.WalletInteractionInput
 import com.sphereon.wallet.interaction.WalletInteractionStatus
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationProvenance
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResolver
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletSecurityAssurance
 import com.sphereon.wallet.interaction.WalletSecurityGate
@@ -84,6 +89,10 @@ import com.sphereon.wallet.interaction.protocol.oid4vp.Oid4vpPresentationSecurit
 import com.sphereon.wallet.interaction.protocol.oid4vp.Oid4vpWalletConfigProvider
 import com.sphereon.wallet.interaction.protocol.oid4vp.Oid4vpWalletInteractionProtocolAdapter
 import com.sphereon.wallet.interaction.protocol.oid4vp.SecureComponentOid4vpSdJwtHolderBindingProvider
+import com.sphereon.wallet.interaction.protocol.oid4vp.WalletCredentialClaimValuesResolver
+import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
+import com.sphereon.credential.claims.mapper.impl.mapper.ClaimsMappingServiceImpl
+import com.sphereon.credential.claims.mapper.impl.resolver.SdJwtClaimResolver
 import com.sphereon.wallet.unit.SecureComponentUsage
 import com.sphereon.wallet.unit.WalletAttestedKeyRef
 import com.sphereon.wallet.unit.attestation.LocalWalletProviderAttestationSignerResolver
@@ -263,6 +272,10 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.scopeBinding", "TENANT")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.type", "memory")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.scopeBinding", "TENANT")
+            DefaultPrincipalMapPropertySource.addProperty("wallet.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("credential-design.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("schema-registry.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("asset.store-id", "default")
         }
 
         private fun configureIssuerCredential(
@@ -307,7 +320,7 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
 
                 val credentialStore = (ctx.session.graph as WalletInteractionOid4vpStoreTestGraph).walletCredentialStore
                 val wsca = RecordingWsca(createPromptlessWsca())
-                val sdJwtRecord = issueSdJwtCredential(credentialStore, wsca)
+                val sdJwtRecord = issueSdJwtCredential(credentialStore, wsca, issuerPublicJwk)
                 assertEquals(
                     HOLDER_SIGNING_KEY_ALIAS,
                     sdJwtRecord.instances
@@ -348,6 +361,9 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
                         holder = holder,
                         credentialStore = credentialStore,
                         sdJwtHolderBindingProvider = SecureComponentOid4vpSdJwtHolderBindingProvider(wsca),
+                        // The query requests `degree`; a holder without a claim resolver cannot show that a
+                        // credential discloses it and offers no candidate, so wire one as the wallet product does.
+                        credentialClaimValuesResolver = sdJwtClaimValuesResolver(),
                         walletConfigProvider =
                             object : Oid4vpWalletConfigProvider {
                                 override suspend fun walletConfig(
@@ -477,6 +493,7 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
     private suspend fun issueSdJwtCredential(
         credentialStore: WalletCredentialStore,
         wsca: Wsca,
+        issuerPublicJwk: Jwk,
     ): CredentialRecord {
         val issuer = (ctx.session.graph as Oid4vciIssuanceTestGraph).oid4vciIssuerService
         val holder = (ctx.session.graph as Oid4vciIssuanceTestGraph).oid4vciHolder
@@ -546,6 +563,9 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
                 // wallet-product/runner suites, not here.
                 securityGate = WalletSecurityGate.allow,
                 adapters = listOf(adapter),
+                // Credential issuer trust is explicit: the wallet stores the SD-JWT VC only after
+                // verifying it against these admitted issuer keys.
+                issuerAuthenticationResolver = pinnedIssuerAuthenticationResolver(issuerPublicJwk),
                 diagnostics = WalletInteractionDiagnostics.none,
             )
 
@@ -623,6 +643,14 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
             secureRandom = defaultSecureRandom(),
         )
 
+    private fun sdJwtClaimValuesResolver(): WalletCredentialClaimValuesResolver {
+        val resolvers: Set<CredentialClaimResolver> = setOf(SdJwtClaimResolver())
+        return WalletCredentialClaimValuesResolver(
+            claimsMappingService = ClaimsMappingServiceImpl(resolvers),
+            credentialClaimResolvers = resolvers,
+        )
+    }
+
     private suspend fun createVerifierAuthorizationRequest(): VerifierRequest {
         val dcqlQuery =
             DcqlQuery(
@@ -677,6 +705,22 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
             statusOutput.status,
             "Verifier session should reach AUTHORIZATION_RESPONSE_VERIFIED after neutral wallet interaction presentation",
         )
+    }
+
+    private fun pinnedIssuerAuthenticationResolver(issuerPublicJwk: Jwk): WalletIssuerAuthenticationResolver {
+        val publishedJwk = issuerPublicJwk.copy(kid = generateJwkThumbprintUri(issuerPublicJwk)).toJsonObject()
+        return object : WalletIssuerAuthenticationResolver {
+            override suspend fun resolve(input: WalletIssuerAuthenticationRequest): WalletIssuerAuthenticationResult? =
+                if (input.counterparty.identifier == issuerUrl) {
+                    WalletIssuerAuthenticationResult(
+                        issuer = issuerUrl,
+                        trustedJwks = JsonObject(mapOf("keys" to JsonArray(listOf(publishedJwk)))),
+                        provenance = listOf(WalletIssuerAuthenticationProvenance("test-pinned-jwks", "generated:$ISSUER_SIGNING_KEY_ALIAS")),
+                    )
+                } else {
+                    null
+                }
+        }
     }
 
     private suspend fun ensureIssuerSigningKey(): Jwk {

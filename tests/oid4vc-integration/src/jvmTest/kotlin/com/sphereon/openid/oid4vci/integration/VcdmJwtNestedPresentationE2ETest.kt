@@ -108,11 +108,11 @@ class VcdmJwtNestedPresentationE2ETest {
     @Test
     fun compactVcdm20NestedVpInVpWithEnvelopedCredentialVerifies() =
         runTest {
-            val child = issue(CredentialFormat.JWT_VC_JSON_LD, "nested-v2-issuer")
+            val child = issue(CredentialFormat.VC_JWT, "nested-v2-issuer")
             val innerHolder = provisionHolder("nested-v2-inner-holder")
             val outerHolder = provisionHolder("nested-v2-outer-holder")
-            val query = query(CredentialFormat.JWT_VC_JSON_LD, "vcdm20-nested")
-            val request = createRequest(query, "nested-v2-nonce", "nested-v2-state", CredentialFormat.JWT_VC_JSON_LD)
+            val query = query(CredentialFormat.VC_JWT, "vcdm20-nested")
+            val request = createRequest(query, "nested-v2-nonce", "nested-v2-state", CredentialFormat.VC_JWT)
             val inner =
                 signVp(
                     vcdm20VpPayload("nested-v2-nonce", verifier, listOf(vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, child.credential))),
@@ -141,11 +141,11 @@ class VcdmJwtNestedPresentationE2ETest {
     @Test
     fun compactVcdm20NestedVpRejectsTamperedChildAndUnresolvedIssuer() =
         runTest {
-            val child = issue(CredentialFormat.JWT_VC_JSON_LD, "nested-v2-tamper-issuer")
+            val child = issue(CredentialFormat.VC_JWT, "nested-v2-tamper-issuer")
             val innerHolder = provisionHolder("nested-v2-tamper-inner")
             val outerHolder = provisionHolder("nested-v2-tamper-outer")
-            val query = query(CredentialFormat.JWT_VC_JSON_LD, "vcdm20-tampered")
-            var request = createRequest(query, "nested-v2-tamper-nonce", "nested-v2-tamper-state", CredentialFormat.JWT_VC_JSON_LD)
+            val query = query(CredentialFormat.VC_JWT, "vcdm20-tampered")
+            var request = createRequest(query, "nested-v2-tamper-nonce", "nested-v2-tamper-state", CredentialFormat.VC_JWT)
             val inner =
                 signVp(
                     vcdm20VpPayload("nested-v2-tamper-nonce", verifier, listOf(vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, tamperSignature(child.credential)))),
@@ -163,7 +163,7 @@ class VcdmJwtNestedPresentationE2ETest {
             assertTrue(tampered.isOk)
             assertFalse(tampered.value.valid, "tampered issuer child must fail closed")
 
-            request = createRequest(query, "nested-v2-tamper-nonce", "nested-v2-unresolved-state", CredentialFormat.JWT_VC_JSON_LD)
+            request = createRequest(query, "nested-v2-tamper-nonce", "nested-v2-unresolved-state", CredentialFormat.VC_JWT)
             val unresolved = validate(request.request, query, response(query.credentials.single().id, outer, request.request.state), trusted(emptyList(), listOf(innerHolder, outerHolder)))
             assertTrue(unresolved.isOk)
             assertFalse(unresolved.value.valid, "unresolved issuer child trust must fail closed")
@@ -172,12 +172,12 @@ class VcdmJwtNestedPresentationE2ETest {
     @Test
     fun compactVcdm20NestedVpRejectsWrongNestedNonceAudienceDuplicateAndExcessiveDepth() =
         runTest {
-            val child = issue(CredentialFormat.JWT_VC_JSON_LD, "nested-v2-bound-issuer")
-            val query = query(CredentialFormat.JWT_VC_JSON_LD, "vcdm20-bounds")
+            val child = issue(CredentialFormat.VC_JWT, "nested-v2-bound-issuer")
+            val query = query(CredentialFormat.VC_JWT, "vcdm20-bounds")
 
             val innerHolder = provisionHolder("nested-v2-bound-inner")
             val outerHolder = provisionHolder("nested-v2-bound-outer")
-            var request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-bound-state", CredentialFormat.JWT_VC_JSON_LD)
+            var request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-bound-state", CredentialFormat.VC_JWT)
             val wrongNonceInner =
                 signVp(
                     vcdm20VpPayload("wrong-nested-nonce", verifier, listOf(vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, child.credential))),
@@ -194,7 +194,7 @@ class VcdmJwtNestedPresentationE2ETest {
             assertTrue(wrongNonce.isOk)
             assertFalse(wrongNonce.value.valid, "wrong nested nonce must fail closed")
 
-            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-wrong-audience-state", CredentialFormat.JWT_VC_JSON_LD)
+            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-wrong-audience-state", CredentialFormat.VC_JWT)
             val wrongAudienceInner =
                 signVp(
                     vcdm20VpPayload("nested-v2-bound-nonce", "https://wrong-audience.example", listOf(vcdm2Envelope(VCDM2_ENVELOPED_VC_TYPE, child.credential))),
@@ -212,7 +212,7 @@ class VcdmJwtNestedPresentationE2ETest {
             assertTrue(wrongAudience.isOk)
             assertFalse(wrongAudience.value.valid, "wrong nested audience must fail closed")
 
-            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-duplicate-state", CredentialFormat.JWT_VC_JSON_LD)
+            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-duplicate-state", CredentialFormat.VC_JWT)
             val duplicateInner =
                 signVp(
                     vcdm20VpPayload(
@@ -236,7 +236,7 @@ class VcdmJwtNestedPresentationE2ETest {
             assertTrue(duplicate.isOk)
             assertFalse(duplicate.value.valid, "duplicate nested child must fail closed")
 
-            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-depth-state", CredentialFormat.JWT_VC_JSON_LD)
+            request = createRequest(query, "nested-v2-bound-nonce", "nested-v2-depth-state", CredentialFormat.VC_JWT)
             // Base VP plus five nested VP envelopes: the production bound is four nested levels.
             val depthHolders = (0..5).map { provisionHolder("nested-v2-depth-$it") }
             var excessive =
@@ -471,7 +471,7 @@ class VcdmJwtNestedPresentationE2ETest {
                 DcqlCredentialQuery(
                     id = id,
                     format = format.value,
-                    meta = w3cVcMeta(listOf("VerifiableCredential", "NestedVcdmCredential")),
+                    meta = w3cVcMeta(expandedTestTypeValues("NestedVcdmCredential")),
                 ),
             ),
     )

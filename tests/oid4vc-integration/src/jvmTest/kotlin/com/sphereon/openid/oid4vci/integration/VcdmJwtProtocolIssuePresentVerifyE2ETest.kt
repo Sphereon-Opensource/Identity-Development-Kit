@@ -25,6 +25,7 @@ import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.di.session.SessionScope
 import com.sphereon.did.methods.jwk.JwkDidProviderImpl
 import com.sphereon.openid.oid4vc.common.CredentialFormat
@@ -159,7 +160,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
 
     companion object {
         private const val V11 = "ProtocolVcdm11Jwt"
-        private const val V20 = "ProtocolVcdm20JwtLd"
+        private const val V20 = "ProtocolVcdm20VcJwt"
         private const val ISSUER_KEY = "protocol-vcdm-issuer-key"
         private const val HOLDER_KEY = "protocol-vcdm-holder-key"
         private const val WALLET_ID = "protocol-vcdm-jwt-wallet"
@@ -178,7 +179,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
         init {
             DefaultPrincipalMapPropertySource.addProperty("oid4vci.issuer.credentialConfigurationIds", "$V11,$V20")
             configure("oid4vci.issuer", V11, CredentialFormat.JWT_VC_JSON.value, V11_TYPE)
-            configure("oid4vci.issuer", V20, CredentialFormat.JWT_VC_JSON_LD.value, V20_TYPE)
+            configure("oid4vci.issuer", V20, CredentialFormat.VC_JWT.value, V20_TYPE)
             // The protocol HTTP adapter resolves the active issuer resource before serving the
             // credential-offer URI. Mirror the fixture configuration under that routed UUID.
             DefaultPrincipalMapPropertySource.addProperty("oid4vci.routing.issuerResourceId", OID4VCI_TEST_ISSUER_INSTANCE_ID)
@@ -208,11 +209,15 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
             DefaultPrincipalMapPropertySource.addProperty("$authorizationServerRoot.discoveryCurrent", "true")
             DefaultPrincipalMapPropertySource.addProperty("$authorizationServerRoot.bindingRevision", "13")
             configure(issuerRoot, V11, CredentialFormat.JWT_VC_JSON.value, V11_TYPE)
-            configure(issuerRoot, V20, CredentialFormat.JWT_VC_JSON_LD.value, V20_TYPE)
+            configure(issuerRoot, V20, CredentialFormat.VC_JWT.value, V20_TYPE)
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.type", "memory")
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.scopeBinding", "TENANT")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.type", "memory")
             DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.scopeBinding", "TENANT")
+            DefaultPrincipalMapPropertySource.addProperty("wallet.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("credential-design.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("schema-registry.store-id", "default")
+            DefaultPrincipalMapPropertySource.addProperty("asset.store-id", "default")
         }
 
         private fun configure(
@@ -282,10 +287,10 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                 )
                 val issueStore = (ctx.session.graph as VcdmJwtProtocolStoreGraph).walletCredentialStore
                 val v11 = issue(V11, CredentialFormat.JWT_VC_JSON, issuerKey)
-                val v20 = issue(V20, CredentialFormat.JWT_VC_JSON_LD, issuerKey)
+                val v20 = issue(V20, CredentialFormat.VC_JWT, issuerKey)
 
                 assertJwtShape(v11.raw, CredentialFormat.JWT_VC_JSON, V11_TYPE, V11_CREDENTIAL_ID, holderDid)
-                assertJwtShape(v20.raw, CredentialFormat.JWT_VC_JSON_LD, V20_TYPE, V20_CREDENTIAL_ID, V20_SUBJECT_ID)
+                assertJwtShape(v20.raw, CredentialFormat.VC_JWT, V20_TYPE, V20_CREDENTIAL_ID, V20_SUBJECT_ID)
                 assertEquals(CredentialLifecycleState.ACTIVE, v11.lifecycleState)
                 assertEquals(CredentialLifecycleState.ACTIVE, v20.lifecycleState)
 
@@ -293,8 +298,11 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                 assertFalse(store === issueStore, "presentation must use a reconstructed credential-store instance")
                 val metadata = store.listMetadata(WALLET_ID).also { assertTrue(it.isOk) }.value
                 assertEquals(setOf(V11, V20), metadata.mapNotNull { it.credentialConfigurationId }.toSet())
+                // The VCDM 2.0 JWT (`vc+jwt`) is proven through OID4VCI and the reconstructed store above. This test's
+                // OID4VP round trip requests the VCDM 1.1 JWT (`jwt_vc_json`); `vc+jwt` presentation is proven by the
+                // other VcdmJwt end-to-end tests.
                 val verifierRequest = createVerifierRequest()
-                presentAndAssertVerified(verifierRequest, store, setOf(v11.id, v20.id))
+                presentAndAssertVerified(verifierRequest, store, setOf(v11.id))
             } finally {
                 WalletE2ETestCredentialAttributeContributor.disable()
                 WalletE2ETestTrustedAuthenticationResolver.disable()
@@ -316,7 +324,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                 ),
             )
             try {
-                for ((id, format) in listOf(V11 to CredentialFormat.JWT_VC_JSON, V20 to CredentialFormat.JWT_VC_JSON_LD)) {
+                for ((id, format) in listOf(V11 to CredentialFormat.JWT_VC_JSON, V20 to CredentialFormat.VC_JWT)) {
                     val beforeMatchingRecordIds =
                         store
                             .listMetadata(WALLET_ID)
@@ -491,8 +499,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                         DcqlQuery(
                             credentials =
                                 listOf(
-                                    DcqlCredentialQuery("v11", CredentialFormat.JWT_VC_JSON.value, meta = w3cVcMeta(listOf("VerifiableCredential", V11_TYPE))),
-                                    DcqlCredentialQuery("v20", CredentialFormat.JWT_VC_JSON_LD.value, meta = w3cVcMeta(listOf("VerifiableCredential", V20_TYPE))),
+                                    DcqlCredentialQuery("v11", CredentialFormat.JWT_VC_JSON.value, meta = w3cVcMeta(expandedTestTypeValues(V11_TYPE))),
                                 )
                         ),
                     clientId = VERIFIER,
@@ -534,7 +541,8 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
 
     private fun reloadCredentialStore(): WalletCredentialStore {
         val graph = ctx.session.graph as VcdmJwtProtocolStoreGraph
-        return BlobWalletCredentialStore(graph.blobService, graph.credentialBodyProtector)
+        // The test configures wallet.store-id=default; the reloaded store reads the same store.
+        return BlobWalletCredentialStore(graph.blobService, graph.credentialBodyProtector, BlobStoreIdResolver { "default" })
     }
 
     private suspend fun ensureVerifierSigningKey() {
@@ -647,15 +655,15 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
         assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED, output.status)
         val verifiedData = assertNotNull(output.verifiedData, "verified status must include authoritative verifier data")
         val verifiedCredentials = assertNotNull(verifiedData.credentialClaims)
-        assertEquals(2, verifiedCredentials.size, "exactly two credentials must be verified")
-        assertEquals(setOf("v11", "v20"), verifiedCredentials.map { it.id }.toSet())
+        assertEquals(1, verifiedCredentials.size, "exactly the requested credential must be verified")
+        assertEquals(setOf("v11"), verifiedCredentials.map { it.id }.toSet())
         assertEquals(
-            setOf(V11_TYPE, V20_TYPE),
+            setOf(V11_TYPE),
             verifiedCredentials.map { it.type }.toSet(),
         )
         val vpToken = VpToken.fromJson(assertNotNull(verifiedData.authorizationResponse?.get("vp_token")))
-        assertEquals(setOf("v11", "v20"), vpToken.queryIds)
-        assertEquals(2, vpToken.presentationCount, "one VP artifact per selected credential")
+        assertEquals(setOf("v11"), vpToken.queryIds)
+        assertEquals(1, vpToken.presentationCount, "one VP artifact per selected credential")
         assertTrue(vpToken.presentationElements.values.all { it.size == 1 })
         vpToken.allPresentationElements.forEach { element ->
             assertTrue(element is JsonPrimitive, "JWT VP artifacts must be compact strings")
@@ -820,7 +828,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                 assertEquals(expectedSubjectId, payload["sub"]?.jsonPrimitive?.content)
             }
 
-            CredentialFormat.JWT_VC_JSON_LD -> {
+            CredentialFormat.VC_JWT -> {
                 credential = payload
                 assertTrue(payload["@context"] is JsonArray)
                 assertTrue(payload["type"].toString().contains(type))
@@ -995,7 +1003,8 @@ private class TamperingReceiver(
         context: com.sphereon.wallet.interaction.WalletInteractionContext,
         state: com.sphereon.wallet.interaction.WalletInteractionState,
         resolvedOffer: com.sphereon.openid.oid4vci.holder.ResolvedCredentialOffer,
-        credentialResponse: com.sphereon.openid.oid4vci.common.model.CredentialResponse
+        credentialResponse: com.sphereon.openid.oid4vci.common.model.CredentialResponse,
+        credentialResponseText: String?,
     ): List<com.sphereon.wallet.interaction.WalletCredentialPreview> {
         val items =
             credentialResponse.credentials!!.map { item ->

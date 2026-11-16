@@ -27,6 +27,8 @@ import com.sphereon.openid.oid4vci.common.model.CredentialRequest
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
+import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationPurpose
+import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationResolution
 import com.sphereon.openid.oid4vp.common.ClientMetadata
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.common.VpFormatInfo
@@ -62,21 +64,23 @@ import kotlin.test.assertTrue
 @ContributesTo(SessionScope::class)
 interface VcdmDataIntegrityIssuerTestGraph {
     val credentialFormatHandlers: Set<CredentialFormatHandler>
-    val ldpVcFormatHandler: CredentialFormatHandler
-        get() = credentialFormatHandlers.single { it.supportedFormat == CredentialFormat.LDP_VC.value }
+    val vcFormatHandler: CredentialFormatHandler
+        get() = credentialFormatHandlers.single { it.supportedFormat == CredentialFormat.VC.value }
     val linkedDataDocumentLoader: LinkedDataDocumentLoader
 }
 
 /**
  * Real VCDM 2.0 Data Integrity issue -> holder VP -> verifier validation flow.
  *
- * The issuer uses the production ldp_vc format handler and `eddsa-jcs-2022`. The holder first
+ * The issuer uses the production vc format handler and `eddsa-jcs-2022`. The holder first
  * provisions and then signs through WSCA; no wallet caller obtains a KeyManagerService. The
  * verifier is given an exact DID/JWK trust policy for both proof relationships, so it exercises
  * the identifier-neutral resolver rather than trusting a key embedded in the presentation.
  */
 class VcdmDataIntegrityIssuePresentVerifyE2ETest {
     private val ctx = Oid4vciTestContext(this)
+
+    private var issuerTrust: TrustedAuthenticationResolution? = null
     private val json = Json { ignoreUnknownKeys = true }
     private val verifier = "https://vcdm-di-verifier.example"
     private val issuerAlias = "vcdm-di-issuer-key"
@@ -100,7 +104,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
             val response = createResponse(resolved, credentials, holder)
             val token = assertNotNull(response.value.vpToken)
             assertEquals(2, token.presentationCount, "the aggregate VP is mapped to both selected credential queries")
-            assertEquals(1, token.allPresentations.distinct().size, "compatible ldp_vc credentials share one aggregate VP artifact")
+            assertEquals(1, token.allPresentations.distinct().size, "compatible vc credentials share one aggregate VP artifact")
             assertVp(token, issuer, holder, request.request.nonce!!)
             assertEquals(
                 token.getSinglePresentationElement(QUERY_A),
@@ -172,6 +176,13 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                     ?.publicJwk
             )
         val did = JwkDidProviderImpl.didFromJwk(publicJwk)
+        // Credential issuer trust is explicit: the verifier admits this issuer as a credential issuer.
+        issuerTrust =
+            TrustedAuthenticationResolution(
+                controller = did,
+                purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                trustedJwks = JsonObject(mapOf("keys" to JsonArray(listOf(publicJwk.copy(kid = "$did#0").toJsonObject())))),
+            )
         return IssuerMaterial(did, "$did#0")
     }
 
@@ -197,7 +208,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
     ): JsonObject {
         val configuration =
             CredentialConfigurationSupported(
-                format = CredentialFormat.LDP_VC.value,
+                format = CredentialFormat.VC.value,
                 credentialDefinition =
                     CredentialDefinition(
                         context = listOf(VcdmProfiles.V2_0_CONTEXT),
@@ -205,8 +216,8 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                     ),
             )
         val result =
-            (ctx.session.graph as VcdmDataIntegrityIssuerTestGraph).ldpVcFormatHandler.issueCredential(
-                CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            (ctx.session.graph as VcdmDataIntegrityIssuerTestGraph).vcFormatHandler.issueCredential(
+                CredentialRequest(format = CredentialFormat.VC.value),
                 IssuanceContext(
                     subject = holderDid,
                     clientId = "https://vcdm-di-client.example",
@@ -220,14 +231,14 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                             JsonObject(mapOf("id" to JsonPrimitive(holderDid), "name" to JsonPrimitive(name))),
                         ),
                     signingKeyAlias = issuerAlias,
-                    signingKeyMode = SigningKeyMode.JwkThumbprint,
+                    signingKeyMode = SigningKeyMode.Did(method = "jwk"),
                     signingVerificationMethodId = issuer.verificationMethod,
                     dataIntegrityCryptosuite = "eddsa-jcs-2022",
                     issuanceClockSkewInSeconds = 0,
                     expirationInDays = 30,
                 ),
             )
-        assertTrue(result.isOk, "production ldp_vc issuer must issue VCDM 2.0 DI credentials: ${if (result.isErr) result.error else ""}")
+        assertTrue(result.isOk, "production vc issuer must issue VCDM 2.0 DI credentials: ${if (result.isErr) result.error else ""}")
         val credential = result.value.credential.jsonObject
         assertEquals(JsonPrimitive(holderDid), credential.getValue("credentialSubject").jsonObject["id"])
         return credential
@@ -267,7 +278,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
         ClientMetadata(
             vpFormatsSupported =
                 mapOf(
-                    CredentialFormat.LDP_VC.value to
+                    CredentialFormat.VC.value to
                         VpFormatInfo(
                             proofTypeValues = listOf("DataIntegrityProof"),
                             cryptosuiteValues = listOf("eddsa-jcs-2022"),
@@ -286,7 +297,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                     credentialQueryId = if (index == 0) QUERY_A else QUERY_B,
                     credentialId = "vcdm-di-credential-$index",
                     presentation = credential,
-                    credentialFormat = CredentialFormat.LDP_VC,
+                    credentialFormat = CredentialFormat.VC,
                     holderKeyRef = holder.keyAlias,
                     holderId = holder.did,
                     holderVerificationMethod = holder.verificationMethod,
@@ -350,6 +361,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                 originalRequest = request,
                 dcqlQuery = query,
                 expectedNonce = expectedNonce,
+                trustedAuthentications = listOfNotNull(issuerTrust),
                 verificationMethodResolutionPolicy =
                     VerificationMethodResolutionPolicy.of(
                         listOf(
@@ -377,13 +389,13 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                 listOf(
                     DcqlCredentialQuery(
                         id = QUERY_A,
-                        format = CredentialFormat.LDP_VC.value,
-                        meta = w3cVcMeta(listOf("VerifiableCredential", "DataIntegrityVcdm2Credential")),
+                        format = CredentialFormat.VC.value,
+                        meta = w3cVcMeta(expandedTestTypeValues("DataIntegrityVcdm2Credential")),
                     ),
                     DcqlCredentialQuery(
                         id = QUERY_B,
-                        format = CredentialFormat.LDP_VC.value,
-                        meta = w3cVcMeta(listOf("VerifiableCredential", "DataIntegrityVcdm2Credential")),
+                        format = CredentialFormat.VC.value,
+                        meta = w3cVcMeta(expandedTestTypeValues("DataIntegrityVcdm2Credential")),
                     ),
                 ),
         )

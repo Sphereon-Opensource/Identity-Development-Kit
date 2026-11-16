@@ -39,6 +39,8 @@ import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciIssuerAuthorizati
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferCommand
 import com.sphereon.openid.oid4vci.issuer.command.nothingWritten
+import com.sphereon.openid.oid4vci.issuer.lifecycle.ambientOfferTrustedContext
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reservedFieldRefusal
 import com.sphereon.openid.oid4vci.issuer.config.MutableOid4vciIssuerInstanceIdProvider
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.config.requireCanonicalOid4vciIssuerInstanceId
@@ -127,6 +129,8 @@ class CreateCredentialOfferServiceCommandImpl(
         if (input.credentialConfigurationIds.isEmpty()) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "credential_configuration_ids must not be empty"))
         }
+        // Refused before any correlation id is claimed, so a refused request leaves nothing behind.
+        reservedFieldRefusal(input.credentialSubjectData, input.initialConnectorFields)?.let { return Err(it) }
         return withIssuerInstance(input.issuerInstanceId) { instanceId -> createOffer(input, instanceId) }
     }
 
@@ -230,6 +234,7 @@ class CreateCredentialOfferServiceCommandImpl(
                 txCodeInputMode = args.txCodeInputMode,
                 preSeededAttributes = args.preSeededAttributes,
                 initialConnectorFields = args.initialLifecycleFields,
+                trustedContext = args.trustedContext,
                 offerTtlSeconds = args.offerTtlSeconds,
                 scheme = args.scheme,
             )
@@ -359,6 +364,12 @@ class CreateCredentialOfferServiceCommandImpl(
                 instanceId = instanceId,
                 issuerId = effectiveIssuerId,
                 credentialConfigurationIds = input.credentialConfigurationIds,
+                expectedDesignSelections = input.expectedDesignSelections.mapValues { (_, selection) ->
+                    when (selection) {
+                        is com.sphereon.openid.oid4vci.rest.ExpectedOfferDesignSelection.Pinned -> com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.Pinned(selection.designId, selection.version)
+                        com.sphereon.openid.oid4vci.rest.ExpectedOfferDesignSelection.NoDesign -> com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.NoDesign
+                    }
+                },
                 issuanceTemplateResourceId = input.templateId,
                 preAuthorizedCodeGrant = hasPreAuth || (!hasPreAuth && !hasAuthCode),
                 authorizationCodeGrant = hasAuthCode,
@@ -367,6 +378,7 @@ class CreateCredentialOfferServiceCommandImpl(
                 txCodeInputMode = txCodeConfig?.inputMode,
                 preSeededAttributes = input.credentialSubjectData,
                 initialLifecycleFields = input.initialConnectorFields,
+                trustedContext = input.trustedContext + ambientOfferTrustedContext(),
                 offerTtlSeconds = input.ttlSeconds ?: CredentialOfferSessionStore.DEFAULT_TTL_SECONDS,
                 scheme = input.scheme,
                 uriLifecycle = input.uriLifecycle,

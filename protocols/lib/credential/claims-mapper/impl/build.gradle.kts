@@ -27,6 +27,8 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-sdjwt-public:$version" else project(":lib-sdjwt-public"))
                 // ISO mdoc IssuerSigned codec contract
                 implementation(if (rootProject.findProperty("idk.consumeProtocolsAsArtifacts") == "true") "com.sphereon.idk:lib-mdoc-core-public:$version" else project(":lib-mdoc-core-public"))
+                // COSE_Sign1 codec for the vc+cose credential document; the default codec backs the no-arg constructor
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-impl:$version" else project(":lib-crypto-core-impl"))
 
                 // DI (Metro)
                 api(libs.bundles.app.platform.di)

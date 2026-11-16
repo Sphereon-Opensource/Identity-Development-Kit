@@ -26,6 +26,7 @@ import com.sphereon.data.store.credential.design.model.CredentialDesignRecord
 import com.sphereon.data.store.credential.design.model.DerivedRenderHintsRecord
 import com.sphereon.data.store.credential.design.model.DesignSourceType
 import com.sphereon.data.store.credential.design.model.IssuerDesignRecord
+import com.sphereon.data.store.credential.design.model.SdPolicy
 import com.sphereon.data.store.credential.design.model.RenderVariantRecord
 import com.sphereon.data.store.credential.design.model.ResolveCredentialDesignInput
 import com.sphereon.data.store.credential.design.model.ResolveEntityDesignInput
@@ -73,7 +74,7 @@ class DesignResolutionEngine(
                 }
                 val existingIdx = claims.indexOfFirst { it.path == claim.path }
                 if (existingIdx >= 0) {
-                    claims[existingIdx] = mergeClaim(claims[existingIdx], claim)
+                    claims[existingIdx] = mergeClaim(claims[existingIdx], claim).getOrElse { return Err(it) }
                 } else {
                     claims.add(claim)
                 }
@@ -96,7 +97,11 @@ class DesignResolutionEngine(
 
         return Ok(
             ResolvedCredentialDesign(
-                design = baseDesign,
+                design = baseDesign.copy(
+                    displays = displays.toList(), claims = claims.toList(),
+                    // The stored canonical-content hash cannot describe a changed effective view.
+                    contentHash = if (displays == baseDesign.displays && claims == baseDesign.claims) baseDesign.contentHash else null,
+                ),
                 renderVariants = renderVariants,
                 derivedRenderHints = derivedHints,
                 appliedLayers = appliedLayers,
@@ -129,7 +134,10 @@ class DesignResolutionEngine(
 
         return Ok(
             ResolvedIssuerDesign(
-                design = baseDesign,
+                design = baseDesign.copy(
+                    displays = displays.toList(),
+                    contentHash = if (displays == baseDesign.displays) baseDesign.contentHash else null,
+                ),
                 renderVariants = renderVariants,
                 appliedLayers = appliedLayers,
                 lockedFields = lockedFields,
@@ -161,7 +169,10 @@ class DesignResolutionEngine(
 
         return Ok(
             ResolvedVerifierDesign(
-                design = baseDesign,
+                design = baseDesign.copy(
+                    displays = displays.toList(),
+                    contentHash = if (displays == baseDesign.displays) baseDesign.contentHash else null,
+                ),
                 renderVariants = renderVariants,
                 appliedLayers = appliedLayers,
                 lockedFields = lockedFields,
@@ -304,26 +315,43 @@ class DesignResolutionEngine(
     private fun mergeClaim(
         base: ClaimPresentation,
         override: ClaimPresentation,
-    ): ClaimPresentation {
+    ): IdkResult<ClaimPresentation, IdkError> {
         // Merge labels by locale using a map for O(1) lookups
         val mergedLabels = base.labels.associateByTo(linkedMapOf()) { it.locale }
         for (label in override.labels) {
             mergedLabels[label.locale] = label
         }
 
-        // Merge entry codes by union
-        val mergedEntryCodes =
-            if (override.entryCodes != null) {
-                override.entryCodes // Higher priority provides complete list
-            } else {
-                base.entryCodes
+        // Presentation priority cannot expand an already constrained value domain.
+        val baseCodes = base.entryCodes
+        val incomingCodes = override.entryCodes
+        val mergedEntryCodes = when {
+            baseCodes == null -> incomingCodes
+            incomingCodes == null -> baseCodes
+            else -> baseCodes.filter { it in incomingCodes }.distinct().also {
+                if (it.isEmpty()) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(
+                    message = "Design claim '${base.path}' has incompatible entry-code domains.",
+                ))
             }
+        }
+        val sdPolicy = when {
+            base.sdPolicy == SdPolicy.ALLOWED -> override.sdPolicy
+            override.sdPolicy == SdPolicy.ALLOWED -> base.sdPolicy
+            base.sdPolicy == override.sdPolicy -> base.sdPolicy
+            else -> return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "Design claim '${base.path}' has conflicting fixed disclosure policies.",
+            ))
+        }
+        if (base.unit != null && override.unit != null && base.unit != override.unit) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "Design claim '${base.path}' has conflicting measurement units.",
+            ))
+        }
 
-        return ClaimPresentation(
-            path = base.path,
+        return Ok(base.copy(
             labels = mergedLabels.values.toList(),
             mandatory = override.mandatory || base.mandatory,
-            sdPolicy = override.sdPolicy,
+            sdPolicy = sdPolicy,
             order = override.order,
             group = override.group ?: base.group,
             svgId = override.svgId ?: base.svgId,
@@ -332,6 +360,8 @@ class DesignResolutionEngine(
             markdownAllowed = override.markdownAllowed || base.markdownAllowed,
             entryCodes = mergedEntryCodes,
             unit = override.unit ?: base.unit,
-        )
+            defaultValue = override.defaultValue ?: base.defaultValue,
+            exampleValue = override.exampleValue ?: base.exampleValue,
+        ))
     }
 }

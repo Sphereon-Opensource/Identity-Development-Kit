@@ -52,6 +52,7 @@ import com.sphereon.openid.oid4vp.common.vpToken
 import com.sphereon.openid.oid4vp.holder.JarmOptions
 import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
 import com.sphereon.openid.oid4vp.holder.SubmissionResult
+import com.sphereon.openid.oid4vp.holder.interactiveAuthorizationViolation
 import com.sphereon.openid.oid4vp.holder.SubmitAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.holder.SubmitAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.holder.SubmitAuthorizationResponseCommandService
@@ -191,7 +192,7 @@ class SubmitAuthorizationResponseCommandImpl(
             val callerOrigin =
                 resolvedRequest.request.additionalParameters[DIGITAL_CREDENTIAL_ORIGIN_PARAMETER]
                     ?.let { (it as? JsonPrimitive)?.contentOrNull }
-            if (binding.responseMode !in setOf(ResponseMode.DIRECT_POST_JWT.value, ResponseMode.DC_API_JWT.value) ||
+            if (binding.responseMode !in setOf(ResponseMode.DIRECT_POST_JWT.value, ResponseMode.DC_API_JWT.value, ResponseMode.IAE_POST_JWT.value) ||
                 binding.responseMode != requestMode ||
                 binding.responseMode != effectiveResponseMode.value ||
                 binding.clientId != resolvedRequest.request.clientId ||
@@ -202,6 +203,17 @@ class SubmitAuthorizationResponseCommandImpl(
             ) {
                 return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP request transcript inputs changed after mdoc signing preparation"))
             }
+        }
+
+        // Inside OID4VCI 1.1 Interactive Authorization nothing leaves for a verifier endpoint: the response is bound to the
+        // Interactive Authorization endpoint and returned to the wallet, and an ia_post request outside it is refused.
+        resolvedRequest.interactiveAuthorizationViolation()?.let {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Cannot answer the Interactive Authorization request: $it"))
+        }
+        if (resolvedRequest.interactiveAuthorizationEndpoint != null &&
+            effectiveResponseMode != ResponseMode.IAE_POST && effectiveResponseMode != ResponseMode.IAE_POST_JWT
+        ) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Interactive Authorization must answer with ia_post or ia_post.jwt"))
         }
 
         log.debug("Submitting authorization response with mode: ${effectiveResponseMode.value}")
@@ -235,7 +247,18 @@ class SubmitAuthorizationResponseCommandImpl(
             }
 
             ResponseMode.IAE_POST, ResponseMode.IAE_POST_JWT -> {
-                Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IAE response modes are not supported for holder submission"))
+                // OID4VCI 1.1 Interactive Authorization: the wallet carries the response to the endpoint it posted to.
+                if (effectiveResponseMode.value != resolvedRequest.request.responseMode) {
+                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Interactive Authorization must answer in the requested response mode"))
+                }
+                when {
+                    effectiveResponseMode == ResponseMode.IAE_POST_JWT && errorResponse == null ->
+                        submitDirectPostJwt(processedArgs, interactiveAuthorization = true)
+                    errorResponse != null ->
+                        Ok(SubmissionResult.InteractiveAuthorization(authorizationErrorParameters(errorResponse)))
+                    else ->
+                        Ok(SubmissionResult.InteractiveAuthorization(authorizationResponseParameters(requireNotNull(response))))
+                }
             }
         }
     }
@@ -411,6 +434,7 @@ class SubmitAuthorizationResponseCommandImpl(
     private suspend fun submitDirectPostJwt(
         args: SubmitAuthorizationResponseArgs,
         digitalCredentialsApi: Boolean = false,
+        interactiveAuthorization: Boolean = false,
     ): IdkResult<SubmissionResult, IdkError> {
         val resolvedRequest = args.resolvedRequest
         val response = args.response
@@ -428,7 +452,7 @@ class SubmitAuthorizationResponseCommandImpl(
 
         // Get response_uri from request
         val responseUri = resolvedRequest.request.responseUri
-        if (!digitalCredentialsApi) {
+        if (!digitalCredentialsApi && !interactiveAuthorization) {
             if (responseUri == null) {
                 return Err(
                     IdkError.ILLEGAL_ARGUMENT_ERROR(
@@ -455,7 +479,7 @@ class SubmitAuthorizationResponseCommandImpl(
         // Reject signed OAuth JARM profiles or key-selection drift before
         // creating/signing any response token.
         val finalOid4vpJwtMode =
-            digitalCredentialsApi ||
+            digitalCredentialsApi || interactiveAuthorization ||
                 args.responseMode == ResponseMode.DIRECT_POST_JWT ||
                 resolvedRequest.request.responseMode == ResponseMode.DIRECT_POST_JWT.value
         if (finalOid4vpJwtMode) {
@@ -594,6 +618,13 @@ class SubmitAuthorizationResponseCommandImpl(
         if (digitalCredentialsApi) {
             return Ok(
                 SubmissionResult.DigitalCredential(
+                    buildJsonObject { put("response", JsonPrimitive(jarmResult.jarmJwt)) },
+                ),
+            )
+        }
+        if (interactiveAuthorization) {
+            return Ok(
+                SubmissionResult.InteractiveAuthorization(
                     buildJsonObject { put("response", JsonPrimitive(jarmResult.jarmJwt)) },
                 ),
             )
@@ -933,6 +964,13 @@ class SubmitAuthorizationResponseCommandImpl(
         response.vpToken?.let { return it.toJson() }
         return response.additionalParameters["vp_token"]
     }
+
+    private fun authorizationResponseParameters(response: AuthorizationResponse): JsonObject =
+        buildJsonObject {
+            resolveVpTokenElement(response)?.let { put("vp_token", it) }
+            response.additionalParameters.forEach { (name, value) -> if (name != "vp_token") put(name, value) }
+            response.state?.let { put("state", JsonPrimitive(it)) }
+        }
 
     private fun buildDigitalCredentialResponse(response: AuthorizationResponse): IdkResult<SubmissionResult, IdkError> {
         val vpToken =

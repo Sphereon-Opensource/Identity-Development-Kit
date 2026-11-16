@@ -49,11 +49,26 @@ object DcqlFormats {
     /** ISO mDoc format */
     const val MSO_MDOC = "mso_mdoc"
 
-    /** W3C JWT VC JSON format */
+    /** VCDM 1.1 JWT VC format (no JSON-LD processing) */
     const val JWT_VC_JSON = "jwt_vc_json"
 
-    /** W3C Linked Data Proof VC format */
+    /** VCDM 1.1 JWT VC format with JSON-LD processing */
+    const val JWT_VC_JSON_LD = "jwt_vc_json-ld"
+
+    /** VCDM 1.1 Data Integrity (Linked Data Proof) VC format */
     const val LDP_VC = "ldp_vc"
+
+    /** VCDM 2.0 Data Integrity / embedded proof VC format (`application/vc`) */
+    const val VC = "vc"
+
+    /** VCDM 2.0 VC-JOSE-COSE JWS format (`application/vc+jwt`) */
+    const val VC_JWT = "vc+jwt"
+
+    /** VCDM 2.0 VC-JOSE-COSE SD-JWT format (`application/vc+sd-jwt`); not `dc+sd-jwt` */
+    const val VC_SD_JWT = "vc+sd-jwt"
+
+    /** VCDM 2.0 VC-JOSE-COSE COSE format (`application/vc+cose`) */
+    const val VC_COSE = "vc+cose"
 
     /** JWT VP format */
     const val JWT_VP = "jwt_vp"

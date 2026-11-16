@@ -360,6 +360,43 @@ class HttpAsBridgeCredentialsTest {
     }
 
     @Test
+    fun aRemoteAuthorizationServerPassesOnTheInteractiveAuthorizationGrantFacts() = runTest {
+        suspend fun validate(claims: JsonObject) =
+            HttpAsBridge(
+                execution = TestSessionExecution(principalConfigService = RecordingPrincipalConfigService(emptyMap())),
+                httpClientFactory = RecordingHttpClientFactory(),
+                verifyDpopProofCommand = UnusedVerifyDpopProofCommand,
+                dpopProofJtiCache = UnusedDpopProofJtiCache,
+                asBaseUrlResolver = FixedAsBaseUrlResolver,
+                asInternalClient = RecordingAsClient(claims),
+                verifyJwtCommand = UnusedVerifyJwtCommand,
+            ).validateAccessToken(ValidateAccessTokenArgs(
+                authorizationServer = Oid4vciAuthorizationServerTarget(
+                    id = "as", issuer = "https://as.example",
+                    deployment = Oid4vciAuthorizationServerDeployment.HOSTED,
+                    runtimeServerKey = "default", tokenEndpoint = "https://as.example/token",
+                ),
+                expectedAudience = "https://issuer.example", accessToken = "testtoken",
+            ))
+        val digest = "a".repeat(43)
+        val granted = validate(buildJsonObject {
+            put("oid4vci.internal.iae_grant_id", "session_0123456789abcdef")
+            put("oid4vci.internal.iae_credential_digest", digest)
+        })
+        assertTrue(granted.isOk)
+        assertEquals("session_0123456789abcdef", granted.value.interactiveAuthorizationGrantId)
+        assertEquals(digest, granted.value.interactiveAuthorizationCredentialDigest)
+
+        val malformed = validate(buildJsonObject {
+            put("oid4vci.internal.iae_grant_id", "short")
+            put("oid4vci.internal.iae_credential_digest", "not a digest")
+        })
+        assertTrue(malformed.isOk)
+        assertNull(malformed.value.interactiveAuthorizationGrantId)
+        assertNull(malformed.value.interactiveAuthorizationCredentialDigest)
+    }
+
+    @Test
     fun malformedNestedFederationMetadataCannotUseLegacyIssuerOrLocalFallback() = runTest {
         val issuer = "https://idp.example.test"
         for (metadata in listOf(

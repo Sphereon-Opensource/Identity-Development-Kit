@@ -99,10 +99,14 @@ data class WalletTrustChainHopPresentation(
 )
 
 @Serializable
+data class WalletVerifiedTrustMarkPresentation(val type: String, val issuer: String, val subject: String, val logoUri: String? = null, val displayName: String? = null, val issuerDisplayName: String? = null)
+
+@Serializable
 data class WalletTrustChainPresentation(
     val hops: List<WalletTrustChainHopPresentation>,
     val links: WalletTrustChainLinksPresentation,
     val trustMarks: List<String> = emptyList(),
+    val verifiedMarks: List<WalletVerifiedTrustMarkPresentation> = emptyList(),
 )
 
 @Serializable
@@ -152,6 +156,46 @@ data class WalletPrivacyPresentation(
         require(!policyForcesHiddenDefault || defaultVisibility == WalletInfoVisibilityPresentation.HIDDEN) {
             "wallet_privacy_policy_default_invalid"
         }
+    }
+}
+
+/** Generic display-only role for a media-valued info node; it conveys no issuer trust or proof. */
+@Serializable
+enum class WalletCredentialInfoMediaRole { DECORATIVE, ILLUSTRATION, EVIDENCE, PORTRAIT, ORGANIZATION_MARK }
+
+/** Summary ordering hint. PRIMARY precedes SECONDARY, which precedes DETAIL. */
+@Serializable
+enum class WalletCredentialSummaryPriority { PRIMARY, SECONDARY, DETAIL }
+
+/**
+ * Optional generic hints for an existing sanitized info-tree node. Section IDs and language tags
+ * remain opaque presentation metadata; they do not identify a profile or establish credential status.
+ */
+@Serializable
+data class WalletCredentialInfoAnnotation(
+    val sectionId: String? = null,
+    val mediaRole: WalletCredentialInfoMediaRole? = null,
+    val title: String? = null,
+    val alternativeText: String? = null,
+    /** Preserved as supplied; this model does not claim BCP 47 validation. */
+    val languageTag: String? = null,
+    val summaryPriority: WalletCredentialSummaryPriority? = null,
+) {
+    /** Hints outside these presentation bounds are omitted without affecting credential access. */
+    fun isWithinDisplayBounds(): Boolean =
+        (sectionId == null || sectionId.isNotBlank() && sectionId.length <= MAX_SECTION_ID_LENGTH) &&
+            (title == null || title.isNotBlank() && title.length <= MAX_TITLE_LENGTH) &&
+            (alternativeText == null || alternativeText.isNotBlank() && alternativeText.length <= MAX_ALTERNATIVE_TEXT_LENGTH) &&
+            (languageTag == null || languageTag.isNotBlank() && languageTag.length <= MAX_LANGUAGE_TAG_LENGTH)
+
+    companion object {
+        /** Maximum issuer-provided annotation count retained for one detail projection. */
+        const val MAX_ANNOTATIONS_PER_DETAIL: Int = 64
+        /** Kotlin string-length units; these are not encoded-byte limits. */
+        const val MAX_SECTION_ID_LENGTH: Int = 64
+        const val MAX_TITLE_LENGTH: Int = 120
+        const val MAX_ALTERNATIVE_TEXT_LENGTH: Int = 320
+        const val MAX_LANGUAGE_TAG_LENGTH: Int = 64
     }
 }
 
@@ -224,6 +268,48 @@ sealed interface WalletRichTextBlockPresentation {
             require(level in 1..6) { "wallet_info_heading_level_invalid" }
         }
     }
+
+    /**
+     * A list whose items hold blocks, so lists can nest. Producers bound the nesting to
+     * [MAX_DEPTH] levels and flatten anything deeper into the deepest level's items; the size
+     * bounds keep a hostile document from producing an unbounded tree.
+     */
+    @Serializable
+    @SerialName("list")
+    data class ListBlock(
+        val ordered: Boolean,
+        val items: List<WalletRichTextListItemPresentation>,
+        val start: Int? = null,
+    ) : WalletRichTextBlockPresentation {
+        init {
+            require(items.size <= MAX_ITEMS) { "wallet_info_list_too_long" }
+            require(start == null || start >= 0) { "wallet_info_list_start_invalid" }
+        }
+
+        companion object {
+            const val MAX_DEPTH: Int = 3
+            const val MAX_ITEMS: Int = 500
+        }
+    }
+}
+
+/** One list item: its paragraphs and, within the depth bound, a nested list. */
+@Serializable
+data class WalletRichTextListItemPresentation(val blocks: List<WalletRichTextBlockPresentation>) {
+    init {
+        require(blocks.size <= MAX_BLOCKS) { "wallet_info_list_item_too_long" }
+    }
+
+    companion object {
+        const val MAX_BLOCKS: Int = 50
+    }
+}
+
+/** Every run of a block in reading order, list items included. */
+fun WalletRichTextBlockPresentation.allRuns(): List<WalletRichTextRunPresentation> = when (this) {
+    is WalletRichTextBlockPresentation.Paragraph -> runs
+    is WalletRichTextBlockPresentation.Heading -> runs
+    is WalletRichTextBlockPresentation.ListBlock -> items.flatMap { item -> item.blocks.flatMap { it.allRuns() } }
 }
 
 @Serializable

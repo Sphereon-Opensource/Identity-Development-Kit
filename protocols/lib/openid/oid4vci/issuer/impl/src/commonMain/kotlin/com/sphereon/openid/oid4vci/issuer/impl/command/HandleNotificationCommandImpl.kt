@@ -226,7 +226,7 @@ class HandleNotificationCommandImpl(
             put("oid4vci.notificationEvent", JsonPrimitive(notification.event.value))
             notification.eventDescription?.let { put("oid4vci.notificationEventDescription", JsonPrimitive(it)) }
             put("oid4vci.subject", JsonPrimitive(tokenContext.subject))
-            put("oid4vci.clientId", JsonPrimitive(tokenContext.clientId))
+            tokenContext.clientId?.let { put("oid4vci.clientId", JsonPrimitive(it)) }
             put(
                 "oid4vci.authorizedCredentialConfigurationIds",
                 buildJsonArray { tokenContext.credentialConfigurationIds.forEach { add(it) } },

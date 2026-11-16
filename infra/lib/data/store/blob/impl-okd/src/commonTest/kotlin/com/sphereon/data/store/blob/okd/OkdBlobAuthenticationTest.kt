@@ -12,6 +12,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.conf.OpaqueSecretResolver
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.BlobInfo
+import com.sphereon.data.store.blob.ListOptions
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -188,6 +189,14 @@ class OkdBlobAuthenticationTest {
             assertFalse(networkCalled)
             assertEquals("Authenticated session token is unavailable", result.error.message.defaultMessage)
         }
+
+    @Test
+    fun genericListingFailsInsteadOfReturningAnEmptySuccess() = runTest {
+        val engine = MockEngine { respondError(HttpStatusCode.InternalServerError) }
+        val store = createStaticTokenStore(engine, OpaqueSecretResolver { Ok("unused") })
+        assertFalse(store.capabilities.supportsListing)
+        assertTrue(store.list(BlobInfo(storeId = "okd", path = "credentials"), ListOptions.DEFAULT).isErr)
+    }
 
     private fun createStaticTokenStore(
         engine: MockEngine,

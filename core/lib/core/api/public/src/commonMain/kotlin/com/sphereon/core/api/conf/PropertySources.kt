@@ -77,6 +77,16 @@ interface PropertySource<T> :
 }
 
 /**
+ * Optional structural metadata for sources that expose flattened indexed list entries.
+ *
+ * A declared root is meaningful even when the list is empty: it replaces indexed entries from
+ * lower-precedence sources without adding a synthetic property to the visible configuration.
+ */
+interface ListPropertySourceMetadata {
+    fun getListPropertyRoots(): Set<String>
+}
+
+/**
  * Property source that is explicitly scoped to a configuration level.
  *
  * This enables true scope-aware resolution (APP/TENANT/PRINCIPAL) when

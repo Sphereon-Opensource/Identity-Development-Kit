@@ -34,17 +34,14 @@ import kotlin.native.ObjCName
  * Write operations accept [BlobInfo] (the target location).
  *
  * Store instances are resolved by store ID (configured in properties, e.g., `blob.stores.documents`).
+ * Every request names its store through [BlobInfoType.storeId]; there is no default store. A consumer
+ * reads the store it uses from its own configuration key, see [requireConfiguredBlobStoreId].
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("BlobService", exact = true)
 interface BlobService {
-    /**
-     * The default store ID used when no explicit store ID is provided.
-     */
-    fun defaultStoreId(): String
-
-    /** Capabilities of the configured store selected by [storeId], or the default store. */
-    fun getCapabilities(storeId: String? = null): BlobStoreCapabilities = BlobStoreCapabilities.MINIMAL
+    /** Capabilities of the configured store selected by [storeId]. */
+    suspend fun getCapabilities(storeId: String): BlobStoreCapabilities = BlobStoreCapabilities.MINIMAL
 
     // -- Standard CRUD --
 
@@ -53,6 +50,9 @@ interface BlobService {
         data: ByteArray,
         options: PutOptions = PutOptions.DEFAULT,
     ): IdkResult<BlobDescriptor, IdkError>
+
+    suspend fun atomicBatch(operations: List<BlobBatchOperation>): IdkResult<List<BlobDescriptor>, IdkError> =
+        Err(BlobStoreError.Unsupported("atomicBatch").toIdkError())
 
     suspend fun storeBlobStream(
         target: BlobInfo,

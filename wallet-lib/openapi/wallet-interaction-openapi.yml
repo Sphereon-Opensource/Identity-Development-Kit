@@ -21,8 +21,9 @@ info:
     Reads are available as a point-in-time state snapshot, a bounded
     server-sent-events replay of recorded state events, and a request/response
     frame transport for clients that multiplex resume, action, cancel, and
-    ping frames over one endpoint. A per-wallet activity log projection lists
-    completed and in-flight interactions for history views.
+    ping frames over one endpoint. Open interactions are listed as tasks; the
+    sealed record of every ended interaction is read through the Wallet
+    History API.
 
     Every state snapshot carries a monotonic revision. A client that dispatches
     an action may state the revision it decided against, in the request body,
@@ -49,8 +50,8 @@ tags:
     description: Bounded server-sent-events replay of recorded interaction state events and the request/response frame transport.
   - name: WalletInteractionSensitiveInput
     description: Register client-supplied sensitive protocol input by reference. Registered values are never echoed back and never logged.
-  - name: WalletInteractionActivity
-    description: Read the per-wallet interaction activity log projection.
+  - name: WalletInteractionTasks
+    description: List the unfinished interactions of a wallet unit as tasks.
   - name: HandoffSession
     description: |
       Multi-screen credential hand-off sessions. One session wraps one offer or request run and
@@ -448,7 +449,7 @@ paths:
     parameters:
       - $ref: './wallet-interaction-components.yml#/components/parameters/WalletUnitId'
     get:
-      tags: [WalletInteractionActivity]
+      tags: [WalletInteractionTasks]
       summary: List open wallet interaction tasks
       operationId: listWalletInteractionTasks
       x-command-id: wallet.interaction.list-tasks
@@ -457,7 +458,7 @@ paths:
         recently updated first. A task waits on the holder (offer review,
         disclosure review, unlock), on the counterparty (deferred issuance) or on
         the wallet itself (protocol work running). A terminal interaction is no
-        longer a task; it appears in the activity log instead. Act on a task with
+        longer a task; its sealed record is in the wallet history instead. Act on a task with
         the interaction endpoints: resume, actions (including
         retry_deferred_retrieval) and cancel.
       parameters:
@@ -477,50 +478,6 @@ paths:
             application/json:
               schema:
                 $ref: './wallet-interaction-components.yml#/components/schemas/ListWalletInteractionTasksResult'
-        '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-
-  /wallets/{walletUnitId}/activity:
-    parameters:
-      - $ref: './wallet-interaction-components.yml#/components/parameters/WalletUnitId'
-    get:
-      tags: [WalletInteractionActivity]
-      summary: List wallet interaction activity
-      operationId: listWalletInteractionActivity
-      x-command-id: wallet.interaction.list-activity
-      description: |
-        Lists the interaction activity log projection for a wallet unit in
-        ascending sequence order. Use afterSequence with the nextSequence
-        value of the previous page to fetch the next page.
-      parameters:
-        - name: afterSequence
-          in: query
-          required: false
-          description: Return only entries with a sequence greater than this value.
-          schema:
-            type: integer
-            format: int64
-            minimum: 0
-        - name: limit
-          in: query
-          required: false
-          description: Maximum number of entries to return.
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 500
-            default: 100
-      responses:
-        '200':
-          description: Interaction activity page.
-          content:
-            application/json:
-              schema:
-                $ref: './wallet-interaction-components.yml#/components/schemas/ListWalletInteractionActivityResult'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
         '401':

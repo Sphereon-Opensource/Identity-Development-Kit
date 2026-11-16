@@ -17,6 +17,7 @@
 
 package com.sphereon.openid.oid4vp.verifier.impl
 
+import com.sphereon.openid.oid4vp.dcql.ClaimsPathPointer
 import com.sphereon.openid.oid4vp.dcql.DcqlClaimQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import kotlinx.serialization.json.JsonArray
@@ -39,34 +40,124 @@ import kotlinx.serialization.json.longOrNull
  * A claim is present when its path resolves to at least one value, and a JSON null is a value. When the claim lists
  * `values`, at least one resolved value must equal one of them without coercion: the text `"1"` is not the number 1,
  * and the text `"true"` is not the boolean true. A value that is not allowed counts as not present.
+ *
+ * In an `ldp_vc` or `vc` credential the document is JSON-LD, where one value and a one-element array state the same set. There a
+ * null component also selects a single non-array value, and a name component applied to an array selects that member
+ * of each object element. A requested learning outcome or awarding body therefore resolves whether the issuer wrote
+ * one object or an array of them. Other formats keep the strict path rules.
  */
 internal fun satisfiesRequestedClaims(
     query: DcqlCredentialQuery,
     root: JsonObject,
-): Boolean {
+): Boolean = evaluateRequestedClaims(query, root).satisfied
+
+/** Why one requested claim is not satisfied. Only the claim's id and path are reported, never a credential value. */
+internal enum class UnsatisfiedClaimKind {
+    /** The path resolves to no value. */
+    MISSING,
+
+    /** The path resolves, but no resolved value is one of the claim's `values`. */
+    VALUE_NOT_ALLOWED,
+
+    /** A claim set names an id that no claim declares. */
+    UNDECLARED,
+}
+
+internal data class UnsatisfiedClaim(
+    val id: String?,
+    val path: ClaimsPathPointer?,
+    val kind: UnsatisfiedClaimKind,
+) {
+    fun describe(): String {
+        val subject =
+            when {
+                id != null && path != null -> "claim '$id' (${renderPath(path)})"
+                id != null -> "claim '$id'"
+                path != null -> "claim ${renderPath(path)}"
+                else -> "claim"
+            }
+        val problem =
+            when (kind) {
+                UnsatisfiedClaimKind.MISSING -> "is missing"
+                UnsatisfiedClaimKind.VALUE_NOT_ALLOWED -> "has no allowed value"
+                UnsatisfiedClaimKind.UNDECLARED -> "is not declared by the query"
+            }
+        return "$subject $problem"
+    }
+}
+
+/**
+ * The result of matching one credential against its query. [unsatisfied] names each requested claim that failed: every
+ * failing claim without `claim_sets`, and every failing claim of any set when no set is complete. It is empty when
+ * [satisfied] is true.
+ */
+internal data class RequestedClaimsEvaluation(
+    val satisfied: Boolean,
+    val unsatisfied: List<UnsatisfiedClaim>,
+) {
+    fun describe(): String = unsatisfied.joinToString("; ") { it.describe() }
+}
+
+internal fun evaluateRequestedClaims(
+    query: DcqlCredentialQuery,
+    root: JsonObject,
+): RequestedClaimsEvaluation {
     val claims = query.claims.orEmpty()
-    if (claims.isEmpty()) return true
+    if (claims.isEmpty()) return RequestedClaimsEvaluation(true, emptyList())
+    val jsonLdSets = query.format in JSON_LD_FORMATS
     val claimSets = query.claim_sets
-    if (claimSets.isNullOrEmpty()) return claims.all { it.isSatisfiedBy(root) }
+    if (claimSets.isNullOrEmpty()) {
+        val failures = claims.mapNotNull { it.failure(root, jsonLdSets) }
+        return RequestedClaimsEvaluation(failures.isEmpty(), failures)
+    }
     val claimsById = claims.filter { it.id != null }.associateBy { it.id }
-    return claimSets.any { claimSet -> claimSet.isNotEmpty() && claimSet.all { id -> claimsById[id]?.isSatisfiedBy(root) == true } }
+    val failures = linkedMapOf<String, UnsatisfiedClaim>()
+    for (claimSet in claimSets) {
+        if (claimSet.isEmpty()) continue
+        val setFailures =
+            claimSet.mapNotNull { id ->
+                val claim = claimsById[id] ?: return@mapNotNull UnsatisfiedClaim(id, null, UnsatisfiedClaimKind.UNDECLARED)
+                claim.failure(root, jsonLdSets)
+            }
+        if (setFailures.isEmpty()) return RequestedClaimsEvaluation(true, emptyList())
+        setFailures.forEach { failures.getOrPut(it.id.orEmpty()) { it } }
+    }
+    return RequestedClaimsEvaluation(false, failures.values.toList())
 }
 
-private fun DcqlClaimQuery.isSatisfiedBy(root: JsonObject): Boolean {
-    val resolved = resolvePath(root, path.components)
-    if (resolved.isEmpty()) return false
-    val allowed = values ?: return true
-    return resolved.any { value -> allowed.any { sameValue(value, it) } }
+private val JSON_LD_FORMATS = setOf("ldp_vc", "vc")
+
+private fun DcqlClaimQuery.failure(
+    root: JsonObject,
+    jsonLdSets: Boolean,
+): UnsatisfiedClaim? {
+    val resolved = resolvePath(root, path.components, jsonLdSets)
+    if (resolved.isEmpty()) return UnsatisfiedClaim(id, path, UnsatisfiedClaimKind.MISSING)
+    val allowed = values ?: return null
+    return if (resolved.any { value -> allowed.any { sameValue(value, it) } }) null else UnsatisfiedClaim(id, path, UnsatisfiedClaimKind.VALUE_NOT_ALLOWED)
 }
 
-/** A string component selects an object member, a non-negative integer an array element and null every array element. */
+private fun renderPath(path: ClaimsPathPointer): String =
+    path.components.joinToString(prefix = "[", postfix = "]", separator = ",") { component ->
+        when {
+            component is JsonNull -> "null"
+            component is JsonPrimitive && component.isString -> "\"${component.content}\""
+            else -> component.toString()
+        }
+    }
+
+/**
+ * A string component selects an object member, a non-negative integer an array element and null every array element.
+ * With [jsonLdSets] a single value counts as a one-element set (see [satisfiesRequestedClaims]).
+ */
 private fun resolvePath(
     root: JsonElement,
     components: List<JsonElement>,
+    jsonLdSets: Boolean,
 ): List<JsonElement> {
     var nodes = listOf(root)
     for (component in components) {
-        nodes = nodes.flatMap { select(it, component) }
+        nodes = nodes.flatMap { select(it, component, jsonLdSets) }
         if (nodes.isEmpty()) return nodes
     }
     return nodes
@@ -75,10 +166,18 @@ private fun resolvePath(
 private fun select(
     node: JsonElement,
     component: JsonElement,
+    jsonLdSets: Boolean,
 ): List<JsonElement> =
     when {
-        component is JsonNull -> (node as? JsonArray)?.toList().orEmpty()
+        component is JsonNull ->
+            when {
+                node is JsonArray -> node.toList()
+                jsonLdSets && node !is JsonNull -> listOf(node)
+                else -> emptyList()
+            }
         component !is JsonPrimitive -> emptyList()
+        component.isString && jsonLdSets && node is JsonArray ->
+            node.mapNotNull { element -> (element as? JsonObject)?.get(component.content) }
         component.isString -> listOfNotNull((node as? JsonObject)?.get(component.content))
         else -> {
             val index = component.longOrNull

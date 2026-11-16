@@ -35,8 +35,10 @@ import com.sphereon.oauth2.server.resource.command.VerifyJwtArgs
 import com.sphereon.oauth2.server.resource.command.VerifyJwtCommand
 import com.sphereon.oauth2.server.authorization.command.token.validatePreAuthorizedCodeExpiry
 import com.sphereon.oauth2.server.authorization.model.FederationTokenMetadata
+import com.sphereon.openid.oid4vci.issuer.impl.bridge.IaeTokenGrantFacts
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationServerDeployment
 import com.sphereon.openid.oid4vci.issuer.bridge.AugmentAsMetadataArgs
+import com.sphereon.openid.oid4vci.issuer.impl.bridge.TokenClientFacts
 import com.sphereon.openid.oid4vci.issuer.bridge.AuthorizationContextRef
 import com.sphereon.openid.oid4vci.issuer.bridge.ConsumePreAuthCodeArgs
 import com.sphereon.openid.oid4vci.issuer.bridge.ConsumedPreAuthCode
@@ -195,10 +197,16 @@ class HttpAsBridge(
                         jwksUri = jwksUri,
                     ),
                 ).getOrElse { return Err(it) }
+                // RFC 9068 §2.2: `sub` and `client_id` are REQUIRED in a JWT access token; one without them is invalid.
+                if (verified.sub.isBlank()) {
+                    return Err(IdkError.UNAUTHORIZED_ERROR(message = "Access token has no sub claim (RFC 9068 §2.2)"))
+                }
+                val verifiedClientId = verified.clientId?.takeIf(String::isNotBlank)
+                    ?: return Err(IdkError.UNAUTHORIZED_ERROR(message = "Access token has no client_id claim (RFC 9068 §2.2)"))
                 buildJsonObject {
                     put("active", JsonPrimitive(true))
                     put("sub", JsonPrimitive(verified.sub))
-                    verified.clientId?.let { put("client_id", JsonPrimitive(it)) }
+                    put("client_id", JsonPrimitive(verifiedClientId))
                     verified.scope?.let { put("scope", JsonPrimitive(it)) }
                     put("exp", JsonPrimitive(verified.exp.epochSeconds))
                     verified.jti?.let { put("jti", JsonPrimitive(it)) }
@@ -215,10 +223,11 @@ class HttpAsBridge(
             }
 
             val subject =
-                introspection["sub"]?.jsonPrimitive?.content
+                introspection["sub"]?.jsonPrimitive?.content?.takeIf(String::isNotBlank)
                     ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Token introspection missing sub claim"))
 
-            val clientId = introspection["client_id"]?.jsonPrimitive?.content ?: ""
+            // RFC 7662 §2.2: `client_id` is OPTIONAL in an introspection response, so its absence stays absent.
+            val clientId = introspection["client_id"]?.jsonPrimitive?.content?.takeIf(String::isNotBlank)
             val scope = introspection["scope"]?.jsonPrimitive?.content
 
             // RFC 9449 §7.1: when the access token carries `cnf.jkt`, the resource server MUST
@@ -320,6 +329,9 @@ class HttpAsBridge(
                 null
             }
 
+            val clientFacts = TokenClientFacts.of(clientId, extensionClaims)
+            // The authorization server returns the Interactive Authorization grant facts only to this Credential Issuer.
+            val iaeFacts = IaeTokenGrantFacts.from(extensionClaims)
             return Ok(
                 ValidatedTokenContext(
                     authorizationServerId = args.authorizationServer.id,
@@ -328,6 +340,8 @@ class HttpAsBridge(
                     expiresAtEpochSeconds = expiresAtEpochSeconds,
                     subject = subject,
                     clientId = clientId,
+                    clientIdentification = clientFacts.identification,
+                    claimedClientId = clientFacts.claimedClientId,
                     scope = scope,
                     credentialConfigurationIds = credentialConfigurationIds,
                     credentialIdentifiers = credentialIdentifiers.ifEmpty { null },
@@ -337,6 +351,8 @@ class HttpAsBridge(
                     userinfoClaims = userinfoClaims,
                     upstreamIssuer = federation?.upstreamIssuer,
                     upstreamSubject = federation?.upstreamSubject,
+                    interactiveAuthorizationGrantId = iaeFacts.grantId,
+                    interactiveAuthorizationCredentialDigest = iaeFacts.credentialDigest,
                 ),
             )
         } catch (expected: Exception) {

@@ -25,13 +25,15 @@ object WalletInteractionApiConstants {
         const val INTERACTION: String = "/wallets/{walletUnitId}/interactions/{sessionId}"
         const val RESUME: String = "/wallets/{walletUnitId}/interactions/{sessionId}/resume"
         const val ACTIONS: String = "/wallets/{walletUnitId}/interactions/{sessionId}/actions"
+        const val CONTROLLER: String = "/wallets/{walletUnitId}/interactions/{sessionId}/controller"
+        const val ACQUIRE_CONTROLLER: String = "$CONTROLLER/acquire"
+        const val RENEW_CONTROLLER: String = "$CONTROLLER/renew"
         const val STATE: String = "/wallets/{walletUnitId}/interactions/{sessionId}/state"
         const val EVENTS: String = "/wallets/{walletUnitId}/interactions/{sessionId}/events"
         const val FRAMES: String = "/wallets/{walletUnitId}/interactions/{sessionId}/frames"
         const val SENSITIVE_INPUTS: String = "/wallets/{walletUnitId}/interactions/{sessionId}/sensitive-inputs"
         const val AUTHORIZATION_HANDOFF: String = "/wallets/{walletUnitId}/interactions/{sessionId}/authorization-handoff"
         const val COMPLETION_HANDOFF: String = "/wallets/{walletUnitId}/interactions/{sessionId}/completion-handoff"
-        const val ACTIVITY: String = "/wallets/{walletUnitId}/activity"
         const val TASKS: String = "/wallets/{walletUnitId}/tasks"
     }
 
@@ -42,6 +44,9 @@ object WalletInteractionApiConstants {
         const val CANCEL: String = "wallet.interaction.cancel"
         const val GET_STATE: String = "wallet.interaction.get-state"
         const val GET_EVENTS: String = "wallet.interaction.get-events"
+        const val GET_CONTROLLER: String = GetWalletInteractionControllerCommand.COMMAND_ID
+        const val ACQUIRE_CONTROLLER: String = AcquireWalletInteractionControllerCommand.COMMAND_ID
+        const val RENEW_CONTROLLER: String = RenewWalletInteractionControllerCommand.COMMAND_ID
         const val OBSERVE_EVENTS: String = "wallet.interaction.observe-events"
 
         /**
@@ -52,14 +57,13 @@ object WalletInteractionApiConstants {
         const val FRAME: String = "wallet.interaction.frame"
 
         /**
-         * Neutral service command ids the sensitive-input and activity endpoints authorize as.
+         * Neutral service command ids the sensitive-input and task endpoints authorize as.
          * Taken from the command declarations rather than repeated as literals so a rename cannot
          * leave the REST projection authorizing under an id no policy knows.
          */
         const val REGISTER_SENSITIVE_INPUT: String = RegisterWalletInteractionSensitiveInputCommand.COMMAND_ID
         const val CONSUME_AUTHORIZATION_HANDOFF: String = ConsumeWalletInteractionAuthorizationHandoffCommand.COMMAND_ID
         const val CONSUME_COMPLETION_HANDOFF: String = ConsumeWalletInteractionCompletionHandoffCommand.COMMAND_ID
-        const val LIST_ACTIVITY: String = ListWalletInteractionActivityCommand.COMMAND_ID
         const val LIST_TASKS: String = ListWalletInteractionTasksCommand.COMMAND_ID
     }
 
@@ -70,11 +74,13 @@ object WalletInteractionApiConstants {
         const val CANCEL: String = "wallet.interaction-http.cancel"
         const val GET_STATE: String = "wallet.interaction-http.get-state"
         const val GET_EVENTS: String = "wallet.interaction-http.get-events"
+        const val GET_CONTROLLER: String = "wallet.interaction-http.get-controller"
+        const val ACQUIRE_CONTROLLER: String = "wallet.interaction-http.acquire-controller"
+        const val RENEW_CONTROLLER: String = "wallet.interaction-http.renew-controller"
         const val FRAME: String = "wallet.interaction-http.frame"
         const val REGISTER_SENSITIVE_INPUT: String = "wallet.interaction-http.register-sensitive-input"
         const val CONSUME_AUTHORIZATION_HANDOFF: String = "wallet.interaction-http.consume-authorization-handoff"
         const val CONSUME_COMPLETION_HANDOFF: String = "wallet.interaction-http.consume-completion-handoff"
-        const val LIST_ACTIVITY: String = "wallet.interaction-http.list-activity"
         const val LIST_TASKS: String = "wallet.interaction-http.list-tasks"
     }
 
@@ -116,14 +122,22 @@ data class StartWalletInteractionBody(
  * arbitrates the session. The managed-wallet authority keys an action receipt on it and replays
  * the recorded state for a repeat of the same action; the local authority does not deduplicate,
  * and there it is [expectedRevision] that stops a retry of an already applied action.
+ *
+ * Managed backends require [appRegistrationId] and the current [controllerLeaseId]. These
+ * bindings are forwarded unchanged to the native authority, which validates registration,
+ * wallet ownership, lease ownership and expiry before accepting an action.
  */
 @Serializable
 data class DispatchWalletInteractionActionBody(
     val action: WalletInteractionAction,
     val expectedRevision: Long? = null,
     val idempotencyKey: String? = null,
+    val appRegistrationId: String? = null,
+    val controllerLeaseId: String? = null,
 ) {
     init {
+        require(appRegistrationId == null || appRegistrationId.isNotBlank()) { "wallet_interaction_action_app_registration_blank" }
+        require(controllerLeaseId == null || controllerLeaseId.isNotBlank()) { "wallet_interaction_action_controller_lease_blank" }
         require(expectedRevision == null || expectedRevision >= 0) {
             "wallet_interaction_expected_revision_invalid"
         }
@@ -269,4 +283,28 @@ fun WalletInteractionApiConstants.authorizationHandoffPath(
     sessionId: WalletInteractionSessionId,
 ): String = "${interactionPath(walletUnitId, sessionId)}/authorization-handoff"
 
-fun WalletInteractionApiConstants.activityPath(walletUnitId: String): String = "${WalletInteractionApiConstants.BASE_PATH}/wallets/$walletUnitId/activity"
+/** Controller lease inputs. Wallet and session bindings come exclusively from the path. */
+@Serializable
+data class AcquireWalletInteractionControllerBody(
+    val appRegistrationId: String,
+    val expectedProcessRevision: Long,
+    val idempotencyKey: String,
+) {
+    init {
+        require(appRegistrationId.isNotBlank() && idempotencyKey.isNotBlank()) { "wallet_interaction_controller_acquire_binding_invalid" }
+        require(expectedProcessRevision >= 0) { "wallet_interaction_controller_acquire_revision_invalid" }
+    }
+}
+
+@Serializable
+data class RenewWalletInteractionControllerBody(
+    val appRegistrationId: String,
+    val controllerLeaseId: String,
+    val expectedLeaseRevision: Long,
+    val idempotencyKey: String,
+) {
+    init {
+        require(appRegistrationId.isNotBlank() && controllerLeaseId.isNotBlank() && idempotencyKey.isNotBlank()) { "wallet_interaction_controller_renew_binding_invalid" }
+        require(expectedLeaseRevision > 0) { "wallet_interaction_controller_renew_revision_invalid" }
+    }
+}

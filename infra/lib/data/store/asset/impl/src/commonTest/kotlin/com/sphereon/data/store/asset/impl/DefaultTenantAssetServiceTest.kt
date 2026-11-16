@@ -18,6 +18,7 @@ package com.sphereon.data.store.asset.impl
 
 import com.sphereon.data.store.asset.model.AssetNamespace
 import com.sphereon.data.store.asset.model.UploadAssetInput
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -49,7 +50,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun uploadAsset_returnsTenantScopedContentAddressedUriAndIntegrity() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val result = service.uploadAsset(tenantA, makeInput())
 
@@ -66,7 +67,7 @@ class DefaultTenantAssetServiceTest {
     fun uploadAsset_sameBytesTwiceSameTenant_dedupsToSameUriAndStoresOneBlob() =
         runTest {
             val counting = CountingBlobService(createTestBlobService())
-            val service = DefaultTenantAssetService(counting)
+            val service = DefaultTenantAssetService(counting, BlobStoreIdResolver { "memory" })
 
             val first = service.uploadAsset(tenantA, makeInput())
             val second = service.uploadAsset(tenantA, makeInput())
@@ -88,7 +89,7 @@ class DefaultTenantAssetServiceTest {
     fun uploadAsset_sameBytesDifferentTenants_doesNotDedupAcrossTenants() =
         runTest {
             val counting = CountingBlobService(createTestBlobService())
-            val service = DefaultTenantAssetService(counting)
+            val service = DefaultTenantAssetService(counting, BlobStoreIdResolver { "memory" })
 
             val first = service.uploadAsset(tenantA, makeInput())
             val second = service.uploadAsset(tenantB, makeInput())
@@ -112,7 +113,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun uploadAsset_differentBytes_produceDifferentHash() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val first = service.uploadAsset(tenantA, makeInput())
             val second = service.uploadAsset(tenantA, makeInput(data = byteArrayOf(0x01, 0x02, 0x03)))
@@ -126,7 +127,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun uploadAsset_namespacesAreIsolatedWithinTenant() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val brand = service.uploadAsset(tenantA, makeInput(namespace = AssetNamespace.BRAND))
             val design = service.uploadAsset(tenantA, makeInput(namespace = AssetNamespace.DESIGN))
@@ -144,7 +145,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun getAsset_returnsDescriptorMatchingUpload() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val uploaded = service.uploadAsset(tenantA, makeInput())
             assertTrue(uploaded.isOk)
@@ -160,7 +161,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun getAssetContent_roundTripsBytesAndContentType() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val uploaded = service.uploadAsset(tenantA, makeInput())
             assertTrue(uploaded.isOk)
@@ -175,7 +176,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun getAsset_unknownHash_errs() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val fetched = service.getAsset(tenantA, AssetNamespace.BRAND, "0".repeat(64))
             assertTrue(fetched.isErr)
@@ -185,7 +186,7 @@ class DefaultTenantAssetServiceTest {
     fun getAsset_invalidHashFormat_errsWithoutReachingBlobStore() =
         runTest {
             val counting = CountingBlobService(createTestBlobService())
-            val service = DefaultTenantAssetService(counting)
+            val service = DefaultTenantAssetService(counting, BlobStoreIdResolver { "memory" })
 
             val traversal = service.getAsset(tenantA, AssetNamespace.BRAND, "../../etc/passwd")
             val short = service.getAsset(tenantA, AssetNamespace.BRAND, "abc")
@@ -198,7 +199,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun getAsset_otherTenant_doesNotSeeAsset() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val uploaded = service.uploadAsset(tenantA, makeInput())
             assertTrue(uploaded.isOk)
@@ -210,7 +211,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun listAssets_contentTypeFilter_matchesPrefixCaseInsensitively() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val uploaded = service.uploadAsset(tenantA, makeInput())
             assertTrue(uploaded.isOk)
@@ -227,7 +228,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun deleteAsset_removesAsset_andGetAfterDeleteErrs() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val uploaded = service.uploadAsset(tenantA, makeInput())
             assertTrue(uploaded.isOk)
@@ -248,7 +249,7 @@ class DefaultTenantAssetServiceTest {
     @Test
     fun deleteAsset_unknownHash_errs() =
         runTest {
-            val service = DefaultTenantAssetService(createTestBlobService())
+            val service = DefaultTenantAssetService(createTestBlobService(), BlobStoreIdResolver { "memory" })
 
             val deleted = service.deleteAsset(tenantA, AssetNamespace.BRAND, "0".repeat(64))
             assertTrue(deleted.isErr)

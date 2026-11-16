@@ -105,6 +105,11 @@ class MergeRequestObjectCommandImpl(
 
     private suspend fun mergeRequestObjectInternal(args: MergeRequestObjectArgs): IdkResult<MergedRequestObjectResult, Oauth2Error> {
         try {
+            if (args.verificationKey != null && args.verificationIdentifier != null) {
+                return Err(Oauth2Error.JarParsingFailed(
+                    failureMessage = "Request object must select exactly one verification source",
+                ))
+            }
             // Determine if this is a JWE (5 parts) or JWS (3 parts)
             val tokenParts = args.requestObjectJwt.split(".")
             val isEncrypted = tokenParts.size == JWE_PART_COUNT
@@ -122,14 +127,16 @@ class MergeRequestObjectCommandImpl(
                     args.requestObjectJwt
                 }
 
-            // Verify the signature if verification key is provided
-            val verificationKey = args.verificationKey
-            if (verificationKey != null) {
+            // Preserve an admitted external result rather than recasting its public key as managed.
+            // Legacy key-only callers retain their existing managed-key resolution semantics.
+            val verificationIdentifier = args.verificationIdentifier
+                ?: args.verificationKey?.let { ManagedOptsKeyInfo(identifier = it) }
+            if (verificationIdentifier != null) {
                 val jws = JwsCompact(signedJwt)
                 val verifyArgs =
                     VerifyJwsArgs(
                         jws = jws,
-                        identifier = ManagedOptsKeyInfo(identifier = verificationKey),
+                        identifier = verificationIdentifier,
                     )
 
                 val verifyResult =

@@ -173,6 +173,15 @@ data class CreateAuthorizationRequestArgs(
     val templateRevision: String? = null,
     /** Browser origins permitted to present a signed DC API request (OID4VP Appendix A.2). */
     val expectedOrigins: List<String>? = null,
+    /**
+     * OpenID4VP 1.0 Final Section 5.1 transaction authorization objects, in their original
+     * base64url-encoded wire form. When present the list must be non-empty and every
+     * credential_ids value must reference a holder-bound credential in [dcqlQuery].
+     * Exact strings and ordering are pinned on the authorization session and signed into
+     * the Request Object; they must not be decoded and re-encoded before hash verification.
+     */
+    val transactionData: List<String>? = null,
+    val iaeChallengeEndpoint: String? = null,
 )
 
 /**
@@ -371,6 +380,40 @@ data class MatchedCredential(
      * or the most specific W3C VCDM `type`. Null when the format carries no type.
      */
     val credentialType: String? = null,
+    /**
+     * The whole verified presentation, decoded, for in-process consumers that act on the presentation itself,
+     * such as an authorization server deriving the End-User during Interactive Authorization. Only set after
+     * the presentation verified. It is never persisted with the verifier session and never reported over an
+     * API; [disclosedClaims] is the reported view.
+     */
+    @JsExportIgnoreCompat
+    val verifiedPresentation: VerifiedPresentation? = null,
+)
+
+/**
+ * A verified presentation of one credential, decoded. Internal to the process that verified it.
+ *
+ * @property credential The verified credential: the SD-JWT VC payload with every presented disclosure
+ *   resolved, the W3C VCDM credential document, or the disclosed mdoc elements grouped by namespace.
+ * @property presentationHeader The JOSE header when the presentation is a JWT: the SD-JWT key binding JWT
+ *   or the VP JWT.
+ * @property presentation The presentation as the holder made it: the key binding JWT claims of an SD-JWT
+ *   (`nonce`, `aud`, `iat`, `sd_hash`), the VP JWT claims, or the W3C presentation document with its
+ *   proofs (`challenge`, `domain`). Null for an mdoc, whose CBOR DeviceResponse stays in
+ *   [MatchedCredential.presentation].
+ * @property holder The DID holder that the presentation's proof authenticated, for a W3C presentation whose
+ *   query required Cryptographic Holder Binding. The credential was verified to be bound to it through its
+ *   `credentialSubject.id` or VC-JOSE-COSE `cnf.kid`. Never the unauthenticated `holder` member. Null when no
+ *   holder binding applied, and for SD-JWT VC and mdoc, which bind a key (`cnf`, `deviceKey`) instead.
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("VerifiedPresentation", exact = true)
+@kotlinx.serialization.Serializable
+data class VerifiedPresentation(
+    val credential: kotlinx.serialization.json.JsonObject,
+    val presentationHeader: kotlinx.serialization.json.JsonObject? = null,
+    val presentation: kotlinx.serialization.json.JsonObject? = null,
+    val holder: String? = null,
 )
 
 /**

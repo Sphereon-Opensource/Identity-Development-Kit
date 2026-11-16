@@ -10,10 +10,12 @@ package com.sphereon.openid.oid4vci.issuer.impl.format
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.interop.getPublicKeyBytes
 import com.sphereon.crypto.core.interop.toSubjectPublicKeyInfo
 import com.sphereon.crypto.core.interop.toX509Certificate
@@ -46,6 +48,8 @@ internal suspend fun resolveIssuerSigningHeader(
     mode: SigningKeyMode,
     signingVerificationMethodId: String?,
     configuredX5c: Array<String>? = null,
+    credentialConfigurationId: String? = null,
+    issuerInstanceId: String? = null,
 ): IdkResult<JsonObject?, IdkError> {
     return when (mode) {
         is SigningKeyMode.None -> Ok(null)
@@ -68,10 +72,16 @@ internal suspend fun resolveIssuerSigningHeader(
             keyAlias = keyAlias,
             kms = kms,
             configuredX5c = configuredX5c,
+            issuerKeyIdResolver = issuerKeyIdResolver,
+            credentialConfigurationId = credentialConfigurationId,
+            issuerInstanceId = issuerInstanceId,
         )
 
+        is SigningKeyMode.Jwk ->
+            resolveWithConfiguredKeyMaterial(keyAlias, kms, issuerKeyIdResolver, credentialConfigurationId, issuerInstanceId, ::embeddedPublicJwkHeader)
+
         is SigningKeyMode.JwkThumbprint ->
-            resolveWithConfiguredKeyMaterial(keyAlias, kms) { jwk ->
+            resolveWithConfiguredKeyMaterial(keyAlias, kms, issuerKeyIdResolver, credentialConfigurationId, issuerInstanceId) { jwk ->
                 buildJsonObject {
                     put("kid", JsonPrimitive(generateJwkThumbprintUri(jwk.toPublicKey())))
                 }
@@ -82,11 +92,58 @@ internal suspend fun resolveIssuerSigningHeader(
     }
 }
 
+/** Project by allowlist: even an asymmetric KMS record carrying `k` must not expose it. */
+private fun embeddedPublicJwkHeader(jwk: Jwk): JsonObject? =
+    runCatching {
+        val publicKey = when (jwk.kty) {
+            JwaKeyType.EC -> {
+                val size = when (jwk.crv) {
+                    JwaCurve.P_256 -> 32
+                    JwaCurve.P_384 -> 48
+                    JwaCurve.P_521 -> 66
+                    else -> error("Unsupported signing curve")
+                }
+                require(jwk.x?.decodeFromBase64Url()?.size == size)
+                require(jwk.y?.decodeFromBase64Url()?.size == size)
+                Jwk(kty = jwk.kty, crv = jwk.crv, x = jwk.x, y = jwk.y)
+            }
+            JwaKeyType.OKP -> {
+                val size = when (jwk.crv) {
+                    JwaCurve.Ed25519 -> 32
+                    JwaCurve.Ed448 -> 57
+                    else -> error("Unsupported signing curve")
+                }
+                require(jwk.x?.decodeFromBase64Url()?.size == size)
+                Jwk(kty = jwk.kty, crv = jwk.crv, x = jwk.x)
+            }
+            JwaKeyType.RSA -> {
+                require(jwk.n?.decodeFromBase64Url()?.any { it != 0.toByte() } == true)
+                require(jwk.e?.decodeFromBase64Url()?.any { it != 0.toByte() } == true)
+                Jwk(kty = jwk.kty, n = jwk.n, e = jwk.e)
+            }
+            else -> error("An asymmetric signing key is required")
+        }
+        // Use the shared parser to refuse missing, unsupported or malformed public material.
+        publicKey.toSubjectPublicKeyInfo()
+        buildJsonObject { put("jwk", publicKey.toJsonObject()) }
+    }.getOrNull()
+
 private suspend fun resolveX5cHeader(
     keyAlias: String,
     kms: KeyManagerService,
     configuredX5c: Array<String>?,
+    issuerKeyIdResolver: IssuerKeyIdResolver,
+    credentialConfigurationId: String?,
+    issuerInstanceId: String?,
 ): IdkResult<JsonObject?, IdkError> {
+    if (credentialConfigurationId != null) {
+        val signingJwk = credentialPublicJwk(issuerKeyIdResolver, keyAlias, credentialConfigurationId, issuerInstanceId)
+            ?: return unavailableSigningMaterial()
+        val chain = (signingJwk.x5c ?: configuredX5c)?.let { normalizeX5c(it).getOrElse { return Err(it) } }
+            ?: return unavailableSigningMaterial()
+        if (!chainLeafMatchesSigningKey(chain, signingJwk)) return signingCertificateKeyMismatch()
+        return Ok(buildJsonObject { put("x5c", JsonArray(chain.map(::JsonPrimitive))) })
+    }
     val keyResult = kms.getKeyResult(KeyInfo<Nothing>(alias = keyAlias))
     val signingJwk = if (keyResult.isOk) keyResult.value.key?.key as? Jwk else null
     val kmsChain =
@@ -153,8 +210,16 @@ internal fun normalizeX5c(x5c: Array<String>): IdkResult<Array<String>?, IdkErro
 private suspend fun resolveWithConfiguredKeyMaterial(
     keyAlias: String,
     kms: KeyManagerService,
+    issuerKeyIdResolver: IssuerKeyIdResolver,
+    credentialConfigurationId: String?,
+    issuerInstanceId: String?,
     build: (Jwk) -> JsonObject?,
 ): IdkResult<JsonObject?, IdkError> {
+    if (credentialConfigurationId != null) {
+        val jwk = credentialPublicJwk(issuerKeyIdResolver, keyAlias, credentialConfigurationId, issuerInstanceId)
+            ?: return unavailableSigningMaterial()
+        return build(jwk)?.let(::Ok) ?: unavailableSigningMaterial()
+    }
     val keyResult = kms.getKeyResult(KeyInfo<Nothing>(alias = keyAlias))
     if (keyResult.isErr) {
         return unavailableSigningMaterial()
@@ -162,6 +227,10 @@ private suspend fun resolveWithConfiguredKeyMaterial(
     val jwk = keyResult.value.key?.key as? Jwk ?: return unavailableSigningMaterial()
     return build(jwk)?.let(::Ok) ?: unavailableSigningMaterial()
 }
+
+private suspend fun credentialPublicJwk(resolver: IssuerKeyIdResolver, keyAlias: String, credentialConfigurationId: String, issuerInstanceId: String?): Jwk? =
+    resolver.resolveCredentialPublicJwk(keyAlias, credentialConfigurationId, issuerInstanceId).getOrNull()
+        ?.let { runCatching { kotlinx.serialization.json.Json.decodeFromJsonElement(Jwk.serializer(), it) }.getOrNull() }
 
 private fun unavailableSigningMaterial(): IdkResult<JsonObject?, IdkError> =
     Err(

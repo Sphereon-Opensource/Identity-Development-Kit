@@ -72,7 +72,8 @@ class WalletBootstrap private constructor(
         /**
          * Registers the in-memory KV + blob store configuration the wallet credential
          * store needs. [BlobWalletCredentialStore] persists credential bodies through
-         * [DefaultBlobService] (blob store id "default") and indexes metadata via
+         * [DefaultBlobService] (blob store id "wallet", selected through the wallet's
+         * `wallet.store-id` key; the blob service has no default store) and indexes metadata via
          * [KvBlobMetadataIndex] (KV store id "blob.metadata"). Without these the store
          * config binders fail with "store config not found". The dot in "blob.metadata"
          * is a path delimiter in the property key (no bracket quoting needed).
@@ -80,8 +81,9 @@ class WalletBootstrap private constructor(
         private fun registerCredentialStoreConfig() {
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.type", "memory")
             DefaultPrincipalMapPropertySource.addProperty("kv.stores.blob.metadata.scopeBinding", "TENANT")
-            DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.type", "memory")
-            DefaultPrincipalMapPropertySource.addProperty("blob.stores.default.scopeBinding", "TENANT")
+            DefaultPrincipalMapPropertySource.addProperty("blob.stores.wallet.type", "memory")
+            DefaultPrincipalMapPropertySource.addProperty("blob.stores.wallet.scopeBinding", "TENANT")
+            DefaultPrincipalMapPropertySource.addProperty("wallet.store-id", "wallet")
         }
     }
 }

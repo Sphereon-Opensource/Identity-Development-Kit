@@ -124,7 +124,8 @@ class UserContextInterceptor(
                             tenantId = tenantInput.tenant.toString(),
                             principalId = anonymousInput.principal.toString(),
                             principalType =
-                                if (anonymousInput.principal == IdentityConstants.ANONYMOUS_PRINCIPAL_ID) {
+                                (anonymousInput as? ClassifiedPrincipalInput)?.principalType
+                                ?: if (anonymousInput.principal == IdentityConstants.ANONYMOUS_PRINCIPAL_ID) {
                                     PrincipalType.ANONYMOUS
                                 } else {
                                     PrincipalType.USER

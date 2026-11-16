@@ -20,9 +20,11 @@ package com.sphereon.data.store.schema.registry.impl.persistence
 
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
 import com.sphereon.data.store.schema.registry.SchemaRecord
 import com.sphereon.data.store.schema.registry.SchemaRecordFilter
+import com.sphereon.data.store.schema.registry.impl.DefaultSchemaRegistryService.Companion.SCHEMA_REGISTRY_STORE_ID_KEY
 import com.sphereon.data.store.schema.registry.persistence.SchemaRecordRepository
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
@@ -38,7 +40,8 @@ import kotlin.uuid.Uuid
  * Blob-store-backed implementation of [SchemaRecordRepository].
  *
  * Stores schema metadata as JSON documents in the blob store under a `_meta/` prefix.
- * This gives IDK a fully working service layer backed only by [BlobService].
+ * This gives IDK a fully working service layer backed only by [BlobService]. The records live in the
+ * blob store named by [SCHEMA_REGISTRY_STORE_ID_KEY], the same store as the schema content.
  *
  * EDK's SQL persistence modules replace this via `@ContributesBinding(replaces=[...])`.
  */
@@ -47,7 +50,10 @@ import kotlin.uuid.Uuid
 @ContributesBinding(SessionScope::class, binding = binding<SchemaRecordRepository>())
 class BlobStoreSchemaRecordRepository(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : SchemaRecordRepository {
+    private fun schemaStoreId(): String = storeIds.requireStoreId(SCHEMA_REGISTRY_STORE_ID_KEY)
+
     private val json =
         Json {
             ignoreUnknownKeys = true
@@ -66,7 +72,7 @@ class BlobStoreSchemaRecordRepository(
         tenantId: String,
         id: Uuid,
     ): SchemaRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        val result = blobService.getBlob(BlobInfo(storeId = schemaStoreId(), path = metaPathById(id), tenantId = tenantId))
         if (result.isErr) {
             return null
         }
@@ -79,7 +85,7 @@ class BlobStoreSchemaRecordRepository(
         namespace: String,
         name: String,
     ): SchemaRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPath(namespace, name), tenantId = tenantId))
+        val result = blobService.getBlob(BlobInfo(storeId = schemaStoreId(), path = metaPath(namespace, name), tenantId = tenantId))
         if (result.isErr) {
             return null
         }
@@ -93,7 +99,7 @@ class BlobStoreSchemaRecordRepository(
     ): List<SchemaRecord> {
         val listResult =
             blobService.listBlobs(
-                BlobInfo(path = "schemas/_meta/", tenantId = tenantId),
+                BlobInfo(storeId = schemaStoreId(), path = "schemas/_meta/", tenantId = tenantId),
                 ListOptions(prefix = "schemas/_meta/", recursive = true, maxResults = 1000),
             )
         if (listResult.isErr) {
@@ -106,7 +112,7 @@ class BlobStoreSchemaRecordRepository(
             if (!path.endsWith("/record.json") || path.contains("/_by-id/")) {
                 continue
             }
-            val blob = blobService.getBlob(BlobInfo(path = path, tenantId = tenantId))
+            val blob = blobService.getBlob(BlobInfo(storeId = schemaStoreId(), path = path, tenantId = tenantId))
             if (blob.isErr) {
                 continue
             }
@@ -122,12 +128,12 @@ class BlobStoreSchemaRecordRepository(
         val data = json.encodeToString(record).encodeToByteArray()
         // Store by namespace/name path
         blobService.storeBlob(
-            target = BlobInfo(path = metaPath(record.namespace, record.name), tenantId = record.tenantId),
+            target = BlobInfo(storeId = schemaStoreId(), path = metaPath(record.namespace, record.name), tenantId = record.tenantId),
             data = data,
         )
         // Store by-id index
         blobService.storeBlob(
-            target = BlobInfo(path = metaPathById(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = schemaStoreId(), path = metaPathById(record.id), tenantId = record.tenantId),
             data = data,
         )
         return record
@@ -142,8 +148,8 @@ class BlobStoreSchemaRecordRepository(
         id: Uuid,
     ): Boolean {
         val existing = findById(tenantId, id) ?: return false
-        blobService.deleteBlob(BlobInfo(path = metaPath(existing.namespace, existing.name), tenantId = tenantId))
-        blobService.deleteBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = schemaStoreId(), path = metaPath(existing.namespace, existing.name), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = schemaStoreId(), path = metaPathById(id), tenantId = tenantId))
         return true
     }
 

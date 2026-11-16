@@ -26,6 +26,7 @@ import dev.zacsweers.metro.createGraph
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.log
@@ -573,13 +574,28 @@ internal expect fun ApplicationCall.extractClientCertificateChain(): List<ByteAr
  * through `decodeToString()`. Text payloads use `respondText` and preserve the negotiated
  * content type from the response headers.
  */
+/**
+ * Headers the engine writes from the response content itself. Appending an adapter's copy as well sends them twice: a HEAD
+ * response then carried `Content-Length: <size>` and `Content-Length: 0`, which clients and proxies refuse. The content
+ * type travels as the content's type, and a declared length of a body-less response travels as its content length.
+ */
+private val engineManagedHeaders = setOf("content-length", "content-type", "transfer-encoding")
+
+/** A body-less response that states the length of the representation it describes. */
+private class DeclaredLengthNoContent(
+    override val status: HttpStatusCode,
+    override val contentType: ContentType?,
+    override val contentLength: Long,
+) : OutgoingContent.NoContent()
+
 suspend fun ApplicationCall.respondWithGenericResponse(response: GenericHttpResponse) {
     val repeatedNames = response.multiValueHeaders.keys.map(String::lowercase).toSet()
     response.headers.forEach { (name, value) ->
-        if (name.lowercase() !in repeatedNames) this.response.headers.append(name, value)
+        val lower = name.lowercase()
+        if (lower !in repeatedNames && lower !in engineManagedHeaders) this.response.headers.append(name, value)
     }
     response.multiValueHeaders.forEach { (name, values) ->
-        values.forEach { value -> this.response.headers.append(name, value) }
+        if (name.lowercase() !in engineManagedHeaders) values.forEach { value -> this.response.headers.append(name, value) }
     }
 
     // Determine content type from response headers or default to application/json
@@ -618,7 +634,16 @@ suspend fun ApplicationCall.respondWithGenericResponse(response: GenericHttpResp
         }
 
         is GenericHttpBody.Empty -> {
-            respond(statusCode)
+            // A body-less answer may still state the size of the representation (RFC 9110 section 8.6, for example HEAD):
+            // the engine writes it once from the content's length.
+            val declaredLength = response.headers.entries
+                .firstOrNull { it.key.equals(HttpHeaders.ContentLength, ignoreCase = true) }
+                ?.value?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
+            if (declaredLength == null) {
+                respond(statusCode)
+            } else {
+                respond(DeclaredLengthNoContent(statusCode, contentType.takeIf { response.contentType != null }, declaredLength))
+            }
         }
 
         is GenericHttpBody.TextStream -> {

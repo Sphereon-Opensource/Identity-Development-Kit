@@ -414,6 +414,41 @@ class WalletMetadataBuilder {
     }
 
     /**
+     * Add support for VCDM 2.0 Data Integrity / embedded proof credentials (`vc`).
+     */
+    fun supportVc(
+        proofTypeValues: List<String> = listOf("DataIntegrityProof"),
+        cryptosuiteValues: List<String>? = null,
+    ) = apply {
+        vpFormatsSupported["vc"] =
+            VpFormatSupport(
+                proofTypeValues = proofTypeValues,
+                cryptosuiteValues = cryptosuiteValues,
+            )
+    }
+
+    /** Add support for the VCDM 2.0 VC-JOSE-COSE JWS credential format (`vc+jwt`). */
+    fun supportVcJwt(algValues: List<String> = listOf("ES256", "ES384", "RS256")) =
+        apply {
+            vpFormatsSupported["vc+jwt"] =
+                VpFormatSupport(
+                    algValuesSupported = algValues,
+                )
+        }
+
+    /**
+     * Add support for the VCDM 2.0 VC-JOSE-COSE COSE credential format (`vc+cose`), presented inside
+     * a `vp+jwt` presentation signed with one of [algValues].
+     */
+    fun supportVcCose(algValues: List<String> = listOf("ES256", "ES384", "RS256")) =
+        apply {
+            vpFormatsSupported["vc+cose"] =
+                VpFormatSupport(
+                    algValuesSupported = algValues,
+                )
+        }
+
+    /**
      * Add support for a custom VP format.
      */
     fun supportFormat(

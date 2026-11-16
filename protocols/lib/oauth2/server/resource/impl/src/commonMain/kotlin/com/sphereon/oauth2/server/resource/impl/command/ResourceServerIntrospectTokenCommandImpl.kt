@@ -239,7 +239,13 @@ class ResourceServerIntrospectTokenCommandImpl(
                 return Err(ResourceServerError.InvalidToken("Token is not active"))
             }
 
-            // 11. Return TokenPayload.Introspection
+            // 11. An access token names its subject (RFC 9068 section 2.2); RFC 7662 leaves `sub` optional in the response,
+            // but a resource server cannot attribute a request to a token that has none, so it is not a usable token here.
+            if (introspectionResponse.sub.isNullOrBlank()) {
+                return Err(ResourceServerError.InvalidToken("Introspected token has no subject"))
+            }
+
+            // 12. Return TokenPayload.Introspection
             Ok(TokenPayload.Introspection(introspectionResponse))
         } catch (expected: Exception) {
             Err(

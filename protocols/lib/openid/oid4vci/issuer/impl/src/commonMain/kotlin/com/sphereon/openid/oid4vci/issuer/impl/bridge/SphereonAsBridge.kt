@@ -193,7 +193,12 @@ class SphereonAsBridge(
         val introspectingClientId =
             internalClientRoleResolver
                 .resolveClientId(ISSUER_INTERNAL_CLIENT_ROLE)
-                .orEmpty()
+                ?.takeIf(String::isNotBlank)
+                ?: return Err(
+                    IdkError.INVALID_STATE(
+                        message = "Hosted authorization server has no internal '$ISSUER_INTERNAL_CLIENT_ROLE' client to introspect access tokens",
+                    ),
+                )
 
         // Introspect the access token via the AS service
         val introspection =
@@ -211,10 +216,11 @@ class SphereonAsBridge(
         }
 
         val subject =
-            introspection.sub
+            introspection.sub?.takeIf(String::isNotBlank)
                 ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Token introspection missing sub claim"))
 
-        val clientId = introspection.clientId ?: ""
+        // RFC 7662 §2.2: `client_id` is OPTIONAL in an introspection response, so its absence stays absent.
+        val clientId = introspection.clientId?.takeIf(String::isNotBlank)
         val tokenId =
             introspection.jti?.takeIf { it.isNotBlank() && it.length <= MAX_TOKEN_ID_LENGTH }
 
@@ -281,6 +287,7 @@ class SphereonAsBridge(
             }?.toMap().orEmpty()
 
         val additionalClaims = introspection.additionalClaims
+        val iaeFacts = IaeTokenGrantFacts.from(additionalClaims)
 
         // acr and auth_time are standard OIDC claims carried in the token.
         val acr = additionalClaims["acr"]?.jsonPrimitive?.content
@@ -302,6 +309,7 @@ class SphereonAsBridge(
                 resolveLocalUserinfoClaims(args.accessToken)
             }
 
+        val clientFacts = TokenClientFacts.of(clientId, additionalClaims)
         return Ok(
             ValidatedTokenContext(
                 authorizationServerId = args.authorizationServer.id,
@@ -310,6 +318,8 @@ class SphereonAsBridge(
                 expiresAtEpochSeconds = introspection.exp,
                 subject = subject,
                 clientId = clientId,
+                clientIdentification = clientFacts.identification,
+                claimedClientId = clientFacts.claimedClientId,
                 scope = introspection.scope,
                 credentialConfigurationIds = credentialConfigurationIds,
                 credentialIdentifiers = credentialIdentifiers.ifEmpty { null },
@@ -322,6 +332,8 @@ class SphereonAsBridge(
                 upstreamSubject = upstreamSubject,
                 upstreamIssuer = upstreamIssuer,
                 walletInstanceAttestation = parseWalletInstanceAttestation(additionalClaims),
+                interactiveAuthorizationGrantId = iaeFacts.grantId,
+                interactiveAuthorizationCredentialDigest = iaeFacts.credentialDigest,
             ),
         )
         } finally {
@@ -344,6 +356,12 @@ class SphereonAsBridge(
                 jwksUri = jwksUri,
             ),
         ).getOrElse { return Err(it) }
+        // RFC 9068 §2.2: `sub` and `client_id` are REQUIRED in a JWT access token, so a token without them is invalid
+        // (§4) rather than one issued to an empty client or subject.
+        val subject = verified.sub.takeIf(String::isNotBlank)
+            ?: return Err(IdkError.UNAUTHORIZED_ERROR(message = "Access token has no sub claim (RFC 9068 §2.2)"))
+        val clientId = verified.clientId?.takeIf(String::isNotBlank)
+            ?: return Err(IdkError.UNAUTHORIZED_ERROR(message = "Access token has no client_id claim (RFC 9068 §2.2)"))
         val cnfJkt = verified.dpopJkt
         if (cnfJkt != null) {
             val proof = args.dpopProof
@@ -379,8 +397,10 @@ class SphereonAsBridge(
             ValidatedTokenContext(
                 authorizationServerId = args.authorizationServer.id,
                 authorizationServerIssuer = verified.iss,
-                subject = verified.sub,
-                clientId = verified.clientId.orEmpty(),
+                subject = subject,
+                clientId = clientId,
+                // A JWT access token carries no internal claims, so an anonymous one has no claimed client id.
+                clientIdentification = TokenClientFacts.of(clientId, emptyMap()).identification,
                 scope = verified.scope,
                 credentialConfigurationIds = configurationIds,
                 credentialIdentifiers = identifiers.ifEmpty { null },

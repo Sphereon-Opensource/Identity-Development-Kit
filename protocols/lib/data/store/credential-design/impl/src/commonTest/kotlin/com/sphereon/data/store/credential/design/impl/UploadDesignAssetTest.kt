@@ -27,6 +27,7 @@ import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobInfoType
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
 import com.sphereon.data.store.blob.ListResult
 import com.sphereon.data.store.blob.MetadataSearchQuery
@@ -41,6 +42,11 @@ import com.sphereon.data.store.credential.design.impl.DesignExternalFetcher
 import com.sphereon.data.store.credential.design.impl.DesignFetchResult
 import com.sphereon.data.store.credential.design.model.CredentialDesignModuleConfig
 import com.sphereon.data.store.credential.design.model.CredentialDesignRecord
+import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
+import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
+import com.sphereon.data.store.credential.design.model.DesignEntityType
+import com.sphereon.data.store.credential.design.model.DesignSourceType
+import com.sphereon.data.store.credential.design.model.ImportExternalDesignInput
 import com.sphereon.data.store.credential.design.model.DerivedRenderHintsRecord
 import com.sphereon.data.store.credential.design.model.DesignAssetType
 import com.sphereon.data.store.credential.design.model.GetDesignAssetInput
@@ -96,6 +102,10 @@ class UploadDesignAssetTest {
     private fun makeService(
         externalBaseUrl: String?,
         blobService: StubBlobService = StubBlobService(),
+        externalFetcher: DesignExternalFetcher = StubDesignExternalFetcher(),
+        designs: StubCredentialDesignRepository = StubCredentialDesignRepository(),
+        variants: StubRenderVariantRepository = StubRenderVariantRepository(),
+        snapshots: StubSourceSnapshotRepository = StubSourceSnapshotRepository(),
     ): DefaultCredentialDesignService {
         val config = CredentialDesignModuleConfig(externalBaseUrl = externalBaseUrl)
         val configProvider =
@@ -103,15 +113,16 @@ class UploadDesignAssetTest {
                 override fun getConfig(): CredentialDesignModuleConfig = config
             }
         return DefaultCredentialDesignService(
-            credentialDesignRepository = StubCredentialDesignRepository(),
+            credentialDesignRepository = designs,
             issuerDesignRepository = StubIssuerDesignRepository(),
             verifierDesignRepository = StubVerifierDesignRepository(),
-            renderVariantRepository = StubRenderVariantRepository(),
-            sourceSnapshotRepository = StubSourceSnapshotRepository(),
+            renderVariantRepository = variants,
+            sourceSnapshotRepository = snapshots,
             derivedRenderHintsRepository = StubDerivedRenderHintsRepository(),
             blobService = blobService,
-            externalFetcher = StubDesignExternalFetcher(),
+            externalFetcher = externalFetcher,
             configProvider = configProvider,
+            storeIds = BlobStoreIdResolver { "memory" },
         )
     }
 
@@ -127,6 +138,78 @@ class UploadDesignAssetTest {
     // ---------------------------------------------------------------------------
     // Tests
     // ---------------------------------------------------------------------------
+
+    @Test
+    fun mismatchedVctMetadataDoesNotPersistASnapshotOrDesign() = runTest {
+        val blobs = StubBlobService()
+        val fetcher = object : DesignExternalFetcher {
+            override suspend fun fetch(url: String, ifNoneMatch: String?, maxSizeBytes: Long): IdkResult<DesignFetchResult, IdkError> =
+                Ok(DesignFetchResult("""{"vct":"urn:other"}""".encodeToByteArray(), "application/json", null))
+        }
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(vct = "urn:requested")),
+            sourceUrl = "https://example.test/vct", sourceType = DesignSourceType.SD_JWT_VCT_METADATA,
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "urn:requested"),
+        )
+        val result = makeService(null, blobService = blobs, externalFetcher = fetcher).importExternalDesign(tenantId, input)
+        assertTrue(result.isErr)
+        assertEquals(0, blobs.storeCount)
+    }
+
+    @Test
+    fun oid4vciImportReopensAppearanceAndRetainsExactSourceEnvelope() = runTest {
+        val raw = """{"credential_issuer":"https://issuer.example","credential_endpoint":"https://issuer.example/credential","credential_configurations_supported":{"source-award":{"format":"dc+sd-jwt","vct":"urn:award","display":[{"name":"Award","locale":"en","background_color":"#123456","text_color":"#ffffff","logo":{"uri":"https://issuer.example/logo.png","alt_text":"Issuer"}}]}}}"""
+        val blobs = StubBlobService()
+        val designs = StubCredentialDesignRepository()
+        val variants = StubRenderVariantRepository()
+        val snapshots = StubSourceSnapshotRepository()
+        val fetcher = object : DesignExternalFetcher {
+            override suspend fun fetch(url: String, ifNoneMatch: String?, maxSizeBytes: Long): IdkResult<DesignFetchResult, IdkError> =
+                Ok(DesignFetchResult(raw.encodeToByteArray(), "application/json", "source-etag"))
+        }
+        val service = makeService(null, blobs, fetcher, designs, variants, snapshots)
+        val result = service.importExternalDesign(tenantId, ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(credentialConfigurationId = "destination-award")),
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "urn:award"),
+            sourceUrl = "https://issuer.example/.well-known/openid-credential-issuer",
+            sourceType = DesignSourceType.OID4VCI_CREDENTIAL_CONFIGURATION,
+            sourceConfigurationId = "source-award",
+        ))
+        assertTrue(result.isOk)
+        val reopened = designs.findById(tenantId, result.value.id)!!
+        assertEquals("Award", reopened.displays.single().name)
+        val variant = variants.findById(tenantId, reopened.renderVariantIds.single())!!
+        assertEquals("#123456", variant.backgroundColor)
+        assertEquals("#ffffff", variant.textColor)
+        assertEquals("https://issuer.example/logo.png", variant.logo?.uri)
+        val snapshot = snapshots.findById(tenantId, reopened.sourceSnapshotIds.single())!!
+        assertEquals(snapshot.id, variant.sourceSnapshotId)
+        assertEquals("sha256-GSIXLJsHFURI4fKWU4rLAVbRwpIoIVmKGkPy+HhZuJ0=", snapshot.integrity)
+        assertEquals(raw, blobs.getBlob(snapshot.contentBlob).value.data.decodeToString())
+    }
+
+    @Test
+    fun oid4vciImportRejectsMissingOrMismatchedSourceBeforeSnapshot() = runTest {
+        val raw = """{"credential_issuer":"https://issuer.example","credential_endpoint":"https://issuer.example/credential","credential_configurations_supported":{"source-award":{"format":"dc+sd-jwt","vct":"urn:other"}}}"""
+        val blobs = StubBlobService()
+        val fetcher = object : DesignExternalFetcher {
+            override suspend fun fetch(url: String, ifNoneMatch: String?, maxSizeBytes: Long): IdkResult<DesignFetchResult, IdkError> =
+                Ok(DesignFetchResult(raw.encodeToByteArray(), "application/json", null))
+        }
+        val service = makeService(null, blobService = blobs, externalFetcher = fetcher)
+        val input = ImportExternalDesignInput(
+            entityType = DesignEntityType.CREDENTIAL,
+            bindings = listOf(DesignBinding(credentialConfigurationId = "destination")),
+            credentialType = CredentialTypeDescriptor(CredentialTypeFormat.SD_JWT_VC, vct = "urn:award"),
+            sourceUrl = "https://issuer.example/metadata", sourceType = DesignSourceType.OID4VCI_CREDENTIAL_CONFIGURATION,
+            sourceConfigurationId = "source-award",
+        )
+        assertTrue(service.importExternalDesign(tenantId, input).isErr)
+        assertTrue(service.importExternalDesign(tenantId, input.copy(sourceConfigurationId = "missing")).isErr)
+        assertEquals(0, blobs.storeCount)
+    }
 
     @Test
     fun uploadDesignAsset_storesRelativeUriEvenWhenExternalBaseUrlConfigured() =
@@ -419,7 +502,6 @@ class UploadDesignAssetTest {
         var getCount: Int = 0
             private set
 
-        override fun defaultStoreId(): String = "default"
 
         override suspend fun storeBlob(
             target: BlobInfo,
@@ -431,21 +513,21 @@ class UploadDesignAssetTest {
             if (path.contains("/assets/by-hash/")) contentAddressedStoreCount++
             if (path.contains("/assets/slots/")) slotPointerStoreCount++
             store[path] = data to target.contentType
-            return Ok(BlobDescriptor(path = path, storeId = "default", sizeBytes = data.size.toLong(), contentType = target.contentType))
+            return Ok(BlobDescriptor(path = path, storeId = "memory", sizeBytes = data.size.toLong(), contentType = target.contentType))
         }
 
         override suspend fun getBlob(info: BlobInfoType): IdkResult<ResolvedBlobInfo, IdkError> {
             getCount++
             val path = info.path ?: ""
             val entry = store[path] ?: return Err(IdkError.NOT_FOUND_ERROR(message = "blob not found: $path"))
-            val descriptor = BlobDescriptor(path = path, storeId = "default", sizeBytes = entry.first.size.toLong(), contentType = entry.second)
+            val descriptor = BlobDescriptor(path = path, storeId = "memory", sizeBytes = entry.first.size.toLong(), contentType = entry.second)
             return Ok(ResolvedBlobInfo.fromContent(info = info.toBlobInfo().copy(contentType = entry.second), data = entry.first, descriptor = descriptor))
         }
 
         override suspend fun getBlobInfo(info: BlobInfoType): IdkResult<BlobDescriptor, IdkError> {
             val path = info.path ?: ""
             val entry = store[path] ?: return Err(IdkError.NOT_FOUND_ERROR(message = "blob not found: $path"))
-            return Ok(BlobDescriptor(path = path, storeId = "default", sizeBytes = entry.first.size.toLong(), contentType = entry.second))
+            return Ok(BlobDescriptor(path = path, storeId = "memory", sizeBytes = entry.first.size.toLong(), contentType = entry.second))
         }
 
         override suspend fun deleteBlob(info: BlobInfoType): IdkResult<Boolean, IdkError> = throw NotImplementedError()
@@ -501,10 +583,11 @@ class UploadDesignAssetTest {
     }
 
     private class StubCredentialDesignRepository : CredentialDesignRepository {
+        private val records = mutableMapOf<Uuid, CredentialDesignRecord>()
         override suspend fun findById(
             tenantId: String,
             id: Uuid
-        ): CredentialDesignRecord? = null
+        ): CredentialDesignRecord? = records[id]?.takeIf { it.tenantId == tenantId }
 
         override suspend fun findByBinding(
             tenantId: String,
@@ -522,7 +605,7 @@ class UploadDesignAssetTest {
             filter: DesignFilter
         ): List<CredentialDesignRecord> = emptyList()
 
-        override suspend fun create(record: CredentialDesignRecord): CredentialDesignRecord = record
+        override suspend fun create(record: CredentialDesignRecord): CredentialDesignRecord = record.also { records[it.id] = it }
 
         override suspend fun update(record: CredentialDesignRecord): CredentialDesignRecord = record
 
@@ -597,17 +680,18 @@ class UploadDesignAssetTest {
     }
 
     private class StubRenderVariantRepository : RenderVariantRepository {
+        private val records = mutableMapOf<Uuid, RenderVariantRecord>()
         override suspend fun findById(
             tenantId: String,
             id: Uuid
-        ): RenderVariantRecord? = null
+        ): RenderVariantRecord? = records[id]?.takeIf { it.tenantId == tenantId }
 
         override suspend fun findAll(
             tenantId: String,
             filter: DesignFilter
         ): List<RenderVariantRecord> = emptyList()
 
-        override suspend fun create(record: RenderVariantRecord): RenderVariantRecord = record
+        override suspend fun create(record: RenderVariantRecord): RenderVariantRecord = record.also { records[it.id] = it }
 
         override suspend fun update(record: RenderVariantRecord): RenderVariantRecord = record
 
@@ -618,17 +702,18 @@ class UploadDesignAssetTest {
     }
 
     private class StubSourceSnapshotRepository : SourceSnapshotRepository {
+        private val records = mutableMapOf<Uuid, SourceSnapshotRecord>()
         override suspend fun findById(
             tenantId: String,
             id: Uuid
-        ): SourceSnapshotRecord? = null
+        ): SourceSnapshotRecord? = records[id]?.takeIf { it.tenantId == tenantId }
 
         override suspend fun findBySaid(
             tenantId: String,
             said: String
         ): SourceSnapshotRecord? = null
 
-        override suspend fun create(record: SourceSnapshotRecord): SourceSnapshotRecord = record
+        override suspend fun create(record: SourceSnapshotRecord): SourceSnapshotRecord = record.also { records[it.id] = it }
 
         override suspend fun listByDesignId(
             tenantId: String,

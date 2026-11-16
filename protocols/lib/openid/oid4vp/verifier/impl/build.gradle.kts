@@ -76,6 +76,7 @@ kotlin {
                 // OID4VP public APIs
                 api(projects.libOpenidOid4vpVerifierPublic)
                 api(projects.libOpenidOid4vpCommonPublic)
+                implementation(projects.libOpenidOid4vpCommonImpl)
                 api(projects.libOpenidOid4vpDcql)
                 api(projects.libOpenidOid4vpDcqlStorePublic)
 

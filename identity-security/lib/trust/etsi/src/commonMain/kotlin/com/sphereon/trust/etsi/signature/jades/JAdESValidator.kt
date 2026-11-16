@@ -42,6 +42,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -97,13 +98,16 @@ class JAdESValidatorImpl(
         try {
             val jwsString = jwsData.decodeToString()
             val isJsonSerialization = jwsString.firstOrNull { !it.isWhitespace() } == '{'
+            // A compact JWS with b64=false carries its payload raw, so the lossless check differs.
+            val compactUnencodedPayload =
+                !isJsonSerialization && declaresUnencodedPayload(jwsString.substringBefore('.'))
 
             // Detect format and parse
             val parsed =
                 if (isJsonSerialization) {
                     parseJsonSerialization(jwsString)
                 } else {
-                    if (JAdESSerialization.compactSigningInput(jwsData, detachedContent) == null) {
+                    if (JAdESSerialization.compactSigningInput(jwsData, detachedContent, compactUnencodedPayload) == null) {
                         return JAdESValidationResult(
                             valid = false,
                             signatureValid = false,
@@ -112,7 +116,7 @@ class JAdESValidatorImpl(
                             reasonCodes = listOf(TrustDiagnosticReasonCodes.SERIALIZATION_NOT_LOSSLESS),
                         )
                     }
-                    parseCompactSerialization(jwsString, detachedContent)
+                    parseCompactSerialization(jwsString, detachedContent, compactUnencodedPayload)
                 }
 
             if (parsed == null) {
@@ -148,12 +152,30 @@ class JAdESValidatorImpl(
                 )
             }
 
+            // b64=false (RFC 7797): the signing input uses the raw payload instead of its Base64URL form.
+            val b64Element = headerObj["b64"]
+            val b64Value = (b64Element as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            if (b64Element != null && b64Value == null) {
+                errors.add("JAdES b64 header must be a JSON boolean")
+            }
+            val unencodedPayload = b64Value == false
+
             // Verify JWS signature
             val signingInput =
                 if (isJsonSerialization) {
-                    "${parsed.protectedHeader}.${parsed.payload}".encodeToByteArray()
+                    if (unencodedPayload) {
+                        val rawPayload =
+                            if (parsed.payload.isEmpty() && detachedContent != null) {
+                                detachedContent
+                            } else {
+                                parsed.payload.encodeToByteArray()
+                            }
+                        "${parsed.protectedHeader}.".encodeToByteArray() + rawPayload
+                    } else {
+                        "${parsed.protectedHeader}.${parsed.payload}".encodeToByteArray()
+                    }
                 } else {
-                    JAdESSerialization.compactSigningInput(jwsData, detachedContent)
+                    JAdESSerialization.compactSigningInput(jwsData, detachedContent, unencodedPayload)
                         ?: return JAdESValidationResult(
                             valid = false,
                             signatureValid = false,
@@ -223,7 +245,7 @@ class JAdESValidatorImpl(
             // Check critical headers
             val crit = etsiHeaders.crit
             if (!crit.isNullOrEmpty()) {
-                val knownCritHeaders = setOf("iat", "sigT", "sigD", "srCms", "srAts", "x5t#S256")
+                val knownCritHeaders = setOf("iat", "sigT", "sigD", "srCms", "srAts", "x5t#S256", "b64", "adoTst")
                 val blank = crit.filter(String::isBlank)
                 if (blank.isNotEmpty()) {
                     errors.add("Critical header names must not be blank")
@@ -241,6 +263,12 @@ class JAdESValidatorImpl(
                     errors.add("Unsupported critical headers: $unsupported")
                     reasonCodes.add(TrustDiagnosticReasonCodes.UNSUPPORTED_CRITICAL_HEADER)
                 }
+            }
+
+            // RFC 7797 requires b64 to be a critical header, otherwise a verifier that ignores it would
+            // compute the wrong signing input.
+            if (b64Element != null && crit?.contains("b64") != true) {
+                errors.add("JAdES b64 header must be listed in crit")
             }
 
             // TS 119 602 current signatures use integer NumericDate iat. The
@@ -299,9 +327,20 @@ class JAdESValidatorImpl(
         val signature: String,
     )
 
+    /** True when the Base64URL protected header segment declares `b64` as the JSON boolean false. */
+    private fun declaresUnencodedPayload(protectedSegment: String): Boolean =
+        try {
+            val header = Json.parseToJsonElement(protectedSegment.decodeFrom(Encoding.BASE64URL).decodeToString()).jsonObject
+            val b64 = header["b64"] as? JsonPrimitive
+            b64 != null && !b64.isString && b64.booleanOrNull == false
+        } catch (expected: Exception) {
+            false
+        }
+
     private fun parseCompactSerialization(
         jws: String,
         detachedContent: ByteArray?,
+        unencodedPayload: Boolean = false,
     ): ParsedJws? {
         val parts = jws.split(".")
         if (parts.size != JWS_PART_COUNT) {
@@ -310,7 +349,7 @@ class JAdESValidatorImpl(
 
         val payload =
             if (parts[1].isEmpty() && detachedContent != null) {
-                detachedContent.encodeTo(Encoding.BASE64URL)
+                if (unencodedPayload) detachedContent.decodeToString() else detachedContent.encodeTo(Encoding.BASE64URL)
             } else {
                 parts[1]
             }

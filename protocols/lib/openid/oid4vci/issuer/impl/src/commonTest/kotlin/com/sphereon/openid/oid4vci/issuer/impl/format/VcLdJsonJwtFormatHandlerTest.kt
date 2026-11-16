@@ -186,7 +186,7 @@ class VcLdJsonJwtFormatHandlerTest {
         credentialConfigurationId = "untp-dpp",
         credentialConfiguration =
             CredentialConfigurationSupported(
-                format = CredentialFormat.JWT_VC_JSON_LD.value,
+                format = CredentialFormat.VC_JWT.value,
                 credentialDefinition = CredentialDefinition(type = types, context = extraContexts),
             ),
         holderBindingKey = null,
@@ -198,11 +198,11 @@ class VcLdJsonJwtFormatHandlerTest {
     fun canHandleReturnsTrueForVcLdJsonJwt() =
         runTest {
             val handler = newHandler()
-            val request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value)
+            val request = CredentialRequest(format = CredentialFormat.VC_JWT.value)
             assertTrue(
                 handler.canHandle(
                     request,
-                    CredentialConfigurationSupported(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialConfigurationSupported(format = CredentialFormat.VC_JWT.value),
                 ),
             )
         }
@@ -221,11 +221,42 @@ class VcLdJsonJwtFormatHandlerTest {
         }
 
     @Test
+    fun theVcdm2JwtHandlerServesOnlyVcJwtAndRefusesTheVcdm11JsonLdJwtIdentifier() =
+        runTest {
+            val handler = newHandler()
+            assertEquals("vc+jwt", handler.supportedFormat)
+            for (other in listOf("jwt_vc_json-ld", "jwt_vc_json", "ldp_vc", "vc", "vc+sd-jwt", "vc+cose", "dc+sd-jwt")) {
+                assertFalse(
+                    handler.canHandle(CredentialRequest(format = other), CredentialConfigurationSupported(format = other)),
+                    "the VCDM 2.0 JWT handler must not serve $other",
+                )
+            }
+        }
+
+    @Test
+    fun vcJwtRefusesAVcdm11BaseContextBeforeSigning() =
+        runTest {
+            var captured: JsonObject? = null
+            val handler = newHandler(capturedPayload = { captured = it })
+            val result =
+                handler.issueCredential(
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
+                    makeContext(
+                        types = listOf("VerifiableCredential", "DigitalProductPassport"),
+                        extraContexts = listOf("https://www.w3.org/2018/credentials/v1", "https://vocabulary.uncefact.org/untp/"),
+                    ),
+                )
+            assertTrue(result.isErr, "a VCDM 1.1 context must be refused under vc+jwt")
+            assertEquals("invalid_vcdm_credential", result.error.code)
+            assertNull(captured, "nothing is signed")
+        }
+
+    @Test
     fun issueCredentialBuildsVcdm2BodyWithUntpContext() =
         runTest {
             var captured: JsonObject? = null
             val handler = newHandler(capturedPayload = { captured = it })
-            val request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value)
+            val request = CredentialRequest(format = CredentialFormat.VC_JWT.value)
             val context =
                 makeContext(
                     types = listOf("VerifiableCredential", "DigitalProductPassport"),
@@ -238,7 +269,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             val result = handler.issueCredential(request, context)
             assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
-            assertEquals(CredentialFormat.JWT_VC_JSON_LD.value, result.value.format)
+            assertEquals(CredentialFormat.VC_JWT.value, result.value.format)
 
             val payload = assertNotNull(captured, "JwtService must have been invoked")
 
@@ -266,7 +297,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             // JWT registered claims are at the same level.
             assertEquals("https://issuer.example.com", payload["iss"]?.jsonPrimitive?.content)
-            assertNull(payload["sub"], "VCDM 2.0 jwt_vc_json-ld must not derive sub from proof/issuance subject")
+            assertNull(payload["sub"], "VCDM 2.0 vc+jwt must not derive sub from proof/issuance subject")
             assertNotNull(payload["iat"])
             assertTrue(payload["nbf"] == null, "VCDM 2.0 issuance must not emit the discouraged nbf claim")
 
@@ -281,7 +312,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         federationEntityIdentifier = "https://issuer.example.com",
                     ),
@@ -306,7 +337,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")),
                 )
 
@@ -325,7 +356,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val appended =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         vcdmProperties = buildJsonObject { put("termsOfUse", callerTerms) },
                         federationEntityIdentifier = "https://issuer.example.com",
@@ -339,7 +370,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             val forged =
                 newHandler().issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         vcdmProperties =
                             buildJsonObject {
@@ -362,7 +393,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val futureValidUntil = Instant.parse("2100-01-01T00:00:00Z")
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         validFrom = futureValidFrom,
                         validUntil = futureValidUntil,
@@ -384,7 +415,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val futureValidFrom = Instant.parse("2099-01-01T00:00:00Z")
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         validFrom = futureValidFrom,
                         expirationInDays = 1,
@@ -411,7 +442,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context,
                 )
 
@@ -435,7 +466,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         vcdmProperties = buildJsonObject {
                             putJsonObject("credentialSchema") {
@@ -491,7 +522,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val handler = newHandler(kms = TestKmsMock())
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         vcdmProperties = buildJsonObject {
                             put("issuer", "https://attacker.example")
@@ -510,7 +541,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val enricher = RecordingVcdm2StatusEnricher()
             val result =
                 newHandler(capturedPayload = { captured = it }, statusEnricher = enricher).issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport"), attributes = emptyMap()).copy(
                         subject = "urn:proof-holder:v20",
                         credentialId = "https://example.com/credentials/v20",
@@ -563,7 +594,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")),
                 )
 
@@ -597,7 +628,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val result =
                 handler.issueCredential(
                     CredentialRequest(
-                        format = CredentialFormat.JWT_VC_JSON_LD.value,
+                        format = CredentialFormat.VC_JWT.value,
                         additionalParameters =
                             mapOf(
                                 "kid" to JsonPrimitive("request-kid"),
@@ -637,7 +668,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val result =
                 handler.issueCredential(
                     CredentialRequest(
-                        format = CredentialFormat.JWT_VC_JSON_LD.value,
+                        format = CredentialFormat.VC_JWT.value,
                         additionalParameters = mapOf("kid" to JsonPrimitive("request-kid"), "alg" to JsonPrimitive("none")),
                     ),
                     makeContext(
@@ -670,7 +701,7 @@ class VcLdJsonJwtFormatHandlerTest {
                 )
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(signingKeyMode = SigningKeyMode.X5c),
                 )
 
@@ -745,7 +776,7 @@ class VcLdJsonJwtFormatHandlerTest {
                     )
                 val result =
                     handler.issueCredential(
-                        CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                        CredentialRequest(format = CredentialFormat.VC_JWT.value),
                         makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(signingKeyMode = mode),
                     )
                 assertTrue(result.isErr)
@@ -767,7 +798,7 @@ class VcLdJsonJwtFormatHandlerTest {
                         contextValidator = JsonLdContextValidator(bundleLoader),
                         schemaValidator = JsonLdSchemaValidator(schemaRegistry),
                     ).issueCredential(
-                        CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                        CredentialRequest(format = CredentialFormat.VC_JWT.value),
                         makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                             signingKeyMode = SigningKeyMode.Did("jwk"),
                             signingVerificationMethodId = verificationMethodId,
@@ -823,7 +854,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport"), extraContexts = null)
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context,
                 )
             assertTrue(result.isErr, "@vocab must abort issuance")
@@ -847,7 +878,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val context = makeContext(types = listOf("VerifiableCredential", "UnknownType"))
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context,
                 )
             assertTrue(result.isOk, "missing-schema must not block issuance under Track A policy")
@@ -868,7 +899,7 @@ class VcLdJsonJwtFormatHandlerTest {
 
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(expirationInDays = -1),
                 )
 
@@ -891,7 +922,7 @@ class VcLdJsonJwtFormatHandlerTest {
                 )
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(issuerIdentifier = "issuer without a URI"),
                 )
             assertTrue(result.isErr)
@@ -913,7 +944,7 @@ class VcLdJsonJwtFormatHandlerTest {
                 )
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(subject = "proof-subject-not-a-credential-id"),
                 )
 
@@ -929,7 +960,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport"), attributes = emptyMap()).copy(
                         credentialSubjects = listOf(
                             buildJsonObject {
@@ -959,7 +990,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         credentialSubjects = listOf(buildJsonObject { put("name", "explicit") }),
                     ),
@@ -976,7 +1007,7 @@ class VcLdJsonJwtFormatHandlerTest {
             var captured: JsonObject? = null
             val result =
                 newHandler(capturedPayload = { captured = it }).issueCredential(
-                    request = CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    request = CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     context = makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(credentialId = "not a URI"),
                 )
             assertTrue(result.isErr)
@@ -997,7 +1028,7 @@ class VcLdJsonJwtFormatHandlerTest {
             )
 
             val result = handler.issueCredential(
-                CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                CredentialRequest(format = CredentialFormat.VC_JWT.value),
                 makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport"), attributes = emptyMap()),
             )
 
@@ -1012,7 +1043,7 @@ class VcLdJsonJwtFormatHandlerTest {
             val handler = newHandler(capturedPayload = { captured = it })
             val result =
                 handler.issueCredential(
-                    CredentialRequest(format = CredentialFormat.JWT_VC_JSON_LD.value),
+                    CredentialRequest(format = CredentialFormat.VC_JWT.value),
                     makeContext(types = listOf("VerifiableCredential", "DigitalProductPassport")).copy(
                         holderKeyId = "did:example:holder-key#key-1",
                         holderBindingKey =
@@ -1192,6 +1223,154 @@ class VcLdJsonJwtFormatHandlerTest {
             extension?.let { put("https://example.com/extension", it) }
         }
 
+    // --- governed credential transformer (VCDM 2.0 vc+jwt: the document is transformed before it becomes the JWT payload) ---
+
+    private val governedTypes = listOf("VerifiableCredential", "DigitalProductPassport")
+    private val governedRequest = CredentialRequest(format = CredentialFormat.VC_JWT.value)
+    private val governedNow = Instant.parse("2030-05-06T07:08:09Z")
+
+    private fun withSubjectClaim(unsigned: JsonObject, key: String, value: String): JsonObject =
+        JsonObject(
+            unsigned + mapOf("credentialSubject" to JsonObject(unsigned["credentialSubject"]!!.jsonObject + mapOf(key to JsonPrimitive(value)))),
+        )
+
+    @Test
+    fun aGovernedTransformerRewritesTheJwtPayloadWhileJwtClaimsStayAuthoritative() =
+        runTest {
+            var captured: JsonObject? = null
+            val seen = mutableListOf<Pair<JsonObject, com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext>>()
+            val context =
+                makeContext(governedTypes).copy(
+                    credentialId = "https://example.com/credentials/7",
+                    expirationInDays = 2,
+                    verifiedHolderDid = "did:example:holder",
+                    governedCredentialTransformer = recordingGovernedTransformer(seen) { Ok(withSubjectClaim(it, "level", "advanced")) },
+                )
+
+            val result = newHandler(capturedPayload = { captured = it }).issueCredentialAt(governedNow, governedRequest, context)
+
+            assertTrue(result.isOk, "a transformed credential is signed: ${if (result.isErr) result.error else ""}")
+            val payload = assertNotNull(captured)
+            assertEquals("advanced", payload["credentialSubject"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+            assertEquals("Alice", payload["credentialSubject"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+            val (unsigned, transformContext) = seen.single()
+            assertFalse(unsigned["credentialSubject"]!!.jsonObject.containsKey("level"), "the transformer sees the untransformed document")
+            assertFalse(unsigned.containsKey("iss"), "the transformer sees the VCDM document, not the JWT payload")
+            assertEquals("https://issuer.example.com", transformContext.issuer)
+            assertEquals("https://example.com/credentials/7", transformContext.credentialId)
+            assertEquals("did:example:holder", transformContext.holderDid)
+            assertEquals(governedNow, transformContext.issuedAt)
+
+            assertEquals("https://issuer.example.com", payload["iss"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/credentials/7", payload["jti"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/credentials/7", payload["id"]!!.jsonPrimitive.content)
+            assertEquals("https://issuer.example.com", payload["issuer"]!!.jsonPrimitive.content)
+            assertEquals(governedNow.epochSeconds - context.issuanceClockSkewInSeconds, payload["iat"]!!.jsonPrimitive.long)
+            assertEquals(governedNow.epochSeconds + 2 * 24L * 60L * 60L, payload["exp"]!!.jsonPrimitive.long)
+            assertEquals(governedNow.toString(), payload["validFrom"]!!.jsonPrimitive.content)
+            assertNull(payload["nbf"])
+        }
+
+    @Test
+    fun anIdentityGovernedTransformerLeavesTheSignedPayloadByteIdentical() =
+        runTest {
+            val scenarios: List<(IssuanceContext) -> IssuanceContext> =
+                listOf(
+                    { it },
+                    {
+                        it.copy(
+                            credentialId = "https://example.com/credentials/9",
+                            statusListBinding = StatusListBinding("credential-status", StatusListSpec.BITSTRING_STATUS_LIST),
+                        )
+                    },
+                )
+            for (scenario in scenarios) {
+                val base = scenario(makeContext(governedTypes).copy(expirationInDays = 1))
+                val plain =
+                    newHandler(statusEnricher = if (base.statusListBinding != null) RecordingVcdm2StatusEnricher() else null)
+                        .issueCredentialAt(governedNow, governedRequest, base)
+                val identity =
+                    newHandler(statusEnricher = if (base.statusListBinding != null) RecordingVcdm2StatusEnricher() else null)
+                        .issueCredentialAt(governedNow, governedRequest, base.copy(governedCredentialTransformer = recordingGovernedTransformer { Ok(it) }))
+                assertTrue(plain.isOk && identity.isOk, "both issue: ${if (identity.isErr) identity.error else ""}")
+                // The test signer encodes the payload deterministically, so equal strings mean equal payload bytes.
+                assertEquals(plain.value.credential, identity.value.credential, "the JWT payload is byte-identical")
+            }
+        }
+
+    @Test
+    fun aFailingGovernedTransformerRefusesBeforeStatusReservationAndSigning() =
+        runTest {
+            var captured: JsonObject? = null
+            val enricher = RecordingVcdm2StatusEnricher()
+            val result =
+                newHandler(capturedPayload = { captured = it }, statusEnricher = enricher).issueCredentialAt(
+                    governedNow,
+                    governedRequest,
+                    makeContext(governedTypes).copy(
+                        statusListBinding = StatusListBinding("credential-status", StatusListSpec.BITSTRING_STATUS_LIST),
+                        governedCredentialTransformer = recordingGovernedTransformer { Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transform refused")) },
+                    ),
+                )
+            assertTrue(result.isErr)
+            assertTrue(result.error.message.defaultMessage.contains("transform refused"))
+            assertNull(captured, "nothing is signed")
+            assertEquals(0, enricher.reserveCalls, "no status entry is reserved")
+        }
+
+    @Test
+    fun aGovernedTransformerCannotChangeIssuerAuthorityIdentifiersDatesStatusProofOrJwtClaims() =
+        runTest {
+            fun setKey(key: String, value: kotlinx.serialization.json.JsonElement): (JsonObject) -> JsonObject = { JsonObject(it + mapOf(key to value)) }
+            val tampers: Map<String, (JsonObject) -> JsonObject> =
+                mapOf(
+                    "issuer" to setKey("issuer", JsonPrimitive("did:example:attacker")),
+                    "issuer object" to setKey("issuer", buildJsonObject { put("id", "did:example:attacker") }),
+                    "id" to setKey("id", JsonPrimitive("https://example.com/credentials/other")),
+                    "validFrom" to setKey("validFrom", JsonPrimitive("2000-01-01T00:00:00Z")),
+                    "validUntil" to setKey("validUntil", JsonPrimitive("2999-01-01T00:00:00Z")),
+                    "removed validFrom" to { JsonObject(it - "validFrom") },
+                    "credentialStatus" to setKey("credentialStatus", buildJsonObject { put("id", "https://example.com/status#1") }),
+                    "proof" to setKey("proof", buildJsonObject { put("type", "DataIntegrityProof") }),
+                    "iss" to setKey("iss", JsonPrimitive("did:example:attacker")),
+                    "jti" to setKey("jti", JsonPrimitive("urn:uuid:attacker")),
+                    "iat" to setKey("iat", JsonPrimitive(1)),
+                    "nbf" to setKey("nbf", JsonPrimitive(1)),
+                    "exp" to setKey("exp", JsonPrimitive(4102444800L)),
+                    "sub" to setKey("sub", JsonPrimitive("did:example:attacker")),
+                    "cnf" to setKey("cnf", buildJsonObject { put("kid", "did:example:attacker#1") }),
+                )
+            for ((name, tamper) in tampers) {
+                var captured: JsonObject? = null
+                val result =
+                    newHandler(capturedPayload = { captured = it }).issueCredentialAt(
+                        governedNow,
+                        governedRequest,
+                        makeContext(governedTypes).copy(
+                            credentialId = "https://example.com/credentials/7",
+                            expirationInDays = 1,
+                            governedCredentialTransformer = recordingGovernedTransformer { Ok(tamper(it)) },
+                        ),
+                    )
+                assertTrue(result.isErr, "changing $name must be refused")
+                assertNull(captured, "changing $name must never reach the signer")
+            }
+        }
+
+    @Test
+    fun aGovernedTransformedDocumentMustStillBeAValidVcdm2Credential() =
+        runTest {
+            var captured: JsonObject? = null
+            val result =
+                newHandler(capturedPayload = { captured = it }).issueCredentialAt(
+                    governedNow,
+                    governedRequest,
+                    makeContext(governedTypes).copy(governedCredentialTransformer = recordingGovernedTransformer { Ok(JsonObject(it - "credentialSubject")) }),
+                )
+            assertTrue(result.isErr)
+            assertNull(captured)
+        }
+
     /**
      * Fake JwtService that captures the payload it was asked to sign and
      * emits a deterministic compact-JWS string.
@@ -1251,9 +1430,11 @@ class VcLdJsonJwtFormatHandlerTest {
         var boundHandle: StatusReservationHandle? = null
         var boundCredentialId: String? = null
         var boundCredentialHash: String? = null
+        var reserveCalls = 0
 
-        override suspend fun reserve(context: StatusEnrichmentContext): IdkResult<ReservedStatus, IdkError> =
-            Ok(
+        override suspend fun reserve(context: StatusEnrichmentContext): IdkResult<ReservedStatus, IdkError> {
+            reserveCalls++
+            return Ok(
                 ReservedStatus(
                     handle = handle,
                     claim = buildJsonObject {
@@ -1266,6 +1447,7 @@ class VcLdJsonJwtFormatHandlerTest {
                     mergeTarget = StatusClaimMergeTarget.VC_CREDENTIAL_STATUS,
                 ),
             )
+        }
 
         override suspend fun bind(
             handle: StatusReservationHandle,

@@ -29,6 +29,8 @@ import com.sphereon.statuslist.evaluateCredentialStatus
 import com.sphereon.statuslist.spi.CredentialStatusVerifier
 import io.ktor.client.HttpClient
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
@@ -50,7 +52,8 @@ internal class SdJwtVcVerifierImpl(
         val baseArgs =
             VerifySdJwtArgs(
                 sdJwt = sdJwtString,
-                identifier = null, // Will be resolved from issuer metadata
+                identifier = opts.identifier,
+                trustedJwks = opts.trustedJwks,
                 expectedAudience = null,
                 expectedNonce = null,
                 validateDisclosures = true,
@@ -66,7 +69,17 @@ internal class SdJwtVcVerifierImpl(
         }
 
         val verified = baseResult.value
+        // The base API intentionally returns detailed invalid results as Ok. The VC API has
+        // no validity flags, so it must refuse them before constructing its success DTO.
+        if (!verified.isValid) {
+            return IdkResult.err(SdJwtVcVerificationError.SdJwtVerificationFailed("SD-JWT validation failed"))
+        }
         val fullPayload = verified.sdJwt.payload.fullPayload
+        val expectedIssuer = opts.expectedIssuer
+        if (expectedIssuer != null && (expectedIssuer.isBlank() ||
+                (fullPayload["iss"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull != expectedIssuer)) {
+            return IdkResult.err(SdJwtVcVerificationError.SdJwtVerificationFailed("Verified SD-JWT issuer does not match the expected issuer"))
+        }
 
         // Validate the IETF SD-JWT VC type; W3C `vc+sd-jwt` uses VCDM semantics.
         val typ = verified.sdJwt.type
@@ -168,7 +181,8 @@ internal class SdJwtVcVerifierImpl(
         val baseArgs =
             VerifySdJwtArgs(
                 sdJwt = sdJwtString,
-                identifier = null, // Will be resolved from issuer metadata
+                identifier = opts.identifier,
+                trustedJwks = opts.trustedJwks,
                 expectedAudience = null,
                 expectedNonce = expectedNonce,
                 validateDisclosures = true,
@@ -184,7 +198,17 @@ internal class SdJwtVcVerifierImpl(
         }
 
         val verified = baseResult.value
+        // The base API intentionally returns detailed invalid results as Ok. The VC API has
+        // no validity flags, so it must refuse them before constructing its success DTO.
+        if (!verified.isValid) {
+            return IdkResult.err(SdJwtVcVerificationError.SdJwtVerificationFailed("SD-JWT validation failed"))
+        }
         val fullPayload = verified.sdJwt.payload.fullPayload
+        val expectedIssuer = opts.expectedIssuer
+        if (expectedIssuer != null && (expectedIssuer.isBlank() ||
+                (fullPayload["iss"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull != expectedIssuer)) {
+            return IdkResult.err(SdJwtVcVerificationError.SdJwtVerificationFailed("Verified SD-JWT issuer does not match the expected issuer"))
+        }
 
         // Validate the IETF SD-JWT VC type; W3C `vc+sd-jwt` uses VCDM semantics.
         val typ = verified.sdJwt.type

@@ -69,6 +69,8 @@ class DeferredPipelineReExecutor(
     private val businessModeProvider: () -> String? = { null },
     private val federationEntityResolver: IssuerFederationEntityResolver? = null,
     private val issuanceDesignVersionSelector: IssuanceDesignVersionSelector? = null,
+    private val governedContentValidatorFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatorFactory? = null,
+    private val governedCredentialTransformerFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformerFactory? = null,
 ) {
     /**
      * Run the DEFERRED pipeline phase, re-check completeness, and if every binding is complete
@@ -131,8 +133,34 @@ class DeferredPipelineReExecutor(
         if (session.boundUsageToken != null) return null
         issuerConfigProvider.prepare()
         val inputs = prepareDispatchInputs(entry, tokenContext, session) ?: return null
-        val issuanceContext = buildIssuanceContext(inputs, tokenContext) ?: return null
-        if (missingMandatoryClaimPaths(issuanceContext.mandatoryClaims, issuanceContext.attributes).isNotEmpty()) {
+        if (entry.designSelection == null || session.designSelections?.get(inputs.configId) != entry.designSelection) {
+            return persistDeferredDesignFailure(deferredStore, entry,
+                com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.ISSUANCE_DESIGN_REBIND_REQUIRED)
+        }
+        val tenantId = tenantIdProvider() ?: return null
+        val resolvedDesign = resolveSessionIssuanceDesign(credentialDesignService, session, tenantId, inputs.configId, inputs.configuration.format, governedContentValidatorFactory)
+        if (resolvedDesign.isErr) {
+            if (resolvedDesign.error.category == com.sphereon.core.api.error.ErrorCategory.NOT_FOUND ||
+                resolvedDesign.error.code == INVALID_CREDENTIAL_CONFIGURATION) {
+                return persistDeferredDesignFailure(deferredStore, entry,
+                    com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.ISSUANCE_DESIGN_REBIND_REQUIRED)
+            }
+            return null // A temporarily unavailable owner must remain retryable.
+        }
+        val designContext = resolvedDesign.value?.let { mapDesignToContext(it.design.claims) } ?: DesignContext.EMPTY
+        val isSdJwt = inputs.configuration.format == com.sphereon.openid.oid4vc.common.CredentialFormat.SD_JWT_VC.value
+        if (isSdJwt && designContext.claims.isNotEmpty() && typedSdPolicyProjection(designContext.claims, inputs.attributes) == null) {
+            return persistDeferredDesignFailure(deferredStore, entry,
+                com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.UNSUPPORTED_TYPED_SD_POLICY)
+        }
+        val governedValidation = prepareGovernedContent(credentialDesignService, requireNotNull(entry.designSelection), tenantId, inputs.configuration.format, governedContentValidatorFactory)
+            .getOrElse { return null }
+        val governedTransformer = prepareGovernedTransformer(credentialDesignService, requireNotNull(entry.designSelection), tenantId, inputs.configuration.format, governedCredentialTransformerFactory)
+            .getOrElse { return null }
+        if (governedValidation != null && inputs.handler !is com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatingFormatHandler) return null
+        val issuanceContext = (buildIssuanceContext(inputs, tokenContext, designContext) ?: return null).copy(governedContentValidator = governedValidation, governedCredentialTransformer = governedTransformer, tenantId = tenantId)
+        if (!(supportsStructuralCredentialSubject(inputs.configuration.format) && designContext.claims.isNotEmpty()) &&
+            missingMandatoryClaimPaths(issuanceContext.mandatoryClaims, issuanceContext.attributes).isNotEmpty()) {
             return null
         }
         val businessMode = businessModeProvider()
@@ -154,6 +182,8 @@ class DeferredPipelineReExecutor(
             )
         if (!preIssueRan) return null
         val response = runDispatch(entry, inputs, issuanceContext) ?: return null
+        // A terminal failure (for example a refused prepared credential) is reported as is.
+        if (response.isErr) return response
         val postIssuanceRan =
             contributeOid4vciPhase(
                 correlationId = correlationId,
@@ -179,11 +209,15 @@ class DeferredPipelineReExecutor(
         val handler = formatHandlers.firstOrNull { it.canHandle(request, configuration) } ?: return null
         return DispatchInputs(
             configId = configId,
+            issuerInstanceId = session.instanceId,
             configuration = configuration,
             attributes = mergedInputs.attributes,
             vcdmProperties = mergedInputs.vcdmProperties,
             credentialId = mergedInputs.credentialId,
             credentialSubjects = mergedInputs.credentialSubjects,
+            preparedCredential = mergedInputs.preparedCredential,
+            bindHolderToCredentialSubject = mergedInputs.bindHolderToCredentialSubject,
+            holderDid = entry.holderDid,
             request = request,
             handler = handler,
             deferredTransactionId = entry.transactionId,
@@ -192,22 +226,61 @@ class DeferredPipelineReExecutor(
 
     /**
      * Invoke the resolved format handler, persist the produced credential onto the entry as
-     * READY, and return the credential response.
+     * READY, and signal that the owner should reload and atomically consume it before responding.
      *
-     * The credential is persisted as READY, not DELIVERED: this response already carries the
-     * credential to the caller, but marking DELIVERED here would bypass the single canonical
-     * READY -> DELIVERED transition that fires when the wallet polls again.
+     * The credential is persisted as READY, not DELIVERED. The command reloads this durable value
+     * and performs the same READY -> DELIVERED compare-and-append used by a later wallet poll.
      */
     private suspend fun runDispatch(
         entry: DeferredCredentialEntry,
         inputs: DispatchInputs,
         issuanceContext: IssuanceContext,
     ): IdkResult<CredentialResponse, IdkError>? {
-        val envelope =
-            inputs.handler
-                .issueCredential(inputs.request, issuanceContext)
-                .getOrElse { return null }
-                .takeUnless { it.deferred } ?: return null
+        val frozenAttributes = kotlinx.serialization.json.Json.parseToJsonElement(
+            kotlinx.serialization.json.JsonObject(issuanceContext.attributes).toString(),
+        ) as kotlinx.serialization.json.JsonObject
+        val frozenContext = issuanceContext.copy(
+            attributes = frozenAttributes,
+            sdPolicies = issuanceContext.sdPolicies.toMap(),
+        )
+        var handlerContext = frozenContext
+        val governedValidator = frozenContext.governedContentValidator
+        if (governedValidator != null &&
+            inputs.configuration.format == com.sphereon.openid.oid4vc.common.CredentialFormat.SD_JWT_VC.value
+        ) {
+            // Validate the exact frozen emitted claim set before claiming the non-retryable
+            // signing boundary. The SD-JWT handler receives a no-op validator because this same
+            // prepared validator has already accepted these immutable values here.
+            val claims = com.sphereon.openid.oid4vci.issuer.impl.format.governedSdJwtApplicationClaims(
+                frozenContext.attributes,
+                frozenContext.sdPolicies,
+            ).getOrElse { return null }
+            governedValidator.validate(claims).getOrElse { return null }
+            handlerContext = frozenContext.copy(
+                governedContentValidator = com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidator { Ok(Unit) },
+            )
+        }
+        // Claim the signing boundary with the durable owner before invoking a format handler.
+        // If another poll won, this poll stays on the 202 path. Once claimed, an interrupted or
+        // failed external signing operation remains ISSUING and is never retried automatically.
+        deferredStore.update(entry.copy(status = DeferredCredentialStatus.ISSUING))
+            .getOrElse { error ->
+                if (error.code == "DEFERRED_STATE_CONFLICT") return null
+                return Err(error)
+            }
+        val issued = inputs.handler.issueCredential(inputs.request, handlerContext)
+        if (issued.isErr) {
+            // A refused prepared credential never becomes valid on a retry. Move the claimed entry
+            // to the terminal FAILED state instead of leaving it ISSUING.
+            if (issued.error.code == com.sphereon.openid.oid4vci.issuer.impl.format.INVALID_PREPARED_CREDENTIAL) {
+                return persistDeferredDesignFailure(
+                    deferredStore, entry,
+                    com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.INVALID_PREPARED_CREDENTIAL,
+                )
+            }
+            return null
+        }
+        val envelope = issued.value.takeUnless { it.deferred } ?: return null
         val persisted =
             deferredStore.update(
                 entry.copy(
@@ -217,7 +290,7 @@ class DeferredPipelineReExecutor(
                 ),
             )
         return if (persisted.isErr) {
-            null
+            Err(persisted.error)
         } else {
             Ok(
                 CredentialResponse(
@@ -246,11 +319,25 @@ class DeferredPipelineReExecutor(
                 .contribute(session, tokenContext, configId)
                 .getOrElse { return null }
         merged.putAll(contributed.attributes)
+        // A prepared credential is the complete content (the offer data fed the step that prepared
+        // it), so pre-seeded and accumulated attributes are not merged into it.
+        if (contributed.preparedCredential != null) {
+            return MergedIssuanceInputs(
+                attributes = emptyMap(),
+                vcdmProperties = JsonObject(emptyMap()),
+                credentialId = contributed.credentialId,
+                credentialSubjects = emptyList(),
+                preparedCredential = contributed.preparedCredential,
+                bindHolderToCredentialSubject = contributed.bindHolderToCredentialSubject,
+            )
+        }
         return MergedIssuanceInputs(
             attributes = merged,
             vcdmProperties = contributed.vcdmProperties,
             credentialId = contributed.credentialId,
             credentialSubjects = contributed.credentialSubjects,
+            preparedCredential = contributed.preparedCredential,
+            bindHolderToCredentialSubject = contributed.bindHolderToCredentialSubject,
         )
     }
 
@@ -273,11 +360,27 @@ class DeferredPipelineReExecutor(
     private suspend fun buildIssuanceContext(
         inputs: DispatchInputs,
         tokenContext: ValidatedTokenContext,
+        designContext: DesignContext,
     ): IssuanceContext? {
         val signingConfig = issuerConfigProvider.signingConfigReloadingOnMiss(inputs.configId) ?: return null
-        val expirationInDays = signingConfig.expirationInDays ?: return null
-        // A design without a version issuance may use keeps the transaction pending instead of issuing without it.
-        val designContext = resolveDesignContext(inputs.configId) ?: return null
+        // A validity window is optional on the direct path too. Preserve its absence so the
+        // format handler omits exp rather than leaving an otherwise-ready deferred entry pending.
+        val expirationInDays = signingConfig.expirationInDays
+        val typedSd = inputs.configuration.format == com.sphereon.openid.oid4vc.common.CredentialFormat.SD_JWT_VC.value
+        val typedSubject = supportsStructuralCredentialSubject(inputs.configuration.format) && designContext.claims.isNotEmpty()
+        val policies = if (typedSd && designContext.claims.isNotEmpty())
+            typedSdPolicyProjection(designContext.claims, inputs.attributes) ?: return null
+        else designContext.sdPolicies
+        if (typedSd && inputs.attributes.containsKey("ld") &&
+            missingMandatoryTypedClaimPaths(designContext.claims.filter { it.mandatory }.map { it.path }, inputs.attributes).isNotEmpty()) return null
+        if (typedSubject) {
+            val subjects =
+                inputs.credentialSubjects.ifEmpty {
+                    inputs.preparedCredential?.let { preparedCredentialSubjects(it) ?: listOf(JsonObject(emptyMap())) }
+                        ?: listOf(JsonObject(inputs.attributes))
+                }
+            if (subjects.any { missingMandatoryTypedClaimPaths(designContext.claims.filter { it.mandatory }.map { claim -> claim.path }, it).isNotEmpty() }) return null
+        }
         // DIIP v5 Appendix B, as on the immediate path. A membership that cannot be determined
         // keeps the transaction pending, like every other re-execution failure, so the next poll
         // retries instead of issuing a credential without the required federation content.
@@ -288,6 +391,7 @@ class DeferredPipelineReExecutor(
             subject = tokenContext.subject,
             clientId = tokenContext.clientId,
             issuerIdentifier = issuerConfigProvider.issuerIdentifier,
+            issuerInstanceId = inputs.issuerInstanceId,
             credentialConfigurationId = inputs.configId,
             credentialConfiguration = inputs.configuration,
             // Holder binding key is not stored on the deferred entry; the format handlers
@@ -298,8 +402,11 @@ class DeferredPipelineReExecutor(
             vcdmProperties = inputs.vcdmProperties,
             credentialId = inputs.credentialId,
             credentialSubjects = inputs.credentialSubjects,
-            sdPolicies = designContext.sdPolicies,
-            mandatoryClaims = designContext.mandatoryClaims,
+            preparedCredential = inputs.preparedCredential,
+            bindHolderToCredentialSubject = inputs.bindHolderToCredentialSubject,
+            holderDid = inputs.holderDid,
+            sdPolicies = policies,
+            mandatoryClaims = if (typedSubject) emptySet() else designContext.mandatoryClaims,
             signingKeyAlias = signingConfig.signingKeyAlias,
             signingKeyMode = signingConfig.signingKeyMode,
             signingVerificationMethodId = signingConfig.signingVerificationMethodId,
@@ -315,14 +422,14 @@ class DeferredPipelineReExecutor(
         inputs: DispatchInputs,
         issuanceContext: IssuanceContext,
     ): Map<String, JsonElement> =
-        mapOf(
+        listOfNotNull(
             "oid4vci.credentialConfigurationId" to JsonPrimitive(inputs.configId),
             "oid4vci.credentialFormat" to JsonPrimitive(inputs.configuration.format.toString()),
             "oid4vci.subject" to JsonPrimitive(issuanceContext.subject),
-            "oid4vci.clientId" to JsonPrimitive(issuanceContext.clientId),
+            issuanceContext.clientId?.let { "oid4vci.clientId" to JsonPrimitive(it) },
             "oid4vci.issuerIdentifier" to JsonPrimitive(issuanceContext.issuerIdentifier),
             "oid4vci.deferredTransactionId" to JsonPrimitive(inputs.deferredTransactionId),
-        )
+        ).toMap()
 
     private fun CredentialResponse.toPostIssuancePhaseFields(configId: String): Map<String, JsonElement> =
         buildMap {
@@ -338,18 +445,6 @@ class DeferredPipelineReExecutor(
      * the default [IssuanceContext] values [HandleCredentialRequestCommandImpl] uses for the
      * same fallback path.
      */
-    private suspend fun resolveDesignContext(configId: String): DesignContext? {
-        val service = credentialDesignService ?: return DesignContext.EMPTY
-        val tenantId = tenantIdProvider() ?: return DesignContext.EMPTY
-        val resolved = resolveIssuanceDesign(service, issuanceDesignVersionSelector, tenantId, configId)
-        if (resolved.isErr) {
-            // Without a selector a failed lookup issues with the empty context, as before. With one, the design of the
-            // configuration has no version issuance may use, and nothing is issued.
-            return if (issuanceDesignVersionSelector == null) DesignContext.EMPTY else null
-        }
-        return resolved.value?.let { mapDesignToContext(it.design.claims) } ?: DesignContext.EMPTY
-    }
-
     private fun mapDesignToContext(claims: List<ClaimPresentation>): DesignContext {
         val sdPolicies = designIssuanceSdPolicies(claims)
         val mandatoryClaims: Set<String> =
@@ -357,16 +452,20 @@ class DeferredPipelineReExecutor(
                 .filter { it.mandatory }
                 .map { Oid4vciDesignMapper.claimPathString(it) }
                 .toSet()
-        return DesignContext(sdPolicies, mandatoryClaims)
+        return DesignContext(sdPolicies, mandatoryClaims, claims)
     }
 
     private data class DispatchInputs(
         val configId: String,
+        val issuerInstanceId: String,
         val configuration: CredentialConfigurationSupported,
         val attributes: Map<String, JsonElement>,
         val vcdmProperties: JsonObject,
         val credentialId: String?,
         val credentialSubjects: List<JsonObject>,
+        val preparedCredential: JsonObject?,
+        val bindHolderToCredentialSubject: Boolean = false,
+        val holderDid: String? = null,
         val request: CredentialRequest,
         val handler: CredentialFormatHandler,
         val deferredTransactionId: String,
@@ -377,14 +476,27 @@ class DeferredPipelineReExecutor(
         val vcdmProperties: JsonObject,
         val credentialId: String?,
         val credentialSubjects: List<JsonObject>,
+        val preparedCredential: JsonObject?,
+        val bindHolderToCredentialSubject: Boolean = false,
     )
 
     private data class DesignContext(
         val sdPolicies: Map<String, SdPolicy>,
         val mandatoryClaims: Set<String>,
+        val claims: List<ClaimPresentation>,
     ) {
         companion object {
-            val EMPTY = DesignContext(emptyMap(), emptySet())
+            val EMPTY = DesignContext(emptyMap(), emptySet(), emptyList())
         }
     }
+}
+
+/** Persist the permanent result before returning it so later polls see the same diagnosis. */
+internal suspend fun persistDeferredDesignFailure(
+    store: DeferredCredentialStore, entry: DeferredCredentialEntry,
+    code: com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode,
+): IdkResult<CredentialResponse, IdkError> {
+    val failed = entry.copy(status = DeferredCredentialStatus.FAILED, failureCode = code)
+    store.update(failed).getOrElse { return Err(it) }
+    return Err(requireNotNull(deferredFailureError(failed)))
 }

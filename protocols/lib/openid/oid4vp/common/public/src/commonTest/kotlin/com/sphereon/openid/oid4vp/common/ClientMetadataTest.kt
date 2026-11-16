@@ -343,6 +343,27 @@ class ClientMetadataSerializationTest {
         assertEquals(setOf("dc+sd-jwt", "vc+sd-jwt"), verifierFormats.keys)
         assertEquals(setOf("dc+sd-jwt", "vc+sd-jwt"), walletMetadata.vpFormatsSupported.keys)
     }
+
+    @Test
+    fun vcdm20FormatBuildersUseTheMediaTypeIdentifiers() {
+        val verifierFormats =
+            buildVpFormats {
+                ldpVc()
+                vc(cryptosuiteValues = listOf("eddsa-rdfc-2022"))
+                vcJwt(listOf("ES256"))
+            }
+        val walletMetadata =
+            buildWalletMetadata {
+                supportLdpVc()
+                supportVc()
+                supportVcJwt()
+            }
+
+        assertEquals(setOf("ldp_vc", "vc", "vc+jwt"), verifierFormats.keys)
+        assertEquals(setOf("ldp_vc", "vc", "vc+jwt"), walletMetadata.vpFormatsSupported.keys)
+        assertEquals(listOf("eddsa-rdfc-2022"), verifierFormats.getValue("vc").cryptosuiteValues)
+        assertEquals(listOf("ES256"), verifierFormats.getValue("vc+jwt").algValuesSupported)
+    }
 }
 
 class ClientMetadataValidationTest {

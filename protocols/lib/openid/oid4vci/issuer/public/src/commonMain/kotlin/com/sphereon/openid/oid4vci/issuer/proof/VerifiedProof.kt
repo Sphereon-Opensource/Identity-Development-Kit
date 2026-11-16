@@ -55,4 +55,11 @@ data class VerifiedProof(
     val keyId: String? = null,
     val algorithm: String? = null,
     val keyAttestation: VerifiedKeyAttestation? = null,
+    /**
+     * The DID (without fragment) whose verification method the proof verifier actually resolved and
+     * verified the proof signature with. Set only by the JWT proof verifier for a DID `kid`; null for
+     * every other proof, including a key-attestation proof whose attested key merely carries a
+     * `kid`. [keyId] alone does not prove control of a DID.
+     */
+    val verifiedHolderDid: String? = null,
 )

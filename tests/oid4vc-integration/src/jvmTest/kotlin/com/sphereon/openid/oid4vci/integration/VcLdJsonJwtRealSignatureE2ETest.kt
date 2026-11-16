@@ -131,7 +131,7 @@ class VcLdJsonJwtRealSignatureE2ETest {
     private suspend fun issueVcdm2(alias: String): String {
         val config =
             CredentialConfigurationSupported(
-                format = CredentialFormat.JWT_VC_JSON_LD.value,
+                format = CredentialFormat.VC_JWT.value,
                 credentialDefinition =
                     CredentialDefinition(
                         type = listOf("VerifiableCredential", "J2Vcdm2Credential"),

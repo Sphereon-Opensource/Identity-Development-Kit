@@ -11,6 +11,7 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
 import com.sphereon.openid.oid4vp.verifier.CredentialIssuerAuthenticationLookup
 import com.sphereon.openid.oid4vp.verifier.CredentialIssuerControllerClaim
@@ -18,8 +19,11 @@ import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationPurpose
 import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationResolution
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -78,6 +82,90 @@ class PresentedCredentialIssuersTest {
         assertEquals(listOf("https://admitted.example"), resolved.map { it.controller })
         assertEquals(null, mdocStatusTrustAnchors(resolved))
         assertTrue("https://configured.example" !in looked)
+    }
+
+    @Test
+    fun bareHttpsDataIntegrityCredentialSelectsOnlyItsExactPersistedIssuerAdmission() = runTest {
+        val credential = Json.parseToJsonElement(
+            """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential"],"issuer":"https://issuer.example/credentials","proof":{"type":"DataIntegrityProof"}}""",
+        )
+        val looked = mutableListOf<String>()
+        val resolved = PresentedCredentialIssuers.resolve(
+            listOf(credential),
+            emptyList(),
+            CredentialIssuerAuthenticationLookup { issuer ->
+                looked += issuer
+                Ok(if (issuer == "https://issuer.example/credentials") admitted(issuer) else null)
+            },
+        )
+
+        assertEquals(listOf("https://issuer.example/credentials"), looked)
+        assertEquals(listOf("https://issuer.example/credentials"), resolved.map { it.controller })
+        assertEquals(TrustedAuthenticationPurpose.CREDENTIAL_ISSUER, resolved.single().purpose)
+    }
+
+    @Test
+    fun kidlessDataIntegrityIssuerProjectionIsAcceptedOnlyForItsExactCredentialIssuer() = runTest {
+        val issuer = "https://issuer-a.example"
+        val otherIssuer = "https://issuer-b.example"
+        val publicKey = Jwk.fromJsonObject(JsonObject(jwks.getValue("keys").jsonArray.single().jsonObject - "kid"))
+        val presentations = listOf(
+            Json.parseToJsonElement("""{"type":["VerifiableCredential"],"issuer":"$issuer"}"""),
+            Json.parseToJsonElement("""{"type":["VerifiableCredential"],"issuer":"$otherIssuer"}"""),
+        )
+
+        val resolved = PresentedCredentialIssuers.resolve(
+            presentations,
+            emptyList(),
+            CredentialIssuerAuthenticationLookup { requested ->
+                when (requested) {
+                    issuer -> Ok(
+                        TrustedAuthenticationResolution(
+                            controller = issuer,
+                            purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                            credentialIssuerPublicKeys = listOf(publicKey),
+                        ),
+                    )
+                    // A public key cannot be unioned across controllers or credentials.
+                    otherIssuer -> Ok(
+                        TrustedAuthenticationResolution(
+                            controller = issuer,
+                            purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                            credentialIssuerPublicKeys = listOf(publicKey),
+                        ),
+                    )
+                    else -> Ok(null)
+                }
+            },
+        )
+
+        assertEquals(listOf(issuer), resolved.map { it.controller })
+        assertEquals(listOf(publicKey), resolved.single().credentialIssuerPublicKeys)
+        assertEquals(null, resolved.single().trustedJwks)
+        assertFailsWith<IllegalArgumentException> {
+            TrustedAuthenticationResolution(
+                controller = issuer,
+                purpose = TrustedAuthenticationPurpose.HOLDER,
+                credentialIssuerPublicKeys = listOf(publicKey),
+            )
+        }
+    }
+
+    @Test
+    fun credentialIssuerPublicKeyProjectionDoesNotChangeLegacySerializedShape() {
+        val encoder = Json { encodeDefaults = true }
+        val legacy = encoder.encodeToJsonElement(TrustedAuthenticationResolution.serializer(), admitted("https://issuer.example"))
+        val withProjection = encoder.encodeToJsonElement(
+            TrustedAuthenticationResolution.serializer(),
+            TrustedAuthenticationResolution(
+                controller = "https://issuer.example",
+                purpose = TrustedAuthenticationPurpose.CREDENTIAL_ISSUER,
+                credentialIssuerPublicKeys = listOf(Jwk.fromJsonObject(JsonObject(jwks.getValue("keys").jsonArray.single().jsonObject - "kid"))),
+            ),
+        )
+
+        assertTrue("credentialIssuerPublicKeys" !in legacy.jsonObject)
+        assertTrue("credentialIssuerPublicKeys" in withProjection.jsonObject)
     }
 
     @Test
@@ -141,6 +229,35 @@ class PresentedCredentialIssuersTest {
         assertEquals(CredentialIssuerControllerClaim.FEDERATION_ENTITY, resolved.single().controllerClaim)
         assertTrue("https://configured.example" !in looked, "an already admitted entity is not resolved again")
         assertTrue("https://did-admitted.example" !in looked, "a DID admitted directly keeps its own admission")
+    }
+
+    @Test
+    fun holderBoundSdJwtSelectsOnlyTheExactAdmittedFederationEntity() = runTest {
+        val entity = "https://issuer.example/federation"
+        val other = "https://other.example/federation"
+        val issuer = jwt("""{"iss":"did:web:issuer.example","fed":"$entity"}""")
+        val keyBinding = jwt("""{"aud":"https://verifier.example","nonce":"nonce","sd_hash":"hash"}""")
+        val presentation = "$issuer~disclosure~$keyBinding"
+        assertEquals(4, presentation.count { it == '.' })
+        val looked = mutableListOf<String>()
+        val lookup = object : CredentialIssuerAuthenticationLookup {
+            override suspend fun resolve(issuer: String) = Ok(null)
+            override suspend fun resolveFederationEntity(entityIdentifier: String): com.sphereon.core.api.IdkResult<TrustedAuthenticationResolution?, IdkError> {
+                looked += entityIdentifier
+                return Ok(federationEntity(if (entityIdentifier == entity) entity else other))
+            }
+        }
+        val resolved = PresentedCredentialIssuers.resolve(listOf(JsonPrimitive(presentation)), emptyList(), lookup)
+        assertEquals(listOf(entity), looked)
+        assertEquals(listOf(entity), resolved.map { it.controller })
+        assertEquals(CredentialIssuerControllerClaim.FEDERATION_ENTITY, resolved.single().controllerClaim)
+
+        val mismatched = object : CredentialIssuerAuthenticationLookup {
+            override suspend fun resolve(issuer: String) = Ok(null)
+            override suspend fun resolveFederationEntity(entityIdentifier: String) = Ok(federationEntity(other))
+        }
+        assertTrue(PresentedCredentialIssuers.resolve(listOf(JsonPrimitive(presentation)), emptyList(), mismatched).isEmpty())
+        assertTrue(PresentedCredentialIssuers.collectFederationEntities(listOf(JsonPrimitive("bad..jwt~$keyBinding"))).isEmpty())
     }
 
     @Test

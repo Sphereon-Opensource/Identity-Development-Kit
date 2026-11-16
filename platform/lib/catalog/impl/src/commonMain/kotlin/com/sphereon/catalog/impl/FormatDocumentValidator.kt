@@ -92,6 +92,7 @@ object FormatDocumentValidator {
                 }
             }
 
+            // The TS11 W3C identifiers are the OpenID4VCI 1.0 ones, bound to VCDM 1.1. VCDM 2.0 (`vc`, `vc+jwt`) is not a TS11 format.
             "jwt_vc_json", "jwt_vc_json-ld", "ldp_vc" -> {
                 if (isJsonObject(bytes)) {
                     Ok(Unit)

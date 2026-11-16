@@ -25,30 +25,40 @@ import com.sphereon.data.store.kv.InMemoryKvStoreConfig
 import com.sphereon.data.store.kv.KotlinxSerializationJsonKvCodec
 import com.sphereon.data.store.kv.KvNamespace
 import com.sphereon.data.store.kv.KvStore
+import com.sphereon.data.store.kv.KvStoreLegacyMigration
 import com.sphereon.data.store.kv.KvStoreConfigBase
 import com.sphereon.data.store.kv.KvStoreScopeBinding
+import com.sphereon.data.store.kv.KvStoreVersioning
+import com.sphereon.data.store.kv.KvVersionAppendResult
+import com.sphereon.data.store.kv.KvLegacyEntrySnapshot
+import com.sphereon.data.store.kv.KvLegacyMigrationOutcome
 import com.sphereon.data.store.kv.impl.KvStoreManager
 import com.sphereon.data.store.kv.impl.KvStoreService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialEntry
+import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialStatus
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialStore
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.Json
-import kotlin.math.max
+import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<DeferredCredentialStore>())
+@ContributesBinding(SessionScope::class, binding = binding<DeferredCredentialLegacyMigration>())
 class KvDeferredCredentialStore(
     private val kvStoreManager: KvStoreManager,
     private val kvStoreService: KvStoreService,
     private val execution: SessionExecution,
-) : DeferredCredentialStore {
+    private val legacyReadyResponseValidators: Set<DeferredCredentialLegacyReadyResponseValidator> = emptySet(),
+) : DeferredCredentialStore, DeferredCredentialLegacyMigration {
     private val namespace =
         KvNamespace(
             name = "oid4vci.deferred",
@@ -75,16 +85,239 @@ class KvDeferredCredentialStore(
     }
 
     override suspend fun create(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError> {
-        val ttl = (entry.expiresAt - entry.createdAt).seconds
-        kv.put(namespace, entry.transactionId, entry, ttl = ttl).getOrElse { return Err(it) }
-        return Ok(entry)
+        if (entry.status != DeferredCredentialStatus.PENDING) return Err(invalidInitialState())
+        val versioning = versioningStore().getOrElse { return Err(it) }
+        rejectLegacyMutable(entry.transactionId).getOrElse { return Err(it) }
+        val remainingMillis = entry.expiresAt - Clock.System.now().toEpochMilliseconds()
+        if (remainingMillis <= 0) return Err(expiredEntry())
+        return when (
+            val appended = versioning.append(namespace, entry.transactionId, null, entry, remainingMillis.milliseconds)
+                .getOrElse { return Err(it) }
+        ) {
+            is KvVersionAppendResult.Applied -> Ok(appended.entry.value)
+            is KvVersionAppendResult.Conflict -> Err(transitionConflict())
+        }
     }
 
-    override suspend fun get(transactionId: String): IdkResult<DeferredCredentialEntry?, IdkError> = kv.get(namespace, transactionId)
+    override suspend fun get(transactionId: String): IdkResult<DeferredCredentialEntry?, IdkError> {
+        val versioning = versioningStore().getOrElse { return Err(it) }
+        rejectLegacyMutable(transactionId).getOrElse { return Err(it) }
+        return versioning.getHead(namespace, transactionId).map { it?.value }
+    }
 
     override suspend fun update(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError> {
-        val remainingSeconds = max(1, entry.expiresAt - Clock.System.now().epochSeconds)
-        kv.put(namespace, entry.transactionId, entry, ttl = remainingSeconds.seconds).getOrElse { return Err(it) }
-        return Ok(entry)
+        val versioning = versioningStore().getOrElse { return Err(it) }
+        rejectLegacyMutable(entry.transactionId).getOrElse { return Err(it) }
+        val remainingMillis = entry.expiresAt - Clock.System.now().toEpochMilliseconds()
+        if (remainingMillis <= 0) return Err(expiredEntry())
+        val head = versioning.getHead(namespace, entry.transactionId).getOrElse { return Err(it) }
+            ?: return Err(transitionConflict())
+        if (!isAllowedTransition(head.value, entry)) return Err(transitionConflict())
+        return when (
+            val appended = versioning.append(
+                namespace = namespace,
+                key = entry.transactionId,
+                expectedPreviousVersionId = head.versionId,
+                value = entry,
+                ttl = remainingMillis.milliseconds,
+            ).getOrElse { return Err(it) }
+        ) {
+            is KvVersionAppendResult.Applied -> Ok(appended.entry.value)
+            is KvVersionAppendResult.Conflict -> Err(transitionConflict())
+        }
     }
+
+    /**
+     * Server-only offline disposition hook. The KV namespace must already be fenced by the
+     * PostgreSQL owner after external old-writer/signer quiescence. No pending or ambiguous
+     * record is ever re-executed here. A READY record is adopted only when exactly one trusted
+     * server validator is configured; absent that proof it is archived for review. No design pin
+     * is synthesized, and the source bytes remain in the owner archive.
+     */
+    override suspend fun migrateFencedLegacyEntries(
+        pageSize: Int,
+        maxRawValueBytes: Int,
+    ): IdkResult<LegacyDeferredMigrationReport, IdkError> {
+        val migration = kv as? KvStoreLegacyMigration
+            ?: return Err(IdkError.UNSUPPORTED_OPERATION_ERROR(
+                "kv.legacy-migration", "Deferred KV owner does not support fenced migration",
+            ))
+        if (pageSize !in 1..100 || maxRawValueBytes !in 0..1_048_576) {
+            return Err(IdkError.fromString(
+                code = "DEFERRED_LEGACY_MIGRATION_INVALID_LIMIT",
+                message = "Deferred KV migration limits are outside the supported bounds",
+            ))
+        }
+        if (legacyReadyResponseValidators.size > 1) {
+            return Err(IdkError.fromString(
+                code = "DEFERRED_LEGACY_VALIDATOR_AMBIGUOUS",
+                message = "More than one trusted deferred response validator is configured",
+            ))
+        }
+        val readyResponseValidator = legacyReadyResponseValidators.singleOrNull()
+
+        var cursor: String? = null
+        var archivedForReview = 0
+        var adoptedReady = 0
+        do {
+            val page = migration.listLegacyEntries(namespace, cursor, pageSize, maxRawValueBytes)
+                .getOrElse { return Err(it) }
+            for (snapshot in page.entries) {
+                val decoded = snapshot.rawValue?.let { bytes ->
+                    try {
+                        namespace.codec.decode(bytes)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val candidateExpiry = decoded?.expiresAt?.let(Instant::fromEpochMilliseconds)
+                val sourceExpiry = snapshot.expiresAt
+                val isSafeReady = decoded != null &&
+                    decoded.transactionId == snapshot.key &&
+                    decoded.status == DeferredCredentialStatus.READY &&
+                    decoded.failureCode == null && hasOneDeliverableResponse(decoded) &&
+                    decoded.designSelection is IssuanceDesignSelection.Pinned &&
+                    decoded.expiresAt > Clock.System.now().toEpochMilliseconds() &&
+                    (sourceExpiry == null || (sourceExpiry > Clock.System.now() && candidateExpiry!! <= sourceExpiry))
+                val validated = if (isSafeReady && readyResponseValidator != null) {
+                    try {
+                        readyResponseValidator.validates(requireNotNull(decoded))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                } else false
+
+                val outcome = if (validated) {
+                    val entry = requireNotNull(decoded)
+                    val entryExpiry = requireNotNull(candidateExpiry)
+                    val expiry = minOf(entryExpiry, sourceExpiry ?: entryExpiry)
+                    KvLegacyMigrationOutcome.ReplaceWithVersioned(entry, expiry)
+                } else {
+                    KvLegacyMigrationOutcome.ArchiveOnly
+                }
+                val disposition = migration.migrateLegacyEntry(namespace, snapshot, outcome).getOrElse { return Err(it) }
+                when (disposition) {
+                    is com.sphereon.data.store.kv.KvLegacyMigrationDisposition.Versioned -> {
+                        if (!validated) return Err(legacyMigrationConflict())
+                        adoptedReady++
+                    }
+                    com.sphereon.data.store.kv.KvLegacyMigrationDisposition.ArchiveOnly -> {
+                        if (validated) return Err(legacyMigrationConflict())
+                        archivedForReview++
+                    }
+                }
+            }
+            cursor = page.nextAfterKey
+        } while (cursor != null)
+        return Ok(LegacyDeferredMigrationReport(archivedForReview, adoptedReady))
+    }
+
+    private fun hasOneDeliverableResponse(entry: DeferredCredentialEntry): Boolean {
+        val single = entry.credentialResponse != null
+        val batch = !entry.credentialResponses.isNullOrEmpty()
+        return single.xor(batch) && entry.credentialResponses?.all { it.toString().isNotBlank() } != false
+    }
+
+    private fun versioningStore(): IdkResult<KvStoreVersioning, IdkError> =
+        (kv as? KvStoreVersioning)?.let(::Ok)
+            ?: Err(
+                IdkError.fromString(
+                    code = "DEFERRED_VERSIONING_REQUIRED",
+                    message = "Deferred credential state requires an atomic versioned KV backend",
+                ),
+            )
+
+    /**
+     * Ordinary request paths never adopt mutable legacy entries. A separately invoked, fenced
+     * migration owns exact source snapshots and READY validation; ambiguous records remain archived.
+     */
+    private suspend fun rejectLegacyMutable(transactionId: String): IdkResult<Unit, IdkError> {
+        val legacy = kv.get(namespace, transactionId).getOrElse { return Err(it) }
+        if (legacy != null) return Err(legacyEntry())
+        val migration = kv as? KvStoreLegacyMigration ?: return Ok(Unit)
+        return when (val disposition = migration.getLegacyDisposition(namespace, transactionId).getOrElse { return Err(it) }) {
+            null,
+            is com.sphereon.data.store.kv.KvLegacyMigrationDisposition.Versioned,
+            -> Ok(Unit)
+            com.sphereon.data.store.kv.KvLegacyMigrationDisposition.ArchiveOnly -> Err(legacyReviewRequired())
+        }
+    }
+
+    private fun isAllowedTransition(current: DeferredCredentialEntry, next: DeferredCredentialEntry): Boolean {
+        if (!samePinnedIdentity(current, next)) return false
+        val allowed = when (current.status) {
+            DeferredCredentialStatus.PENDING -> next.status in setOf(
+                DeferredCredentialStatus.ISSUING,
+                DeferredCredentialStatus.FAILED,
+                DeferredCredentialStatus.EXPIRED,
+            )
+            DeferredCredentialStatus.ISSUING -> next.status == DeferredCredentialStatus.READY || next.status == DeferredCredentialStatus.FAILED
+            DeferredCredentialStatus.READY -> next.status == DeferredCredentialStatus.DELIVERED || next.status == DeferredCredentialStatus.EXPIRED
+            DeferredCredentialStatus.FAILED,
+            DeferredCredentialStatus.EXPIRED,
+            DeferredCredentialStatus.DELIVERED,
+            -> false
+        }
+        if (!allowed) return false
+        return when (next.status) {
+            DeferredCredentialStatus.ISSUING,
+            DeferredCredentialStatus.EXPIRED,
+            DeferredCredentialStatus.DELIVERED,
+            -> current.credentialResponse == next.credentialResponse &&
+                current.credentialResponses == next.credentialResponses &&
+                current.notificationId == next.notificationId
+            DeferredCredentialStatus.READY ->
+                next.credentialResponse != null || !next.credentialResponses.isNullOrEmpty()
+            DeferredCredentialStatus.FAILED ->
+                current.credentialResponse == next.credentialResponse &&
+                    current.credentialResponses == next.credentialResponses &&
+                    current.notificationId == next.notificationId && next.failureCode != null
+            DeferredCredentialStatus.PENDING -> false
+        }
+    }
+
+    private fun samePinnedIdentity(current: DeferredCredentialEntry, next: DeferredCredentialEntry): Boolean =
+        current.transactionId == next.transactionId &&
+            current.issuanceSessionId == next.issuanceSessionId &&
+            current.instanceId == next.instanceId &&
+            current.credentialConfigurationId == next.credentialConfigurationId &&
+            current.retryAfterSeconds == next.retryAfterSeconds &&
+            current.createdAt == next.createdAt &&
+            current.expiresAt == next.expiresAt &&
+            current.designSelection == next.designSelection &&
+            current.holderDid == next.holderDid
+
+    private fun legacyEntry(): IdkError = IdkError.fromString(
+        code = "DEFERRED_LEGACY_ENTRY_REQUIRES_MIGRATION",
+        message = "Deferred credential has legacy mutable state and requires a coordinated migration",
+    )
+
+    private fun legacyReviewRequired(): IdkError = IdkError.fromString(
+        code = "DEFERRED_LEGACY_ENTRY_REQUIRES_REVIEW",
+        message = "Deferred credential has a preserved legacy disposition and cannot be re-executed",
+    )
+
+    private fun transitionConflict(): IdkError = IdkError.fromString(
+        code = "DEFERRED_STATE_CONFLICT",
+        message = "Deferred credential state changed concurrently or has an invalid transition",
+    )
+
+    private fun expiredEntry(): IdkError = IdkError.fromString(
+        code = "DEFERRED_ENTRY_EXPIRED",
+        message = "Deferred credential state has expired",
+    )
+
+    private fun invalidInitialState(): IdkError = IdkError.fromString(
+        code = "DEFERRED_INVALID_INITIAL_STATE",
+        message = "Deferred credential state must be created as PENDING",
+    )
+
+    private fun legacyMigrationConflict(): IdkError = IdkError.fromString(
+        code = "DEFERRED_LEGACY_MIGRATION_CONFLICT",
+        message = "Deferred legacy migration disposition did not match the validated source state",
+    )
 }

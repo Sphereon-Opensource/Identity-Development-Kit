@@ -83,6 +83,11 @@ components:
           format: uuid
           description: Stable identity ID.
           example: "4c7e79f0-9f6d-4a38-8455-6e0b3f4f5a10"
+        ownerId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Owning Party ID persisted on the identity backing Party; null when the identity is unowned.
         tenantId:
           type: string
           description: Tenant that owns the identity.
@@ -199,14 +204,13 @@ components:
       type: object
       description: |
         Update mutable identity settings. Fields set to `null` are ignored by
-        the current API; send only values that should change.
-      required:
-        - partyId
+        the current API; send only values that should change. The identity is the
+        one named by `identityId` in the path.
       properties:
         partyId:
           type: string
           format: uuid
-          description: Identity ID being updated.
+          description: Optional. The path `identityId` names the identity being updated and replaces any value given here.
           example: "4c7e79f0-9f6d-4a38-8455-6e0b3f4f5a10"
         identityRole:
           allOf:
@@ -222,6 +226,14 @@ components:
             - $ref: '#/components/schemas/IdentityPrivacyMode'
           type: string
           nullable: true
+        ownerId:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            Person or organization party that owns this identity. Attaches an identity that was
+            first recorded without an owner, for example the issuer or verifying party of a first
+            wallet encounter, to the party it belongs to. The identity keeps its ID.
       example:
         partyId: "4c7e79f0-9f6d-4a38-8455-6e0b3f4f5a10"
         isDefault: true

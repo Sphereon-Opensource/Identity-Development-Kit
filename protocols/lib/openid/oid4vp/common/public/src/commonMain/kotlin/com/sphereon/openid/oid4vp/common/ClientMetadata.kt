@@ -122,8 +122,8 @@ fun ClientMetadata.selectEncryptedResponseJwk(requireAlgorithm: Boolean = true):
  * Different credential formats have different algorithm fields:
  * - **dc+sd-jwt** / **vc+sd-jwt**: Uses `sd-jwt_alg_values` and `kb-jwt_alg_values`
  * - **mso_mdoc**: Uses `issuerauth_alg_values` and `deviceauth_alg_values` (COSE algorithm numbers)
- * - **jwt_vc_json**: Uses `alg_values` (JWS algorithms)
- * - **ldp_vc**: Uses `proof_type_values` and `cryptosuite_values` (Data Integrity)
+ * - **jwt_vc_json** (VCDM 1.1), **vc+jwt** (VCDM 2.0): Uses `alg_values` (JWS algorithms)
+ * - **ldp_vc** (VCDM 1.1), **vc** (VCDM 2.0): Uses `proof_type_values` and `cryptosuite_values` (Data Integrity)
  *
  * Reference: OpenID4VP 1.0 Final Section 9.1
  *
@@ -505,6 +505,34 @@ class VpFormatsBuilder {
     ) =
         apply {
             formats["ldp_vc"] = ldpVcFormatInfo(proofTypeValues, cryptosuiteValues)
+        }
+
+    /**
+     * Add support for the VCDM 2.0 Data Integrity / embedded proof format (`vc`).
+     */
+    fun vc(
+        proofTypeValues: List<String> = listOf("DataIntegrityProof"),
+        cryptosuiteValues: List<String>? = null,
+    ) =
+        apply {
+            formats["vc"] = ldpVcFormatInfo(proofTypeValues, cryptosuiteValues)
+        }
+
+    /**
+     * Add support for the VCDM 2.0 VC-JOSE-COSE JWS format (`vc+jwt`).
+     */
+    fun vcJwt(algValues: List<String> = listOf("ES256", "ES384", "RS256")) =
+        apply {
+            formats["vc+jwt"] = jwtVcFormatInfo(algValues)
+        }
+
+    /**
+     * Add support for the VCDM 2.0 VC-JOSE-COSE COSE format (`vc+cose`). The credential is presented
+     * inside a `vp+jwt` presentation, so [algValues] are the JWS algorithms of that presentation.
+     */
+    fun vcCose(algValues: List<String> = listOf("ES256", "ES384", "RS256")) =
+        apply {
+            formats["vc+cose"] = jwtVcFormatInfo(algValues)
         }
 
     /**

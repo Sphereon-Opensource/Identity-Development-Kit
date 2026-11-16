@@ -133,6 +133,7 @@ class VerifyClientAuthenticationCommandImpl(
         if (attestationAuth != null) {
             return verifyAttestationClientAuthCommand.value.execute(
                 VerifyAttestationClientAuthArgs(
+                    // Absent: the attestation `sub` names the client.
                     clientId = applied.clientId,
                     attestationJwt = attestationAuth.attestation.clientAttestationJwt,
                     popJwt = attestationAuth.attestation.clientAttestationPopJwt,
@@ -164,13 +165,21 @@ class VerifyClientAuthenticationCommandImpl(
         timings: TokenPathStageTimings,
     ): IdkResult<VerifiedClientAuthentication, AuthorizationServerError> {
         val auth = args.clientAuthentication
+        // OID4VCI 1.0 §6.1 anonymous access has no identity to verify and may name no client. Every other method
+        // authenticates a client, so a request without a client id is refused (RFC 6749 §5.2 `invalid_client`).
+        if (auth is ClientAuthenticationConfig.Anonymous) {
+            return Ok(VerifiedClientAuthentication(clientId = args.clientId, method = ClientAuthenticationMethod.NONE))
+        }
+        val clientId =
+            args.clientId?.takeIf(String::isNotBlank)
+                ?: return Err(AuthorizationServerError.InvalidClient(details = "client_id is required for client authentication"))
         val credentialClientId =
             when (auth) {
                 is ClientAuthenticationConfig.Basic -> auth.credentials.clientId
                 is ClientAuthenticationConfig.Post -> auth.credentials.clientId
                 else -> null
             }
-        if (credentialClientId != null && credentialClientId != args.clientId) {
+        if (credentialClientId != null && credentialClientId != clientId) {
             return Err(AuthorizationServerError.InvalidClient(details = "Client credentials do not match requested client"))
         }
         val requestView =
@@ -190,10 +199,10 @@ class VerifyClientAuthenticationCommandImpl(
             if (auth !is ClientAuthenticationConfig.Anonymous) {
                 val resolved =
                     timings
-                        .record(TokenPathStage.CLIENT_LOOKUP) { requestView!!.getClient(args.clientId) }
+                        .record(TokenPathStage.CLIENT_LOOKUP) { requestView!!.getClient(clientId) }
                         .getOrElse { return Err(it) }
                 if (resolved == null) {
-                    return Err(AuthorizationServerError.InvalidClient(details = "Unknown client '${args.clientId}'"))
+                    return Err(AuthorizationServerError.InvalidClient(details = "Unknown client '$clientId'"))
                 }
                 resolved?.let { enforceRegisteredAuthMethod(auth, it)?.let { error -> return Err(error) } }
                 resolved
@@ -221,11 +230,11 @@ class VerifyClientAuthenticationCommandImpl(
                     }
 
                     is ClientAuthenticationConfig.SecretJwt -> {
-                        verifyJwtAssertion(auth, args.clientId, args.tokenEndpointUrl, client!!, args.endpoint)
+                        verifyJwtAssertion(auth, clientId, args.tokenEndpointUrl, client!!, args.endpoint)
                     }
 
                     is ClientAuthenticationConfig.PrivateKeyJwt -> {
-                        verifyJwtAssertion(auth, args.clientId, args.tokenEndpointUrl, client!!, args.endpoint)
+                        verifyJwtAssertion(auth, clientId, args.tokenEndpointUrl, client!!, args.endpoint)
                     }
 
                     is ClientAuthenticationConfig.AttestationJwt -> {
@@ -233,15 +242,15 @@ class VerifyClientAuthenticationCommandImpl(
                     }
 
                     is ClientAuthenticationConfig.None -> {
-                        Ok(VerifiedClientAuthentication(clientId = args.clientId, method = ClientAuthenticationMethod.NONE))
+                        Ok(VerifiedClientAuthentication(clientId = clientId, method = ClientAuthenticationMethod.NONE))
                     }
 
                     ClientAuthenticationConfig.Anonymous -> {
-                        Ok(VerifiedClientAuthentication(clientId = args.clientId, method = ClientAuthenticationMethod.NONE))
+                        error("Anonymous authentication returns before credential verification")
                     }
 
                     is ClientAuthenticationConfig.MutualTls -> {
-                        verifyMutualTlsAuth(auth, args.clientId, client!!)
+                        verifyMutualTlsAuth(auth, clientId, client!!)
                     }
                 }
             }

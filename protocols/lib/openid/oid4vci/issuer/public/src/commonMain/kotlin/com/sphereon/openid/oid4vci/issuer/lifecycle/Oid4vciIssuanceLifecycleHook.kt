@@ -46,6 +46,9 @@ data class Oid4vciOfferLifecycleArgs(
     val txCodeRequired: Boolean,
     @JsExportIgnoreCompat
     val initialFields: Map<String, JsonElement> = emptyMap(),
+    /** Server-set context; never derived from caller-supplied data. */
+    @JsExportIgnoreCompat
+    val trustedContext: OfferTrustedContext = OfferTrustedContext.EMPTY,
     val boundUsageToken: String? = null,
 )
 

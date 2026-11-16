@@ -28,6 +28,8 @@ import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.kms.KeyManagerService
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureArgs
+import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
 import com.sphereon.crypto.dataintegrity.cryptosuite.DataIntegrityCryptosuiteCreator
 import com.sphereon.crypto.dataintegrity.model.DataIntegrityProof
 import com.sphereon.crypto.dataintegrity.model.ProofOptions
@@ -37,6 +39,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.JsonObject
+import kotlinx.coroutines.CancellationException
 
 /**
  * W3C VC-DI 1.0 + VC-DI-EDDSA `eddsa-jcs-2022` cryptosuite "Add Proof"
@@ -57,6 +60,7 @@ import kotlinx.serialization.json.JsonObject
 @ContributesIntoSet(SessionScope::class, binding = binding<DataIntegrityCryptosuiteCreator>())
 class EddsaJcs2022Creator(
     private val keyManagerService: KeyManagerService,
+    private val createRawSignatureCommand: CreateRawSignatureCommand,
 ) : DataIntegrityCryptosuiteCreator {
     override val cryptosuiteId: String = EddsaJcs2022Cryptosuite.ID
 
@@ -81,6 +85,8 @@ class EddsaJcs2022Creator(
                 ),
             ).getOrElse { return Err(it) }.key
                 ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "Ed25519 signing key", message = "Signing key '${options.signingKeyRef}' was not resolved"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
             return Err(IdkError.fromString(message = "EddsaJcs2022Creator: signing key resolution failed: ${expected.message}", code = "PROOF_GENERATION_ERROR", exception = expected))
         }
@@ -96,10 +102,14 @@ class EddsaJcs2022Creator(
 
         val hashData = EddsaJcs2022Cryptosuite.hashData(unsecuredDocument, proofWithoutValue)
 
-        val keyInfo = KeyInfo<KeyType>(alias = options.signingKeyRef, signatureAlgorithm = SignatureAlgorithm.ED25519)
+        // Sign in the custody the key read resolved, not by searching configured providers by alias.
+        val keyInfo = KeyInfo<KeyType>(alias = options.signingKeyRef, providerId = managedKey.providerId, signatureAlgorithm = SignatureAlgorithm.ED25519)
         val signature =
             try {
-                keyManagerService.createRawSignature(keyInfo, hashData, requireX5Chain = false)
+                createRawSignatureCommand.execute(CreateRawSignatureArgs(keyInfo = keyInfo, input = hashData, requireX5Chain = false))
+                    .getOrElse { return Err(it) }.signature
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (expected: Exception) {
                 return Err(
                     IdkError.fromString(

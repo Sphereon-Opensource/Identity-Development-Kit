@@ -48,7 +48,7 @@ import dev.zacsweers.metro.ExposeImplBinding
  *
  * Verifies transaction data against presentation hashes.
  *
- * OpenID4VP 1.0 Section 7.4:
+ * OpenID4VP 1.0 Final Section 8.4 and Appendix B.3.3.1:
  * "If transaction_data was sent in the Authorization Request, the Verifier MUST
  * verify that the Wallet has correctly included transaction_data_hashes in the
  * presentation."
@@ -59,7 +59,8 @@ import dev.zacsweers.metro.ExposeImplBinding
  *    a. Find credentials that match the entry's credential_ids
  *    b. Compute hash of the original encoded transaction data
  *    c. Verify hash exists in the credential's transaction_data_hashes
- * 3. Return verification result with matched entries
+ * 3. Require exactly one authorizing credential alternative per entry (Section 5.1)
+ * 4. Return verification result with matched entries
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -174,81 +175,63 @@ class VerifyTransactionDataCommandImpl(
             hashes[algString] = hashBytes.encodeToBase64Url()
         }
 
-        // Check each credential ID from the entry
-        for (credentialId in entry.credentialIds) {
+        // credential_ids are alternatives: Section 5.1 requires the Wallet to use
+        // only one referenced credential for each transaction. Try every candidate,
+        // including later candidates when an earlier credential did not authorize it.
+        val matches = mutableListOf<VerifyEntryResult.Success>()
+        var candidateError: TransactionDataError? = null
+        for (credentialId in entry.credentialIds.distinct()) {
             val credentialHashes = credentials[credentialId] ?: continue
-
             val presentations = mutableListOf<VerifiedTransactionDataPresentation>()
-
             for ((presentationIndex, hashesFromPresentation) in credentialHashes.withIndex()) {
-                val algFromPresentation = hashesFromPresentation.transactionDataHashesAlg
-
-                // Verify the algorithm is allowed
-                if (algFromPresentation !in allowedAlgs) {
-                    return VerifyEntryResult.Error(
-                        TransactionDataError.UnsupportedHashAlgorithmError(
-                            message =
-                                "Transaction data entry at index $index for credential " +
-                                    "'$credentialId' presentation $presentationIndex uses algorithm " +
-                                    "'$algFromPresentation' which is not in allowed algorithms: $allowedAlgs",
-                            algorithm = algFromPresentation,
-                        ),
+                val algorithm = hashesFromPresentation.transactionDataHashesAlg
+                val computedHash = hashes[algorithm]
+                if (algorithm !in allowedAlgs || computedHash == null) {
+                    candidateError = TransactionDataError.UnsupportedHashAlgorithmError(
+                        message = "Transaction data entry at index $index for credential '$credentialId' uses unsupported or unrequested algorithm '$algorithm'",
+                        algorithm = algorithm,
                     )
+                    continue
                 }
-
-                // Get the computed hash for this algorithm
-                val computedHash = hashes[algFromPresentation]
-                if (computedHash == null) {
-                    return VerifyEntryResult.Error(
-                        TransactionDataError.UnsupportedHashAlgorithmError(
-                            message = "Unsupported hash algorithm '$algFromPresentation' for transaction data entry at index $index",
-                            algorithm = algFromPresentation,
-                        ),
-                    )
-                }
-
-                // Find the matching hash index
                 val hashIndex = hashesFromPresentation.transactionDataHashes.indexOf(computedHash)
-                if (hashIndex == -1) {
-                    return VerifyEntryResult.Error(
-                        TransactionDataError.HashMismatchError(
-                            message = "Transaction data entry at index $index does not have a matching hash in credential '$credentialId' presentation $presentationIndex",
-                            transactionDataIndex = index,
-                            credentialId = credentialId,
-                            presentationIndex = presentationIndex,
-                            expectedHash = computedHash,
-                            actualHashes = hashesFromPresentation.transactionDataHashes,
-                        ),
+                if (hashIndex < 0) {
+                    candidateError = TransactionDataError.HashMismatchError(
+                        message = "Transaction data entry at index $index does not have a matching hash in credential '$credentialId' presentation $presentationIndex",
+                        transactionDataIndex = index,
+                        credentialId = credentialId,
+                        presentationIndex = presentationIndex,
+                        expectedHash = computedHash,
+                        actualHashes = hashesFromPresentation.transactionDataHashes,
                     )
+                    continue
                 }
-
                 presentations.add(
                     VerifiedTransactionDataPresentation(
                         presentationIndex = presentationIndex,
                         hash = computedHash,
-                        hashAlg = algFromPresentation,
+                        hashAlg = algorithm,
                         credentialHashIndex = hashIndex,
                     ),
                 )
             }
-
-            // If we found presentations, return success
-            if (presentations.isNotEmpty()) {
-                return VerifyEntryResult.Success(
-                    credentialId = credentialId,
-                    presentations = presentations,
-                )
-            }
+            if (presentations.isNotEmpty()) matches.add(VerifyEntryResult.Success(credentialId, presentations))
         }
-
-        // No matching credentials found
-        return VerifyEntryResult.Error(
-            TransactionDataError.NoMatchingCredentialError(
-                message = "Transaction data entry at index $index does not have a matching hash in any of the submitted credentials",
-                transactionDataIndex = index,
-                credentialIds = entry.credentialIds,
-            ),
-        )
+        return when (matches.size) {
+            1 -> matches.single()
+            0 -> VerifyEntryResult.Error(
+                candidateError ?: TransactionDataError.NoMatchingCredentialError(
+                    message = "Transaction data entry at index $index does not have a matching hash in any submitted credential",
+                    transactionDataIndex = index,
+                    credentialIds = entry.credentialIds,
+                ),
+            )
+            else -> VerifyEntryResult.Error(
+                TransactionDataError.ValidationError(
+                    message = "Transaction data entry at index $index was authorized by multiple credential alternatives; exactly one is allowed",
+                    index = index,
+                ),
+            )
+        }
     }
 
     /**

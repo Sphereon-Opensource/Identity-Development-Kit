@@ -118,6 +118,13 @@ class VcdmDataIntegrityVerifierImpl(
         if (verification.proofs.size != rawProofs.size) {
             return failure("Data Integrity verifier did not verify every proof")
         }
+        if (verification.proofs.zip(rawProofs).any { (verifiedProof, rawProof) ->
+                verifiedProof.verificationMethod != rawProof.stringField("verificationMethod") ||
+                    verifiedProof.proofPurpose.value != rawProof.stringField("proofPurpose")
+            }
+        ) {
+            return failure("Data Integrity verifier returned proof metadata that does not match the credential")
+        }
 
         val declaredController = controllerFor(kind, securedDocument)
         val controller = args.expectedController ?: declaredController
@@ -125,6 +132,7 @@ class VcdmDataIntegrityVerifierImpl(
             return failure("VCDM credential has no issuer controller")
         }
         val authenticatedControllers = linkedSetOf<String>()
+        val authenticatedProofs = mutableListOf<com.sphereon.openid.oid4vp.verifier.AuthenticatedDataIntegrityProof>()
         for ((index, proof) in verification.proofs.withIndex()) {
             val metadataFailure = validateProofMetadata(
                 proof = proof,
@@ -135,12 +143,18 @@ class VcdmDataIntegrityVerifierImpl(
             if (metadataFailure != null) return failure("proof[$index] $metadataFailure")
             val vmValidation = verifyVerificationMethod(
                 verificationMethod = proof.verificationMethod,
-                purpose = args.expectedProofPurpose,
+                purpose = proof.proofPurpose,
                 expectedController = controller,
                 policy = args.verificationMethodResolutionPolicy,
             )
             if (vmValidation.failure != null) return failure("proof[$index] ${vmValidation.failure}")
-            authenticatedControllers += requireNotNull(vmValidation.controller)
+            val authenticatedController = requireNotNull(vmValidation.controller)
+            authenticatedControllers += authenticatedController
+            authenticatedProofs += com.sphereon.openid.oid4vp.verifier.AuthenticatedDataIntegrityProof(
+                verificationMethod = proof.verificationMethod,
+                authenticatedController = authenticatedController,
+                proofPurpose = proof.proofPurpose,
+            )
         }
         if (profile.version == com.sphereon.openid.oid4vc.common.vcdm.VcdmVersion.V2_0 &&
             kind == VcdmDocumentKind.PRESENTATION && declaredController == null
@@ -155,6 +169,7 @@ class VcdmDataIntegrityVerifierImpl(
                 verifiedDocument = verifiedDocument,
                 proofCount = verification.proofs.size,
                 authenticatedControllers = authenticatedControllers,
+                authenticatedProofs = authenticatedProofs,
             ),
         )
     }

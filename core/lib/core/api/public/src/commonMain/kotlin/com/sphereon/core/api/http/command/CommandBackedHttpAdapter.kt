@@ -497,11 +497,7 @@ abstract class CommandBackedHttpAdapter(
      * depend on the EDK `TenantSlug` validator; the rule must stay in lockstep
      * with the registration-side regex.
      */
-    private fun isSafeSlugSegment(seg: String): Boolean =
-        SAFE_SLUG_RE.matches(seg) &&
-            !seg.contains("--") &&
-            !seg.endsWith("-") &&
-            !seg.startsWith("xn--")
+    private fun isSafeSlugSegment(seg: String): Boolean = TenantPathPolicy.isPeelableSlugSegment(seg)
 
     private fun validateSelectedEndpoint(
         route: HttpAdapterRouteMatch,
@@ -529,8 +525,6 @@ abstract class CommandBackedHttpAdapter(
     }
 
     companion object {
-        private val SAFE_SLUG_RE = Regex("^[a-z][a-z0-9-]{0,62}$")
-
         /** Public protocol mount segments that are never tenant slugs. */
         private val PROTOCOL_PREFIX_SEGMENTS = setOf("as", "oid4vci", "oid4vp")
 

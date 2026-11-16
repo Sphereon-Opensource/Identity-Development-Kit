@@ -8,7 +8,7 @@ package com.sphereon.crypto.dataintegrity.eddsardfc2022
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
-import com.sphereon.crypto.core.KeyInfo
+import com.sphereon.crypto.dataintegrity.resolution.isValidSignature
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.sign.SimpleSignatureService
 import com.sphereon.crypto.dataintegrity.cryptosuite.CryptosuiteVerification
@@ -73,7 +73,8 @@ class EddsaRdfc2022Verifier(
             return Ok(failed("$ID: JSON-LD/RDFC transformation failed: ${expected.message}"))
         }
         val valid = try {
-            signatureService.isValidRawSignature(KeyInfo(key = key, kid = proof.verificationMethod), hashData, signature)
+            // External public material is verified in process; a managed key keeps the KMS signature command.
+            resolution.isValidSignature(signatureService, proof.verificationMethod, JOSE_ALGORITHM, hashData, signature)
         } catch (_: Exception) {
             return Ok(failed("$ID: signature verification raised an unexpected exception"))
         }
@@ -97,5 +98,10 @@ class EddsaRdfc2022Verifier(
 
     private fun failed(message: String): CryptosuiteVerification = CryptosuiteVerification(verified = false, errors = listOf(message))
 
-    private companion object { const val ID = EddsaRdfc2022Cryptosuite.ID }
+    private companion object {
+        const val ID = EddsaRdfc2022Cryptosuite.ID
+
+        /** The JOSE algorithm the Ed25519 verification key must be compatible with. */
+        const val JOSE_ALGORITHM = "EdDSA"
+    }
 }

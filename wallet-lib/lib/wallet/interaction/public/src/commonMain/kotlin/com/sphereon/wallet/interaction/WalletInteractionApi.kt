@@ -230,6 +230,7 @@ data class WalletInteractionContext(
                 nonce = decision.nonce ?: request.nonce,
                 requiredAssurance = decision.requiredAssurance,
                 operations = request.operations,
+                purpose = request.operation,
             ),
         )
     }

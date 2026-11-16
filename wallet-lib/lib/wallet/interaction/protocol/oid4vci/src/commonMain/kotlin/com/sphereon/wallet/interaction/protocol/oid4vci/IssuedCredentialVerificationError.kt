@@ -27,6 +27,13 @@ internal enum class IssuedCredentialVerificationReason(val diagnosticCode: Strin
     LDP_ISSUER_MISSING("ldp_issuer_missing"),
     LDP_ISSUER_MISMATCH("ldp_issuer_mismatch"),
     DATA_INTEGRITY_VERIFICATION_FAILED("data_integrity_verification_failed"),
+    CREDENTIAL_PROFILE_REJECTED("credential_profile_rejected"),
+    FORMAT_VERSION_MISMATCH("format_version_mismatch"),
+    FORMAT_UNSUPPORTED("format_unsupported"),
+    COSE_VERIFIER_MISSING("cose_verifier_missing"),
+    COSE_CREDENTIAL_MALFORMED("cose_credential_malformed"),
+    COSE_ISSUER_KEY_UNTRUSTED("cose_issuer_key_untrusted"),
+    COSE_SIGNATURE_INVALID("cose_signature_invalid"),
 }
 
 /** Retains a machine-readable refusal and provider cause without logging credential contents. */

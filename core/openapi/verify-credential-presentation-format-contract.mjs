@@ -23,6 +23,10 @@ const credentialFormats = [
   "jwt_vc_json",
   "jwt_vc_json-ld",
   "ldp_vc",
+  "vc",
+  "vc+jwt",
+  "vc+cose",
+  "jades_vc_json",
 ];
 
 function read(root, name) {
@@ -56,9 +60,25 @@ for (const [root, label] of openApiRoots) {
     `${label} DCQL must model jwt_vc_json-ld as a typed VCDM credential query`,
   );
   assert(
-    dcql.includes('enum: [dc+sd-jwt, mso_mdoc, jwt_vc_json, jwt_vc_json-ld, ldp_vc]'),
-    `${label} DCQL extension exclusion list must reserve jwt_vc_json-ld`,
+    dcql.includes('enum: [dc+sd-jwt, mso_mdoc, jwt_vc_json, jwt_vc_json-ld, ldp_vc, vc, vc+jwt]'),
+    `${label} DCQL extension exclusion list must reserve every typed VCDM format`,
   );
+  for (const [schemaName, format] of [
+    ["DcqlVcCredentialQuery", "vc"],
+    ["DcqlVcJwtCredentialQuery", "vc+jwt"],
+  ]) {
+    const block = dcql.match(new RegExp(`    ${schemaName}:\\r?\\n([\\s\\S]*?)(?=\\r?\\n    [A-Za-z])`));
+    assert(block, `${label} DCQL must model ${format} as a typed VCDM 2.0 credential query`);
+    assert(block[1].includes(`enum: [${format}]`), `${label} ${schemaName} must be keyed by ${format}`);
+    assert(
+      block[1].includes("$ref: \"#/components/schemas/DcqlW3cVcMeta\""),
+      `${label} ${schemaName} must require meta.type_values through DcqlW3cVcMeta`,
+    );
+    assert(
+      dcql.includes(`$ref: "#/components/schemas/${schemaName}"`),
+      `${label} DcqlCredentialQuery must list ${schemaName}`,
+    );
+  }
   assert(!dcql.includes('enum: [jwt_vp_json]'), `${label} DCQL must not admit jwt_vp_json`);
   assert(!/pattern:\s*['"]\^\(\?!jwt_vp_json\$\)\./.test(dcql), `${label} DCQL extension must exclude reserved VP formats`);
 
@@ -88,7 +108,9 @@ for (const [root, label] of openApiRoots) {
 
   const semantic = read(root, "semantic-model-authoring-openapi.yml");
   assert(
-    semantic.includes("credentialFormat:\n          $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'"),
+    /        credentialFormat:\r?\n(?:          [^\r\n]*\r?\n)*?\s+(?:- )?\$ref: '\.\/wallet-credential-components\.yml#\/components\/schemas\/CredentialFormat'/.test(
+      semantic,
+    ),
     `${label} semantic VC channel credentialFormat must use shared CredentialFormat`,
   );
 }

@@ -22,6 +22,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.BlobInfoType
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ResolvedBlobInfo
 import com.sphereon.data.store.blob.impl.BlobStoreService
 import com.sphereon.data.store.blob.impl.DefaultBlobService
@@ -68,7 +69,7 @@ private class WalletUnitBlobStoreService(
 
     override fun getStoreConfig(storeId: String) = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String) = store
+    override suspend fun getStore(storeId: String) = store
 }
 
 private class WalletUnitKvStoreService(
@@ -135,6 +136,9 @@ private class WalletUnitEventService : com.sphereon.core.events.SessionEventServ
             .DefaultEventBuilder(com.sphereon.core.api.context.IdkScope.SESSION)
 }
 
+/** Wallet store selection used by the wallet store tests; the test blob services register store "memory". */
+internal val testWalletStoreIds = BlobStoreIdResolver { "memory" }
+
 internal fun createWalletUnitBlobService(store: com.sphereon.data.store.blob.BlobStore? = null): DefaultBlobService {
     val blobBackingStorage = InMemoryBlobBackingStorageImpl()
     val blobFactory = InMemoryBlobStoreFactoryImpl(blobBackingStorage)
@@ -185,7 +189,7 @@ class BlobWalletUnitStoreTest {
     @Test
     fun putWalletUnitPersistsStorageProfileAndResolverUsesIt() =
         runTest {
-            val store = BlobWalletUnitStore(createWalletUnitBlobService())
+            val store = BlobWalletUnitStore(createWalletUnitBlobService(), testWalletStoreIds)
             val instance = walletInstance(INSTANCE_WALLET_A, WalletProfilePurpose.WORK, storageProfileId = "work-hybrid")
             val profile =
                 StorageProfile(
@@ -209,7 +213,7 @@ class BlobWalletUnitStoreTest {
     @Test
     fun resolveStorageProfileCreatesStandaloneLocalBlobProfileWhenMissing() =
         runTest {
-            val store = BlobWalletUnitStore(createWalletUnitBlobService())
+            val store = BlobWalletUnitStore(createWalletUnitBlobService(), testWalletStoreIds)
 
             val profile = store.resolveStorageProfile(INSTANCE_WALLET_A).value
 
@@ -223,7 +227,7 @@ class BlobWalletUnitStoreTest {
     @Test
     fun archiveWalletUnitHidesItFromDefaultListButPreservesProfile() =
         runTest {
-            val store = BlobWalletUnitStore(createWalletUnitBlobService())
+            val store = BlobWalletUnitStore(createWalletUnitBlobService(), testWalletStoreIds)
             store.resolveStorageProfile(INSTANCE_WALLET_A)
             store.resolveStorageProfile(INSTANCE_WALLET_B)
 
@@ -245,7 +249,7 @@ class BlobWalletUnitStoreTest {
     @Test
     fun putWalletUnitRejectsMismatchedStorageProfile() =
         runTest {
-            val store = BlobWalletUnitStore(createWalletUnitBlobService())
+            val store = BlobWalletUnitStore(createWalletUnitBlobService(), testWalletStoreIds)
             val instance = walletInstance(INSTANCE_WALLET_A, WalletProfilePurpose.PERSONAL, storageProfileId = "profile-a")
             val profile =
                 StorageProfile(
@@ -265,7 +269,7 @@ class BlobWalletUnitStoreTest {
     @Test
     fun registerHolderVerificationMethodPersistsExactTypedMetadataAndRejectsConflicts() =
         runTest {
-            val store = BlobWalletUnitStore(createWalletUnitBlobService())
+            val store = BlobWalletUnitStore(createWalletUnitBlobService(), testWalletStoreIds)
             store.resolveStorageProfile(INSTANCE_WALLET_A)
             val method =
                 WalletHolderVerificationMethod(
@@ -294,10 +298,10 @@ class BlobWalletUnitStoreTest {
     fun concurrentRegistrationsAcrossStoreInstancesConvergeWithoutLosingEitherKey() =
         runTest {
             val delegate = createWalletUnitBlobService()
-            BlobWalletUnitStore(delegate).resolveStorageProfile(INSTANCE_WALLET_A)
+            BlobWalletUnitStore(delegate, testWalletStoreIds).resolveStorageProfile(INSTANCE_WALLET_A)
             val racingService = RacingWalletUnitBlobService(delegate, INSTANCE_WALLET_A)
-            val firstStore = BlobWalletUnitStore(racingService)
-            val secondStore = BlobWalletUnitStore(racingService)
+            val firstStore = BlobWalletUnitStore(racingService, testWalletStoreIds)
+            val secondStore = BlobWalletUnitStore(racingService, testWalletStoreIds)
             val first =
                 WalletHolderVerificationMethod(
                     value = "https://wallet.example/jwks#first",

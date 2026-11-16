@@ -14,6 +14,7 @@ import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.data.store.blob.BlobInfo
+import com.sphereon.data.store.blob.StoredBlobReferenceSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -43,7 +44,7 @@ data class AttributeData(
 
 /**
  * A reference to a stored blob, plus an optional integrity hash for credential embedding.
- * Wraps the existing [BlobInfo] from `lib-data-store-blob-public`.
+ * Wraps the existing [BlobInfo] from `lib-data-store-blob-public`; the reference names the blob store it lives in.
  */
 @Serializable
 @SerialName("blob")
@@ -76,6 +77,7 @@ data class AttributeEvidence(
     val evidenceType: String,
     val hash: String? = null,
     val hashAlgorithm: String? = null,
+    @Serializable(with = StoredBlobReferenceSerializer::class)
     val blobInfo: BlobInfo? = null,
     val uri: String? = null,
     val metadata: Map<String, String> = emptyMap(),

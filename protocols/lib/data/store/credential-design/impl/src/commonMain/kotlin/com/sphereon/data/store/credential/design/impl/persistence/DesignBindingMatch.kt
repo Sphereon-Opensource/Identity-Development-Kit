@@ -30,7 +30,7 @@ internal fun DesignBinding.matchesKey(
         DesignBindingKey.SCHEMA_ID -> schemaId == value
         DesignBindingKey.DOC_TYPE -> docType == value
         DesignBindingKey.TYPE -> type == value
-        DesignBindingKey.CONTEXT -> context == value
+        DesignBindingKey.CONTEXT -> context?.contains(value) == true
         DesignBindingKey.ISSUER_ID -> issuerId == value
         DesignBindingKey.ISSUER_DID -> issuerDid == value
         DesignBindingKey.ISSUER_URI -> issuerUri == value

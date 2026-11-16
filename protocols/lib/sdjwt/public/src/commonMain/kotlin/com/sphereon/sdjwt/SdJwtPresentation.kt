@@ -104,6 +104,37 @@ object SdJwtPresentation {
         nonce: String,
         algorithm: String,
         issuedAtEpochSeconds: Long,
+    ): KeyBindingInput = buildKeyBindingInput(selection, audience, nonce, algorithm, issuedAtEpochSeconds, null, null)
+
+    /**
+     * Builds the OpenID4VP transaction-data profile's KB-JWT, using hashes already computed
+     * from the original encoded request strings by the protocol adapter. These claims are
+     * inside the signing input approved by the holder. The single named algorithm applies
+     * to every hash in this proof; the adapter negotiates it across all assigned transactions.
+     * The original five-argument [keyBindingInput] entry point retains its JVM signature.
+     */
+    suspend fun keyBindingInputWithTransactionData(
+        selection: Selection,
+        audience: String,
+        nonce: String,
+        algorithm: String,
+        issuedAtEpochSeconds: Long,
+        transactionDataHashes: List<String>,
+        transactionDataHashesAlg: String,
+    ): KeyBindingInput {
+        require(transactionDataHashes.isNotEmpty() && transactionDataHashes.all { it.isNotBlank() })
+        require(transactionDataHashesAlg.isNotBlank())
+        return buildKeyBindingInput(selection, audience, nonce, algorithm, issuedAtEpochSeconds, transactionDataHashes, transactionDataHashesAlg)
+    }
+
+    private suspend fun buildKeyBindingInput(
+        selection: Selection,
+        audience: String,
+        nonce: String,
+        algorithm: String,
+        issuedAtEpochSeconds: Long,
+        transactionDataHashes: List<String>?,
+        transactionDataHashesAlg: String?,
     ): KeyBindingInput {
         val sdHash =
             hash(
@@ -121,6 +152,10 @@ object SdJwtPresentation {
                 put("nonce", nonce)
                 put("iat", issuedAtEpochSeconds)
                 put("sd_hash", sdHash)
+                transactionDataHashes?.let {
+                    put("transaction_data_hashes", JsonArray(it.map(::JsonPrimitive)))
+                    put("transaction_data_hashes_alg", transactionDataHashesAlg!!)
+                }
             }
         val encodedHeader = Json.encodeToString(JsonObject.serializer(), header).encodeToByteArray().encodeToBase64Url()
         val encodedPayload = Json.encodeToString(JsonObject.serializer(), payload).encodeToByteArray().encodeToBase64Url()

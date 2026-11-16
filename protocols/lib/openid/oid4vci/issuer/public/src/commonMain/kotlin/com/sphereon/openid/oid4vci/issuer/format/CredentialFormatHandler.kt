@@ -37,6 +37,9 @@ import kotlin.time.Instant
 interface CredentialFormatHandler {
     val supportedFormat: String
 
+    /** Trusted implementation capability; unknown handlers may defer and require a durable owner. */
+    val mayDefer: Boolean get() = true
+
     suspend fun canHandle(
         request: CredentialRequest,
         configuration: CredentialConfigurationSupported,
@@ -58,13 +61,20 @@ data class IssuanceContext(
      * the issuer, holder, credential id, or semantic VCDM `credentialSubject.id`.
      */
     val subject: String,
-    val clientId: String,
+    /** The access token's `client_id`; `null` when token introspection did not report one (RFC 7662 §2.2). */
+    val clientId: String?,
     val issuerIdentifier: String,
     val credentialConfigurationId: String,
     val credentialConfiguration: CredentialConfigurationSupported,
     val holderBindingKey: JsonElement?,
     val holderIdentifier: String? = null,
     val holderKeyId: String? = null,
+    /**
+     * The DID the proof verifier resolved and verified the proof signature with (see
+     * [com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof.verifiedHolderDid]). Holder binding
+     * trusts only this, never [holderKeyId] on its own.
+     */
+    val verifiedHolderDid: String? = null,
     val keyAttestation: VerifiedKeyAttestation? = null,
     @JsExportIgnoreCompat
     val attributes: Map<String, JsonElement>,
@@ -83,7 +93,7 @@ data class IssuanceContext(
     val signingKeyMode: SigningKeyMode = SigningKeyMode.None,
     /** Exact assertionMethod verification-method URI selected for the signing key. */
     val signingVerificationMethodId: String? = null,
-    /** Explicit Data Integrity cryptosuite for `ldp_vc` issuance. */
+    /** Explicit Data Integrity cryptosuite for `ldp_vc` and `vc` issuance. */
     val dataIntegrityCryptosuite: String? = null,
     /**
      * Resolved X.509 certificate chain in canonical x5c encoding (standard-base64 DER strings).
@@ -136,10 +146,24 @@ data class IssuanceContext(
     /**
      * Optional normalized VCDM credential-subject objects. When empty, a JWT VCDM handler creates
      * one subject object from [attributes]. Subject identifiers are never inferred from the
-     * issuance/proof subject, holder key, issuer, or DID.
+     * issuance subject, access token, or issuer. The Data Integrity handlers bind a prepared
+     * credential when the contribution requests it ([bindHolderToCredentialSubject]). The `vc`
+     * handler also binds an assembled credential when its configuration specifies `did:jwk` as the
+     * sole binding method. In both cases `credentialSubject.id` comes from the verified holder proof.
      */
     @JsExportIgnoreCompat
     val credentialSubjects: List<JsonObject> = emptyList(),
+    @JsExportIgnoreCompat
+    val governedContentValidator: PreparedGovernedContentValidator? = null,
+    /**
+     * Prepared from the same governed design version as [governedContentValidator]. The VCDM handlers (`ldp_vc`, `vc`,
+     * `jwt_vc_json`, `jwt_vc_json-ld`, `vc+jwt`) apply it to the unsigned credential before status and signing; every other handler
+     * refuses it before signing. Null for raw designs.
+     */
+    @JsExportIgnoreCompat
+    val governedCredentialTransformer: PreparedGovernedCredentialTransformer? = null,
+    /** Tenant the credential is issued for, when the caller resolved one; handed to a governed transformer. */
+    val tenantId: String? = null,
     /** Optional semantic VCDM credential identifier, emitted as VC `id` and JWT `jti`. */
     val credentialId: String? = null,
     /**
@@ -150,6 +174,38 @@ data class IssuanceContext(
      * entry of type `OpenIDFederation`. Null for an issuer that is not a federation entity.
      */
     val federationEntityIdentifier: String? = null,
+    /**
+     * Optional complete, unsigned VCDM credential supplied by an upper layer. Only the Data Integrity (`ldp_vc`, `vc`)
+     * handler accepts it: it signs this document instead of building one, and still checks or
+     * owns every server-controlled field (`@context`, `type`, `issuer`, `id`, the VCDM core dates,
+     * `credentialStatus`, `proof` and the federation `termsOfUse` entry). It is mutually exclusive
+     * with [attributes], [credentialSubjects] and [vcdmProperties]; pre-seeded and accumulated
+     * attributes are not merged into it. Every other handler refuses a non-null value instead of
+     * ignoring it.
+     */
+    @JsExportIgnoreCompat
+    val preparedCredential: JsonObject? = null,
+    /**
+     * Explicit request, made by the upper layer together with a [preparedCredential], to bind the
+     * credential to the holder who proves possession at the credential request. The Data Integrity (`ldp_vc`, `vc`)
+     * handler then sets `credentialSubject.id` to the DID proven by the holder's proof (the DID of
+     * the [verifiedHolderDid] resolved by the proof verifier, otherwise the `did:jwk` derived from [holderBindingKey]); an existing
+     * `credentialSubject.id` must equal it. The identifier is never taken from [subject] or from the
+     * access token. Refused without a [preparedCredential] and without a DID-bound proof. Other
+     * handlers refuse a prepared credential anyway.
+     */
+    val bindHolderToCredentialSubject: Boolean = false,
+    /**
+     * The holder DID derived from the proof of the original credential request and stored on the
+     * deferred transaction. Set only on deferred re-execution, where no proof is present; holder
+     * binding then uses it instead of [verifiedHolderDid] and [holderBindingKey]. Null on the immediate path.
+     */
+    val holderDid: String? = null,
+    /** Strict server-derived issuer identity for native HTTPS Data Integrity credentials. */
+    @JsExportIgnoreCompat
+    val dataIntegrityControllerUrl: String? = null,
+    /** Canonical issuer resource captured by the authenticated issuance selection. */
+    val issuerInstanceId: String? = null,
 )
 
 /**

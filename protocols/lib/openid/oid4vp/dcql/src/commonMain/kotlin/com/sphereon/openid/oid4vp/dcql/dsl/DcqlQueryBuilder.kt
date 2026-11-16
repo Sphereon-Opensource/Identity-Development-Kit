@@ -199,6 +199,42 @@ class DcqlCredentialQueryScope(
         meta = scope.buildMeta()
     }
 
+    /**
+     * Configures this credential query for the VCDM 1.1 JWT with JSON-LD processing format.
+     *
+     * Sets format to "jwt_vc_json-ld".
+     */
+    fun jwtVcJsonLd(builder: W3cVcMetaScope.() -> Unit) {
+        format = DcqlFormats.JWT_VC_JSON_LD
+        val scope = W3cVcMetaScope(DcqlFormats.JWT_VC_JSON_LD)
+        scope.builder()
+        meta = scope.buildMeta()
+    }
+
+    /**
+     * Configures this credential query for the VCDM 2.0 Data Integrity / embedded proof format.
+     *
+     * Sets format to "vc".
+     */
+    fun vc(builder: W3cVcMetaScope.() -> Unit) {
+        format = DcqlFormats.VC
+        val scope = W3cVcMetaScope(DcqlFormats.VC)
+        scope.builder()
+        meta = scope.buildMeta()
+    }
+
+    /**
+     * Configures this credential query for the VCDM 2.0 VC-JOSE-COSE JWS format.
+     *
+     * Sets format to "vc+jwt".
+     */
+    fun vcJwt(builder: W3cVcMetaScope.() -> Unit) {
+        format = DcqlFormats.VC_JWT
+        val scope = W3cVcMetaScope(DcqlFormats.VC_JWT)
+        scope.builder()
+        meta = scope.buildMeta()
+    }
+
     // ========================================================================
     // Claims
     // ========================================================================

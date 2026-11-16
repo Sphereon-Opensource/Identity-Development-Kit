@@ -40,7 +40,6 @@ import com.sphereon.wallet.interaction.VerifiedWalletAppOutcomeEvidence
 import com.sphereon.wallet.interaction.WalletAppOutcomeEvidenceChallenge
 import com.sphereon.wallet.interaction.WalletAppOutcomeEvidenceSummary
 import com.sphereon.wallet.interaction.WalletAppOutcomeEvidenceVerifier
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityArgs
 import com.sphereon.wallet.interaction.SubmitWalletInteractionActionArgs
 import com.sphereon.wallet.interaction.WalletEntryPoint
 import com.sphereon.wallet.interaction.WalletInteractionAction
@@ -224,8 +223,7 @@ class WalletInteractionServiceCommandImplsTest {
             val command = RecordWalletAppOutcomeEvidenceCommandImpl(execution, verifier, engine)
             val first = command.execute(recordArgs).getOrThrow()
             val replay = command.execute(recordArgs).getOrThrow()
-            val activity = ListWalletInteractionActivityCommandImpl(execution, engine)
-                .execute(ListWalletInteractionActivityArgs(WALLET_UNIT_ID)).getOrThrow().entries.single()
+            val activity = sessionStore.activity(WALLET_UNIT_ID).single()
 
             assertEquals(first, replay)
             assertEquals(1, verificationCount)
@@ -237,15 +235,16 @@ class WalletInteractionServiceCommandImplsTest {
         }
 
     @Test
-    fun listActivityCommandDelegatesThroughTheSessionEngine() =
+    fun aCompletedInteractionSealsOneRecordInTheRecordChain() =
         runTest {
             val execution = TestSessionExecution()
+            val kv = createTestKvStore(InMemoryKvBackingStorageImpl())
             val engine =
                 testWalletInteractionEngine(
                     adapters = listOf(StaticWalletInteractionProtocolAdapter.oid4vci()),
                     sessionIdGenerator = FixedWalletInteractionSessionIdGenerator(),
                     sensitiveInputAuthority = testSensitiveInputAuthority(),
-                    sessionStore = KvWalletInteractionSessionStore(createTestKvStore(InMemoryKvBackingStorageImpl())),
+                    sessionStore = recordingKvSessionStore(kv),
                 )
             val started =
                 StartWalletInteractionCommandImpl(execution, engine)
@@ -264,14 +263,11 @@ class WalletInteractionServiceCommandImplsTest {
                     ),
                 ).getOrThrow()
 
-            val result =
-                ListWalletInteractionActivityCommandImpl(execution, engine)
-                    .execute(ListWalletInteractionActivityArgs(WALLET_UNIT_ID))
-                    .getOrThrow()
+            val activity = kvActivity(kv, WALLET_UNIT_ID)
 
-            assertEquals(1, result.entries.size)
-            assertEquals(WalletInteractionStatus.Completed, result.entries.single().status)
-            assertEquals(1L, result.nextSequence)
+            assertEquals(1, activity.size)
+            assertEquals(WalletInteractionStatus.Completed, activity.single().status)
+            assertEquals(1L, activity.single().sequence)
         }
 
     @Test

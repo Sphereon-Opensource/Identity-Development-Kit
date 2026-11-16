@@ -29,7 +29,13 @@ data class ClaimCardinality
     constructor(
         val min: Int? = null,
         val max: Int? = null,
-    )
+    ) {
+        init {
+            require(min == null || min >= 0) { "Cardinality minimum must be nonnegative" }
+            require(max == null || max >= 0) { "Cardinality maximum must be nonnegative" }
+            require(min == null || max == null || max >= min) { "Cardinality maximum must not be less than minimum" }
+        }
+    }
 
 @JsExportCompat
 @Serializable

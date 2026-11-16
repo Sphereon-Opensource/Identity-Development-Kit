@@ -35,6 +35,7 @@ import com.sphereon.core.api.http.util.ResponseUtils
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
 import com.sphereon.data.store.blob.PutOptions
+import com.sphereon.data.store.blob.requireConfiguredBlobStoreId
 import com.sphereon.data.store.blob.okd.OkdBlobMapping
 import com.sphereon.data.store.okd.generated.models.DocumentMetadata
 import com.sphereon.di.session.SessionScope
@@ -57,6 +58,11 @@ private val json =
     }
 
 /** OKD OAuth2 scopes for endpoint authorization */
+/** Configuration key naming the blob store that holds OKD documents and their metadata. */
+const val OKD_SERVER_STORE_ID_KEY: String = "okd.server.store-id"
+
+private fun SessionExecution.okdStoreId(): String = conf.requireConfiguredBlobStoreId(OKD_SERVER_STORE_ID_KEY)
+
 private object OkdScopes {
     const val ALL_DOCUMENTS = "okd:alldocuments"
     const val EXAM_DOCUMENTS = "okd:examdocuments"
@@ -112,7 +118,7 @@ class OkdGetDocumentCommandImpl(
         val documentId = req.requirePathParam("documentId").getOrElse { return Err(it) }
 
         val tenantId = execution.tenantId
-        val result = blobService.getBlob(info = BlobInfo(tenantId = tenantId, path = documentId))
+        val result = blobService.getBlob(info = BlobInfo(storeId = execution.okdStoreId(), tenantId = tenantId, path = documentId))
 
         if (result.isErr) {
             return Err(result.error)
@@ -188,6 +194,7 @@ class OkdUpdateDocumentCommandImpl(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = execution.okdStoreId(),
                         tenantId = tenantId,
                         path = documentId,
                         contentType = contentType,
@@ -247,7 +254,7 @@ class OkdDeleteDocumentCommandImpl(
         val documentId = req.requirePathParam("documentId").getOrElse { return Err(it) }
 
         val tenantId = execution.tenantId
-        val result = blobService.deleteBlob(info = BlobInfo(tenantId = tenantId, path = documentId))
+        val result = blobService.deleteBlob(info = BlobInfo(storeId = execution.okdStoreId(), tenantId = tenantId, path = documentId))
 
         if (result.isErr) {
             return Err(result.error)
@@ -301,7 +308,7 @@ class OkdGetDocumentMetadataCommandImpl(
         val documentId = req.requirePathParam("documentId").getOrElse { return Err(it) }
 
         val tenantId = execution.tenantId
-        val result = blobService.getBlobInfo(info = BlobInfo(tenantId = tenantId, path = documentId))
+        val result = blobService.getBlobInfo(info = BlobInfo(storeId = execution.okdStoreId(), tenantId = tenantId, path = documentId))
 
         if (result.isErr) {
             return Err(result.error)
@@ -368,6 +375,7 @@ class OkdUploadDocumentCommandImpl(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = execution.okdStoreId(),
                         tenantId = tenantId,
                         contentType = contentType,
                         metadata =
@@ -444,7 +452,7 @@ class OkdListPersonsCommandImpl(
                     },
                 maxResults = 100,
             )
-        val searchResult = blobService.findByMetadata(info = BlobInfo(tenantId = tenantId), query = query)
+        val searchResult = blobService.findByMetadata(info = BlobInfo(storeId = execution.okdStoreId(), tenantId = tenantId), query = query)
         if (searchResult.isErr) {
             return Err(searchResult.error)
         }
@@ -515,7 +523,7 @@ class OkdGetPersonCommandImpl(
                 customMetadata = mapOf("okd.personId" to personId),
                 maxResults = 100,
             )
-        val searchResult = blobService.findByMetadata(info = BlobInfo(tenantId = tenantId), query = query)
+        val searchResult = blobService.findByMetadata(info = BlobInfo(storeId = execution.okdStoreId(), tenantId = tenantId), query = query)
         if (searchResult.isErr) {
             return Err(searchResult.error)
         }

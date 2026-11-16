@@ -78,7 +78,8 @@ data class RegisteredPreAuthCode(
 data class ConsumePreAuthCodeArgs(
     val code: String,
     val txCode: String?,
-    val clientId: String,
+    /** The redeeming wallet's `client_id`; `null` for an anonymous OID4VCI 1.0 §6.1 redemption. */
+    val clientId: String?,
 )
 
 @JsExportCompat
@@ -146,6 +147,19 @@ data class ValidatedWalletInstanceAttestationEvidence(
     val walletAccountId: String? = null,
 )
 
+/** How the token endpoint identified the client of a validated access token. */
+@JsExportCompat
+enum class TokenClientIdentification {
+    /** The token endpoint identified the client; the token's `client_id` names it. */
+    AUTHENTICATED_CLIENT,
+
+    /**
+     * No client was identified: anonymous pre-authorized access (OID4VCI 1.0 section 6.1), or an introspection response
+     * that named no client (RFC 7662 section 2.2).
+     */
+    ANONYMOUS,
+}
+
 @JsExportCompat
 data class ValidatedTokenContext(
     /** Catalog resource identity whose trust material verified this token. */
@@ -153,9 +167,26 @@ data class ValidatedTokenContext(
     /** Exact verified token issuer, pinned to the selected catalog resource. */
     val authorizationServerIssuer: String = "",
     val subject: String,
-    val clientId: String,
+    /**
+     * The token's `client_id`. Always present for a verified RFC 9068 JWT access token; `null` when the token was
+     * introspected and the response omitted it (RFC 7662 §2.2 makes it OPTIONAL).
+     */
+    val clientId: String?,
     val scope: String?,
     val credentialConfigurationIds: List<String>,
+    /**
+     * Whether the token endpoint identified the client this token was issued to. The authorization-server bridges set it
+     * once, where the token is validated, so every consumer reads this typed fact instead of interpreting [clientId]. The
+     * default only serves contexts built by hand: a present [clientId] counts as identified.
+     */
+    val clientIdentification: TokenClientIdentification =
+        if (clientId.isNullOrBlank()) TokenClientIdentification.ANONYMOUS else TokenClientIdentification.AUTHENTICATED_CLIENT,
+    /**
+     * For an [TokenClientIdentification.ANONYMOUS] pre-authorized token only: the `client_id` the wallet sent to the
+     * token endpoint without authenticating it. It is not an identity: it never feeds authorization, [clientId] or the
+     * session principal, and serves only to match the `iss` of a proof of possession (OID4VCI 1.0 appendix F.1).
+     */
+    val claimedClientId: String? = null,
     val credentialIdentifiers: List<String>? = null,
     /** Exact token-response credential_identifier to credential_configuration_id mapping. */
     val credentialIdentifierMappings: Map<String, String> = emptyMap(),
@@ -201,6 +232,13 @@ data class ValidatedTokenContext(
     val tokenId: String? = null,
     /** Access-token expiration from introspection, in epoch seconds when supplied by the AS. */
     val expiresAtEpochSeconds: Long? = null,
+    /**
+     * The grant of the completed Interactive Authorization that led to this token. Only the hosted authorization
+     * server's own introspection supplies it, and only to the Credential Issuer; an external token never carries it.
+     */
+    val interactiveAuthorizationGrantId: String? = null,
+    /** SHA-256 of the credential presented in that Interactive Authorization, from the same source. */
+    val interactiveAuthorizationCredentialDigest: String? = null,
 )
 
 @JsExportCompat

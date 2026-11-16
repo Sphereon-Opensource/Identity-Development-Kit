@@ -419,16 +419,37 @@ class VerifyClientAuthenticationCommandImplTest {
                 command.execute(
                     VerifyClientAuthenticationArgs(
                         clientAuthentication = ClientAuthenticationConfig.Anonymous,
-                        clientId = "",
+                        clientId = null,
                         tokenEndpointUrl = "https://auth.example.com/token",
                     ),
                 )
 
             assertTrue(result.isOk)
             assertEquals(ClientAuthenticationMethod.NONE, result.value.method)
+            assertNull(result.value.clientId)
             assertNull(result.value.clientAuthorization)
             assertEquals(0, registry.getClientCount)
             assertEquals(0, registry.verifyCredentialsCount)
+        }
+
+    @Test
+    fun aNonAnonymousMethodWithoutClientIdIsRefusedAsInvalidClient() =
+        runTest {
+            val registry = StubClientRegistry()
+            val command = createCommand(clientRegistry = registry)
+
+            val result =
+                command.execute(
+                    VerifyClientAuthenticationArgs(
+                        clientAuthentication = ClientAuthenticationConfig.None("public-client"),
+                        clientId = null,
+                        tokenEndpointUrl = "https://auth.example.com/token",
+                    ),
+                )
+
+            assertTrue(result.isErr)
+            assertEquals("invalid_client", result.error.code)
+            assertEquals(0, registry.getClientCount)
         }
 
     // ========================================================================

@@ -78,7 +78,7 @@ sealed class IaeResult {
 data class HandleIaeInitialRequestArgs(
     val clientId: String,
     val responseType: String,
-    val redirectUri: String,
+    val redirectUri: String? = null,
     val interactionTypesSupported: List<String>,
     val authorizationDetails: List<JsonElement>? = null,
     val scope: String? = null,
@@ -86,6 +86,19 @@ data class HandleIaeInitialRequestArgs(
     val codeChallengeMethod: String? = null,
     val issuerState: String? = null,
     val request: String? = null,
+    /**
+     * This authorization server's Authorization Challenge Endpoint as the wallet reached it, derived by the HTTP layer
+     * from the request like discovery's base URL. The presentation is bound to it and it is the DPoP `htu`.
+     */
+    val challengeEndpoint: String? = null,
+    /** The `DPoP` header of the request, when the wallet binds the authorization to a DPoP key (RFC 9449). */
+    val dpopProof: String? = null,
+    /**
+     * The request as received, for `auth_via_web`: it is pushed (RFC 9126) with its client authentication so the browser
+     * step continues it. Null where the request did not arrive over HTTP.
+     */
+    val requestBody: Map<String, List<String>>? = null,
+    val requestHeaders: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -127,6 +140,10 @@ data class HandleIaeFollowUpArgs(
     val authSession: String,
     val openid4vpResponse: JsonObject? = null,
     val codeVerifier: String? = null,
+    /** The Authorization Challenge Endpoint as the wallet reached it; must be the one the challenge was bound to. */
+    val challengeEndpoint: String? = null,
+    /** The `DPoP` header; required, with the same key, when the challenge was bound to a DPoP key. */
+    val dpopProof: String? = null,
 )
 
 /**

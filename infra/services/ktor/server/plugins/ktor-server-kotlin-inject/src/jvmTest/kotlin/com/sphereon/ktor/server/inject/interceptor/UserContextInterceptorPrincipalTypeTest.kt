@@ -32,6 +32,7 @@ import com.sphereon.di.context.IdentityResolutionInput
 import com.sphereon.di.context.IdentityResolutionPipeline
 import com.sphereon.di.context.IdentityResolutionResult
 import com.sphereon.di.context.PrincipalType
+import com.sphereon.di.context.PrincipalInput
 import com.sphereon.di.context.ResolutionSource
 import com.sphereon.di.context.TenantContextData
 import com.sphereon.di.context.UserContext
@@ -224,6 +225,47 @@ class UserContextInterceptorPrincipalTypeTest {
         assertSame(anonymous, anonymous.withAuthoritativePrincipalType(PrincipalType.USER))
     }
 
+    @Test
+    fun classifiedNoBearerAnonymousIdentityReachesUserAndSessionContext() = runTest {
+        val input = object : ClassifiedPrincipalInput {
+            override val principal = "public-visitor"
+            override val principalType = PrincipalType.ANONYMOUS
+        }
+        val captured = interceptWorkloadToken(null, input, validated = false)
+        assertEquals("public-visitor", captured.identityResolution.principalId)
+        assertEquals("platform", captured.identityResolution.tenantId)
+        assertEquals(PrincipalType.ANONYMOUS, captured.identityResolution.principalType)
+        assertSame(input, captured.principalInput)
+        assertEquals(PrincipalType.ANONYMOUS, captured.sessionArgs[4])
+    }
+
+    @Test
+    fun unclassifiedOrdinaryInputsRemainUsersIncludingLiteralAnonymous() = runTest {
+        for (principal in listOf("ordinary-user", "anonymous")) {
+            val input = DefaultPrincipalInputString(principal)
+            val captured = interceptWorkloadToken(null, input, validated = false)
+            assertEquals(principal, captured.identityResolution.principalId)
+            assertEquals(PrincipalType.USER, captured.identityResolution.principalType)
+            assertEquals(PrincipalType.USER, captured.sessionArgs[4])
+        }
+    }
+
+    @Test
+    fun validatedUserNamedAnonymousIsNotDowngraded() = runTest {
+        val captured = interceptWorkloadToken(PrincipalType.USER, tokenPrincipal = "anonymous")
+        assertEquals("anonymous", captured.identityResolution.principalId)
+        assertEquals(PrincipalType.USER, captured.identityResolution.principalType)
+        assertEquals(PrincipalType.USER, captured.sessionArgs[4])
+    }
+
+    @Test
+    fun validatedWorkloadIngressClassificationIsPreserved() = runTest {
+        val captured = interceptWorkloadToken(PrincipalType.WORKLOAD)
+        assertEquals("service-crypto", captured.identityResolution.principalId)
+        assertEquals(PrincipalType.WORKLOAD, captured.identityResolution.principalType)
+        assertEquals(PrincipalType.WORKLOAD, captured.sessionArgs[4])
+    }
+
     private class CapturedInterception(
         val identityResolution: IdentityResolutionResult,
         val principalInput: Any,
@@ -232,13 +274,16 @@ class UserContextInterceptorPrincipalTypeTest {
 
     private suspend fun interceptWorkloadToken(
         authoritativePrincipalType: PrincipalType?,
+        resolverInput: PrincipalInput = DefaultPrincipalInputString("service-crypto"),
+        validated: Boolean = true,
+        tokenPrincipal: String = "service-crypto",
         validatedServiceAudience: String? = null,
         secureDetailsFactory: ValidatedRequestSecureDetailsFactory? = null,
     ): CapturedInterception {
         val workloadResolution =
             IdentityResolutionResult(
                 tenantId = "platform",
-                principalId = "service-crypto",
+                principalId = tokenPrincipal,
                 principalType = PrincipalType.WORKLOAD,
                 metadata = IdentityMetadata(resolvedFrom = ResolutionSource.TOKEN),
             )
@@ -320,13 +365,13 @@ class UserContextInterceptorPrincipalTypeTest {
             } as AppGraph
 
         val attributes = Attributes()
-        attributes.put(
+        if (validated) attributes.put(
             ValidatedJwtClaimsAttribute,
             JwtClaimsInput(
                 claims =
                     mapOf(
-                        "sub" to JsonPrimitive("service-crypto"),
-                        "azp" to JsonPrimitive("service-crypto"),
+                        "sub" to JsonPrimitive(tokenPrincipal),
+                        "azp" to JsonPrimitive(tokenPrincipal),
                         "iss" to JsonPrimitive("https://issuer.example"),
                         "iat" to JsonPrimitive(1_700_000_000),
                         "exp" to JsonPrimitive(1_700_003_600),
@@ -359,7 +404,7 @@ class UserContextInterceptorPrincipalTypeTest {
                 tenantResolver = FixedTenantResolver("platform"),
                 principalResolver =
                     object : PrincipalResolver {
-                        override fun resolve(call: ApplicationCall) = DefaultPrincipalInputString("service-crypto")
+                        override fun resolve(call: ApplicationCall) = resolverInput
                     },
             )
 

@@ -52,4 +52,24 @@ data class CredentialAttributeContribution(
     /** Ordered complete semantic VCDM credential-subject objects. */
     @JsExportIgnoreCompat
     val credentialSubjects: List<JsonObject> = emptyList(),
+    /**
+     * Optional complete, unsigned VCDM credential supplied by an upper layer. When set, a Data Integrity (`ldp_vc`, `vc`)
+     * handler signs this document instead of building one, after checking that every
+     * server-controlled field agrees with the issuer configuration. It is mutually exclusive with
+     * [attributes], [credentialSubjects] and [vcdmProperties]; other formats refuse it. The prepared
+     * document is the complete content: pre-seeded and accumulated session attributes, claim-source
+     * attributes and contributed attributes are not merged into it (the offer data fed the step that
+     * prepared it), and the issuer hands the format handler empty attributes with it.
+     */
+    @JsExportIgnoreCompat
+    val preparedCredential: JsonObject? = null,
+    /**
+     * Asks the Data Integrity (`ldp_vc`, `vc`) handlers to bind the [preparedCredential] to the holder who proves
+     * possession of a key at the credential request: `credentialSubject.id` is set to the DID of
+     * that proof (the DID of a DID `kid`, otherwise the `did:jwk` of the proof key). It is only
+     * valid together with a [preparedCredential] and is refused otherwise. The identifier is never
+     * taken from the access-token subject or the issuance subject. Without a DID-bound proof the
+     * issuance is refused.
+     */
+    val bindHolderToCredentialSubject: Boolean = false,
 )

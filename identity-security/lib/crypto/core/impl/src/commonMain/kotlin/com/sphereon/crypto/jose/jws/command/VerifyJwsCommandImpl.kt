@@ -26,7 +26,10 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
 import com.sphereon.crypto.core.KeyInfo
+import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.crypto.core.ResolvedKeyInfo
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
@@ -243,12 +246,19 @@ class VerifyJwsCommandImpl(
                 // Resolve identifier from header or use provided identifier
                 stage = "identifier-resolution"
                 val identifierResult =
-                    if (appliedArgs.identifier != null) {
-                        // Use provided identifier
-                        identifierService.resolve(appliedArgs.identifier as IdentifierOptsOrResult)
-                    } else {
-                        // Resolve from header
-                        resolveIdentifierFromHeader(protectedHeader)
+                    when (val supplied = appliedArgs.identifier) {
+                        // These typed results already carry the caller's resolved external source.
+                        // Keep that provenance through the same deactivation, public-material,
+                        // algorithm/use/key_ops and cryptographic gates below; do not reinterpret
+                        // the result as unresolved options or infer one from a key/header.
+                        is ExternalIdentifierResult.Did,
+                        is ExternalIdentifierResult.X5c,
+                        is ExternalIdentifierResult.JwksUrl,
+                        is ExternalIdentifierResult.Jwk,
+                        -> supplied.asOkResult()
+                        null -> resolveIdentifierFromHeader(protectedHeader)
+                        // All managed variants and other external forms retain native resolution.
+                        else -> identifierService.resolve(supplied as IdentifierOptsOrResult)
                     }
 
                 if (identifierResult.isErr) {
@@ -310,6 +320,20 @@ class VerifyJwsCommandImpl(
                         }
                     }
 
+                if (identifierOptsOrResult is ExternalIdentifierResult.Did) {
+                    // A resolved public DID key is verified locally. Neither opaque provider
+                    // metadata nor a failed public-key check may turn it into a KMS lookup.
+                    val didKey = keyInfo.key as? Jwk
+                    val usablePublicKey = keyInfo.keyVisibility == KeyVisibility.PUBLIC && didKey != null &&
+                        runCatching { hasWellFormedPublicJwkMaterial(didKey.toJsonObject().jsonObject) }.getOrDefault(false)
+                    if (!usablePublicKey) {
+                        log.warn("JWS_VERIFICATION_FAILED stage=key-admission reason=did_public_material_invalid signatureIndex=$index")
+                        errorMessages.add("Signature $index: Resolved DID verification key is not usable public material")
+                        anyResolutionFailed = true
+                        continue
+                    }
+                }
+
                 // The identifier/provider choice does not override the protected-header
                 // algorithm.  Enforce the resolved key's family, curve, use/key_ops and any
                 // explicit algorithm constraint before both provider-backed and local crypto.
@@ -348,10 +372,7 @@ class VerifyJwsCommandImpl(
                 anyCryptoAttempted = true
                 val isValid =
                     try {
-                        if (identifierOptsOrResult is ExternalIdentifierResult.JwksUrl ||
-                            identifierOptsOrResult is ExternalIdentifierResult.X5c ||
-                            (identifierOptsOrResult is ExternalIdentifierResult && keyInfo.hasResolvedPublicJwkVerificationMaterial())
-                        ) {
+                        if (verifiesInProcess(identifierOptsOrResult, keyInfo)) {
                             verifyResolvedPublicJwkSignature(
                                 keyInfo = keyInfo,
                                 headerAlg = algValue,
@@ -561,6 +582,22 @@ class VerifyJwsCommandImpl(
         val PRIVATE_JWK_MEMBERS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "k")
     }
 }
+
+/**
+ * Whether a JWS signature whose key was resolved as [identifier] is verified in process rather than through the KMS
+ * signature command. External identifier results carry supplied public material (a DID verification method, a JWK
+ * header, a cnf key, a JWKS URL entry, a validated X.509 leaf); they are verified mathematically like a pinned trusted
+ * JWKS. A managed identifier result names a managed KMS key and keeps the KMS command and its authorization.
+ */
+internal fun verifiesInProcess(
+    identifier: Any?,
+    keyInfo: KeyInfoType<*>,
+): Boolean =
+    when (identifier) {
+        is ExternalIdentifierResult.JwksUrl, is ExternalIdentifierResult.X5c -> true
+        is ExternalIdentifierResult -> keyInfo.hasResolvedPublicJwkVerificationMaterial()
+        else -> false
+    }
 
 /** Build the managed selector without copying any untrusted protected-header algorithm. */
 internal fun managedKidLookup(kid: String): KeyInfo<KeyType> = KeyInfo(kid = kid)

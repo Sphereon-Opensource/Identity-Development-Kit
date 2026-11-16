@@ -29,6 +29,9 @@ enum class WalletCredentialProtectedDocumentRole {
     DEFERRED_ACCESS_TOKEN,
     ISSUANCE_SESSION_TOMBSTONE,
     REFRESH_TOKEN,
+
+    /** Claim values sealed into an interaction record. */
+    INTERACTION_RECORD_CLAIMS,
 }
 
 interface WalletCredentialBodyProtector {

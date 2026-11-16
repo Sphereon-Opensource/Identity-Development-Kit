@@ -16,6 +16,8 @@
 
 package com.sphereon.openid.oid4vp.holder.impl
 
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonArray
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
@@ -256,6 +258,51 @@ class SubmitAuthorizationResponseCommandImplTest {
     /**
      * Create a resolved request for direct_post mode
      */
+    @Test
+    fun interactiveAuthorizationReturnsTheOpenid4vpResponseWithoutHttpAndOnlyForItsEndpoint() = runTest {
+        val command = SubmitAuthorizationResponseCommandImpl(
+            TestExecutionContext.createExecution(),
+            createMockHttpClientFactory(onRequest = { error("Interactive Authorization must not perform HTTP") }),
+            createMockExternalIdentifierService(), createMockJarmCommand(onExecute = { error("ia_post must not create a JWT") }),
+        )
+        val response = buildOid4vpAuthorizationResponse {
+            vpToken("pid", "presentation")
+            state("ia-state")
+        }
+        val endpoint = "https://as.example.com/tenant/iae"
+        val request = createResolvedRequestDirectPost().let { resolved ->
+            resolved.copy(
+                request = resolved.request.copy(
+                    redirectUri = null,
+                    responseMode = ResponseMode.IAE_POST.value,
+                    additionalParameters = mapOf(
+                        "nonce" to JsonPrimitive("test-nonce"),
+                        "expected_origins" to JsonArray(listOf(JsonPrimitive("https://as.example.com"))),
+                    ),
+                ),
+                interactiveAuthorizationEndpoint = endpoint,
+            )
+        }
+
+        val answered = assertIs<SubmissionResult.InteractiveAuthorization>(
+            command.execute(SubmitAuthorizationResponseArgs(resolvedRequest = request, response = response)).getOrThrow(),
+        )
+        assertEquals("ia-state", answered.openid4vpResponse["state"]?.jsonPrimitive?.content)
+        assertEquals(
+            "presentation",
+            answered.openid4vpResponse["vp_token"]?.jsonObject?.get("pid")?.let { it as JsonArray }?.single()?.jsonPrimitive?.content,
+        )
+
+        // An ia_post request outside Interactive Authorization has no endpoint to bind to.
+        assertTrue(command.execute(SubmitAuthorizationResponseArgs(resolvedRequest = request.copy(interactiveAuthorizationEndpoint = null), response = response)).isErr)
+        // The request must list the endpoint origin in expected_origins.
+        val otherOrigin = request.copy(interactiveAuthorizationEndpoint = "https://other.example.com/iae")
+        assertTrue(command.execute(SubmitAuthorizationResponseArgs(resolvedRequest = otherOrigin, response = response)).isErr)
+        // Inside Interactive Authorization the response mode must be ia_post or ia_post.jwt.
+        val directPost = request.copy(request = request.request.copy(responseMode = ResponseMode.DIRECT_POST.value))
+        assertTrue(command.execute(SubmitAuthorizationResponseArgs(resolvedRequest = directPost, response = response)).isErr)
+    }
+
     private fun createResolvedRequestDirectPost(
         responseUri: String = "https://verifier.example.com/response",
         state: String? = "test-state",

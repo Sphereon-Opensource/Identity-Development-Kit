@@ -96,6 +96,12 @@ object WalletInteractionFailureCodes {
     const val OID4VCI_KEY_ATTESTATION_FAILED: String = "oid4vci.key_attestation_failed"
     const val OID4VCI_PROOF_CREATION_FAILED: String = "oid4vci.proof_creation_failed"
     const val OID4VCI_HOLDER_KEY_PROVISIONING_FAILED: String = "oid4vci.holder_key_provisioning_failed"
+
+    /**
+     * Holder key provisioning failed after the issuer had already redeemed the offer's grant. The
+     * offer cannot be used again; the session keeps its issued token for a continued credential request.
+     */
+    const val OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION: String = "oid4vci.holder_key_provisioning_failed_after_redemption"
     const val OID4VCI_EMPTY_CREDENTIAL_RESPONSE: String = "oid4vci.empty_credential_response"
     const val OID4VCI_CREDENTIAL_RECEIVER_FAILED: String = "oid4vci.credential_receiver_failed"
     const val OID4VCI_NOTIFICATION_FAILED: String = "oid4vci.notification_failed"
@@ -147,6 +153,15 @@ object WalletInteractionFailureCodes {
     const val ISO18013_EXECUTION_NOT_CONFIGURED: String = "iso18013.execution_not_configured"
     const val ISO18013_ENGAGEMENT_MISSING: String = "iso18013.engagement_missing"
     const val ISO18013_DEVICE_RESPONSE_FAILED: String = "iso18013.device_response_failed"
+
+    /** A credential file was refused: its seal, structure or credential profile is not acceptable. */
+    const val FILE_IMPORT_REJECTED: String = "file_import.rejected"
+
+    /** A reviewed credential file could not be stored. */
+    const val FILE_IMPORT_STORE_FAILED: String = "file_import.store_failed"
+
+    /** The action does not apply to the current step of a credential file import. */
+    const val FILE_IMPORT_ACTION_NOT_ALLOWED: String = "file_import.action_not_allowed"
 }
 
 /**
@@ -234,7 +249,10 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_CODE_EXCHANGE_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_KEY_ATTESTATION_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_PROOF_CREATION_FAILED to WalletFailureDisposition.TERMINAL,
+        // Provisioned before the grant is redeemed: nothing was spent, so the same offer may be tried again.
         WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED to WalletFailureDisposition.REPEATABLE,
+        // The grant is spent; only this session, which keeps the issued token, can continue.
+        WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VCI_EMPTY_CREDENTIAL_RESPONSE to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_NOTIFICATION_FAILED to WalletFailureDisposition.TERMINAL,
@@ -282,6 +300,9 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.ISO18013_EXECUTION_NOT_CONFIGURED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.ISO18013_ENGAGEMENT_MISSING to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.ISO18013_DEVICE_RESPONSE_FAILED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.FILE_IMPORT_REJECTED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.FILE_IMPORT_STORE_FAILED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.FILE_IMPORT_ACTION_NOT_ALLOWED to WalletFailureDisposition.RESUMABLE,
     )
 
 val SINGLE_USE_SPENT_CODES: Set<String> =

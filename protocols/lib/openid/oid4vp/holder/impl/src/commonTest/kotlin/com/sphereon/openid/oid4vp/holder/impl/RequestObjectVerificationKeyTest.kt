@@ -436,7 +436,8 @@ class RequestObjectVerificationKeyTest {
 
         override suspend fun mergeRequestObject(args: MergeRequestObjectArgs): IdkResult<MergedRequestObjectResult, IdkError> {
             mergeCalls++
-            lastVerificationKey = args.verificationKey
+            // The verifier key reaches the JAR service as the verification identifier; a bare key is the legacy path.
+            lastVerificationKey = args.verificationIdentifier ?: args.verificationKey
             return mergedResult?.let { Ok(it) }
                 ?: Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "request object verified with ${args.verificationKey}"))
         }

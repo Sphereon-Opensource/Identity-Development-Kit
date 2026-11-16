@@ -18,6 +18,7 @@ package com.sphereon.data.store.credential.design.model
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.data.store.blob.BlobInfo
+import com.sphereon.data.store.blob.StoredBlobReferenceSerializer
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmOverloads
 
@@ -31,6 +32,7 @@ data class SvgTemplate
         val orientation: SvgOrientation? = null,
         val colorScheme: SvgColorScheme? = null,
         val contrast: SvgContrast? = null,
+        @Serializable(with = StoredBlobReferenceSerializer::class)
         val localBlob: BlobInfo? = null,
     )
 

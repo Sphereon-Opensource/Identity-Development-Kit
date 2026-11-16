@@ -36,6 +36,21 @@ import kotlin.test.assertTrue
 
 class CredentialProofPreparationTest {
     @Test
+    fun anonymousClientProofOmitsIssuerAndPreservesAbsenceThroughSnapshotAndSigning() = runTest {
+        val preparation = CredentialRequestProofPreparationImpl(PreparationRecordingSigner())
+        val prepared = preparation.prepare(proofRequest(clientId = null)).getOrElse { error("prepare failed: $it") }
+        val restored = Json.decodeFromString<PreparedCredentialRequestProofBatch>(Json.encodeToString(prepared))
+        assertNull(restored.proofs.single().clientId)
+        assertFalse(restored.proofs.single().payloadObject().containsKey("iss"))
+
+        val signed = preparation.finalize(restored).getOrElse { error("finalize failed: $it") }
+        val payload = Json.parseToJsonElement(signed.proofs.proofValues.single().jsonPrimitive.content.split('.')[1].decodeFromBase64Url().decodeToString()).jsonObject
+        assertFalse(payload.containsKey("iss"))
+        assertEquals("https://issuer.example", payload["aud"]?.jsonPrimitive?.content)
+        assertEquals("c_nonce-1", payload["nonce"]?.jsonPrimitive?.content)
+    }
+
+    @Test
     fun prepareSerializeAndFinalizeUsesFixedIatAndExactSigningBytes() = runTest {
         val signer = PreparationRecordingSigner()
         val preparation = CredentialRequestProofPreparationImpl(signer)

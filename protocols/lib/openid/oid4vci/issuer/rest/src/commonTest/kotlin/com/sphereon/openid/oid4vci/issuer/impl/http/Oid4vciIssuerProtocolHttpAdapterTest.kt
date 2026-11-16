@@ -3,6 +3,7 @@ package com.sphereon.openid.oid4vci.issuer.impl.http
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.conf.AppConfigService
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
@@ -11,6 +12,11 @@ import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.core.api.http.command.HttpEndpointCommandRegistry
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.core.defaults.http.NoOpRoutableSlugLookup
+import com.sphereon.crypto.core.generic.Multikey
+import com.sphereon.crypto.core.jose.JwaCurve
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
 import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
 import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
@@ -29,20 +35,27 @@ import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationGran
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationPolicySnapshot
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.DefaultOid4vciIssuerPublicUrlResolver
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetCredentialOfferEndpointCommandImpl
+import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetIssuerControllerDocumentEndpointCommand
+import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetIssuerControllerDocumentEndpointCommandImpl
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetIssuerMetadataEndpointCommandImpl
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleCredentialEndpointCommandImpl
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleDeferredCredentialEndpointCommandImpl
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleNotificationEndpointCommandImpl
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.IssueNonceEndpointCommandImpl
+import com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocument
+import com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocumentUrlResolver
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.encodeToString
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -79,6 +92,230 @@ class Oid4vciIssuerProtocolHttpAdapterTest {
         assertEquals(publicKey, JsonObject(published - "kid" - "use"))
         assertTrue(published.getValue("kid").jsonPrimitive.content.startsWith("urn:ietf:params:oauth:jwk-thumbprint:sha-256:"))
         assertEquals(JsonPrimitive("sig"), published["use"])
+    }
+
+    @Test
+    fun controllerDocumentRootReturnsConfiguredIssuerAndOnlyItsActiveSigningPublicKey() = runTest {
+        val issuerUrl = "https://issuer.example/oid4vci/issuer-01"
+        val alias = "issuer-configured-key"
+        val publicJwk = Jwk(
+            kty = JwaKeyType.OKP,
+            crv = JwaCurve.Ed25519,
+            x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        )
+        val configProvider =
+            object : com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider by
+                FakeOid4vciIssuerConfigProvider(
+                    issuerIdentifier = issuerUrl,
+                    initialCredentialConfigurations = mapOf(
+                        "selected" to CredentialConfigurationSupported(format = "ldp_vc"),
+                        "jwt-only" to CredentialConfigurationSupported(format = "dc+sd-jwt"),
+                    ),
+                ) {
+                override suspend fun credentialSigningConfigs() =
+                    mapOf(
+                        "selected" to CredentialSigningConfig(alias, SigningKeyMode.JwkThumbprint),
+                        "jwt-only" to CredentialSigningConfig("unrelated-jwt-key", SigningKeyMode.JwkThumbprint),
+                    )
+            }
+        val keyResolver = RecordingIssuerKeyIdResolver(publicJwk)
+        val command = GetIssuerControllerDocumentEndpointCommandImpl(
+            execution,
+            configProvider,
+            FixedIssuerControllerDocumentUrlResolver(issuerUrl),
+            keyResolver,
+        )
+        val registry = TestHttpEndpointCommandRegistry(command)
+        val adapter =
+            Oid4vciIssuerProtocolHttpAdapter(
+                execution,
+                registry,
+                NoOpRoutableSlugLookup(),
+                testTenantIdProvider(),
+                NoOpAppConfigService,
+                FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+                com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+            )
+
+        val response =
+            adapter.dispatchForTest(
+                GenericHttpRequest(
+                    method = "GET",
+                    path = "/oid4vci/issuer-01",
+                    originalPath = "/oid4vci/issuer-01",
+                    headers = mapOf("host" to "attacker.example"),
+                ),
+                registry,
+            )
+
+        assertEquals(listOf(alias), keyResolver.resolvedAliases, "only the configured public key alias may be read")
+        assertEquals(200, response.statusCode, "the CID document must be served at the issuer root")
+        val body = json.parseToJsonElement(assertNotNull(response.body)).jsonObject
+        val method = body.getValue("verificationMethod").let { it as JsonArray }.single().jsonObject
+        val methodId = "$issuerUrl#key-${generateJwkThumbprint(publicJwk)}"
+        assertEquals(issuerUrl, body["id"]?.jsonPrimitive?.content)
+        assertEquals(IssuerControllerDocument.CID_V1_CONTEXT, body["@context"]?.jsonPrimitive?.content)
+        assertEquals(methodId, method["id"]?.jsonPrimitive?.content)
+        assertEquals(issuerUrl, method["controller"]?.jsonPrimitive?.content)
+        assertEquals("Multikey", method["type"]?.jsonPrimitive?.content)
+        assertEquals(Multikey.fromPublicKey(publicJwk).getOrThrow(), method["publicKeyMultibase"]?.jsonPrimitive?.content)
+        assertEquals(setOf("id", "type", "controller", "publicKeyMultibase"), method.keys)
+        assertEquals(listOf(methodId), body.getValue("assertionMethod").let { it as JsonArray }.map { it.jsonPrimitive.content })
+    }
+
+    @Test
+    fun bareIssuerControllerDocumentDispatchesAtRootWhenProtocolBaseIsEmpty() = runTest {
+        val issuerUrl = "https://issuer.example"
+        val alias = "bare-issuer-key"
+        val publicJwk = Jwk(
+            kty = JwaKeyType.OKP,
+            crv = JwaCurve.Ed25519,
+            x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        )
+        val configProvider =
+            object : com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider by
+                FakeOid4vciIssuerConfigProvider(
+                    issuerIdentifier = issuerUrl,
+                    initialCredentialConfigurations = mapOf("selected" to CredentialConfigurationSupported(format = "ldp_vc")),
+                ) {
+                override suspend fun credentialSigningConfigs() =
+                    mapOf("selected" to CredentialSigningConfig(alias, SigningKeyMode.JwkThumbprint))
+            }
+        val keyResolver = RecordingIssuerKeyIdResolver(publicJwk)
+        val command = GetIssuerControllerDocumentEndpointCommandImpl(
+            execution,
+            configProvider,
+            FixedIssuerControllerDocumentUrlResolver(issuerUrl),
+            keyResolver,
+        )
+        val registry = TestHttpEndpointCommandRegistry(command)
+        val adapter = Oid4vciIssuerProtocolHttpAdapter(
+            execution,
+            registry,
+            NoOpRoutableSlugLookup(),
+            testTenantIdProvider(),
+            appConfigWithProtocolBasePath(""),
+            FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+            com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+        )
+
+        val response = adapter.dispatchForTest(
+            GenericHttpRequest(
+                method = "GET",
+                path = "/",
+                originalPath = "/",
+                headers = mapOf("host" to "attacker.example"),
+            ),
+            registry,
+        )
+
+        assertEquals(200, response.statusCode)
+        val document = Json.parseToJsonElement(assertNotNull(response.body)).jsonObject
+        assertEquals(issuerUrl, document["id"]?.jsonPrimitive?.content)
+        assertEquals(listOf(alias), keyResolver.resolvedAliases)
+    }
+
+    @Test
+    fun controllerDocumentDispatchesUnderConfiguredBasePathAfterLeadingIssuerInstancePrefix() = runTest {
+        val issuerUrl = "https://issuer.example/tenant-a/oid4vci/issuer-01"
+        val alias = "prefixed-issuer-key"
+        val publicJwk = Jwk(
+            kty = JwaKeyType.OKP,
+            crv = JwaCurve.Ed25519,
+            x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        )
+        val configProvider =
+            object : com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider by
+                FakeOid4vciIssuerConfigProvider(
+                    issuerIdentifier = issuerUrl,
+                    initialCredentialConfigurations = mapOf("selected" to CredentialConfigurationSupported(format = "ldp_vc")),
+                ) {
+                override suspend fun credentialSigningConfigs() =
+                    mapOf("selected" to CredentialSigningConfig(alias, SigningKeyMode.JwkThumbprint))
+            }
+        val keyResolver = RecordingIssuerKeyIdResolver(publicJwk)
+        val command = GetIssuerControllerDocumentEndpointCommandImpl(
+            execution,
+            configProvider,
+            FixedIssuerControllerDocumentUrlResolver(issuerUrl),
+            keyResolver,
+        )
+        val registry = TestHttpEndpointCommandRegistry(command)
+        val adapter = Oid4vciIssuerProtocolHttpAdapter(
+            execution,
+            registry,
+            NoOpRoutableSlugLookup(),
+            testTenantIdProvider(),
+            appConfigWithProtocolBasePath("/oid4vci"),
+            FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+            com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+        )
+
+        val response = adapter.dispatchForTest(
+            GenericHttpRequest(
+                method = "GET",
+                path = "/tenant-a/oid4vci/issuer-01",
+                originalPath = "/tenant-a/oid4vci/issuer-01",
+                headers = mapOf("host" to "attacker.example"),
+            ),
+            registry,
+        )
+
+        assertEquals(200, response.statusCode)
+        assertEquals(listOf(alias), keyResolver.resolvedAliases)
+    }
+
+    @Test
+    fun controllerDocumentRouteMatchesOnlyOneGetIssuerPathSegment() {
+        val patterns = GetIssuerControllerDocumentEndpointCommand.ENDPOINT.pathPatterns
+
+        assertTrue(GenericHttpRequest(method = "GET", path = "/").matches("GET", patterns[0]))
+        assertTrue(GenericHttpRequest(method = "GET", path = "/issuer-01").matches("GET", patterns[1]))
+        assertFalse(patterns.any { GenericHttpRequest(method = "GET", path = "/issuer-01/credentials/offers/offer-01").matches("GET", it) })
+        assertFalse(patterns.any { GenericHttpRequest(method = "POST", path = "/issuer-01/credential").matches("GET", it) })
+        assertFalse(patterns.any { GenericHttpRequest(method = "POST", path = "/nonce").matches("GET", it) })
+    }
+
+    @Test
+    fun controllerDocumentRootRefusesSiblingIssuerPathBeforePublicKeyRead() = runTest {
+        val issuerUrl = "https://issuer.example/oid4vci/issuer-01"
+        val configProvider = FakeOid4vciIssuerConfigProvider(issuerIdentifier = issuerUrl)
+        val keyResolver = RecordingIssuerKeyIdResolver(
+            Jwk(
+                kty = JwaKeyType.OKP,
+                crv = JwaCurve.Ed25519,
+                x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            ),
+        )
+        val command = GetIssuerControllerDocumentEndpointCommandImpl(
+            execution,
+            configProvider,
+            FixedIssuerControllerDocumentUrlResolver(issuerUrl),
+            keyResolver,
+        )
+        val registry = TestHttpEndpointCommandRegistry(command)
+        val adapter = Oid4vciIssuerProtocolHttpAdapter(
+            execution,
+            registry,
+            NoOpRoutableSlugLookup(),
+            testTenantIdProvider(),
+            NoOpAppConfigService,
+            FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+            com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+        )
+
+        val response = adapter.dispatchForTest(
+            GenericHttpRequest(
+                method = "GET",
+                path = "/oid4vci/sibling",
+                originalPath = "/oid4vci/sibling",
+                headers = mapOf("host" to "issuer.example"),
+            ),
+            registry,
+        )
+
+        assertEquals(404, response.statusCode)
+        assertTrue(keyResolver.resolvedAliases.isEmpty(), "sibling routes cannot reveal or inspect the active issuer's key")
     }
 
     private val routedIssuerId = "8b1c1e72-3677-4d46-8491-7bfcc7ed3f5e"
@@ -212,6 +449,46 @@ class Oid4vciIssuerProtocolHttpAdapterTest {
             FixedIssuerInstanceResolver(Ok(routedIssuerId)),
             com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
         )
+
+    @Test
+    fun metadataCatalogDispatchesSelectedIssuerWhenApplicationDefaultUsesAnotherPath() = runTest {
+        configureMetadataSuccess()
+        // The catalog is tenant-neutral and reads no process-wide issuer identifier.
+        val instanceConfig = FakeOid4vciIssuerConfigProvider("https://issuer.example.com/oid4vci/tenant-route")
+        val command = GetIssuerMetadataEndpointCommandImpl(
+            execution, fakeBuildMetadata, fakeBuildSignedMetadata, instanceConfig, fakeRestConfigProvider,
+            FakeMultiManagedIdentifierService, DefaultOid4vciIssuerPublicUrlResolver(NoOpAppConfigService),
+        )
+        val registry = TestHttpEndpointCommandRegistry(command)
+        val suffixCatalog = com.sphereon.openid.oid4vci.issuer.impl.http.describe
+            .Oid4vciIssuerMetadataDescriptorProvider().describe()
+        val prefixCatalog = com.sphereon.openid.oid4vci.issuer.impl.http.describe
+            .Oid4vciIssuerMetadataLegacyPrefixDescriptorProvider().describe()
+        val suffix = Oid4vciIssuerMetadataHttpAdapter(
+            execution, registry, NoOpRoutableSlugLookup(), testTenantIdProvider(),
+            FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+            com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+        )
+        val prefix = Oid4vciIssuerMetadataLegacyPrefixHttpAdapter(
+            execution, registry, NoOpRoutableSlugLookup(), testTenantIdProvider(),
+            FixedIssuerInstanceResolver(Ok(routedIssuerId)),
+            com.sphereon.openid.oid4vci.issuer.impl.config.DefaultOid4vciIssuerInstanceIdProvider(),
+        )
+        for ((adapter, catalog, path) in listOf(
+            Triple(suffix, suffixCatalog, "/.well-known/openid-credential-issuer/oid4vci/tenant-route"),
+            Triple(prefix, prefixCatalog, "/oid4vci/tenant-route/.well-known/openid-credential-issuer"),
+        )) {
+            val endpoint = catalog.endpoints.single()
+            assertEquals(command.id, endpoint.handlerCommandId)
+            endpoint.pathPatterns.forEach { assertTrue(it in command.endpoint.pathPatterns, "Catalog pattern must be declared by its runtime command: $it") }
+            val request = GenericHttpRequest(method = "GET", path = path, headers = mapOf("host" to "issuer.example.com"))
+            val route = HttpAdapterRouteMatch(
+                adapterId = adapter.id, method = "GET", originalPath = path, normalizedPath = path,
+                matchedPathPattern = endpoint.pathPatterns.last(), handlerCommandId = command.id, tenantIdFromPath = null,
+            )
+            assertEquals(200, adapter.handleResolvedRequest(route.applyTo(request), route).statusCode)
+        }
+    }
     private val protocolAdapter =
         Oid4vciIssuerProtocolHttpAdapter(
             execution,
@@ -1298,7 +1575,7 @@ private class TestHttpEndpointCommandRegistry(
         val candidates =
             buildList {
                 add(request.path)
-                for (dropCount in 1 until pathSegments.size) {
+                for (dropCount in 1..pathSegments.size) {
                     add("/" + pathSegments.drop(dropCount).joinToString("/"))
                 }
             }.distinct()
@@ -1335,6 +1612,33 @@ private data class ResolvedTestEndpoint(
     val normalizedPath: String,
     val matchedPathPattern: String,
 )
+
+private class RecordingIssuerKeyIdResolver(
+    private val publicJwk: Jwk,
+) : IssuerKeyIdResolver {
+    val resolvedAliases = mutableListOf<String>()
+
+    override suspend fun resolveDidVerificationMethodId(keyAlias: String, didMethod: String): IdkResult<String, com.sphereon.core.api.error.IdkError> =
+        error("DID method resolution is not expected for the HTTPS controller document")
+
+    override suspend fun resolvePublicJwk(keyAlias: String): IdkResult<JsonObject, com.sphereon.core.api.error.IdkError> {
+        resolvedAliases += keyAlias
+        val encoded = Json { encodeDefaults = false }.encodeToString(Jwk.serializer(), publicJwk)
+        return Ok(Json.parseToJsonElement(encoded).jsonObject)
+    }
+}
+
+private class FixedIssuerControllerDocumentUrlResolver(
+    private val url: String,
+) : IssuerControllerDocumentUrlResolver {
+    override suspend fun resolve(): IdkResult<String, IdkError> = Ok(url)
+}
+
+private fun appConfigWithProtocolBasePath(basePath: String): AppConfigService =
+    object : AppConfigService by NoOpAppConfigService {
+        override fun getPropertyAsString(key: String, defaultValue: String?): String? =
+            if (key == Oid4vciIssuerProtocolHttpAdapter.BASE_PATH_KEY) basePath else NoOpAppConfigService.getPropertyAsString(key, defaultValue)
+    }
 
 private suspend fun HttpAdapter.dispatchForTest(
     request: GenericHttpRequest,

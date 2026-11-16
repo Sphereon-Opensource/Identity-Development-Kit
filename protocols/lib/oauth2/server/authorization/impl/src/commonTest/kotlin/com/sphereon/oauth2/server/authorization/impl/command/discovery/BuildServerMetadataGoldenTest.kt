@@ -127,7 +127,8 @@ class BuildServerMetadataGoldenTest {
             assertNull(m.challengeEndpoint, "attestation challenge endpoint leaked")
             assertNull(m.clientAttestationSigningAlgValuesSupported)
             assertNull(m.clientAttestationPopSigningAlgValuesSupported)
-            assertNull(m.interactiveAuthorizationEndpoint, "IAE endpoint leaked")
+            assertNull(m.authorizationChallengeEndpoint, "authorization_challenge_endpoint (IA) leaked")
+            assertNull(m.requireInteractiveAuthorization)
 
             // ── pre-authorized_code anonymous grant: config-derived ──────
             assertFalse(

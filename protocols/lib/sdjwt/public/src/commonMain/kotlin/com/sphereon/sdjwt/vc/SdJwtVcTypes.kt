@@ -17,6 +17,7 @@
 package com.sphereon.sdjwt.vc
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.crypto.resolution.IdentifierOptsOrResult
 import com.sphereon.sdjwt.KeyBindingJwt
 import com.sphereon.sdjwt.SdJwtCompact
 import kotlinx.serialization.SerialName
@@ -493,6 +494,12 @@ data class SdJwtVcVerificationOpts(
     val validateStatus: Boolean = false,
     val typeMetadataResolver: TypeMetadataResolver? = null,
     val issuerMetadataResolver: IssuerMetadataResolver? = null,
+    /** Explicit issuer verification source; never obtained from unverified credential metadata. */
+    val identifier: IdentifierOptsOrResult? = null,
+    /** Admitted issuer keys. Native JWS verification gives this set precedence over JOSE headers. */
+    val trustedJwks: JsonObject? = null,
+    /** Exact issuer binding checked against the verified credential payload when provided. */
+    val expectedIssuer: String? = null,
 )
 
 /**

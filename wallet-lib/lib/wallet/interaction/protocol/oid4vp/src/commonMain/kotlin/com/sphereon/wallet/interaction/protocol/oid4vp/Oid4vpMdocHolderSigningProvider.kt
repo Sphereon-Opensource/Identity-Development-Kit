@@ -16,6 +16,8 @@ import com.sphereon.openid.oid4vp.holder.MdocCredentialSigningSignature
 import com.sphereon.openid.oid4vp.holder.Oid4vpHolderService
 import com.sphereon.openid.oid4vp.holder.PreparedMdocCredentialSigning
 import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
+import com.sphereon.openid.oid4vp.common.CredentialFormat
+import com.sphereon.openid.oid4vp.holder.presentationAudience
 import com.sphereon.openid.oid4vp.holder.SelectedCredential
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.unit.SecureComponentUsage
@@ -108,7 +110,7 @@ class SecureComponentOid4vpMdocHolderSigningProvider(
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires attended operation binding"))
         val nonce = request.request.request.nonce?.takeIf(String::isNotBlank)
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires verifier nonce"))
-        val audience = request.request.verifierInfo.clientId.takeIf(String::isNotBlank)
+        val audience = request.request.presentationAudience(CredentialFormat.MSO_MDOC.value)
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires verifier audience"))
         val records = holder.prepareMdocDeviceAuthenticationSignatures(request.request, request.selectedCredentials).getOrElse { return Err(it) }
         val mdocCredentialIds = request.selectedCredentials.filter { it.credentialFormat?.isMdoc == true }.map { it.credentialId }
@@ -186,7 +188,7 @@ class SecureComponentOid4vpMdocHolderSigningProvider(
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires attended operation binding"))
         val nonce = request.request.request.nonce?.takeIf(String::isNotBlank)
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires verifier nonce"))
-        val audience = request.request.verifierInfo.clientId.takeIf(String::isNotBlank)
+        val audience = request.request.presentationAudience(CredentialFormat.MSO_MDOC.value)
             ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "OID4VP mdoc signing requires verifier audience"))
         val pending = mutableListOf<Oid4vpValidatedMdocSigningContext>()
         for ((index, plan) in prepared.withIndex()) {

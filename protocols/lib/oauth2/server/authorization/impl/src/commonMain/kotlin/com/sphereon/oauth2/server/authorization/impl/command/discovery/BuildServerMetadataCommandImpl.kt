@@ -390,8 +390,10 @@ class BuildServerMetadataCommandImpl(
                 // (claim names listed under `claims.userinfo` are returned from /userinfo even
                 // when the granted scope alone wouldn't allow them; `claims.id_token` likewise).
                 claimsParameterSupported = config.oidc.whenEnabled { true },
-                // OID4VCI 1.1 Section 13.3 — Interactive Authorization Endpoint
-                interactiveAuthorizationEndpoint = config.iae.whenEnabled { "$baseUrl/iae" },
+                // OID4VCI 1.1 Interactive Authorization builds on OAuth 2.0 for First-Party Applications:
+                // the AS advertises IA support through `authorization_challenge_endpoint`, served at /iae.
+                // `require_interactive_authorization` is not emitted; there is no configuration for it.
+                authorizationChallengeEndpoint = config.iae.whenEnabled { "$baseUrl/iae" },
                 preAuthorizedGrantAnonymousAccessSupported = config.grantTypesEnabled.contains("urn:ietf:params:oauth:grant-type:pre-authorized_code"),
                 // OIDC RP-Initiated Logout 1.0 §2 + Front-Channel Logout 1.0 §3 +
                 // Back-Channel Logout 1.0 §2.1. Gated on `config.logout` so deployments that opt

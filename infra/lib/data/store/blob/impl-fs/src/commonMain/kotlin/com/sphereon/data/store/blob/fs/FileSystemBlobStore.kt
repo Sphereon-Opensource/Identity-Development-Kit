@@ -58,6 +58,11 @@ import kotlin.uuid.Uuid
  *
  * Stores tier 1 metadata (contentType) as a `.meta.json` sidecar file.
  * Tier 2 application metadata is handled by [BlobMetadataIndex] (KvStore), not by the filesystem.
+ *
+ * This is the legacy layout. A configured atomic receipt selects [SqliteAtomicBlobStore] instead. Once
+ * an atomic migration has claimed this root (see [LEGACY_MIGRATION_CLAIM_SUFFIX]) the files belong to
+ * that migration, and every mutation here is refused so no write can land beside or under the
+ * imported bodies. An unclaimed root is an ordinary writable store.
  */
 class FileSystemBlobStore(
     private val rootDir: String,
@@ -69,22 +74,47 @@ class FileSystemBlobStore(
      * shared by every instance over the same root in this process; a per-instance lock would let two
      * sessions pass the same conditional-write check and both commit.
      */
-    private suspend fun rootLock(): Mutex = rootLocksGuard.withLock { rootLocks.getOrPut(rootDir.toPath().normalized().toString()) { Mutex() } }
+    private suspend fun rootLock(): Mutex = lockFor(legacyRootIdentity(fileSystem, rootDir.toPath()).toString())
+
+    /** Refuses a mutation of a root that an atomic migration has claimed; called under [rootLock]. */
+    private fun claimedRootRefusal(): IdkError? =
+        if (isLegacyLayoutClaimed(fileSystem, rootDir.toPath())) {
+            BlobStoreError.Unsupported("legacy filesystem layout is owned by an atomic migration and is read-only").toIdkError()
+        } else {
+            null
+        }
 
     override val schemeId: String = BlobStoreSchemes.FILESYSTEM
 
     override val capabilities: BlobStoreCapabilities =
         BlobStoreCapabilities.SIMPLE.copy(
-            supportsEtag = true,
-            supportsRevisions = true,
-            supportsConditionalWrites = true,
+            supportsEtag = false,
+            supportsRevisions = false,
+            supportsConditionalWrites = false,
             supportsStreamingRead = true,
-            supportsStreamingWrite = true,
+            supportsStreamingWrite = false,
+            supportsCopy = false,
+            supportsMove = false,
+            supportsBulkDelete = false,
             supportsRangeReads = true,
             supportsIntegrityVerification = true,
         )
 
-    private fun resolvePath(info: BlobInfo): Path = rootDir.toPath() / requireNotNull(info.path) { "BlobInfo.path must not be null" }
+    private fun confinedPath(raw: String): Path {
+        val value = raw.trimEnd('/')
+        require(value.isNotEmpty() && !value.startsWith('/') && !value.contains('\\') && !value.contains(':') && !value.contains('\u0000')) { "Blob path must be relative" }
+        val segments = value.split('/')
+        require(segments.all { it.isNotEmpty() && it != "." && it != ".." }) { "Blob path contains an invalid segment" }
+        require(segments.none(::isLegacyMigrationClaimName)) { "Blob path uses a reserved migration claim name" }
+        var current = rootDir.toPath()
+        for (segment in segments) {
+            current /= segment
+            require(fileSystem.metadataOrNull(current)?.symlinkTarget == null) { "Blob path must not traverse symbolic links" }
+        }
+        return current
+    }
+
+    private fun resolvePath(info: BlobInfo): Path = confinedPath(requireNotNull(info.path) { "BlobInfo.path must not be null" })
 
     private fun metaPath(blobPath: Path): Path = (blobPath.toString() + ".meta.json").toPath()
 
@@ -102,6 +132,7 @@ class FileSystemBlobStore(
         rootLock().withLock {
             var writeLock: Path? = null
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val effectiveInfo =
                     if (target.path == null) {
                         target.copy(path = Uuid.random().toString())
@@ -158,6 +189,7 @@ class FileSystemBlobStore(
             var temporaryPath: Path? = null
             var writeLock: Path? = null
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val effectiveInfo = target.copy(path = target.path ?: Uuid.random().toString())
                 val path = resolvePath(effectiveInfo)
                 writeLock = acquireWriteLock(path, options)
@@ -298,6 +330,7 @@ class FileSystemBlobStore(
     override suspend fun delete(info: BlobInfo): IdkResult<Boolean, IdkError> =
         rootLock().withLock {
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val path = resolvePath(info)
                 if (!fileSystem.exists(path)) {
                     return@withLock Ok(false)
@@ -349,7 +382,7 @@ class FileSystemBlobStore(
                 val optPrefix = options.prefix ?: info.path ?: ""
                 val prefixPath =
                     if (optPrefix.isNotEmpty()) {
-                        basePath / optPrefix
+                        confinedPath(optPrefix)
                     } else {
                         basePath
                     }
@@ -372,19 +405,23 @@ class FileSystemBlobStore(
                         fileSystem.list(searchDir)
                     }
 
-                val descriptors =
-                    entries
-                        .filter { path ->
-                            !path.name.endsWith(".meta.json") && !path.name.endsWith(WRITE_LOCK_SUFFIX) && !path.name.endsWith(".tmp") &&
-                                fileSystem.metadata(path).isRegularFile &&
-                                (optPrefix.isEmpty() || relativePathString(path, basePath).startsWith(optPrefix))
-                        }.take(options.maxResults)
-                        .map { path ->
-                            val relativePath = relativePathString(path, basePath)
-                            toDescriptor(relativePath, fileSystem.metadata(path), readSidecarMetadata(path))
-                        }
-
-                Ok(ListResult(descriptors = descriptors))
+                require(options.maxResults > 0) { "maxResults must be positive" }
+                val pageToken = options.pageToken
+                val matching = entries
+                    .filter { path ->
+                        !path.name.endsWith(".meta.json") && !path.name.endsWith(WRITE_LOCK_SUFFIX) && !path.name.endsWith(".tmp") &&
+                            !isLegacyMigrationClaimName(path.name) &&
+                            fileSystem.metadata(path).isRegularFile &&
+                            (optPrefix.isEmpty() || relativePathString(path, basePath).startsWith(optPrefix))
+                    }
+                    .map { path -> relativePathString(path, basePath) to path }
+                    .filter { (relative, _) -> pageToken == null || relative >= pageToken }
+                    .sortedBy { it.first }
+                val descriptors = matching.take(options.maxResults).map { (relative, path) ->
+                    toDescriptor(relative, fileSystem.metadata(path), readSidecarMetadata(path))
+                }
+                val next = matching.getOrNull(options.maxResults)?.first
+                Ok(ListResult(descriptors = descriptors, nextPageToken = next))
             } catch (expected: Exception) {
                 Err(IdkError.fromString(message = "Failed to list blobs: ${expected.message}", exception = expected, code = "BLOB_LIST_FAILED"))
             }
@@ -396,6 +433,7 @@ class FileSystemBlobStore(
     ): IdkResult<BlobDescriptor, IdkError> =
         rootLock().withLock {
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val srcPath = resolvePath(source)
                 val dstPath = resolvePath(destination)
 
@@ -426,6 +464,7 @@ class FileSystemBlobStore(
     ): IdkResult<BlobDescriptor, IdkError> =
         rootLock().withLock {
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val srcPath = resolvePath(source)
                 val dstPath = resolvePath(destination)
 
@@ -453,12 +492,13 @@ class FileSystemBlobStore(
     override suspend fun deletePrefix(info: BlobInfo): IdkResult<Int, IdkError> =
         rootLock().withLock {
             try {
+                claimedRootRefusal()?.let { return@withLock Err(it) }
                 val prefix =
                     info.path ?: return@withLock Err(
                         IdkError.fromString(message = "deletePrefix requires a path", code = "BLOB_DELETE_PREFIX_FAILED"),
                     )
                 val basePath = rootDir.toPath()
-                val prefixPath = basePath / prefix
+                val prefixPath = confinedPath(prefix)
 
                 if (!fileSystem.exists(prefixPath)) {
                     return@withLock Ok(0)
@@ -610,9 +650,18 @@ class FileSystemBlobStore(
         private const val WRITE_LOCK_STALE_MILLIS = 30_000L
         private const val WRITE_LOCK_WAIT_MILLIS = 10_000L
 
-        /** One lock per normalized root directory, shared by every store instance in this process. */
+        /** One lock per root identity ([legacyRootIdentity]), shared by every store instance in this process. */
         private val rootLocks = mutableMapOf<String, Mutex>()
         private val rootLocksGuard = Mutex()
+
+        private suspend fun lockFor(identity: String): Mutex = rootLocksGuard.withLock { rootLocks.getOrPut(identity) { Mutex() } }
+
+        /**
+         * Runs [block] under the in-process lock of the legacy root [identity]. A migration claims the
+         * root under this lock, so a write already running in this process finishes before the claim
+         * and every later write sees it.
+         */
+        internal suspend fun <T> withLegacyRootLock(identity: Path, block: () -> T): T = lockFor(identity.toString()).withLock { block() }
     }
 }
 

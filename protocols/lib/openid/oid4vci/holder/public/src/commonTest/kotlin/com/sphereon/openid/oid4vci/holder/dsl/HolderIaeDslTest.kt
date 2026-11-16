@@ -49,7 +49,7 @@ class HolderIaeDslTest {
         assertEquals("wallet-app", args.clientId)
         assertEquals("https://wallet.example.com/callback", args.redirectUri)
         assertEquals(1, args.interactionTypesSupported.size)
-        assertEquals("urn:openid:dcp:iae:openid4vp_presentation", args.interactionTypesSupported[0])
+        assertEquals("urn:openid:dcp:ia:openid4vp_presentation", args.interactionTypesSupported[0])
         assertNull(args.authorizationDetails)
         assertNull(args.scope)
         assertNull(args.codeChallenge)
@@ -67,12 +67,12 @@ class HolderIaeDslTest {
                 iaeEndpoint("https://as.example.com/iae")
                 clientId("wallet-app")
                 redirectUri("https://wallet.example.com/callback")
-                interactionTypes(IaeInteractionType.OPENID4VP_PRESENTATION, IaeInteractionType.REDIRECT_TO_WEB)
+                interactionTypes(IaeInteractionType.OPENID4VP_PRESENTATION, IaeInteractionType.AUTH_VIA_WEB)
             }
 
         assertEquals(2, args.interactionTypesSupported.size)
-        assertEquals("urn:openid:dcp:iae:openid4vp_presentation", args.interactionTypesSupported[0])
-        assertEquals("urn:openid:dcp:iae:redirect_to_web", args.interactionTypesSupported[1])
+        assertEquals("urn:openid:dcp:ia:openid4vp_presentation", args.interactionTypesSupported[0])
+        assertEquals("urn:openid:dcp:ia:auth_via_web", args.interactionTypesSupported[1])
     }
 
     // -----------------------------------------------------------------------
@@ -86,7 +86,7 @@ class HolderIaeDslTest {
                 iaeEndpoint("https://as.example.com/iae")
                 clientId("wallet-app")
                 redirectUri("https://wallet.example.com/callback")
-                interactionTypes(IaeInteractionType.REDIRECT_TO_WEB)
+                interactionTypes(IaeInteractionType.AUTH_VIA_WEB)
                 pkce {
                     codeChallenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
                     codeChallengeMethod("S256")
@@ -108,7 +108,7 @@ class HolderIaeDslTest {
                 iaeEndpoint("https://as.example.com/iae")
                 clientId("wallet-app")
                 redirectUri("https://wallet.example.com/callback")
-                interactionTypes(IaeInteractionType.REDIRECT_TO_WEB)
+                interactionTypes(IaeInteractionType.AUTH_VIA_WEB)
                 pkce("challenge-value-xyz", "S256")
             }
 
@@ -258,7 +258,7 @@ class HolderIaeDslTest {
     }
 
     // -----------------------------------------------------------------------
-    // followUpIaeArgs — with code verifier (redirect-to-web)
+    // followUpIaeArgs — with code verifier (auth_via_web)
     // -----------------------------------------------------------------------
 
     @Test
@@ -273,6 +273,23 @@ class HolderIaeDslTest {
         assertEquals("session-token-456", args.authSession)
         assertEquals("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", args.codeVerifier)
         assertNull(args.openid4vpResponse)
+        assertNull(args.interactionTypesSupported)
+    }
+
+    // -----------------------------------------------------------------------
+    // followUpIaeArgs — offered interaction types
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun followUpIaeArgsCarriesOfferedInteractionTypes() {
+        val args =
+            followUpIaeArgs {
+                iaeEndpoint("https://as.example.com/iae")
+                authSession("session-token-789")
+                interactionTypes(IaeInteractionType.OPENID4VP_PRESENTATION)
+            }
+
+        assertEquals(listOf("urn:openid:dcp:ia:openid4vp_presentation"), args.interactionTypesSupported)
     }
 
     // -----------------------------------------------------------------------

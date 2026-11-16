@@ -16,6 +16,14 @@
 
 package com.sphereon.openid.oid4vp.verifier.impl.config
 
+import com.sphereon.openid.oid4vp.verifier.spi.VerifierRequestObjectKeyMaterial
+import com.sphereon.openid.oid4vp.verifier.spi.VerifierRequestObjectCrypto
+import com.sphereon.oauth2.client.command.CreateSignedJarArgs
+import com.sphereon.core.api.service.StringResult
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.conf.PrincipalConfigService
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.context.ContextConfig
@@ -213,10 +221,40 @@ class VerifierSigningKeyNameSeamTest {
         assertFailsWith<IllegalArgumentException> { VerifierSignerBinding.Federation(ENTITY_IDENTIFIER, " ") }
     }
 
+    @Test
+    fun boundDeploymentMaterialIsAuthoritativeAndRefusalCannotUseExistingAmbientKey() = runTest {
+        val collaborators = realCollaborators()
+        provisionKey(collaborators.kms, SERVER_KEY_NAME)
+        val stored = collaborators.kms.getKeyResult(KeyInfo<Nothing>(alias = SERVER_KEY_NAME)).getOrThrow().key!!
+        val publicJwk = (stored.key as Jwk).toPublicKey()
+        var refuse = false
+        var reads = 0
+        val source = object : VerifierRequestObjectCrypto {
+            override suspend fun material(tenantId: String, verifierInstanceId: String, expectedKeyAlias: String): IdkResult<VerifierRequestObjectKeyMaterial, IdkError> {
+                assertEquals(TENANT_ID, tenantId); assertEquals(INSTANCE_ID, verifierInstanceId); assertEquals(SERVER_KEY_NAME, expectedKeyAlias)
+                reads++
+                return if (refuse) Err(IdkError.FORBIDDEN_ERROR(message = "deployment-refused")) else
+                    Ok(VerifierRequestObjectKeyMaterial(publicJwk, KeyInfo<Nothing>(alias = "deployment-reference", providerId = "deployment-provider")))
+            }
+            override suspend fun sign(tenantId: String, verifierInstanceId: String, expectedKeyAlias: String, args: CreateSignedJarArgs): IdkResult<StringResult, IdkError> =
+                Err(IdkError.FORBIDDEN_ERROR(message = "deployment-sign-refused"))
+        }
+        val provider = seamProvider(collaborators, FixedSigningKeyNameResolver(SERVER_KEY_NAME), crypto = source)
+        assertNotNull(provider.resolveSignerBinding(ClientIdScheme.DECENTRALIZED_IDENTIFIER))
+        assertEquals("deployment-reference", provider.resolveSigningKey().alias)
+        assertEquals(2, reads)
+        refuse = true
+        assertFailsWith<IllegalStateException> { provider.resolveSignerBinding(ClientIdScheme.DECENTRALIZED_IDENTIFIER) }
+        assertFailsWith<IllegalStateException> { provider.resolveSigningKey() }
+        // The valid native key remains present; neither refusal may fall back to it.
+        assertTrue(collaborators.kms.getKeyResult(KeyInfo<Nothing>(alias = SERVER_KEY_NAME)).isOk)
+    }
+
     private fun seamProvider(
         collaborators: Collaborators,
         resolver: VerifierSigningKeyNameResolver,
         properties: Map<String, Any> = PLANTED_ALIAS_PROPERTIES,
+        crypto: VerifierRequestObjectCrypto? = null,
     ): RegistryBackedOid4vpVerifierConfigProvider {
         val holder = DefaultOid4vpVerifierInstanceIdProvider()
         holder.setCurrentInstanceId(INSTANCE_ID)
@@ -227,6 +265,7 @@ class VerifierSigningKeyNameSeamTest {
             didProviderRegistry = collaborators.didProviderRegistry,
             instanceIdProvider = holder,
             signingKeyNameResolver = { resolver },
+            requestObjectCrypto = crypto?.let { selected -> { selected } },
         )
     }
 

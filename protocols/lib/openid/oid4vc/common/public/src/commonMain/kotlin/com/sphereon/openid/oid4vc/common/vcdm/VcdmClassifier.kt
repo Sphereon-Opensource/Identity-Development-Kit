@@ -77,6 +77,35 @@ object VcdmClassifier {
         return Ok(VcdmDocument(version, kind.value, prepared.value))
     }
 
+    /**
+     * The credential format for a credential secured by an embedded proof (Data Integrity):
+     * VCDM 1.1 is `ldp_vc`, VCDM 2.0 is `vc`. Returns null for any other version and for
+     * presentations.
+     */
+    fun embeddedProofCredentialFormat(document: VcdmDocument): CredentialFormat? {
+        if (document.kind != VcdmDocumentKind.CREDENTIAL) return null
+        return when (document.version) {
+            VcdmVersion.V1_1 -> CredentialFormat.LDP_VC
+            VcdmVersion.V2_0 -> CredentialFormat.VC
+            else -> null
+        }
+    }
+
+    /**
+     * Fails with [VcdmError.FormatVersionMismatch] when [format] is bound to a different VCDM
+     * version than [version], for example a VCDM 2.0 document offered as `ldp_vc`. Formats that
+     * do not pin a version always pass.
+     */
+    fun requireFormatMatchesVersion(
+        format: CredentialFormat,
+        version: VcdmVersion,
+    ): IdkResult<Unit, IdkError> =
+        if (format.isCompatibleWithVcdmVersion(version.value)) {
+            Ok(Unit)
+        } else {
+            failure(VcdmError.FormatVersionMismatch(format.value, format.vcdmVersion, version.value))
+        }
+
     fun classifyCompactJws(value: String): IdkResult<VcdmClassification, IdkError> {
         val parsed = StrictCompactJws.parse(value)
         if (parsed.isErr) return Err(parsed.error)
@@ -128,7 +157,7 @@ object VcdmClassifier {
             }
         val credentialFormat = when (version to kind.value) {
             VcdmVersion.V1_1 to VcdmDocumentKind.CREDENTIAL -> CredentialFormat.JWT_VC_JSON
-            VcdmVersion.V2_0 to VcdmDocumentKind.CREDENTIAL -> CredentialFormat.JWT_VC_JSON_LD
+            VcdmVersion.V2_0 to VcdmDocumentKind.CREDENTIAL -> CredentialFormat.VC_JWT
             else -> null
         }
         val presentationFormat = when (kind.value) {

@@ -133,6 +133,24 @@ class CredentialSubjectExtractorTest {
         assertEquals("did:example:fallback", subjects[0].value)
     }
 
+    @Test
+    fun vcPlusJwtReadsTheSubjectFromThePayloadRootNotFromAVcClaim() {
+        val root = buildJwt("""{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential"],"credentialSubject":{"id":"did:example:v2"}}""")
+        assertEquals(listOf("did:example:v2"), extractor.extractSubjects(CredentialFormat.VC_JWT, root).map { it.value })
+
+        // vc+jwt carries no `vc` claim: a VCDM 1.1 wrapper is not read as a VCDM 2.0 document
+        val wrapped = buildJwt("""{"vc":{"credentialSubject":{"id":"did:example:wrapped"}}}""")
+        assertTrue(extractor.extractSubjects(CredentialFormat.VC_JWT, wrapped).isEmpty())
+    }
+
+    @Test
+    fun jwtVcJsonLdIsVcdm11AndReadsTheVcClaim() {
+        val payload = """{"vc":{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential"],"credentialSubject":{"id":"did:example:ld11"}}}"""
+        assertEquals(listOf("did:example:ld11"), extractor.extractSubjects(CredentialFormat.JWT_VC_JSON_LD, buildJwt(payload)).map { it.value })
+        val root = buildJwt("""{"credentialSubject":{"id":"did:example:root"}}""")
+        assertTrue(extractor.extractSubjects(CredentialFormat.JWT_VC_JSON_LD, root).isEmpty())
+    }
+
     // -----------------------------------------------------------------------
     // mdoc — always empty
     // -----------------------------------------------------------------------

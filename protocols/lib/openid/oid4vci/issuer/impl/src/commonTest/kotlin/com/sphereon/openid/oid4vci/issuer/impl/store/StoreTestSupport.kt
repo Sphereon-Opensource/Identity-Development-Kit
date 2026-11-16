@@ -225,8 +225,7 @@ internal class SimpleTestKvStore : KvStoreVersioning {
 /**
  * Test KvStoreManager that always returns the same in-memory store.
  */
-internal class InMemoryTestKvStoreManager : KvStoreManager {
-    private val store: KvStore = SimpleTestKvStore()
+internal class InMemoryTestKvStoreManager(internal val store: KvStore = SimpleTestKvStore()) : KvStoreManager {
 
     override fun createFromKvStoreConfig(config: KvStoreConfigBase): KvStore = store
 

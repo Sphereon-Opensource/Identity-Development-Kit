@@ -173,6 +173,7 @@ internal class TokenEndpointRequestAuthenticator(
                         serverConfig = serversConfigProvider.serverConfig,
                         walletInstanceAttestation = verifiedAuth.walletInstanceAttestation,
                         clientAuthorization = verifiedAuth.clientAuthorization,
+                        clientAuthenticationMethod = verifiedAuth.method,
                     ),
                 clientAuthorization = verifiedAuth.clientAuthorization,
             ),

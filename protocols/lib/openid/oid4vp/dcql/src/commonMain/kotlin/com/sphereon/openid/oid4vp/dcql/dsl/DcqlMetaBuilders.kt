@@ -221,3 +221,52 @@ class LdpVcMetaScope {
             }
         }
 }
+
+// ============================================================================
+// W3C type_values Metadata Builder (jwt_vc_json-ld, vc, vc+jwt)
+// ============================================================================
+
+/**
+ * Builder scope for the other W3C credential formats whose Credential Query `meta` carries only
+ * `type_values`: `jwt_vc_json-ld` (VCDM 1.1), `vc` and `vc+jwt` (VCDM 2.0).
+ *
+ * Example:
+ * ```kotlin
+ * credential("degree") {
+ *     vc {
+ *         typeValues("VerifiableCredential", "OpenBadgeCredential")
+ *     }
+ * }
+ * ```
+ */
+@DcqlDslMarker
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("W3cVcMetaScope", exact = true)
+@JsExportCompat
+class W3cVcMetaScope internal constructor(private val format: String) {
+    private val typeValues = mutableListOf<List<String>>()
+
+    /**
+     * Sets acceptable credential type identifiers.
+     *
+     * @param types One or more type values (e.g., "VerifiableCredential", "OpenBadgeCredential")
+     */
+    fun typeValues(vararg types: String) {
+        require(types.isNotEmpty()) { "A type_values alternative must contain at least one type" }
+        typeValues.add(types.toList())
+    }
+
+    internal fun buildMeta(): JsonObject =
+        buildJsonObject {
+            require(typeValues.isNotEmpty() && typeValues.flatten().all { it.isNotEmpty() }) {
+                "$format requires non-empty type_values alternatives"
+            }
+            putJsonArray("type_values") {
+                typeValues.forEach { alternative ->
+                    add(kotlinx.serialization.json.buildJsonArray {
+                        alternative.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    })
+                }
+            }
+        }
+}

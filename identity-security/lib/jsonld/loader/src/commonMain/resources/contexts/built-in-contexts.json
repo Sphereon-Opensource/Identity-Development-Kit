@@ -1,6 +1,6 @@
 {
   "_comment": "Pinned bundle of canonical JSON-LD @context documents shipped with IDK. Generator (DefaultBuiltInContextRegistry) reads this manifest at build time and emits a Kotlin Map<iri, jsonContent>. Hashes are SHA-256 over the exact file bytes in this directory; regenerate after any update via 'sha256sum *.jsonld' in this directory.",
-  "_generatedAt": "2026-08-25",
+  "_generatedAt": "2026-11-05",
   "entries": [
     {
       "iri": "https://www.w3.org/2018/credentials/v1",
@@ -55,6 +55,24 @@
       "license": "UN/CEFACT publication terms (publicly published vocabulary, redistribution permitted for implementer use)",
       "fetchedAt": "2026-05-08",
       "description": "UN/CEFACT Transparency Protocol 0.7.0 vocabulary; shared @context across DPP, DCC, DTE, DFR, DIA credential types"
+    },
+    {
+      "iri": "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json",
+      "file": "openbadges-3.0.3.jsonld",
+      "sha256": "3d34f4d4ef1bce691106e63798beb5e7b862ba841423f5ee1e53ab7ddf3bca84",
+      "source": "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json",
+      "license": "1EdTech Specification Document License (https://www.1edtech.org/standards/specification-license): unmodified copy distributed with an implementing product, copyright 1EdTech Consortium, attribution kept; not covered by this project's Apache 2.0 licence",
+      "fetchedAt": "2026-11-04",
+      "description": "1EdTech Open Badges 3.0.3 context (upstream Last-Modified 2026-06-29, revision with endorsementJwt); second @context entry after VCDM 2.0"
+    },
+    {
+      "iri": "http://data.europa.eu/snb/model/context/edc-ap",
+      "file": "europass-edc-ap.jsonld",
+      "sha256": "fde0b3fd92e98a8870c173fb98baff361be6dd07e44653a9a5ac6c0fe626b411",
+      "source": "http://data.europa.eu/snb/model/context/edc-ap (redirects to the snb-model 20230928-0 distribution edc-ap-context.jsonld)",
+      "license": "European Commission reuse policy, CC BY 4.0 (Decision 2011/833/EU); the ELM repository copy is EUPL-1.2",
+      "fetchedAt": "2026-11-05",
+      "description": "European Learning Model Europass Digital Credential application profile context, exactly as served for its IRI (elm prefix http://data.europa.eu/snb/model/elm/); the ELM 3.3.1 dataset distribution file differs and is not what this IRI serves"
     }
   ]
 }

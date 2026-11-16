@@ -6,7 +6,10 @@ import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Named
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 
@@ -21,17 +24,33 @@ const val OAUTH2_ARTIFACT_CLOCK: String = "oauth2-artifact-clock"
  * advancing it from the platform monotonic source prevents a backwards NTP/VM clock correction
  * from extending those lifetimes. A process restart deliberately re-anchors to the current wall
  * clock so persisted absolute instants remain meaningful.
+ *
+ * Instants stamped from the wall clock, such as a token's or a session's issue time, must never
+ * lie in this clock's future. The anchored monotonic reading alone does not guarantee that: the
+ * wall clock advances in ticks, so the anchor can be up to one tick behind, and the wall clock
+ * runs at a slightly different rate than the monotonic source while it is being disciplined.
+ * Each reading therefore takes the lead of the wall clock over the monotonic reading into
+ * account. That lead only grows: a forward wall correction moves this clock forward, which can
+ * only shorten a lifetime, and a backward one is ignored.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class MonotonicOAuth2ArtifactClock(
-    wallClock: Clock = Clock.System,
+    private val wallClock: Clock = Clock.System,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
 ) : Clock {
-    // The mark is taken before the wall clock is read, so this clock is never behind the wall clock by the gap between the two reads.
-    // Instants stamped from the wall clock, such as a session's creation time, then never lie in this clock's future.
     private val anchorMark = timeSource.markNow()
     private val anchorInstant = wallClock.now()
+    private val wallLeadNanos = AtomicLong(0L)
 
-    override fun now(): Instant = anchorInstant + anchorMark.elapsedNow()
+    override fun now(): Instant {
+        val monotonic = anchorInstant + anchorMark.elapsedNow()
+        val wallLead = (wallClock.now() - monotonic).inWholeNanoseconds
+        while (true) {
+            val lead = wallLeadNanos.load()
+            if (wallLead <= lead) return monotonic + lead.nanoseconds
+            if (wallLeadNanos.compareAndSet(lead, wallLead)) return monotonic + wallLead.nanoseconds
+        }
+    }
 }
 
 /**

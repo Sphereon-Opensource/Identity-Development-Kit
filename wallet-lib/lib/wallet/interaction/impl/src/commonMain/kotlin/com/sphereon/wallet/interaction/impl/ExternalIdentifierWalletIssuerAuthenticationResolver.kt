@@ -2,9 +2,12 @@
 package com.sphereon.wallet.interaction.impl
 
 import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.generateJwkThumbprint
+import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
 import com.sphereon.crypto.resolution.AdditionalIdentifierLookup
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierCidOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwksUrlOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierResult
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierService
@@ -18,6 +21,7 @@ import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.admitForIssuer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
@@ -46,12 +50,25 @@ class ExternalIdentifierWalletIssuerAuthenticationResolver(
         }
         if (normalized.isEmpty()) return null
         val kids = normalized.mapNotNull { it["kid"]?.toString() }
-        if (kids.size != normalized.size || kids.distinct().size != kids.size) return null
+        if (kids.distinct().size != kids.size) return null
+        val hasCompleteJoseKeyIds = normalized.all {
+            val kid = it["kid"] as? JsonPrimitive
+            kid?.isString == true && kid.content.isNotBlank()
+        }
+        val publicKeys = normalized.map { value -> runCatching { Jwk.fromJsonObject(value) }.getOrNull() ?: return null }
+        val diPublicKeys = if (requestedIssuer.startsWith("https://", ignoreCase = true)) {
+            cidPublicKeyProjection(requestedIssuer, publicKeys)
+        } else {
+            null
+        }
+        val joseKeys = if (hasCompleteJoseKeyIds) normalized else emptyList()
+        if (joseKeys.isEmpty() && diPublicKeys.isNullOrEmpty()) return null
 
         return WalletIssuerAuthenticationResult(
             issuer = requestedIssuer,
-            trustedJwks = kotlinx.serialization.json.buildJsonObject { put("keys", kotlinx.serialization.json.JsonArray(normalized)) },
+            trustedJwks = kotlinx.serialization.json.buildJsonObject { put("keys", kotlinx.serialization.json.JsonArray(joseKeys)) },
             provenance = provenance,
+            credentialIssuerPublicKeys = diPublicKeys,
         ).admitForIssuer(requestedIssuer)
     }
 
@@ -227,14 +244,24 @@ class ExternalIdentifierWalletIssuerAuthenticationResolver(
             actual.trustAnchors == expected.trustAnchors
 
     private fun rawExternalKey(key: JwkType, resolvedKid: String?): JsonObject? {
-        val kid = resolvedKid ?: key.kid ?: return null
-        if (kid.isBlank()) return null
+        val kid = resolvedKid ?: key.kid
+        if (kid != null && kid.isBlank()) return null
         val encoded = Json.encodeToJsonElement(com.sphereon.crypto.core.jose.Jwk.serializer(), com.sphereon.crypto.core.jose.Jwk.from(key)).jsonObject
         return buildJsonObject {
             encoded.forEach { (name, value) -> put(name, value) }
-            put("kid", kid)
+            kid?.let { put("kid", it) }
         }
     }
+
+    private fun cidPublicKeyProjection(issuer: String, keys: List<Jwk>): List<Jwk>? =
+        runCatching {
+            VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(issuer, keys)
+                .entriesForController(issuer)
+                .mapNotNull { entry ->
+                    (entry.identifierOpts as? ExternalIdentifierCidOpts)?.admittedPublicKey?.let { Jwk.from(it) }
+                }
+                .takeIf { admittedKeys -> admittedKeys.isNotEmpty() }
+        }.getOrNull()
 
     private fun JwkType.hasCertificateMaterial(): Boolean =
         x5c != null || x5t != null || x5u != null || x5t_S256 != null

@@ -263,10 +263,28 @@ class ParseTokenRequestCommandImplTest {
 
             // Then
             // Note: The implementation allows anonymous client authentication when no client_id is provided
-            // This will be rejected later during client verification, not during parsing
+            // This will be rejected later by the grant handler (invalid_client), not during parsing
             assertTrue(result.isOk)
             val request = result.value
-            assertEquals("", request.clientId)
+            assertNull(request.clientId)
+        }
+
+    @Test
+    fun aPreAuthorizedCodeRequestWithoutClientIdParsesToAnAbsentClientId() =
+        runTest {
+            // OID4VCI 1.0 §6.1: an anonymous wallet may redeem a pre-authorized code without client_id. The absence is
+            // modelled as null, never as an empty client identifier.
+            val requestBody =
+                mapOf(
+                    "grant_type" to listOf("urn:ietf:params:oauth:grant-type:pre-authorized_code"),
+                    "pre-authorized_code" to listOf("PRE_AUTH_CODE_1"),
+                )
+
+            val result = command.execute(ParseTokenRequestArgs(requestBody, emptyMap()))
+
+            assertTrue(result.isOk)
+            assertNull(result.value.clientId)
+            assertEquals(ClientAuthenticationConfig.Anonymous, result.value.clientAuthentication)
         }
 
     // ========================================================================

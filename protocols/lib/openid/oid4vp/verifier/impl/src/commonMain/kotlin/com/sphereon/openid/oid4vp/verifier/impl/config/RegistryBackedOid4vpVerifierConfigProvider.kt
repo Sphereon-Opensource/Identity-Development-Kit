@@ -16,6 +16,8 @@
 
 package com.sphereon.openid.oid4vp.verifier.impl.config
 
+import kotlin.jvm.JvmOverloads
+import com.sphereon.openid.oid4vp.verifier.spi.VerifierRequestObjectCrypto
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.crypto.core.kms.KeyManagerService
 import com.sphereon.crypto.resolution.managed.ManagedIdentifierService
@@ -68,13 +70,14 @@ import dev.zacsweers.metro.binding
     replaces = [ConfigDrivenRequestObjectSigningConfig::class],
 )
 @ExposeImplBinding
-class RegistryBackedOid4vpVerifierConfigProvider(
+class RegistryBackedOid4vpVerifierConfigProvider @JvmOverloads constructor(
     execution: SessionExecution,
     managedIdentifierService: ManagedIdentifierService,
     kms: KeyManagerService,
     didProviderRegistry: DidProviderRegistry,
     private val instanceIdProvider: Oid4vpVerifierInstanceIdProvider,
     signingKeyNameResolver: Provider<VerifierSigningKeyNameResolver>? = null,
+    requestObjectCrypto: Provider<VerifierRequestObjectCrypto>? = null,
 ) : AbstractConfigOid4vpVerifierConfigProvider(
         execution = execution,
         managedIdentifierService = managedIdentifierService,
@@ -82,6 +85,7 @@ class RegistryBackedOid4vpVerifierConfigProvider(
         didProviderRegistry = didProviderRegistry,
         instanceIdProvider = { instanceIdProvider.currentInstanceId() },
         signingKeyNameResolver = signingKeyNameResolver,
+        requestObjectCrypto = requestObjectCrypto,
         namespaceProvider = {
             instanceIdProvider
                 .currentInstanceId()

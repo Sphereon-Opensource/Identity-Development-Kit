@@ -126,6 +126,11 @@ data class CredentialOfferTemplate(
     @SerialName("initial_connector_fields")
     @JsExportIgnoreCompat
     val initialConnectorFields: Map<String, JsonElement> = emptyMap(),
+    /** Server-set lifecycle context, replayed with the offer. Stored with the session, never read from a request. */
+    @SerialName("trusted_context")
+    @JsExportIgnoreCompat
+    val trustedContext: com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext =
+        com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext.EMPTY,
     @SerialName("offer_ttl_seconds")
     val offerTtlSeconds: Long = 600,
     val scheme: String? = null,

@@ -2,6 +2,8 @@
 
 import org.jetbrains.kotlin.gradle.targets.js.testing.KotlinJsTest
 
+apply(from = rootProject.file("gradle/idk-js-lock-profile.gradle.kts"))
+
 val sphereonBuildProfile = (System.getenv("SPHEREON_BUILD_PROFILE")
     ?: System.getProperty("sphereon.build.profile"))?.trim()?.lowercase()
 
@@ -9,6 +11,16 @@ if (sphereonBuildProfile == "forms") {
     plugins.withType<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsRootPlugin> {
         extensions.configure<org.jetbrains.kotlin.gradle.targets.js.npm.NpmExtension> {
             lockFileDirectory.set(rootProject.layout.projectDirectory.dir("kotlin-js-store/forms"))
+        }
+    }
+}
+
+if (System.getenv("IDK_JS_LOCK_PROFILE")?.trim()?.lowercase() == "local-source") {
+    plugins.withType<org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsRootPlugin> {
+        extensions.configure<org.jetbrains.kotlin.gradle.targets.js.npm.NpmExtension> {
+            val lockDirectory = rootProject.extensions.extraProperties.get("idkJsLockProfileLockDirectory")
+                as String
+            lockFileDirectory.set(rootProject.layout.projectDirectory.dir(lockDirectory))
         }
     }
 }

@@ -40,6 +40,20 @@ data class VcdmDataIntegrityVerificationResult(
     val proofCount: Int,
     /** Distinct controllers established by successful verification-method resolution. */
     val authenticatedControllers: Set<String> = emptySet(),
+    /**
+     * Per-proof metadata from methods that were actually resolved, authorized for that proof's
+     * purpose, and cryptographically verified. The list preserves proof order and is deliberately
+     * separate from [authenticatedControllers], which loses per-proof method and purpose binding.
+     */
+    @Transient
+    val authenticatedProofs: List<AuthenticatedDataIntegrityProof> = emptyList(),
+)
+
+/** A proof's method, controller and purpose after successful Data Integrity verification. */
+data class AuthenticatedDataIntegrityProof(
+    val verificationMethod: String,
+    val authenticatedController: String,
+    val proofPurpose: ProofPurpose,
 )
 
 /**

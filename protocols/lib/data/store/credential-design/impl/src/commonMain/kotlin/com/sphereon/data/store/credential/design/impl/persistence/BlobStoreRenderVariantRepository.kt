@@ -20,7 +20,9 @@ package com.sphereon.data.store.credential.design.impl.persistence
 
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
+import com.sphereon.data.store.credential.design.impl.DefaultCredentialDesignService.Companion.CREDENTIAL_DESIGN_STORE_ID_KEY
 import com.sphereon.data.store.credential.design.model.DesignFilter
 import com.sphereon.data.store.credential.design.model.RenderVariantRecord
 import com.sphereon.data.store.credential.design.persistence.RenderVariantRepository
@@ -44,7 +46,10 @@ import kotlin.uuid.Uuid
 @ContributesBinding(SessionScope::class, binding = binding<RenderVariantRepository>())
 class BlobStoreRenderVariantRepository(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : RenderVariantRepository {
+    private fun designStoreId(): String = storeIds.requireStoreId(CREDENTIAL_DESIGN_STORE_ID_KEY)
+
     private val json = BlobStoreJson
 
     private fun metaPath(id: Uuid): String = "vc-designs/_meta/render-variants/$id/record.json"
@@ -55,7 +60,7 @@ class BlobStoreRenderVariantRepository(
         tenantId: String,
         id: Uuid,
     ): RenderVariantRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        val result = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = metaPathById(id), tenantId = tenantId))
         if (result.isErr) {
             return null
         }
@@ -68,7 +73,7 @@ class BlobStoreRenderVariantRepository(
     ): List<RenderVariantRecord> {
         val listResult =
             blobService.listBlobs(
-                BlobInfo(path = "vc-designs/_meta/render-variants/", tenantId = tenantId),
+                BlobInfo(storeId = designStoreId(), path = "vc-designs/_meta/render-variants/", tenantId = tenantId),
                 ListOptions(prefix = "vc-designs/_meta/render-variants/", recursive = true, maxResults = 1000),
             )
         if (listResult.isErr) {
@@ -81,7 +86,7 @@ class BlobStoreRenderVariantRepository(
             if (!path.endsWith("/record.json") || path.contains("/_by-id/")) {
                 continue
             }
-            val blob = blobService.getBlob(BlobInfo(path = path, tenantId = tenantId))
+            val blob = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = path, tenantId = tenantId))
             if (blob.isErr) {
                 continue
             }
@@ -96,11 +101,11 @@ class BlobStoreRenderVariantRepository(
     override suspend fun create(record: RenderVariantRecord): RenderVariantRecord {
         val data = json.encodeToString(record).encodeToByteArray()
         blobService.storeBlob(
-            target = BlobInfo(path = metaPath(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPath(record.id), tenantId = record.tenantId),
             data = data,
         )
         blobService.storeBlob(
-            target = BlobInfo(path = metaPathById(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPathById(record.id), tenantId = record.tenantId),
             data = data,
         )
         return record
@@ -115,8 +120,8 @@ class BlobStoreRenderVariantRepository(
         id: Uuid,
     ): Boolean {
         val existing = findById(tenantId, id) ?: return false
-        blobService.deleteBlob(BlobInfo(path = metaPath(existing.id), tenantId = tenantId))
-        blobService.deleteBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = designStoreId(), path = metaPath(existing.id), tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = designStoreId(), path = metaPathById(id), tenantId = tenantId))
         return true
     }
 

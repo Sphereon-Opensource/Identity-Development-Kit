@@ -48,7 +48,7 @@ class AssetModelSerializationTest {
                 integrity = "sha256-AAAA",
                 altText = "Logo",
                 contentType = "image/png",
-                localBlob = BlobInfo(path = "assets/acme/brand/by-hash/abc", tenantId = "acme"),
+                localBlob = BlobInfo(storeId = "default", path = "assets/acme/brand/by-hash/abc", tenantId = "acme"),
             )
         val encoded = json.encodeToString(AssetReference.serializer(), reference)
         val decoded = json.decodeFromString(AssetReference.serializer(), encoded)
@@ -58,9 +58,20 @@ class AssetModelSerializationTest {
             json.decodeFromString(
                 AssetReference.serializer(),
                 """{"uri":"/public/assets/acme/brand/abc.png","integrity":"sha256-AAAA","altText":"Logo",""" +
-                    """"contentType":"image/png","localBlob":{"path":"assets/acme/brand/by-hash/abc","tenantId":"acme"}}""",
+                    """"contentType":"image/png","localBlob":{"storeId":"default","path":"assets/acme/brand/by-hash/abc","tenantId":"acme"}}""",
             ),
         )
+    }
+
+    /** A reference persisted before blob references named their store cannot select one; it reads back as absent. */
+    @Test
+    fun assetReference_withStoreLessLegacyLocalBlobDecodesWithoutIt() {
+        val decoded =
+            json.decodeFromString(
+                AssetReference.serializer(),
+                """{"uri":"/public/assets/acme/brand/abc.png","localBlob":{"path":"assets/acme/brand/by-hash/abc","tenantId":"acme"}}""",
+            )
+        assertEquals(AssetReference(uri = "/public/assets/acme/brand/abc.png"), decoded)
     }
 
     @Test

@@ -99,7 +99,7 @@ dependencies {
     implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.core)
 
     // Logging for the demo.
-    implementation("ch.qos.logback:logback-classic:1.4.11")
+    implementation(sphereonlib.ch.qos.logback.classic)
 
     // ----- Test -----
     testImplementation(sphereonlib.io.ktor.server.test.host)

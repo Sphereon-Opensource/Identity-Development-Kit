@@ -64,10 +64,11 @@ sealed interface DcqlError : IdkErrorType {
      * Valid formats (OpenID4VP 1.0):
      * - "dc+sd-jwt" (SD-JWT VC)
      * - "mso_mdoc" (ISO mDoc)
-     * - "jwt_vc_json" (W3C VC JWT)
-     * - "ldp_vc" (W3C VC with Linked Data Proofs)
+     * - "jwt_vc_json", "jwt_vc_json-ld" (VCDM 1.1 VC JWT)
+     * - "ldp_vc" (VCDM 1.1 VC with Data Integrity or holder-bound VP)
+     * - "vc" (VCDM 2.0 VC with Data Integrity or holder-bound VP)
+     * - "vc+jwt" (VCDM 2.0 VC-JOSE-COSE JWS)
      * - "jwt_vp" (JWT VP)
-     * - "ldp_vc" (W3C Data Integrity VC or holder-bound VP)
      */
     data class InvalidFormat(
         val format: String,

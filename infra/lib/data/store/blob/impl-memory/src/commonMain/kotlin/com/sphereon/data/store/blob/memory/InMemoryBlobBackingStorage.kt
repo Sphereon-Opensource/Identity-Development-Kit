@@ -22,8 +22,11 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
+import kotlinx.coroutines.sync.withLock
 
 data class InMemoryBlobPartitionKey(
     val storeId: String,
@@ -63,6 +66,7 @@ data class InMemoryStoredBlob(
 data class InMemoryBlobPartition(
     internal val mutex: Mutex = Mutex(),
     internal val blobs: MutableMap<String, InMemoryStoredBlob> = mutableMapOf(),
+    internal val revisions: MutableMap<String, Long> = mutableMapOf(),
 )
 
 @OptIn(ExperimentalObjCName::class)
@@ -70,9 +74,9 @@ data class InMemoryBlobPartition(
 interface InMemoryBlobBackingStorage {
     fun getPartition(partitionKey: InMemoryBlobPartitionKey): InMemoryBlobPartition
 
-    fun removePartition(partitionKey: InMemoryBlobPartitionKey): Boolean
+    suspend fun removePartition(partitionKey: InMemoryBlobPartitionKey): Boolean
 
-    fun clearAll()
+    suspend fun clearAll()
 }
 
 @Inject
@@ -81,13 +85,35 @@ interface InMemoryBlobBackingStorage {
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("InMemoryBlobBackingStorageImpl", exact = true)
 class InMemoryBlobBackingStorageImpl : InMemoryBlobBackingStorage {
+    private val partitionLock = SynchronizedObject()
     private val partitions = mutableMapOf<InMemoryBlobPartitionKey, InMemoryBlobPartition>()
 
-    override fun getPartition(partitionKey: InMemoryBlobPartitionKey): InMemoryBlobPartition = partitions.getOrPut(partitionKey) { InMemoryBlobPartition() }
+    override fun getPartition(partitionKey: InMemoryBlobPartitionKey): InMemoryBlobPartition = synchronized(partitionLock) {
+        partitions.getOrPut(partitionKey) { InMemoryBlobPartition() }
+    }
 
-    override fun removePartition(partitionKey: InMemoryBlobPartitionKey): Boolean = partitions.remove(partitionKey) != null
+    /** Removes stored blobs but retains the partition object and revision high-water for live store references. */
+    override suspend fun removePartition(partitionKey: InMemoryBlobPartitionKey): Boolean {
+        val partition = synchronized(partitionLock) { partitions[partitionKey] } ?: return false
+        partition.mutex.withLock {
+            partition.blobs.clear()
+            // Keep per-path revisions so a stale conditional write cannot succeed after removal/recreation.
+        }
+        return true
+    }
 
-    override fun clearAll() {
-        partitions.clear()
+    /**
+     * Clears each partition present in the registry snapshot, one partition lock at a time.
+     * Operations on other partitions may proceed between clears, so this is not a global atomic barrier.
+     * Partition identities and revision high-water marks are retained.
+     */
+    override suspend fun clearAll() {
+        val snapshot = synchronized(partitionLock) { partitions.values.toList() }
+        for (partition in snapshot) {
+            partition.mutex.withLock {
+                partition.blobs.clear()
+                // Keep high-water revisions for existing store references and future lookups.
+            }
+        }
     }
 }

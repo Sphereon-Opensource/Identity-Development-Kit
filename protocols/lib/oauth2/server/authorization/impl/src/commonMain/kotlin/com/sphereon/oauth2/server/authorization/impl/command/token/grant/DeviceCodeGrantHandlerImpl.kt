@@ -78,7 +78,7 @@ class DeviceCodeGrantHandlerImpl(
         params: GrantParameters,
         context: GrantContext,
     ): IdkResult<TokenResponse, IdkError> {
-        val tokenRequest = context.tokenRequest
+        val clientId = context.requireClientId().getOrElse { error -> return Err(error) }
         val applied = context.applied
         val proofJkt = context.proofJkt
         val certThumbprint = context.certThumbprintS256
@@ -90,7 +90,7 @@ class DeviceCodeGrantHandlerImpl(
                 .execute(
                     VerifyDeviceCodeGrantArgs(
                         deviceCode = deviceParams.deviceCode,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         now = clock.now(),
                     ),
                 ).getOrElse { error -> return Err(error) }
@@ -108,7 +108,7 @@ class DeviceCodeGrantHandlerImpl(
         // metadata that must ride the token as claims. Device-flow enrollment for infrastructure
         // clients such as hand-off screens relies on both: the screen never sends audience or
         // claim parameters itself, so everything derives from its registration.
-        val registeredClient = clientRegistry.getClient(tokenRequest.clientId).getOrNull()
+        val registeredClient = clientRegistry.getClient(clientId).getOrNull()
         val audience = verified.audience?.takeIf { it.isNotEmpty() }
             ?: registeredClient?.defaultAccessTokenAudience?.let { listOf(it) }
             ?: emptyList()
@@ -119,7 +119,7 @@ class DeviceCodeGrantHandlerImpl(
                 .execute(
                     CreateAccessTokenArgs(
                         subject = verified.subject,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         scope = grantedScope,
                         audience = audience,
                         dpopJkt = deviceBoundJkt,
@@ -143,7 +143,7 @@ class DeviceCodeGrantHandlerImpl(
                     .execute(
                         CreateRefreshTokenArgs(
                             subject = verified.subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             scope = grantedScope,
                             dpopJkt = deviceBoundJkt,
                             authTime = authTimeEpochSeconds,
@@ -162,7 +162,7 @@ class DeviceCodeGrantHandlerImpl(
                     .execute(
                         CreateIdTokenArgs(
                             subject = verified.subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             authTime = authTimeEpochSeconds,
                             accessToken = accessToken.value,
                             sessionId = verified.sessionId,

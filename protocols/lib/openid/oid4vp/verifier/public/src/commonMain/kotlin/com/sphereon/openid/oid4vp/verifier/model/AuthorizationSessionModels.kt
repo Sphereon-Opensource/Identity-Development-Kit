@@ -206,6 +206,7 @@ data class AuthorizationSession(
      * post-completion destination has nowhere else to live.
      */
     val directPostResponseRedirectUri: String? = null,
+    val iaeChallengeEndpoint: String? = null,
     /**
      * Optional one-time invitation token bound to this verifier session at create
      * time. Carried forward into [com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs.boundInvitationToken]

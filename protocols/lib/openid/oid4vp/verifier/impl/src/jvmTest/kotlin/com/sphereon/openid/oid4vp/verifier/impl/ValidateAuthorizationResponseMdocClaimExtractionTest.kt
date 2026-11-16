@@ -261,6 +261,10 @@ class ValidateAuthorizationResponseMdocClaimExtractionTest {
 
             val command =
                 ValidateAuthorizationResponseCommandImpl(
+            parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(setup.execution),
+            verifyTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.VerifyTransactionDataCommandImpl(
+                com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(setup.execution), setup.execution,
+            ),
                     execution = setup.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     verifyHolderBindingCommand = AlwaysValidHolderBindingCommandForMdoc,
@@ -285,6 +289,9 @@ class ValidateAuthorizationResponseMdocClaimExtractionTest {
                     credentialTrustValidators = emptySet(),
                     businessAuthorizations = emptySet(),
                     credentialTypeMatcher = com.sphereon.openid.oid4vp.verifier.impl.testutil.testCredentialTypeMatcher(),
+                    coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
+                    coseCryptoService = CoseCryptoServiceImpl(),
+                    identifierService = (setup.sessionContext.graph as com.sphereon.crypto.resolution.IdentifierService.Graph).identifierService,
                 )
 
             val projection = command.extractClaimProjections(presentation, CredentialFormat.MSO_MDOC).value.single()
@@ -307,6 +314,10 @@ class ValidateAuthorizationResponseMdocClaimExtractionTest {
             val setup = Setup(this)
             val command =
                 ValidateAuthorizationResponseCommandImpl(
+            parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(setup.execution),
+            verifyTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.VerifyTransactionDataCommandImpl(
+                com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(setup.execution), setup.execution,
+            ),
                     execution = setup.execution,
                     authorizationSessionStore = TestAuthorizationSessionStore(),
                     verifyHolderBindingCommand = AlwaysValidHolderBindingCommandForMdoc,
@@ -331,6 +342,9 @@ class ValidateAuthorizationResponseMdocClaimExtractionTest {
                     credentialTrustValidators = emptySet(),
                     businessAuthorizations = emptySet(),
                     credentialTypeMatcher = com.sphereon.openid.oid4vp.verifier.impl.testutil.testCredentialTypeMatcher(),
+                    coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
+                    coseCryptoService = CoseCryptoServiceImpl(),
+                    identifierService = (setup.sessionContext.graph as com.sphereon.crypto.resolution.IdentifierService.Graph).identifierService,
                 )
 
             // Valid base64url ("notcbor") but not a CBOR DeviceResponse: refused, never an empty claims map.

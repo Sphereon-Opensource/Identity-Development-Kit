@@ -166,6 +166,24 @@ sealed interface VcdmError : IdkErrorType {
         override val meta: Map<String, Any?> = mapOf("parameter" to parameter, "reason" to reason)
     }
 
+    /** A credential format identifier was used with a VCDM version it does not carry. */
+    data class FormatVersionMismatch(
+        val format: String,
+        val formatVersion: String?,
+        val documentVersion: String,
+    ) : VcdmError {
+        override val category: ErrorCategory = ErrorCategory.VALIDATION
+        override val code: String = "VCDM_FORMAT_VERSION_MISMATCH"
+        override val message: IdkError.Message =
+            IdkError.Message(
+                i18nKey = "com.sphereon.openid.oid4vc.common.vcdm.error.format-version-mismatch",
+                i18nParams = mapOf("format" to format, "formatVersion" to formatVersion, "documentVersion" to documentVersion),
+                defaultMessage = "Credential format '$format' carries VCDM ${formatVersion ?: "?"} but the document is VCDM $documentVersion",
+            )
+        override val meta: Map<String, Any?> =
+            mapOf("format" to format, "formatVersion" to formatVersion, "documentVersion" to documentVersion)
+    }
+
     data class UnsupportedSecuringAlgorithm(
         val algorithm: String?,
     ) : VcdmError {

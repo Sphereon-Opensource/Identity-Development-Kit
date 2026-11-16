@@ -28,6 +28,9 @@ import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import okio.Path.Companion.toPath
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -38,6 +41,18 @@ import kotlin.native.ObjCName
 @ObjCName("FileSystemBlobStoreFactoryImpl", exact = true)
 class FileSystemBlobStoreFactoryImpl : BlobStoreFactory {
     override val backendId: String = BlobStoreBackends.FILESYSTEM
+
+    override suspend fun prepare(config: BlobStoreConfigBase, execution: SessionExecution?): BlobStore {
+        val typed = config as? FileSystemBlobStoreConfig
+            ?: throw IllegalArgumentException("Filesystem storage requires typed configuration")
+        require(typed.atomicLayout == null || typed.atomicPreparation == null) { "Specify either a committed receipt or preparation inputs" }
+        val receipt = typed.atomicLayout ?: typed.atomicPreparation?.let { GenericFileSystemLayoutOwner().prepare(typed.rootDir, it) }
+        if (receipt != null) {
+            val verified = SqliteFileSystemAtomicMigration().verify(receipt)
+            require(verified.isOk) { "Filesystem layout receipt verification failed" }
+        }
+        return create(typed.copy(atomicLayout = receipt, atomicPreparation = null), execution)
+    }
 
     override fun create(
         config: BlobStoreConfigBase,
@@ -54,6 +69,33 @@ class FileSystemBlobStoreFactoryImpl : BlobStoreFactory {
                 )
         require(typedConfig.rootDir.isNotBlank()) {
             "Filesystem blob store config '${config.id}' must have a non-blank 'rootDir'"
+        }
+        require(typedConfig.atomicPreparation == null) { "Filesystem preparation must run before factory create" }
+        typedConfig.atomicLayout?.let { receipt ->
+            require(supportsPlatformFileLock()) { "Atomic SQLite filesystem storage is unavailable on this platform" }
+            val target = receipt.atomicRootDir.toPath()
+            val fs = defaultFileSystem()
+            val legacyRoot = typedConfig.rootDir.toPath()
+            val canonicalLegacyRoot = if (fs.metadataOrNull(legacyRoot) != null) {
+                fs.canonicalize(legacyRoot).toString()
+            } else {
+                // A completed migration can remove its empty legacy directory. Reopen only
+                // when the configured path still resolves to the exact recorded location;
+                // never create a missing source as a side effect of receipt reuse.
+                val parent = requireNotNull(legacyRoot.parent) { "Atomic layout legacy root must have a parent" }
+                (fs.canonicalize(parent) / legacyRoot.name).toString()
+            }
+            require(canonicalLegacyRoot == receipt.legacyRootDir) {
+                "Atomic layout legacy root does not match configured root"
+            }
+            require(fs.metadata(target).isDirectory && fs.metadata(target).symlinkTarget == null && fs.canonicalize(target).toString() == receipt.atomicRootDir)
+            val database = target / "blobs.sqlite"
+            require(fs.metadata(database).isRegularFile && fs.metadata(database).symlinkTarget == null)
+            requireSafeSqliteRollbackSidecars(database.toString())
+            require(readAtomicBlobLayoutReadOnly(database.toString()) == AtomicBlobLayout(receipt.legacyRootDir, receipt.atomicRootDir, receipt.migrationId, receipt.manifestSha256, Json.encodeToString(receipt.excludedPrefixes))) {
+                "Atomic layout receipt does not match its authority"
+            }
+            return SqliteAtomicBlobStore(receipt)
         }
         return FileSystemBlobStore(
             rootDir = typedConfig.rootDir,

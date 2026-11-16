@@ -16,8 +16,18 @@
 
 package com.sphereon.openid.oid4vci.issuer.impl.format
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.statuslist.StatusListBinding
+import com.sphereon.statuslist.StatusListSpec
+import com.sphereon.statuslist.spi.CredentialStatusEnricher
+import com.sphereon.statuslist.spi.ReservedStatus
+import com.sphereon.statuslist.spi.StatusClaimMergeTarget
+import com.sphereon.statuslist.spi.StatusEnrichmentContext
+import com.sphereon.statuslist.spi.StatusReservationHandle
+import dev.zacsweers.metro.Provider
+import kotlinx.serialization.json.jsonArray
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.jose.jws.JwsJsonFlattened
 import com.sphereon.crypto.jose.jws.JwsJsonGeneral
@@ -35,6 +45,7 @@ import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -555,6 +566,20 @@ class JwtVcJsonFormatHandlerTest {
         }
 
     @Test
+    fun refusesPreparedCredentialInsteadOfIgnoringIt() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val result =
+                JwtVcJsonFormatHandler((jwtService).asSignatureServiceFixture(), TestKmsMock(), StubIssuerKeyIdResolver).issueCredential(
+                    makeRequest("jwt_vc_json"),
+                    makeContext(makeConfig("jwt_vc_json")).copy(preparedCredential = buildJsonObject { put("type", "VerifiableCredential") }),
+                )
+            assertTrue(result.isErr)
+            assertEquals("invalid_prepared_credential", result.error.code)
+            assertNull(jwtService.lastArgs)
+        }
+
+    @Test
     fun rejectsNonUriCredentialId() =
         runTest {
             val jwtService = RecordingJwtService()
@@ -566,6 +591,275 @@ class JwtVcJsonFormatHandlerTest {
             assertTrue(result.isErr)
             assertEquals("invalid_vcdm_identifier", result.error.code)
             assertNull(jwtService.lastArgs)
+        }
+
+    // --- governed credential transformer (VCDM 1.1 JWT: the inner `vc` document is transformed before it is wrapped) ---
+
+    private val governedFrom = Instant.parse("2099-01-01T00:00:00Z")
+    private val governedUntil = Instant.parse("2100-01-01T00:00:00Z")
+
+    private class CountingStatusEnricher : CredentialStatusEnricher {
+        val handle = StatusReservationHandle("status-list", 5)
+        var reserveCalls = 0
+        var boundCredentialId: String? = null
+
+        override suspend fun reserve(context: StatusEnrichmentContext): IdkResult<ReservedStatus, IdkError> {
+            reserveCalls++
+            return Ok(
+                ReservedStatus(
+                    handle = handle,
+                    claim = buildJsonObject {
+                        put("id", "https://issuer.example/status#5")
+                        put("type", "BitstringStatusListEntry")
+                        put("statusPurpose", "revocation")
+                        put("statusListIndex", "5")
+                        put("statusListCredential", "https://issuer.example/status")
+                    },
+                    mergeTarget = StatusClaimMergeTarget.VC_CREDENTIAL_STATUS,
+                ),
+            )
+        }
+
+        override suspend fun bind(handle: StatusReservationHandle, credentialId: String?, credentialHash: String?): IdkResult<Unit, IdkError> {
+            boundCredentialId = credentialId
+            return Ok(Unit)
+        }
+
+        override suspend fun cancel(handle: StatusReservationHandle): IdkResult<Unit, IdkError> = Ok(Unit)
+    }
+
+    private fun governedContext(
+        transformer: com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedCredentialTransformer? = null,
+        credentialId: String? = "https://example.com/credentials/7",
+    ) = makeContext(makeConfig("jwt_vc_json"), attributes = emptyMap()).copy(
+        credentialId = credentialId,
+        validFrom = governedFrom,
+        validUntil = governedUntil,
+        credentialSubjects = listOf(buildJsonObject { put("id", "https://example.com/subjects/alice"); put("name", "Alice") }),
+        holderDid = "did:example:holder",
+        governedCredentialTransformer = transformer,
+    )
+
+    private fun withSubjectClaim(unsigned: JsonObject, key: String, value: String): JsonObject =
+        JsonObject(
+            unsigned + mapOf("credentialSubject" to JsonObject(unsigned["credentialSubject"]!!.jsonObject + mapOf(key to JsonPrimitive(value)))),
+        )
+
+    private fun handlerFor(jwtService: RecordingJwtService, enricher: CredentialStatusEnricher? = null) =
+        JwtVcJsonFormatHandler(
+            (jwtService).asSignatureServiceFixture(),
+            TestKmsMock(),
+            StubIssuerKeyIdResolver,
+            enricher?.let { Provider { it } },
+        )
+
+    @Test
+    fun aGovernedTransformerRewritesTheVcWhileJwtClaimsStayAuthoritative() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val seen = mutableListOf<Pair<JsonObject, com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext>>()
+            val result =
+                handlerFor(jwtService).issueCredential(
+                    makeRequest("jwt_vc_json"),
+                    governedContext(recordingGovernedTransformer(seen) { Ok(withSubjectClaim(it, "level", "advanced")) }),
+                )
+
+            assertTrue(result.isOk, "a transformed credential is signed: ${if (result.isErr) result.error else ""}")
+            val payload = assertNotNull(jwtService.lastArgs?.payload as? JsonObject)
+            val vc = payload["vc"]!!.jsonObject
+            assertEquals("advanced", vc["credentialSubject"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+            assertEquals("Alice", vc["credentialSubject"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+            val (unsigned, transformContext) = seen.single()
+            assertFalse(unsigned["credentialSubject"]!!.jsonObject.containsKey("level"), "the transformer sees the untransformed document")
+            assertFalse(unsigned.containsKey("vc"), "the transformer sees the VCDM document, not the JWT wrapper")
+            assertEquals("https://issuer.example.com", transformContext.issuer)
+            assertEquals("did:example:holder", transformContext.holderDid)
+
+            assertEquals("https://issuer.example.com", payload["iss"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/credentials/7", payload["jti"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/credentials/7", vc["id"]!!.jsonPrimitive.content)
+            assertEquals("https://example.com/subjects/alice", payload["sub"]!!.jsonPrimitive.content)
+            assertEquals(governedFrom.epochSeconds, payload["nbf"]!!.jsonPrimitive.long)
+            assertEquals(governedUntil.epochSeconds, payload["exp"]!!.jsonPrimitive.long)
+            assertEquals(governedFrom.toString(), vc["issuanceDate"]!!.jsonPrimitive.content)
+            assertTrue(payload["iat"]!!.jsonPrimitive.long < governedFrom.epochSeconds)
+        }
+
+    @Test
+    fun anIdentityGovernedTransformerLeavesTheSignedPayloadIdentical() =
+        runTest {
+            for (withStatus in listOf(false, true)) {
+                for (credentialId in listOf<String?>(null, "https://example.com/credentials/9")) {
+                    if (credentialId == null && withStatus) continue // a random urn:uuid is generated; cannot be compared
+                    val plainService = RecordingJwtService()
+                    val identityService = RecordingJwtService()
+                    var context = governedContext(credentialId = credentialId)
+                    if (withStatus) {
+                        context = context.copy(statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST))
+                    }
+                    val plain = handlerFor(plainService, if (withStatus) CountingStatusEnricher() else null).issueCredential(makeRequest("jwt_vc_json"), context)
+                    val identity =
+                        handlerFor(identityService, if (withStatus) CountingStatusEnricher() else null)
+                            .issueCredential(makeRequest("jwt_vc_json"), context.copy(governedCredentialTransformer = recordingGovernedTransformer { Ok(it) }))
+                    assertTrue(plain.isOk && identity.isOk, "both issue: ${if (identity.isErr) identity.error else ""}")
+                    // iat is derived from the wall clock, which can tick between the two issuances.
+                    fun comparable(service: RecordingJwtService) = Json.encodeToString(JsonObject.serializer(), JsonObject((service.lastArgs!!.payload as JsonObject) - "iat"))
+                    assertEquals(comparable(plainService), comparable(identityService), "status=$withStatus id=$credentialId: the signed payload is byte-identical")
+                }
+            }
+        }
+
+    @Test
+    fun aGovernedTransformerKeepsStatusAndGeneratedIdAuthoritative() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val enricher = CountingStatusEnricher()
+            val result =
+                handlerFor(jwtService, enricher).issueCredential(
+                    makeRequest("jwt_vc_json"),
+                    governedContext(recordingGovernedTransformer { Ok(withSubjectClaim(it, "level", "advanced")) }, credentialId = null)
+                        .copy(statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST)),
+                )
+            assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+            val payload = assertNotNull(jwtService.lastArgs?.payload as? JsonObject)
+            val vc = payload["vc"]!!.jsonObject
+            assertEquals("advanced", vc["credentialSubject"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+            assertNotNull(vc["credentialStatus"], "the reserved status is embedded")
+            assertTrue("https://www.w3.org/ns/credentials/status/v1" in vc["@context"]!!.jsonArray.map { it.jsonPrimitive.content })
+            val id = vc["id"]!!.jsonPrimitive.content
+            assertTrue(id.startsWith("urn:uuid:"))
+            assertEquals(id, payload["jti"]!!.jsonPrimitive.content)
+            assertEquals(id, enricher.boundCredentialId)
+        }
+
+    @Test
+    fun aFailingGovernedTransformerRefusesBeforeStatusReservationAndSigning() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val enricher = CountingStatusEnricher()
+            val result =
+                handlerFor(jwtService, enricher).issueCredential(
+                    makeRequest("jwt_vc_json"),
+                    governedContext(recordingGovernedTransformer { Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transform refused")) })
+                        .copy(statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST)),
+                )
+            assertTrue(result.isErr)
+            assertTrue(result.error.message.defaultMessage.contains("transform refused"))
+            assertNull(jwtService.lastArgs, "nothing is signed")
+            assertEquals(0, enricher.reserveCalls, "no status entry is reserved")
+        }
+
+    @Test
+    fun aGovernedTransformerCannotChangeIssuerAuthorityIdentifiersDatesStatusProofOrTheSubjectId() =
+        runTest {
+            fun setKey(key: String, value: kotlinx.serialization.json.JsonElement): (JsonObject) -> JsonObject = { JsonObject(it + mapOf(key to value)) }
+            val tampers: Map<String, (JsonObject) -> JsonObject> =
+                mapOf(
+                    "issuer" to setKey("issuer", JsonPrimitive("did:example:attacker")),
+                    "issuer object" to setKey("issuer", buildJsonObject { put("id", "did:example:attacker") }),
+                    "id" to setKey("id", JsonPrimitive("https://example.com/credentials/other")),
+                    "issuanceDate" to setKey("issuanceDate", JsonPrimitive("2000-01-01T00:00:00Z")),
+                    "expirationDate" to setKey("expirationDate", JsonPrimitive("2999-01-01T00:00:00Z")),
+                    "removed issuanceDate" to { JsonObject(it - "issuanceDate") },
+                    "credentialStatus" to setKey("credentialStatus", buildJsonObject { put("id", "https://example.com/status#1") }),
+                    "proof" to setKey("proof", buildJsonObject { put("type", "DataIntegrityProof") }),
+                    "subject id" to { JsonObject(it + mapOf("credentialSubject" to buildJsonObject { put("id", "did:example:attacker"); put("name", "Alice") })) },
+                    "subject array" to { JsonObject(it + mapOf("credentialSubject" to kotlinx.serialization.json.JsonArray(listOf(it["credentialSubject"]!!, it["credentialSubject"]!!)))) },
+                )
+            for ((name, tamper) in tampers) {
+                val jwtService = RecordingJwtService()
+                val result =
+                    handlerFor(jwtService).issueCredential(makeRequest("jwt_vc_json"), governedContext(recordingGovernedTransformer { Ok(tamper(it)) }))
+                assertTrue(result.isErr, "changing $name must be refused")
+                assertNull(jwtService.lastArgs, "changing $name must never reach the signer")
+            }
+        }
+
+    @Test
+    fun aGovernedTransformedDocumentMustStillBeAValidVcdm11Credential() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val result =
+                handlerFor(jwtService).issueCredential(
+                    makeRequest("jwt_vc_json"),
+                    governedContext(recordingGovernedTransformer { Ok(JsonObject(it - "credentialSubject")) }),
+                )
+            assertTrue(result.isErr)
+            assertNull(jwtService.lastArgs)
+        }
+
+    // --- jwt_vc_json-ld: the VCDM 1.1 JWT encoding with JSON-LD processing (OID4VCI 1.0 Appendix A.1.3) ---
+
+    private fun jsonLdConfig(contexts: List<String>?, format: String = "jwt_vc_json-ld") =
+        CredentialConfigurationSupported(
+            format = format,
+            credentialDefinition = CredentialDefinition(type = listOf("VerifiableCredential", "ExampleCredential"), context = contexts),
+        )
+
+    private fun jsonLdHandler(jwtService: FakeJwtService) =
+        JwtVcJsonLdFormatHandler(
+            signatureService = (jwtService).asSignatureServiceFixture(),
+            kms = TestKmsMock(),
+            issuerKeyIdResolver = StubIssuerKeyIdResolver,
+        )
+
+    @Test
+    fun jwtVcJsonLdIssuesTheVcdm11VcClaimWithItsJsonLdContexts() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val contexts = listOf("https://www.w3.org/2018/credentials/v1", "https://example.org/ctx/v1")
+
+            val result = jsonLdHandler(jwtService).issueCredential(makeRequest("jwt_vc_json-ld"), makeContext(jsonLdConfig(contexts)))
+
+            assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+            assertEquals("jwt_vc_json-ld", result.getOrThrow().format)
+            val payload = assertNotNull(jwtService.lastArgs?.payload as? JsonObject)
+            assertNull(payload["@context"], "VCDM 1.1 carries the document inside the vc claim, never at the JWT root")
+            val vc = assertNotNull(payload["vc"]?.jsonObject)
+            assertEquals(contexts, vc["@context"]!!.jsonArray.map { it.jsonPrimitive.content })
+            assertEquals(listOf("VerifiableCredential", "ExampleCredential"), vc["type"]!!.jsonArray.map { it.jsonPrimitive.content })
+            assertNotNull(vc["issuanceDate"])
+            assertNull(vc["validFrom"])
+            assertNotNull(payload["nbf"])
+            assertNotNull(payload["iss"])
+            val protectedHeader = jwtService.lastArgs?.opts?.protectedHeader
+            assertEquals("JWT", protectedHeader?.get("typ")?.jsonPrimitive?.content)
+            assertNull(protectedHeader?.get("cty"))
+        }
+
+    @Test
+    fun jwtVcJsonLdRefusesVcdm20ContextsAndIncompleteJsonLdDefinitionsBeforeSigning() =
+        runTest {
+            val jwtService = RecordingJwtService()
+            val handler = jsonLdHandler(jwtService)
+            val refused =
+                listOf(
+                    null,
+                    emptyList(),
+                    listOf("https://www.w3.org/ns/credentials/v2", "https://example.org/ctx/v1"),
+                    listOf("https://www.w3.org/2018/credentials/v1", "https://www.w3.org/ns/credentials/v2"),
+                    listOf("https://example.org/ctx/v1"),
+                    listOf("https://example.org/ctx/v1", "https://www.w3.org/2018/credentials/v1"),
+                    listOf("https://www.w3.org/2018/credentials/v1", ""),
+                )
+            for (contexts in refused) {
+                val result = handler.issueCredential(makeRequest("jwt_vc_json-ld"), makeContext(jsonLdConfig(contexts)))
+                assertTrue(result.isErr, "contexts $contexts must be refused")
+                assertEquals("invalid_vcdm_credential", result.error.code)
+            }
+            assertNull(jwtService.lastArgs, "nothing is signed")
+        }
+
+    @Test
+    fun jwtVcJsonAndJwtVcJsonLdAreDistinctHandlersForDistinctIdentifiers() =
+        runTest {
+            val jsonLd = jsonLdHandler(RecordingJwtService())
+            assertEquals("jwt_vc_json-ld", jsonLd.supportedFormat)
+            assertTrue(jsonLd.canHandle(makeRequest("jwt_vc_json-ld"), jsonLdConfig(listOf("https://www.w3.org/2018/credentials/v1"))))
+            for (other in listOf("jwt_vc_json", "ldp_vc", "vc", "vc+jwt", "vc+sd-jwt", "vc+cose", "dc+sd-jwt")) {
+                assertFalse(jsonLd.canHandle(makeRequest(other), makeConfig(other)), "jwt_vc_json-ld handler must not serve $other")
+            }
+            assertFalse(handler.canHandle(makeRequest("jwt_vc_json-ld"), makeConfig("jwt_vc_json-ld")), "jwt_vc_json must not serve jwt_vc_json-ld")
         }
 
     /**

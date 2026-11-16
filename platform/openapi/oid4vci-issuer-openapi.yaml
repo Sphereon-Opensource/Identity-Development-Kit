@@ -58,6 +58,8 @@ tags:
     description: Attribute-provisioning pipeline for an issuance session.
   - name: PublicMetadata
     description: Anonymous public metadata hosted by the issuer.
+  - name: Instances
+    description: Tenant-facing, read-only discovery of the calling tenant's issuer instances.
   - name: Testing
     description: Public testing bootstrap plus dynamically protected workspace and issuance-session operations.
 
@@ -199,12 +201,12 @@ paths:
                   txCodeRequired: false
                   offerTtlSeconds: 600
                   uriLifecycle: SINGLE_USE
-              createVcdm20JwtLdOffer:
-                summary: Create a W3C VCDM 2.0 JWT-JSON-LD credential offer
-                description: Selects the Vcdm20JwtLd credential configuration advertised as jwt_vc_json-ld. It is not a VCDM 1.1 jwt_vc_json request.
+              createVcdm20VcJwtOffer:
+                summary: Create a W3C VCDM 2.0 VC-JWT credential offer
+                description: Selects the Vcdm20VcJwt credential configuration advertised as vc+jwt (VCDM 2.0, VC-JOSE-COSE). It is not a VCDM 1.1 jwt_vc_json or jwt_vc_json-ld request.
                 value:
                   issuerId: issuer-main
-                  credentialConfigurationIds: [Vcdm20JwtLd]
+                  credentialConfigurationIds: [Vcdm20VcJwt]
                   preAuthorizedCodeGrant: true
                   authorizationCodeGrant: false
                   txCodeRequired: false
@@ -429,6 +431,100 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404': { description: 'Instance or configuration not found.' }
+
+  # Tenant-facing, read-only discovery of the caller's own OID4VCI issuer instances
+  /api/oid4vci/v1/instances:
+    get:
+      tags: [Instances]
+      summary: List the calling tenant's OID4VCI issuer instances
+      description: |
+        Lists the OID4VCI issuer instances owned by the calling tenant so a workload tenant can discover
+        the instance ids that instance-scoped APIs take. The tenant is resolved exclusively from
+        the bearer token (and host); there is no tenant path or query parameter and a path segment
+        never switches tenants. Read-only. Items carry public data only (id, display name,
+        lifecycle status, public endpoints, the credential issuer identifier and links to the settings); configuration
+        namespaces, party ids, keys, secrets and credentials are never returned.
+      operationId: listOid4vciIssuerTenantInstances
+      x-products: [edk, vdx]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: cursor
+          in: query
+          description: Opaque cursor returned as `nextCursor` by the preceding page.
+          schema: { type: string }
+        - name: limit
+          in: query
+          description: Maximum number of instances to return.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200':
+          description: One page of the calling tenant's OID4VCI issuer instances, ordered by id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Oid4vciIssuerTenantInstancePage'
+        '400':
+          description: The cursor or limit is malformed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
+        '401':
+          description: Missing or invalid bearer credentials, or no tenant could be resolved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
+        '503':
+          description: This deployment has no instance registry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
+
+  /api/oid4vci/v1/instances/{instanceId}:
+    get:
+      tags: [Instances]
+      summary: Get one of the calling tenant's OID4VCI issuer instances
+      description: |
+        Returns one OID4VCI issuer instance of the calling tenant. The tenant is resolved exclusively
+        from the bearer token (and host). An unknown id, an id owned by another tenant, and an id
+        of another kind of instance all return the same 404.
+      operationId: getOid4vciIssuerTenantInstance
+      x-products: [edk, vdx]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The OID4VCI issuer instance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Oid4vciIssuerTenantInstance'
+        '401':
+          description: Missing or invalid bearer credentials, or no tenant could be resolved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
+        '404':
+          description: No OID4VCI issuer instance with this id exists for the calling tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
+        '503':
+          description: This deployment has no instance registry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantInstanceError'
 
   /api/oid4vci/v1/testing/instances/{instanceId}/sessions:
     get:
@@ -682,11 +778,11 @@ paths:
         '409': { description: Session is not in a deferred/awaiting-approval state. }
 
   # -- Credential offers and their issuance session (typed contract from the session spec) --
-  /api/oid4vci/v1/backend/credential/offers:
-    $ref: './oid4vci-issuer-session-openapi.yml#/paths/~1backend~1credential~1offers'
+  /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers:
+    $ref: './oid4vci-issuer-session-openapi.yml#/paths/~1instances~1{instanceId}~1backend~1credential~1offers'
 
-  /api/oid4vci/v1/backend/credential/offers/{correlation_id}:
-    $ref: './oid4vci-issuer-session-openapi.yml#/paths/~1backend~1credential~1offers~1{correlation_id}'
+  /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id}:
+    $ref: './oid4vci-issuer-session-openapi.yml#/paths/~1instances~1{instanceId}~1backend~1credential~1offers~1{correlation_id}'
 
   /public/schema/vct/{vctId}:
     servers:
@@ -1050,6 +1146,83 @@ components:
             $ref: '#/components/schemas/Error'
 
   schemas:
+    TenantInstanceError:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          description: Stable error code (`invalid_request`, `unauthorized`, `not_found`, `unavailable`).
+        message:
+          type: string
+
+    TenantInstanceLifecycleStatus:
+      type: string
+      enum: [PROVISIONING, ACTIVE, SUSPENDED, DECOMMISSIONED, ERROR]
+
+    TenantInstanceManagementMode:
+      type: string
+      enum: [MANAGED, EXTERNAL, HYBRID]
+
+    TenantInstanceEndpoint:
+      type: object
+      description: One public protocol surface of the instance.
+      required: [primary, enabled]
+      properties:
+        host:
+          type: string
+          description: Lowercased host without scheme or port. Absent means the runtime default host.
+        pathPrefix:
+          type: string
+          description: Protocol route prefix.
+        wellKnownPath:
+          type: string
+          description: Well-known metadata route.
+        primary: { type: boolean }
+        enabled: { type: boolean }
+
+    Oid4vciIssuerTenantInstance:
+      type: object
+      description: Public view of one of the calling tenant's OID4VCI issuer instances.
+      required: [id, displayName, lifecycleStatus, managementMode, endpoints, links]
+      properties:
+        id:
+          type: string
+          description: Instance id accepted by the instance-scoped APIs.
+        displayName: { type: string }
+        lifecycleStatus:
+          $ref: '#/components/schemas/TenantInstanceLifecycleStatus'
+        managementMode:
+          $ref: '#/components/schemas/TenantInstanceManagementMode'
+        credentialIssuer:
+          type: string
+          description: Public credential issuer identifier, when configured.
+        endpoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantInstanceEndpoint'
+        links:
+          $ref: '#/components/schemas/Oid4vciIssuerTenantInstanceLinks'
+
+    Oid4vciIssuerTenantInstanceLinks:
+      type: object
+      description: Relative links. Settings links point at the platform config API of the calling tenant.
+      required: [self, settings, authorizationServerBindings]
+      properties:
+        self: { type: string }
+        settings: { type: string }
+        authorizationServerBindings: { type: string }
+
+    Oid4vciIssuerTenantInstancePage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Oid4vciIssuerTenantInstance'
+        nextCursor: { type: string, nullable: true }
+
     TestingLink:
       type: object
       required: [label, href]
@@ -1565,6 +1738,20 @@ components:
         status: { type: string, nullable: true }
         editable: { type: boolean }
         updatedAt: { type: string, format: date-time }
+        designSelection:
+          nullable: true
+          description: Server-selected design or explicit absence used to construct this operator form; use only as an independently checked offer precondition.
+          oneOf:
+            - type: object
+              required: [type, designId, version]
+              properties:
+                type: {type: string, enum: [pinned]}
+                designId: {type: string, format: uuid}
+                version: {type: integer, minimum: 1}
+            - type: object
+              required: [type]
+              properties:
+                type: {type: string, enum: [no_design]}
         amendmentHistory:
           type: array
           items:

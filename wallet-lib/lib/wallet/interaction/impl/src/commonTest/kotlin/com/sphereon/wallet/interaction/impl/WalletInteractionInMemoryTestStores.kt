@@ -6,6 +6,13 @@
 
 package com.sphereon.wallet.interaction.impl
 
+import com.sphereon.wallet.history.WalletInteractionRecordQuery
+import com.sphereon.wallet.history.WalletInteractionRecordStore
+import com.sphereon.wallet.history.WalletInteractionRecordWriter
+import com.sphereon.wallet.history.WalletRecordOrder
+import com.sphereon.wallet.history.impl.DefaultWalletInteractionRecordWriter
+import com.sphereon.wallet.history.impl.InMemoryWalletInteractionRecordStore
+import com.sphereon.wallet.history.impl.WalletRecordCredentialSnapshotter
 import com.sphereon.wallet.interaction.WalletInteractionActivityProjection
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
@@ -38,16 +45,24 @@ class InMemoryWalletInteractionPrivateSessionStore : WalletInteractionPrivateSes
     }
 }
 
+/** Test history: an in-memory record chain and the production writer without credential or contact stores. */
+class TestInteractionHistory(
+    val records: WalletInteractionRecordStore = InMemoryWalletInteractionRecordStore(),
+) {
+    val writer: WalletInteractionRecordWriter =
+        DefaultWalletInteractionRecordWriter(records, WalletRecordCredentialSnapshotter(credentialStore = null, protector = null))
+}
+
 class InMemoryWalletInteractionSessionStore(
     private val liveEventBus: WalletInteractionLiveEventBus = ProcessLocalWalletInteractionLiveEventBus(),
+    private val history: TestInteractionHistory = TestInteractionHistory(),
 ) : WalletInteractionSessionStore {
     private val sessions = mutableMapOf<WalletInteractionSessionId, WalletInteractionStoredSession>()
     private val eventHistory = mutableMapOf<WalletInteractionSessionId, MutableList<WalletInteractionStateEvent>>()
-    private val activityHistory = mutableMapOf<WalletInteractionSessionId, WalletInteractionActivityProjection>()
-    private val activitySequenceByWalletUnit = mutableMapOf<String, Long>()
     private val tasks = mutableMapOf<WalletInteractionSessionId, WalletInteractionTaskProjection>()
 
     override suspend fun save(session: WalletInteractionStoredSession) {
+        val previous = sessions[session.sessionId]
         sessions[session.sessionId] = session
         val now = kotlin.time.Clock.System.now().epochSeconds
         val task = session.state.taskProjection(tasks[session.sessionId]?.openedAtEpochSeconds ?: now, now)
@@ -58,10 +73,8 @@ class InMemoryWalletInteractionSessionStore(
             events.add(event)
             liveEventBus.publish(event)
         }
-        if (session.state.terminal && activityHistory[session.sessionId]?.status != session.state.status) {
-            val sequence = (activitySequenceByWalletUnit[session.state.walletUnitId] ?: 0L) + 1L
-            activitySequenceByWalletUnit[session.state.walletUnitId] = sequence
-            activityHistory[session.sessionId] = session.state.activityProjection(sequence)
+        if (session.state.endsInteraction() && previous?.state?.endsInteraction() != true) {
+            history.writer.interactionEnded(session.state)
         }
     }
 
@@ -88,18 +101,58 @@ class InMemoryWalletInteractionSessionStore(
             .sortedWith(compareByDescending<WalletInteractionTaskProjection> { it.updatedAtEpochSeconds }.thenBy { it.sessionId })
             .take(limit)
 
-    override suspend fun listActivity(
+    /** The business conduit activity rows projected from the records this store sealed. */
+    suspend fun activity(
         walletUnitId: String,
-        afterSequence: Long?,
-        limit: Int,
+        afterSequence: Long? = null,
+        limit: Int = 100,
     ): List<WalletInteractionActivityProjection> =
-        activityHistory.values
-            .asSequence()
-            .filter { it.walletUnitId == walletUnitId && (afterSequence == null || it.sequence > afterSequence) }
-            .sortedBy { it.sequence }
-            .take(limit)
-            .toList()
+        history.records
+            .list(
+                WalletInteractionRecordQuery(
+                    walletUnitId = walletUnitId,
+                    kinds = WALLET_ACTIVITY_RECORD_KINDS,
+                    cursor = afterSequence?.toString(),
+                    limit = limit,
+                    order = WalletRecordOrder.OLDEST_FIRST,
+                ),
+            ).getOrThrow()
+            .records
+            .mapNotNull { it.toActivityProjection() }
 
     private fun WalletInteractionState.toEvent(): WalletInteractionStateEvent =
         WalletInteractionStateEvent(sessionId = sessionId, revision = revision, state = this)
 }
+
+/** A KV session store that seals interaction records into a KV record chain on the same store. */
+fun recordingKvSessionStore(
+    kv: com.sphereon.data.store.kv.KvStore,
+    liveEventBus: WalletInteractionLiveEventBus = ProcessLocalWalletInteractionLiveEventBus(),
+    clock: kotlin.time.Clock = kotlin.time.Clock.System,
+): KvWalletInteractionSessionStore {
+    val records = com.sphereon.wallet.history.impl.KvWalletInteractionRecordStore(kv, clock)
+    return KvWalletInteractionSessionStore(
+        kv = kv,
+        liveEventBus = liveEventBus,
+        clock = clock,
+        recordWriter = DefaultWalletInteractionRecordWriter(records, WalletRecordCredentialSnapshotter(credentialStore = null, protector = null), clock = clock),
+    )
+}
+
+/** The business conduit activity rows of the records a [recordingKvSessionStore] sealed on [kv]. */
+suspend fun kvActivity(
+    kv: com.sphereon.data.store.kv.KvStore,
+    walletUnitId: String,
+    afterSequence: Long? = null,
+): List<WalletInteractionActivityProjection> =
+    com.sphereon.wallet.history.impl.KvWalletInteractionRecordStore(kv)
+        .list(
+            WalletInteractionRecordQuery(
+                walletUnitId = walletUnitId,
+                kinds = WALLET_ACTIVITY_RECORD_KINDS,
+                cursor = afterSequence?.toString(),
+                order = WalletRecordOrder.OLDEST_FIRST,
+            ),
+        ).getOrThrow()
+        .records
+        .mapNotNull { it.toActivityProjection() }

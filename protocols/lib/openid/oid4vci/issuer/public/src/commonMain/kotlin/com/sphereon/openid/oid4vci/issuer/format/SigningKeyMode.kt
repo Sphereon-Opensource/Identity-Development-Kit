@@ -21,8 +21,9 @@ import com.sphereon.core.compat.JsExportCompat
 /**
  * Key reference mode for the signing key identifier in issued credentials.
  *
- * Determines how the issuer's signing key is referenced in the JWT protected header,
- * enabling verifiers to discover and resolve the public key for signature verification.
+ * Determines how the issuer's signing key is referenced by the selected credential format.
+ * JWT formats use this mode for the protected header; native Data Integrity credentials use
+ * the server-bound controller document URL and a key-derived fragment verification method.
  */
 @JsExportCompat
 sealed class SigningKeyMode {
@@ -44,10 +45,21 @@ sealed class SigningKeyMode {
     data object X5c : SigningKeyMode()
 
     /**
-     * JWK thumbprint: sets `kid` to a URN per RFC 9278:
-     * `urn:ietf:params:oauth:jwk-thumbprint:sha-256:<base64url-hash>`.
+     * Embedded public JWK: includes only the asymmetric public key parameters in the
+     * `jwk` protected header. The key is resolved from the server-selected KMS signing
+     * key; private key material and symmetric keys are never included.
+     * No `kid` or `x5c` header is set.
+     */
+    data object Jwk : SigningKeyMode()
+
+    /**
+     * JWK thumbprint reference mode.
      *
-     * Requires the issuer to expose the public key via `/.well-known/jwt-vc-issuer` JWKS.
+     * JWT formats set `kid` to the RFC 9278 URN
+     * `urn:ietf:params:oauth:jwk-thumbprint:sha-256:<base64url-hash>` and publish the key in
+     * `/.well-known/jwt-vc-issuer` JWKS. Native Data Integrity credentials instead use
+     * `<server-bound HTTPS controller document URL>#key-<base64url-hash>` and require that
+     * controller document to publish the matching public key under `assertionMethod`.
      */
     data object JwkThumbprint : SigningKeyMode()
 
@@ -67,7 +79,7 @@ sealed class SigningKeyMode {
         /**
          * Parses a configuration string into a [SigningKeyMode].
          *
-         * @param value Config value: `"did:jwk"`, `"did:key"`, `"x5c"`, `"jwk-thumbprint"`,
+         * @param value Config value: `"did:jwk"`, `"did:key"`, `"x5c"`, `"jwk"`, `"jwk-thumbprint"`,
          *              `"federation"`, or `null` (maps to [None]).
          * @throws IllegalArgumentException if the value is not recognized.
          */
@@ -79,12 +91,14 @@ sealed class SigningKeyMode {
 
                 value.equals("x5c", ignoreCase = true) -> X5c
 
+                value.equals("jwk", ignoreCase = true) -> Jwk
+
                 value.equals("jwk-thumbprint", ignoreCase = true) -> JwkThumbprint
 
                 value.equals("federation", ignoreCase = true) -> Federation
 
                 else -> throw IllegalArgumentException(
-                    "Unknown signingKeyMode: $value. Expected: did:<method>, x5c, jwk-thumbprint, federation, or null",
+                    "Unknown signingKeyMode: $value. Expected: did:<method>, x5c, jwk, jwk-thumbprint, federation, or null",
                 )
             }
     }

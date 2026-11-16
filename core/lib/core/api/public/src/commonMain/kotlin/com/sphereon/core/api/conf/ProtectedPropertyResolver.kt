@@ -188,23 +188,33 @@ class ProtectedPropertySourcesResolver(
         if (canReadProperty(normalizedKey, resolverLevel).isErr) {
             return null
         }
+        val shadowingListRoots = mutableSetOf<String>()
         for (source in directSources()) {
             val sourceScope = (source as? ScopedPropertySource<*>)?.configLevel
             if (requiredScope != null && sourceScope != requiredScope) {
                 continue
             }
+            if (shadowingListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return null
+            }
             val validationScope = sourceScope ?: resolverLevel
             val rawValue =
                 runCatching { source.getProperty(normalizedKey, Any::class) }
                     .getOrElse { return null }
-                    ?: continue
-            validateCanonicalValueForRead(rawValue, validationScope)
-            return canonicalResolvedValue(
-                key = normalizedKey,
-                value = rawValue,
-                source = source,
-                sourceScope = sourceScope,
-            )
+            if (rawValue != null) {
+                validateCanonicalValueForRead(rawValue, validationScope)
+                return canonicalResolvedValue(
+                    key = normalizedKey,
+                    value = rawValue,
+                    source = source,
+                    sourceScope = sourceScope,
+                )
+            }
+            val sourceListRoots = source.listPropertyRoots()
+            if (sourceListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return null
+            }
+            shadowingListRoots.addAll(sourceListRoots)
         }
         return null
     }
@@ -212,6 +222,7 @@ class ProtectedPropertySourcesResolver(
     internal fun resolveCanonicalPropertiesInternal(prefixes: Set<String>?): Map<String, ResolvedValue<Any>> {
         val normalizedPrefixes = prefixes?.map(keyNormalizerInstance::normalize)?.toSet()
         val result = linkedMapOf<String, ResolvedValue<Any>>()
+        val shadowingListRoots = mutableSetOf<String>()
         for (source in directSources()) {
             val sourceScope = (source as? ScopedPropertySource<*>)?.configLevel
             val validationScope = sourceScope ?: resolverLevel
@@ -223,9 +234,9 @@ class ProtectedPropertySourcesResolver(
                 val matches =
                     normalizedPrefixes.isNullOrEmpty() ||
                         normalizedPrefixes.any { prefix ->
-                            normalizedKey == prefix || normalizedKey.startsWith("$prefix.")
+                            normalizedKey == prefix || normalizedKey.startsWith("$prefix.") || normalizedKey.startsWith("$prefix[")
                         }
-                if (!matches || result.containsKey(normalizedKey)) {
+                if (!matches || result.containsKey(normalizedKey) || shadowingListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
                     continue
                 }
                 if (canReadProperty(normalizedKey, resolverLevel).isErr) {
@@ -244,6 +255,7 @@ class ProtectedPropertySourcesResolver(
                         sourceScope = sourceScope,
                     )
             }
+            shadowingListRoots.addAll(source.listPropertyRoots())
         }
         return result
     }
@@ -408,25 +420,7 @@ class ProtectedPropertySourcesResolver(
 
     override fun containsProperty(key: String): Boolean {
         val normalizedKey = keyNormalizerInstance.normalize(key)
-        if (canReadProperty(normalizedKey, resolverLevel).isErr) {
-            return false
-        }
-        for (source in directSources()) {
-            val hasProperty =
-                try {
-                    source.hasProperty(normalizedKey)
-                } catch (_: IllegalStateException) {
-                    return false
-                }
-            if (!hasProperty) {
-                continue
-            }
-            val value = runCatching { source.getProperty(normalizedKey, Any::class) }.getOrNull()
-            return runCatching {
-                validateConfigurationValueForRead(value, source.effectiveSourceScope(resolverLevel))
-            }.isSuccess
-        }
-        return false
+        return resolveCanonicalPropertyInternal(normalizedKey, requiredScope = null) != null
     }
 
     override fun <T : Any> getProperty(
@@ -438,12 +432,21 @@ class ProtectedPropertySourcesResolver(
         if (canReadProperty(normalizedKey, resolverLevel).isErr) {
             return defaultValue
         }
+        val shadowingListRoots = mutableSetOf<String>()
         for (source in directSources()) {
+            if (shadowingListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return defaultValue
+            }
             val prop = source.getProperty(normalizedKey, targetType)
             if (prop != null) {
                 validateConfigurationValueForRead(prop, source.effectiveSourceScope(resolverLevel))
                 return prop
             }
+            val sourceListRoots = source.listPropertyRoots()
+            if (sourceListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return defaultValue
+            }
+            shadowingListRoots.addAll(sourceListRoots)
         }
         return defaultValue
     }
@@ -457,15 +460,24 @@ class ProtectedPropertySourcesResolver(
         if (canReadProperty(normalizedKey, resolverLevel).isErr) {
             return null
         }
+        val shadowingListRoots = mutableSetOf<String>()
         for (source in sourcesForScope(propertySources, scope)) {
             if (!source.isPlatformSupported || !source.isDirectlyVisibleAt(resolverLevel)) {
                 continue
+            }
+            if (shadowingListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return null
             }
             val prop = source.getProperty(normalizedKey, targetType)
             if (prop != null) {
                 validateConfigurationValueForRead(prop, source.effectiveSourceScope(resolverLevel))
                 return prop
             }
+            val sourceListRoots = source.listPropertyRoots()
+            if (sourceListRoots.any { root -> isListRootOrDescendant(normalizedKey, root) }) {
+                return null
+            }
+            shadowingListRoots.addAll(sourceListRoots)
         }
         return null
     }
@@ -510,6 +522,20 @@ class ProtectedPropertySourcesResolver(
         Err(
             ConfigErrors.interpolationDenied("property reference is not permitted"),
         )
+}
+
+private fun PropertySource<*>.listPropertyRoots(): Set<String> =
+    ((unwrappedPropertySource() as? ListPropertySourceMetadata)?.getListPropertyRoots())
+        ?.map(PropertyKeyNormalizerImpl.Default::normalize)
+        ?.toSet()
+        .orEmpty()
+
+private fun isListRootOrDescendant(
+    candidate: String,
+    root: String,
+): Boolean {
+    if (candidate == root) return true
+    return candidate.startsWith("$root.") || candidate.startsWith("$root[")
 }
 
 internal fun ResolvedValue<Any>.toResolvedPropertyWithScope(): ResolvedPropertyWithScope =

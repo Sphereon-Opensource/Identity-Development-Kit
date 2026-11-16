@@ -39,8 +39,10 @@ import kotlinx.serialization.json.JsonObject
  *   Sent as a comma-separated string per the spec.
  * @property authorizationDetails Optional authorization_details JSON array (RFC 9396).
  * @property scope Optional OAuth 2.0 scope string.
- * @property codeChallenge PKCE code_challenge, required when redirect_to_web is supported.
+ * @property codeChallenge PKCE code_challenge, required when auth_via_web is supported.
  * @property codeChallengeMethod PKCE code_challenge_method (e.g. "S256").
+ * @property issuerState The `issuer_state` of the authorization_code grant in the credential offer, when it has one
+ *   (OID4VCI 1.0 section 5.1.3). The authorization server carries it into the token for the Credential Issuer.
  */
 data class InitiateIaeArgs(
     val iaeEndpoint: String,
@@ -51,6 +53,7 @@ data class InitiateIaeArgs(
     val scope: String? = null,
     val codeChallenge: String? = null,
     val codeChallengeMethod: String? = null,
+    val issuerState: String? = null,
 )
 
 // ============================================================================
@@ -67,12 +70,16 @@ data class InitiateIaeArgs(
  * @property openid4vpResponse VP Token response object, present when responding to an
  *   openid4vp_presentation challenge.
  * @property codeVerifier PKCE code_verifier, if applicable.
+ * @property interactionTypesSupported The interaction type URNs the wallet offered in the initial request.
+ *   When set, a response requiring any other interaction type makes the holder abort. When `null`, the
+ *   holder accepts only the interaction types it implements.
  */
 data class FollowUpIaeArgs(
     val iaeEndpoint: String,
     val authSession: String,
     val openid4vpResponse: JsonObject? = null,
     val codeVerifier: String? = null,
+    val interactionTypesSupported: List<String>? = null,
 )
 
 // ============================================================================
@@ -80,29 +87,38 @@ data class FollowUpIaeArgs(
 // ============================================================================
 
 /**
- * Discriminated result type for client-side IAE responses.
+ * Discriminated result type for client-side Interactive Authorization responses.
  *
- * OID4VCI 1.1 Section 6: Interactive Authorization Endpoint
+ * OID4VCI 1.1 Interactive Authorization, built on OAuth 2.0 for First-Party Applications.
  */
 @Serializable
 sealed class IaeHolderResult {
-    /** Server requires another interaction round-trip. */
+    /**
+     * HTTP 403 `insufficient_authorization`: the AS requires another interaction round-trip.
+     *
+     * @property interactionTypeRequired The `interaction_type_required` URN; always one the wallet offered.
+     * @property authSession The most recent `auth_session` to send in the follow-up request. `null` for
+     *   `urn:openid:dcp:ia:auth_via_web`, which carries no auth_session.
+     * @property openid4vpRequest The OpenID4VP request for `urn:openid:dcp:ia:openid4vp_presentation`.
+     * @property requestUri The web authorization URL for `urn:openid:dcp:ia:auth_via_web`.
+     * @property expiresIn Lifetime of [requestUri] in seconds, when given.
+     */
     @Serializable
     data class InteractionRequired(
-        val type: String,
-        @SerialName("auth_session") val authSession: String,
+        @SerialName("interaction_type_required") val interactionTypeRequired: String,
+        @SerialName("auth_session") val authSession: String? = null,
         @SerialName("openid4vp_request") val openid4vpRequest: JsonObject? = null,
         @SerialName("request_uri") val requestUri: String? = null,
         @SerialName("expires_in") val expiresIn: Int? = null,
     ) : IaeHolderResult()
 
-    /** All interactions satisfied; client must exchange the code at the token endpoint. */
+    /** HTTP 200: all interactions satisfied; the client exchanges the code at the token endpoint. */
     @Serializable
     data class AuthorizationCode(
-        val code: String,
+        @SerialName("authorization_code") val authorizationCode: String,
     ) : IaeHolderResult()
 
-    /** Flow failed. */
+    /** The AS answered with an OAuth error response. */
     @Serializable
     data class Error(
         val error: String,

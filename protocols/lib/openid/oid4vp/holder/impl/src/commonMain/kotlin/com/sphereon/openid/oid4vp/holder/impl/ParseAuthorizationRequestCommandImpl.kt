@@ -26,13 +26,14 @@ import com.sphereon.core.api.encodeUrlGraph
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.api.validation.toIdkResult
-import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.ResolvedKeyInfo
 import com.sphereon.crypto.jose.jws.JwsJsonGeneral
 import com.sphereon.crypto.jose.jws.JwsValidationResult
 import com.sphereon.crypto.jose.jws.JwtService
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.resolution.AdditionalIdentifierLookup
+import com.sphereon.crypto.resolution.IdentifierOptsOrResult
+import com.sphereon.crypto.resolution.managed.ManagedOptsKeyInfo
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwksUrlOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierOIDFEntityIdOpts
@@ -261,13 +262,17 @@ class ParseAuthorizationRequestCommandImpl(
                 .getOrElse { return Err(it) }
 
         // Per OID4VP 1.0: redirect_uri is OPTIONAL when response_mode is direct_post
-        // or direct_post.jwt, because response_uri is used instead.
+        // or direct_post.jwt, because response_uri is used instead. The OID4VCI 1.1
+        // Interactive Authorization modes ia_post and ia_post.jwt answer in the follow-up
+        // request to the authorization challenge endpoint, so they carry no redirect_uri either.
         val responseMode = mergedParams.getOptional("response_mode")
         val responseUriOrBrowserMode =
             responseMode == "direct_post" ||
                 responseMode == "direct_post.jwt" ||
                 responseMode == "dc_api" ||
-                responseMode == "dc_api.jwt"
+                responseMode == "dc_api.jwt" ||
+                responseMode == "ia_post" ||
+                responseMode == "ia_post.jwt"
         val redirectUri =
             if (responseUriOrBrowserMode) {
                 mergedParams.getOptional("redirect_uri")
@@ -293,11 +298,21 @@ class ParseAuthorizationRequestCommandImpl(
                 "issuer_state",
                 "dpop_jkt",
             )
-        val additionalParamsFromRequest =
-            mergedParams
-                .names()
-                .filter { key -> key !in standardParams }
-                .associate { key -> key to JsonPrimitive(mergedParams[key] ?: "") }
+        val additionalParamsFromRequest = mutableMapOf<String, JsonElement>()
+        for (key in mergedParams.names().filter { it !in standardParams }) {
+            val raw = mergedParams[key] ?: ""
+            additionalParamsFromRequest[key] = if (key == "transaction_data") {
+                // Query/JAR merging transports JSON arrays as strings. Restore this defined
+                // array parameter without decoding or rewriting its base64url entries.
+                val entries = runCatching { Json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
+                if (entries == null || entries.any { it !is JsonPrimitive || !it.isString }) {
+                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transaction_data must be a JSON array of strings"))
+                }
+                entries
+            } else {
+                JsonPrimitive(raw)
+            }
+        }
 
         if (mergedParams.names().any { it.startsWith(INTERNAL_PARAMETER_PREFIX) }) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Authorization request contains a reserved internal parameter"))
@@ -311,6 +326,10 @@ class ParseAuthorizationRequestCommandImpl(
                 additionalParamsFromRequest +
                     jarParams +
                     mapOf("expected_origins" to (verifiedExpectedOrigins ?: JsonNull))
+            } else if (mergedRequestObject != null && verifiedExpectedOrigins != null) {
+                // A signed Request Object's expected_origins is kept as the signed JSON value, never as the flattened
+                // query string: OID4VCI 1.1 Interactive Authorization binds the presentation to the origin it lists.
+                additionalParamsFromRequest + jarParams + mapOf("expected_origins" to verifiedExpectedOrigins)
             } else {
                 additionalParamsFromRequest + jarParams
             }
@@ -535,8 +554,8 @@ class ParseAuthorizationRequestCommandImpl(
         // The verification key must belong to the client identity the merged request carries. Without
         // an outer client_id that is the signed one: falling back to client_metadata keys would let any
         // key sign a Request Object that claims an X.509 or DID client identifier.
-        val verificationKey =
-            resolveJarVerificationKey(
+        val verificationIdentifier =
+            resolveJarVerificationIdentifier(
                 clientId = clientId?.takeIf { it.isNotBlank() } ?: signedClientId,
                 clientIdSchemeHint = outerClientIdScheme ?: signedClientIdScheme,
                 clientMetadata = clientMetadata,
@@ -554,11 +573,11 @@ class ParseAuthorizationRequestCommandImpl(
                 // OID4VP profile deliberately opts out of that generic claim check.
                 issuer = null,
                 audience = oid4vpJarAudience(walletConfig?.audience, payloadHint),
-                verificationKey = verificationKey,
+                verificationIdentifier = verificationIdentifier,
                 decryptionKey = walletConfig?.decryptionKey, // Wallet decryption key from config
             )
 
-        return jarService
+        val merged = jarService
             .mergeRequestObject(mergeArgs)
             .mapError { error ->
                 // Map OAuth2Error to IdkError
@@ -566,7 +585,21 @@ class ParseAuthorizationRequestCommandImpl(
                     message = "Failed to merge request object: ${error.message}",
                     throwable = error.exception,
                 )
-            }
+            }.getOrElse { return Err(it) }
+        if (!merged.claims.containsKey("transaction_data")) return Ok(merged)
+        // The verified JAR merge represents arrays as repeated parameter values. Preserve the
+        // original typed claim here: flattened values cannot distinguish valid arrays from
+        // malformed signed scalars/nulls or arrays whose non-string members were discarded.
+        val transactionData = merged.claims["transaction_data"] as? JsonArray
+        if (transactionData == null || transactionData.any { it !is JsonPrimitive || !it.isString }) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Signed transaction_data must be a JSON array of strings"))
+        }
+        val restored = io.ktor.http.ParametersBuilder()
+        merged.mergedParameters.forEach { name, values ->
+            if (name != "transaction_data") restored.appendAll(name, values)
+        }
+        restored.append("transaction_data", transactionData.toString())
+        return Ok(merged.copy(mergedParameters = restored.build()))
     }
 
     private fun extractJarContextParams(jwt: String): Map<String, JsonElement> {
@@ -671,13 +704,13 @@ class ParseAuthorizationRequestCommandImpl(
         }
     }
 
-    private suspend fun resolveJarVerificationKey(
+    private suspend fun resolveJarVerificationIdentifier(
         clientId: String?,
         clientIdSchemeHint: String?,
         clientMetadata: ClientMetadata?,
         requestedKid: String?,
         x5cHeader: List<String>?,
-    ): IdkResult<KeyInfoType<*>, IdkError> {
+    ): IdkResult<IdentifierOptsOrResult, IdkError> {
         // Per OID4VP 1.0 §5.9.3/§5.10: for prefixed client_ids, the JAR verification key is
         // derived from the client identifier scheme and JOSE header (not client_metadata).
         val effectiveScheme = jarVerificationScheme(clientId, clientIdSchemeHint)
@@ -715,7 +748,7 @@ class ParseAuthorizationRequestCommandImpl(
                         ).getOrElse { err ->
                             return Err(IdkError.fromString(message = err.message.defaultMessage, code = "DID_KID_RESOLUTION_FAILED"))
                         }
-                return Ok(resolved.keyInfo)
+                return Ok(resolved)
             }
 
             ClientIdScheme.X509_SAN_DNS,
@@ -764,7 +797,7 @@ class ParseAuthorizationRequestCommandImpl(
                         ),
                     )
                 }
-                return Ok(x5cResolved.keyInfo)
+                return Ok(x5cResolved)
             }
 
             // OpenID Federation for Wallet Architectures 1.0 section 6.3.1: the openid_credential_verifier keys of the
@@ -805,7 +838,7 @@ class ParseAuthorizationRequestCommandImpl(
                     } ?: return Err(
                         IdkError.NOT_FOUND_ERROR(message = "No openid_credential_verifier key of $entityId matches the Request Object kid '$requestedKid'"),
                     )
-                return Ok(selected)
+                return Ok(ManagedOptsKeyInfo(identifier = selected))
             }
 
             else -> Unit
@@ -830,7 +863,7 @@ class ParseAuthorizationRequestCommandImpl(
                     else -> keys.firstOrNull()
                 } ?: return Err(IdkError.NOT_FOUND_ERROR(message = "No suitable JWK found in client_metadata JWKS (kid='$requestedKid')"))
 
-            return Ok(ResolvedKeyInfo.fromKey(selected))
+            return Ok(ManagedOptsKeyInfo(identifier = ResolvedKeyInfo.fromKey(selected)))
         }
 
         val jwksUri =
@@ -848,7 +881,7 @@ class ParseAuthorizationRequestCommandImpl(
                     return Err(IdkError.fromString(message = err.message.defaultMessage, code = "JWKS_URI_RESOLUTION_FAILED"))
                 }
 
-        return Ok(resolved.keyInfo)
+        return Ok(resolved)
     }
 }
 

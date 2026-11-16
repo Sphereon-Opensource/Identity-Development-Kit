@@ -20,17 +20,31 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.TypeToken
+import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.jose.JwaCurve
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.dataintegrity.command.AddProofInput
 import com.sphereon.crypto.dataintegrity.command.AddProofOutput
 import com.sphereon.crypto.dataintegrity.command.AddProofServiceCommand
+import com.sphereon.crypto.dataintegrity.model.ProofOptions
 import com.sphereon.openid.oid4vc.common.CredentialFormat
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmProfiles
 import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
 import com.sphereon.openid.oid4vci.common.model.CredentialDefinition
 import com.sphereon.openid.oid4vci.common.model.CredentialRequest
+import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
+import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
+import com.sphereon.openid.oid4vci.issuer.impl.signing.InSessionIssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerDataIntegrityProofSigningRequest
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSigningKey
 import com.sphereon.statuslist.StatusListBinding
 import com.sphereon.statuslist.StatusListSpec
 import com.sphereon.statuslist.spi.CredentialStatusEnricher
@@ -38,6 +52,10 @@ import com.sphereon.statuslist.spi.ReservedStatus
 import com.sphereon.statuslist.spi.StatusClaimMergeTarget
 import com.sphereon.statuslist.spi.StatusEnrichmentContext
 import com.sphereon.statuslist.spi.StatusReservationHandle
+import com.sphereon.jsonld.loader.BuiltInContextLinkedDataDocumentLoader
+import com.sphereon.jsonld.loader.DefaultBuiltInContextRegistry
+import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
+import com.sphereon.jsonld.loader.MapBackedBuiltInContextRegistry
 import dev.zacsweers.metro.Provider
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
@@ -59,7 +77,7 @@ class LdpVcFormatHandlerTest {
     @Test
     fun issuesBareVcdm11CredentialAndAddsDataIntegrityProof() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
         val result = handler.issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), context(VcdmProfiles.V1_1_CONTEXT))
 
         assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
@@ -87,7 +105,7 @@ class LdpVcFormatHandlerTest {
     @Test
     fun issuesBareVcdm20CredentialAndPreservesConfiguredContextAndTypes() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
         val context = context(VcdmProfiles.V2_0_CONTEXT, extraContext = "https://example.com/credentials/context")
         val result = handler.issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), context)
 
@@ -107,11 +125,101 @@ class LdpVcFormatHandlerTest {
     }
 
     @Test
+    fun vcdm20IsIssuedUnderTheVcIdentifierWithAnEmbeddedDataIntegrityProof() = runTest {
+        val command = RecordingAddProofCommand()
+        val result = VcFormatHandler(command, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT),
+        )
+
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+        assertEquals("vc", result.value.format)
+        val credential = result.value.credential.jsonObject
+        assertEquals(listOf(VcdmProfiles.V2_0_CONTEXT), credential["@context"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNotNull(credential["validFrom"])
+        assertFalse(credential.containsKey("issuanceDate"))
+        assertNotNull(credential["proof"], "vc is secured with an embedded Data Integrity proof")
+        assertEquals(1, command.calls)
+    }
+
+    @Test
+    fun rawVcDidJwkBindsOnlyTheProofHolderAndRejectsChanges() = runTest {
+        val key = buildJsonObject {
+            put("kty", "OKP"); put("crv", "Ed25519"); put("x", "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        }
+        val base = context(VcdmProfiles.V2_0_CONTEXT).let {
+            it.copy(credentialConfiguration = it.credentialConfiguration.copy(cryptographicBindingMethodsSupported = listOf("did:jwk")), holderBindingKey = key)
+        }
+        val command = RecordingAddProofCommand()
+        val request = CredentialRequest(format = CredentialFormat.VC.value)
+        val result = VcFormatHandler(command, testLoader).issueCredential(request, base)
+        assertTrue(result.isOk, "binding succeeds: ${if (result.isErr) result.error else ""}")
+        val did = command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content
+        assertTrue(did.startsWith("did:jwk:"))
+        val embedded = kotlinx.serialization.json.Json.parseToJsonElement(did.removePrefix("did:jwk:").decodeFromBase64Url().decodeToString()).jsonObject
+        assertEquals(key, embedded)
+        for (invalid in listOf(
+            base.copy(holderBindingKey = null),
+            base.copy(verifiedHolderDid = "did:example:other"),
+            base.copy(attributes = emptyMap(), credentialSubjects = listOf(buildJsonObject { put("id", "did:example:other") })),
+            base.copy(attributes = emptyMap(), credentialSubjects = listOf(buildJsonObject { put("name", "A") }, buildJsonObject { put("name", "B") })),
+            base.copy(governedCredentialTransformer = transformer { Ok(withSubject(it, "id", "did:example:other")) }),
+            base.copy(governedCredentialTransformer = transformer { Ok(JsonObject(it + ("credentialSubject" to buildJsonObject { put("name", "Alice") }))) }),
+        )) {
+            val failedCommand = RecordingAddProofCommand()
+            assertTrue(VcFormatHandler(failedCommand, testLoader).issueCredential(request, invalid).isErr)
+            assertEquals(0, failedCommand.calls)
+        }
+        val plainCommand = RecordingAddProofCommand()
+        val plain = base.copy(credentialConfiguration = base.credentialConfiguration.copy(cryptographicBindingMethodsSupported = null), holderBindingKey = null)
+        assertTrue(VcFormatHandler(plainCommand, testLoader).issueCredential(request, plain).isOk)
+        assertNull(plainCommand.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"])
+    }
+
+    @Test
+    fun ldpVcRefusesAVcdm20DefinitionAndVcRefusesAVcdm11DefinitionBeforeSigning() = runTest {
+        val command = RecordingAddProofCommand()
+        val ldp = LdpVcFormatHandler(command, testLoader)
+        val vc = VcFormatHandler(command, testLoader)
+        val v11 = context(VcdmProfiles.V1_1_CONTEXT)
+        val v20 = context(VcdmProfiles.V2_0_CONTEXT)
+        fun IssuanceContext.under(format: CredentialFormat) = copy(credentialConfiguration = credentialConfiguration.copy(format = format.value))
+
+        val ldpWithV20 = ldp.issueCredential(CredentialRequest(format = "ldp_vc"), v20.under(CredentialFormat.LDP_VC))
+        assertTrue(ldpWithV20.isErr, "ldp_vc carries VCDM 1.1 only")
+        assertTrue(ldpWithV20.error.message.defaultMessage.contains("ldp_vc") && ldpWithV20.error.message.defaultMessage.contains("2.0"), ldpWithV20.error.message.defaultMessage)
+
+        val vcWithV11 = vc.issueCredential(CredentialRequest(format = "vc"), v11.under(CredentialFormat.VC))
+        assertTrue(vcWithV11.isErr, "vc carries VCDM 2.0 only")
+        assertTrue(vcWithV11.error.message.defaultMessage.contains("vc") && vcWithV11.error.message.defaultMessage.contains("1.1"), vcWithV11.error.message.defaultMessage)
+        assertEquals(0, command.calls, "nothing is signed for a format used with the wrong VCDM version")
+
+        // Each handler also refuses a configuration that names the other identifier.
+        assertTrue(ldp.issueCredential(CredentialRequest(format = "vc"), v11.under(CredentialFormat.VC)).isErr)
+        assertTrue(vc.issueCredential(CredentialRequest(format = "ldp_vc"), v20.under(CredentialFormat.LDP_VC)).isErr)
+        assertEquals(0, command.calls)
+    }
+
+    @Test
+    fun theDataIntegrityHandlersServeOnlyTheirOwnIdentifier() = runTest {
+        val ldp = LdpVcFormatHandler(RecordingAddProofCommand(), testLoader)
+        val vc = VcFormatHandler(RecordingAddProofCommand(), testLoader)
+        assertEquals("ldp_vc", ldp.supportedFormat)
+        assertEquals("vc", vc.supportedFormat)
+        for (format in CredentialFormat.entries.map { it.value }) {
+            val request = CredentialRequest(format = format)
+            val configuration = CredentialConfigurationSupported(format = format)
+            assertEquals(format == "ldp_vc", ldp.canHandle(request, configuration), "ldp_vc handler for $format")
+            assertEquals(format == "vc", vc.canHandle(request, configuration), "vc handler for $format")
+        }
+    }
+
+    @Test
     fun keepsCredentialIdIndependentFromMultipleCredentialSubjectsAndAuthorizationSubject() = runTest {
         for (baseContext in listOf(VcdmProfiles.V1_1_CONTEXT, VcdmProfiles.V2_0_CONTEXT)) {
             val command = RecordingAddProofCommand()
             val result =
-                LdpVcFormatHandler(command).issueCredential(
+                DiHandler(command, testLoader).issueCredential(
                     CredentialRequest(format = CredentialFormat.LDP_VC.value),
                     context(baseContext).copy(
                         subject = "opaque-authorization-subject",
@@ -148,9 +256,164 @@ class LdpVcFormatHandlerTest {
     }
 
     @Test
+    fun aGovernedContentCheckSeesEveryCredentialSubjectAndRefusesBeforeProof() = runTest {
+        val seen = mutableListOf<kotlinx.serialization.json.JsonObject>()
+        val subjects = listOf(
+            buildJsonObject { put("id", "https://example.com/subjects/alice"); put("name", "Alice") },
+            buildJsonObject { put("id", "https://example.com/subjects/bob"); put("name", "Bob") },
+        )
+        val accepting = RecordingAddProofCommand()
+        val accepted = DiHandler(accepting, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(attributes = emptyMap(), credentialSubjects = subjects,
+                governedContentValidator = com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidator { claims ->
+                    seen += claims; com.sphereon.core.api.Ok(Unit)
+                }),
+        )
+        assertTrue(accepted.isOk, "a passing check signs: ${if (accepted.isErr) accepted.error else ""}")
+        assertEquals(subjects, seen, "every credentialSubject is checked as it will be signed")
+        assertEquals(1, accepting.calls)
+
+        val refusing = RecordingAddProofCommand()
+        val refused = DiHandler(refusing, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(attributes = emptyMap(), credentialSubjects = subjects,
+                governedContentValidator = com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidator {
+                    com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Governed claim 'name' is not allowed"))
+                }),
+        )
+        assertTrue(refused.isErr)
+        assertTrue(refused.error.message.defaultMessage.contains("Governed claim"))
+        assertEquals(0, refusing.calls, "a refused credential is never signed")
+    }
+
+    private fun transformer(
+        seen: MutableList<Pair<JsonObject, com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext>>? = null,
+        block: (JsonObject) -> IdkResult<JsonObject, IdkError>,
+    ) = object : com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedCredentialTransformer {
+        override suspend fun transform(
+            unsigned: JsonObject,
+            context: com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext,
+        ): IdkResult<JsonObject, IdkError> {
+            seen?.add(unsigned to context)
+            return block(unsigned)
+        }
+    }
+
+    private fun withSubject(unsigned: JsonObject, key: String, value: String): JsonObject =
+        JsonObject(unsigned + mapOf("credentialSubject" to JsonObject(unsigned["credentialSubject"]!!.jsonObject + mapOf(key to JsonPrimitive(value)))))
+
+    @Test
+    fun aGovernedTransformerRewritesTheDocumentThatIsSigned() = runTest {
+        val seen = mutableListOf<Pair<JsonObject, com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext>>()
+        val command = RecordingAddProofCommand()
+        val result = DiHandler(command, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(
+                credentialId = "https://example.com/credentials/7",
+                verifiedHolderDid = "did:example:holder",
+                governedCredentialTransformer = transformer(seen) { Ok(withSubject(it, "level", "advanced")) },
+            ),
+        )
+
+        assertTrue(result.isOk, "a transformed credential is signed: ${if (result.isErr) result.error else ""}")
+        assertEquals("advanced", command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+        assertEquals("advanced", result.value.credential.jsonObject["credentialSubject"]!!.jsonObject["level"]!!.jsonPrimitive.content)
+        assertEquals("Alice", command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+        val (unsigned, transformContext) = seen.single()
+        assertFalse(unsigned["credentialSubject"]!!.jsonObject.containsKey("level"), "the transformer sees the untransformed document")
+        assertEquals("did:example:issuer", transformContext.issuer)
+        assertEquals("https://example.com/credentials/7", transformContext.credentialId)
+        assertEquals("did:example:holder", transformContext.holderDid)
+    }
+
+    @Test
+    fun aMissingTransformerLeavesTheSignedDocumentUnchanged() = runTest {
+        val plain = RecordingAddProofCommand()
+        val identity = RecordingAddProofCommand()
+        val base = context(VcdmProfiles.V2_0_CONTEXT).copy(credentialId = "https://example.com/credentials/9", validFrom = Instant.parse("2099-01-02T03:04:05Z"))
+        DiHandler(plain, testLoader).issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), base)
+        DiHandler(identity, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            base.copy(governedCredentialTransformer = transformer { Ok(it) }),
+        )
+        assertEquals(plain.lastInput!!.unsecuredDocument, identity.lastInput!!.unsecuredDocument)
+    }
+
+    @Test
+    fun aFailingTransformerRefusesBeforeStatusReservationAndSigning() = runTest {
+        val command = RecordingAddProofCommand()
+        val status = RecordingStatusEnricher()
+        val result = DiHandler(command, testLoader, Provider { status }).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(
+                statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
+                governedCredentialTransformer = transformer { Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transform refused")) },
+            ),
+        )
+        assertTrue(result.isErr)
+        assertTrue(result.error.message.defaultMessage.contains("transform refused"))
+        assertEquals(0, command.calls)
+        assertEquals(0, status.reserveCalls)
+    }
+
+    @Test
+    fun aTransformerCannotBeCombinedWithAPreparedCredential() = runTest {
+        val command = RecordingAddProofCommand()
+        val result = DiHandler(command, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(
+                attributes = emptyMap(),
+                preparedCredential = buildJsonObject { put("credentialSubject", buildJsonObject { put("name", "Alice") }) },
+                governedCredentialTransformer = transformer { Ok(it) },
+            ),
+        )
+        assertTrue(result.isErr)
+        assertEquals("invalid_ldp_vc_configuration", result.error.code)
+        assertEquals(0, command.calls)
+    }
+
+    @Test
+    fun aTransformerCannotChangeProtectedFieldsOrAddStatusOrProof() = runTest {
+        val tampers: Map<String, (JsonObject) -> JsonObject> = mapOf(
+            "issuer" to { JsonObject(it + mapOf("issuer" to JsonPrimitive("did:example:attacker"))) },
+            "issuer object" to { JsonObject(it + mapOf("issuer" to buildJsonObject { put("id", "did:example:attacker") })) },
+            "id" to { JsonObject(it + mapOf("id" to JsonPrimitive("https://example.com/credentials/other"))) },
+            "validFrom" to { JsonObject(it + mapOf("validFrom" to JsonPrimitive("2000-01-01T00:00:00Z"))) },
+            "validUntil" to { JsonObject(it + mapOf("validUntil" to JsonPrimitive("2999-01-01T00:00:00Z"))) },
+            "credentialStatus" to { JsonObject(it + mapOf("credentialStatus" to buildJsonObject { put("id", "https://example.com/status#1"); put("type", "BitstringStatusListEntry") })) },
+            "proof" to { JsonObject(it + mapOf("proof" to buildJsonObject { put("type", "DataIntegrityProof") })) },
+            "removed validFrom" to { JsonObject(it - "validFrom") },
+        )
+        for ((name, tamper) in tampers) {
+            val command = RecordingAddProofCommand()
+            val result = DiHandler(command, testLoader).issueCredential(
+                CredentialRequest(format = CredentialFormat.LDP_VC.value),
+                context(VcdmProfiles.V2_0_CONTEXT).copy(
+                    credentialId = "https://example.com/credentials/7",
+                    governedCredentialTransformer = transformer { Ok(tamper(it)) },
+                ),
+            )
+            assertTrue(result.isErr, "changing $name must be refused")
+            assertEquals(0, command.calls, "changing $name must never reach the signer")
+        }
+    }
+
+    @Test
+    fun aTransformedDocumentMustStillBeAValidCredential() = runTest {
+        val command = RecordingAddProofCommand()
+        val result = DiHandler(command, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            context(VcdmProfiles.V2_0_CONTEXT).copy(governedCredentialTransformer = transformer { Ok(JsonObject(it - "credentialSubject")) }),
+        )
+        assertTrue(result.isErr)
+        assertEquals(0, command.calls)
+    }
+
+    @Test
     fun rejectsAmbiguousSubjectInputsAndMalformedIndependentIdentifiersBeforeProof() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
         val explicitSubject = buildJsonObject { put("name", "Alice") }
 
         val ambiguous =
@@ -186,7 +449,7 @@ class LdpVcFormatHandlerTest {
         for (baseContext in listOf(VcdmProfiles.V1_1_CONTEXT, VcdmProfiles.V2_0_CONTEXT)) {
             val command = RecordingAddProofCommand()
             val result =
-                LdpVcFormatHandler(command).issueCredential(
+                DiHandler(command, testLoader).issueCredential(
                     CredentialRequest(format = CredentialFormat.LDP_VC.value),
                     context(baseContext).copy(validFrom = futureStart, validUntil = futureEnd),
                 )
@@ -208,7 +471,7 @@ class LdpVcFormatHandlerTest {
     fun mergesVcdmPropertiesBeforeIssuingBothVcdmVersions() = runTest {
         val v1Command = RecordingAddProofCommand()
         val v1Result =
-            LdpVcFormatHandler(v1Command).issueCredential(
+            DiHandler(v1Command, testLoader).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V1_1_CONTEXT).copy(
                     vcdmProperties = buildJsonObject {
@@ -219,7 +482,7 @@ class LdpVcFormatHandlerTest {
             )
         val v2Command = RecordingAddProofCommand()
         val v2Result =
-            LdpVcFormatHandler(v2Command).issueCredential(
+            DiHandler(v2Command, testLoader).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V2_0_CONTEXT).copy(
                     vcdmProperties = buildJsonObject {
@@ -243,7 +506,7 @@ class LdpVcFormatHandlerTest {
         for (baseContext in listOf(VcdmProfiles.V1_1_CONTEXT, VcdmProfiles.V2_0_CONTEXT)) {
             val command = RecordingAddProofCommand()
             val result =
-                LdpVcFormatHandler(command).issueCredential(
+                DiHandler(command, testLoader).issueCredential(
                     CredentialRequest(format = CredentialFormat.LDP_VC.value),
                     context(baseContext).copy(federationEntityIdentifier = "https://issuer.example/oid4vci"),
                 )
@@ -251,6 +514,13 @@ class LdpVcFormatHandlerTest {
             assertTrue(result.isOk, "VCDM $baseContext issuance must succeed: ${if (result.isErr) result.error else ""}")
             val expected =
                 buildJsonObject {
+                    put("@context", buildJsonObject {
+                        put("OpenIDFederation", "urn:sphereon:diip:v1:OpenIDFederation")
+                        put("policyId", buildJsonObject {
+                            put("@id", "urn:sphereon:diip:v1:policyId")
+                            put("@type", "@id")
+                        })
+                    })
                     put("type", "OpenIDFederation")
                     put("policyId", "https://issuer.example/oid4vci")
                 }
@@ -265,7 +535,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher()
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V2_0_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -284,7 +554,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher()
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V2_0_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -314,7 +584,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher()
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V1_1_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.TOKEN_STATUS_LIST),
@@ -331,7 +601,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher()
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V1_1_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -350,7 +620,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher(mergeTarget = StatusClaimMergeTarget.MDOC_STATUS)
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V2_0_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -368,7 +638,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand(proofError)
         val status = RecordingStatusEnricher()
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V1_1_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -386,7 +656,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher(claim = buildJsonObject { put("id", "https://issuer.example/status#9") })
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V1_1_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -404,7 +674,7 @@ class LdpVcFormatHandlerTest {
         val command = RecordingAddProofCommand()
         val status = RecordingStatusEnricher(bindError = bindError)
         val result =
-            LdpVcFormatHandler(command, Provider { status }).issueCredential(
+            DiHandler(command, testLoader, Provider { status }).issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
                 context(VcdmProfiles.V2_0_CONTEXT).copy(
                     statusListBinding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST),
@@ -420,7 +690,7 @@ class LdpVcFormatHandlerTest {
     @Test
     fun acceptsHttpsControlledIdentifierWithoutDIDVerificationMethodAssumption() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
         val result =
             handler.issueCredential(
                 CredentialRequest(format = CredentialFormat.LDP_VC.value),
@@ -436,9 +706,86 @@ class LdpVcFormatHandlerTest {
     }
 
     @Test
+    fun jwkThumbprintModeDerivesHttpsProofMethodThroughOneSignerCall() = runTest {
+        val command = RecordingAddProofCommand()
+        val publicJwk = Jwk(kty = JwaKeyType.OKP, crv = JwaCurve.Ed25519, x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        val expectedMethod = "https://issuer.example#key-${generateJwkThumbprint(publicJwk)}"
+        val signer = CapturingIssuerCredentialSigner(
+            InSessionIssuerCredentialSigner.of(
+                addProofCommand = command,
+                issuerKeyIdResolver = StaticIssuerKeyIdResolver(
+                    buildJsonObject {
+                        put("kty", "OKP")
+                        put("crv", "Ed25519")
+                        put("x", "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+                    },
+                ),
+            ),
+        )
+        val handler = DiHandler(signer, testLoader)
+        val signingContext = context(VcdmProfiles.V2_0_CONTEXT, issuer = "https://issuer.example").copy(
+            signingKeyMode = SigningKeyMode.JwkThumbprint,
+            signingVerificationMethodId = null,
+        )
+
+        val result = handler.issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), signingContext)
+
+        assertTrue(result.isOk, "JWK-thumbprint mode must derive its proof method inside the signer: ${if (result.isErr) result.error else ""}")
+        assertEquals(1, signer.dataIntegrityCalls, "one credential crosses the signing boundary once")
+        assertEquals(SigningKeyMode.JwkThumbprint, signer.lastKey?.mode)
+        assertEquals("kms:tenant:issuer", signer.lastKey?.keyAlias)
+        assertEquals("https://issuer.example", signer.lastRequest?.controllerDocumentUrl)
+        assertEquals(1, command.calls)
+        assertEquals(expectedMethod, command.lastInput?.proofs?.single()?.verificationMethod)
+        assertEquals("kms:tenant:issuer", command.lastInput?.proofs?.single()?.signingKeyRef)
+    }
+
+    @Test
+    fun jwkThumbprintModeRefusesWithoutServerResolvedControllerUrl() = runTest {
+        val command = RecordingAddProofCommand()
+        val context = context(VcdmProfiles.V2_0_CONTEXT, issuer = "https://issuer.example").copy(
+            signingKeyMode = SigningKeyMode.JwkThumbprint,
+            signingVerificationMethodId = null,
+            dataIntegrityControllerUrl = null,
+        )
+
+        val result = DiHandler(command, testLoader)
+            .issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), context)
+
+        assertTrue(result.isErr, "native HTTPS Data Integrity cannot fall back to the request issuer URL")
+        assertTrue(result.error.message.defaultMessage.contains("server-resolved HTTPS controller URL"))
+        assertEquals(0, command.calls, "no proof is signed under an unresolved controller")
+    }
+
+    @Test
+    fun explicitDidVerificationMethodAndSigningAliasRemainUnchanged() = runTest {
+        val command = RecordingAddProofCommand()
+        val verificationMethod = "did:web:issuer.example#assertion-key"
+        val signer = RecordingIssuerCredentialSigner(InSessionIssuerCredentialSigner.of(addProofCommand = command))
+        val handler = DiHandler(signer, testLoader)
+        val signingContext = context(
+            VcdmProfiles.V2_0_CONTEXT,
+            // OID4VCI metadata/endpoint remains HTTPS; explicit DID signing governs the VCDM issuer.
+            issuer = "https://issuer.example",
+            verificationMethod = verificationMethod,
+        ).copy(signingKeyMode = SigningKeyMode.Did("web"))
+
+        val result = handler.issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), signingContext)
+
+        assertTrue(result.isOk, "explicit DID signing must remain supported: ${if (result.isErr) result.error else ""}")
+        assertEquals(1, signer.dataIntegrityCalls)
+        assertEquals(SigningKeyMode.Did("web"), signer.lastKey?.mode)
+        assertEquals(verificationMethod, signer.lastKey?.signingVerificationMethodId)
+        assertEquals("did:web:issuer.example", result.value.credential.jsonObject["issuer"]?.jsonPrimitive?.content)
+        assertEquals(verificationMethod, command.lastInput?.proofs?.single()?.verificationMethod)
+        assertEquals("kms:tenant:issuer", command.lastInput?.proofs?.single()?.signingKeyRef)
+        assertEquals(1, command.calls)
+    }
+
+    @Test
     fun rejectsMissingOrAmbiguousVcdmDefinitionBeforeProofCommand() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
 
         val missingDefinition = handler.issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), contextWithDefinition(null))
         val ambiguousContext =
@@ -471,7 +818,7 @@ class LdpVcFormatHandlerTest {
     @Test
     fun rejectsMalformedTypesIdentifiersAndMissingExplicitSigningInputs() = runTest {
         val command = RecordingAddProofCommand()
-        val handler = LdpVcFormatHandler(command)
+        val handler = DiHandler(command, testLoader)
 
         val noVerifiableCredential =
             handler.issueCredential(
@@ -500,6 +847,759 @@ class LdpVcFormatHandlerTest {
         assertEquals(0, command.calls)
     }
 
+    // ---- prepared credential ------------------------------------------------------------------
+
+    private val exampleContext = "https://example.org/ctx/v1"
+    private val issuerId = "did:example:issuer"
+
+    private fun preparedContext(
+        baseContext: String,
+        configure: IssuanceContext.() -> IssuanceContext = { this },
+    ): IssuanceContext =
+        context(baseContext, extraContext = exampleContext)
+            .copy(attributes = emptyMap())
+            .configure()
+
+    private fun preparedV20(extra: JsonObject.() -> JsonObject = { this }): JsonObject =
+        buildJsonObject {
+            put("@context", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(VcdmProfiles.V2_0_CONTEXT), JsonPrimitive(exampleContext))))
+            put("type", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("VerifiableCredential"), JsonPrimitive("ExampleCredential"))))
+            put(
+                "issuer",
+                buildJsonObject {
+                    put("id", issuerId)
+                    put("type", "Profile")
+                    put("name", "Example Issuer")
+                },
+            )
+            put("validFrom", "2026-01-01T00:00:00Z")
+            put(
+                "credentialSubject",
+                buildJsonObject {
+                    put("id", "https://example.com/subjects/alice")
+                    put("name", "Alice")
+                },
+            )
+        }.extra()
+
+    private fun preparedV11(extra: JsonObject.() -> JsonObject = { this }): JsonObject =
+        buildJsonObject {
+            put("@context", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(VcdmProfiles.V1_1_CONTEXT), JsonPrimitive(exampleContext))))
+            put("type", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("VerifiableCredential"), JsonPrimitive("ExampleCredential"))))
+            put(
+                "issuer",
+                buildJsonObject {
+                    put("id", issuerId)
+                    put("type", "Organisation")
+                },
+            )
+            put("issuanceDate", "2026-01-01T00:00:00Z")
+            put("credentialSubject", buildJsonObject { put("name", "Alice") })
+        }.extra()
+
+    private operator fun JsonObject.plus(entry: Pair<String, kotlinx.serialization.json.JsonElement>): JsonObject = JsonObject(this + mapOf(entry))
+
+    private fun JsonObject.without(name: String): JsonObject = JsonObject(this - name)
+
+    private suspend fun issuePrepared(
+        command: RecordingAddProofCommand,
+        context: IssuanceContext,
+        status: RecordingStatusEnricher? = null,
+    ): IdkResult<com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope, IdkError> =
+        DiHandler(command, testLoader, status?.let { Provider { it } })
+            .issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), context)
+
+    private suspend fun assertPreparedRefused(
+        prepared: JsonObject,
+        baseContext: String = VcdmProfiles.V2_0_CONTEXT,
+        expectedMessagePart: String,
+        configure: IssuanceContext.() -> IssuanceContext = { this },
+    ) {
+        val command = RecordingAddProofCommand()
+        val result = issuePrepared(command, preparedContext(baseContext) { copy(preparedCredential = prepared).configure() })
+        assertTrue(result.isErr, "a prepared credential violating '$expectedMessagePart' must be refused")
+        assertTrue(
+            result.error.message.defaultMessage.contains(expectedMessagePart),
+            "expected '$expectedMessagePart' in: ${result.error.message.defaultMessage}",
+        )
+        assertEquals(0, command.calls, "nothing may be signed")
+    }
+
+    @Test
+    fun refusesPreparedExtensionContextTermsAliasedOntoServerControlledIris() = runTest {
+        val aliases =
+            listOf(
+                "awardedBy" to JsonPrimitive("did:example:attacker"),
+                "statusRef" to buildJsonObject { put("id", "https://attacker.example/status#1") },
+                "securedBy" to buildJsonObject { put("type", "DataIntegrityProof") },
+                "expiresOn" to JsonPrimitive("2027-01-01T00:00:00Z"),
+                "startsOn" to JsonPrimitive("2026-06-01T00:00:00Z"),
+                "kind" to JsonPrimitive("ExtraType"),
+                "identifier" to JsonPrimitive("https://attacker.example/credential"),
+            )
+        for ((key, value) in aliases) {
+            assertPreparedRefused(preparedV20() + (key to value), expectedMessagePart = "JSON-LD expansion of the prepared credential")
+            assertPreparedRefused(
+                preparedV11() + (key to value),
+                baseContext = VcdmProfiles.V1_1_CONTEXT,
+                expectedMessagePart = "JSON-LD expansion of the prepared credential",
+            )
+        }
+    }
+
+    @Test
+    fun refusesAliasedSecondDateEvenWhenTheLiteralDateIsPresent() = runTest {
+        assertPreparedRefused(
+            preparedV20() + ("validUntil" to JsonPrimitive("2027-01-01T00:00:00Z")) + ("expiresOn" to JsonPrimitive("2027-01-01T00:00:00Z")),
+            expectedMessagePart = "validUntil must have at most one value",
+        )
+    }
+
+    @Test
+    fun refusesPreparedCredentialWhoseContextCannotBeLoaded() = runTest {
+        val missing = "https://example.org/missing/v1"
+        val prepared =
+            preparedV20() + ("@context" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(VcdmProfiles.V2_0_CONTEXT), JsonPrimitive(missing))))
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                context(VcdmProfiles.V2_0_CONTEXT, extraContext = missing).copy(attributes = emptyMap(), preparedCredential = prepared),
+            )
+        assertTrue(result.isErr)
+        assertTrue(result.error.message.defaultMessage.contains("JSON-LD expansion of the prepared credential"), result.error.message.defaultMessage)
+        assertEquals(0, command.calls)
+    }
+
+    private val provenHolderDid = "did:example:holder-proof"
+
+    private fun withoutSubjectId(prepared: JsonObject): JsonObject =
+        prepared + ("credentialSubject" to buildJsonObject { put("name", "Alice") })
+
+    private fun IssuanceContext.boundTo(keyId: String? = provenHolderDid): IssuanceContext =
+        copy(bindHolderToCredentialSubject = true, verifiedHolderDid = keyId)
+
+    @Test
+    fun bindsPreparedCredentialToTheDidProvenByTheHolderProof() = runTest {
+        for ((base, prepared) in listOf(VcdmProfiles.V2_0_CONTEXT to preparedV20(), VcdmProfiles.V1_1_CONTEXT to preparedV11())) {
+            val command = RecordingAddProofCommand()
+            val result =
+                issuePrepared(
+                    command,
+                    preparedContext(base) { copy(preparedCredential = withoutSubjectId(prepared)).boundTo() },
+                )
+            assertTrue(result.isOk, "binding must succeed: ${if (result.isErr) result.error else ""}")
+            val signed = command.lastInput!!.unsecuredDocument
+            assertEquals(provenHolderDid, signed["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+            assertEquals("Alice", signed["credentialSubject"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+            assertFalse(signed.toString().contains("did:example:holder\""), "the access-token subject must not be used")
+        }
+    }
+
+    @Test
+    fun derivesDidJwkFromTheProofKeyWhenTheProofHasNoDidKeyId() = runTest {
+        val key =
+            buildJsonObject {
+                put("kty", "OKP")
+                put("crv", "Ed25519")
+                put("x", "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+                put("kid", "ignored")
+            }
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(preparedCredential = withoutSubjectId(preparedV20()), holderBindingKey = key).boundTo(keyId = null)
+                },
+            )
+        assertTrue(result.isOk, "binding must succeed: ${if (result.isErr) result.error else ""}")
+        val id = command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content
+        assertTrue(id.startsWith("did:jwk:"), id)
+        val embedded =
+            kotlinx.serialization.json.Json.parseToJsonElement(
+                id.removePrefix("did:jwk:").decodeFromBase64Url().decodeToString(),
+            ).jsonObject
+        assertEquals(setOf("kty", "crv", "x"), embedded.keys)
+        assertEquals("Ed25519", embedded["crv"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun acceptsAnExistingSubjectIdThatEqualsTheProvenHolderDid() = runTest {
+        val command = RecordingAddProofCommand()
+        val prepared = preparedV20() + ("credentialSubject" to buildJsonObject { put("id", provenHolderDid); put("name", "Alice") })
+        val result = issuePrepared(command, preparedContext(VcdmProfiles.V2_0_CONTEXT) { copy(preparedCredential = prepared).boundTo() })
+        assertTrue(result.isOk, "an equal id must be accepted: ${if (result.isErr) result.error else ""}")
+        assertEquals(provenHolderDid, command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun refusesHolderBindingWhenTheSubjectIdDiffersOrTheSubjectIsNotSingle() = runTest {
+        assertPreparedRefused(preparedV20(), expectedMessagePart = "must equal the holder DID") { boundTo() }
+        assertPreparedRefused(
+            preparedV20() + ("credentialSubject" to kotlinx.serialization.json.JsonArray(listOf(buildJsonObject { put("name", "A") }, buildJsonObject { put("name", "B") }))),
+            expectedMessagePart = "exactly one credentialSubject",
+        ) { boundTo() }
+    }
+
+    @Test
+    fun refusesHolderBindingWithoutADidBoundProof() = runTest {
+        // The access-token subject is a DID, but it is never used as the holder identifier.
+        assertPreparedRefused(withoutSubjectId(preparedV20()), expectedMessagePart = "DID-bound proof is required") {
+            copy(holderIdentifier = "did:example:client").boundTo(keyId = null)
+        }
+        assertPreparedRefused(withoutSubjectId(preparedV20()), expectedMessagePart = "DID-bound proof is required") {
+            boundTo(keyId = "https://issuer.example/keys#not-a-did")
+        }
+    }
+
+    @Test
+    fun bindsTheHolderDidStoredAtDeferralWhenThereIsNoProofOnReExecution() = runTest {
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(preparedCredential = withoutSubjectId(preparedV20()), bindHolderToCredentialSubject = true, holderDid = provenHolderDid)
+                },
+            )
+        assertTrue(result.isOk, "binding must succeed: ${if (result.isErr) result.error else ""}")
+        assertEquals(provenHolderDid, command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun refusesHolderBindingWhenTheStoredHolderDidIsMalformed() = runTest {
+        assertPreparedRefused(withoutSubjectId(preparedV20()), expectedMessagePart = "DID-bound proof is required") {
+            copy(bindHolderToCredentialSubject = true, holderDid = "https://not-a-did.example/x")
+        }
+    }
+
+    private val attestedKey =
+        buildJsonObject {
+            put("kty", "OKP")
+            put("crv", "Ed25519")
+            put("x", "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo")
+        }
+
+    @Test
+    fun anUnverifiedDidKeyIdIsRefusedAndNeverFallsBackToAnotherIdentifier() = runTest {
+        // A DID kid that the proof verifier did not verify must neither be bound nor be replaced by the did:jwk of the key.
+        assertPreparedRefused(withoutSubjectId(preparedV20()), expectedMessagePart = "DID key id of the proof was not verified") {
+            copy(bindHolderToCredentialSubject = true, holderKeyId = "did:web:victim.example#k1", holderBindingKey = attestedKey)
+        }
+    }
+
+    @Test
+    fun aResolvedDidKidStillBindsThatDidAndDeferralDerivesTheSame() = runTest {
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(preparedCredential = withoutSubjectId(preparedV20()), holderBindingKey = attestedKey).boundTo()
+                },
+            )
+        assertTrue(result.isOk)
+        assertEquals(provenHolderDid, command.lastInput!!.unsecuredDocument["credentialSubject"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+
+        // The deferral path derives the stored DID with the same rule, for each proof shape.
+        assertEquals(provenHolderDid, holderDidFromProofOrNull(provenHolderDid, "$provenHolderDid#key-1", attestedKey))
+        assertTrue(holderDidFromProofOrNull(null, null, attestedKey)!!.startsWith("did:jwk:"), "plain JWK proof stores the did:jwk")
+        assertNull(holderDidFromProofOrNull(null, "did:web:victim.example#k1", attestedKey), "an unverified DID kid stores nothing")
+        assertNull(holderDidFromProofOrNull(null, null, null))
+    }
+
+    private val credentialId = "https://example.com/credentials/7"
+
+    private fun withId(prepared: JsonObject): JsonObject = prepared + ("id" to JsonPrimitive(credentialId))
+
+    private fun withSubject(prepared: JsonObject, extra: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit): JsonObject =
+        prepared + ("credentialSubject" to buildJsonObject { put("name", "Alice"); extra() })
+
+    @Test
+    fun refusesServerControlledPropertiesAddedByANestedNodeWithTheCredentialId() = runTest {
+        val message = "JSON-LD expansion of the prepared credential"
+        for (version in listOf(VcdmProfiles.V2_0_CONTEXT, VcdmProfiles.V1_1_CONTEXT)) {
+            val base = withId(if (version == VcdmProfiles.V2_0_CONTEXT) preparedV20() else preparedV11())
+            val attacks =
+                listOf(
+                    buildJsonObject { put("id", credentialId); put("statusRef", buildJsonObject { put("id", "https://attacker.example/s#1") }) },
+                    buildJsonObject { put("id", credentialId); put("awardedBy", "did:example:attacker") },
+                    buildJsonObject { put("id", credentialId); put("expiresOn", "2099-01-01T00:00:00Z") },
+                    buildJsonObject { put("id", credentialId); put("kind", "ExtraType") },
+                    buildJsonObject { put("id", credentialId); put("securedBy", buildJsonObject { put("type", "DataIntegrityProof") }) },
+                )
+            for (attack in attacks) {
+                assertPreparedRefused(withSubject(base) { put("ref", attack) }, baseContext = version, expectedMessagePart = message)
+            }
+        }
+    }
+
+    @Test
+    fun refusesAnIncludedNodeAReverseAliasAndATopLevelGraphOntoTheCredential() = runTest {
+        val message = "JSON-LD expansion of the prepared credential"
+        val base = withId(preparedV20())
+        assertPreparedRefused(
+            base + ("included" to kotlinx.serialization.json.JsonArray(listOf(buildJsonObject { put("id", credentialId); put("awardedBy", "did:example:attacker") }))),
+            expectedMessagePart = message,
+        )
+        assertPreparedRefused(withSubject(base) { put("awardedOf", buildJsonObject { put("id", credentialId) }) }, expectedMessagePart = message)
+        assertPreparedRefused(
+            base + ("graphOf" to kotlinx.serialization.json.JsonArray(listOf(buildJsonObject { put("id", credentialId); put("awardedBy", "did:example:attacker") }))),
+            expectedMessagePart = message,
+        )
+    }
+
+    @Test
+    fun acceptsLegitimateNestedObjectsWithTheirOwnIds() = runTest {
+        for (version in listOf(VcdmProfiles.V2_0_CONTEXT, VcdmProfiles.V1_1_CONTEXT)) {
+            val base = withId(if (version == VcdmProfiles.V2_0_CONTEXT) preparedV20() else preparedV11())
+            val nested =
+                withSubject(base) {
+                    put(
+                        "achievement",
+                        buildJsonObject {
+                            put("id", "https://example.com/achievements/1")
+                            put("type", "Achievement")
+                            put("creator", buildJsonObject { put("id", "https://example.com/orgs/1"); put("type", "Organisation") })
+                        },
+                    )
+                    put("awardedTo", buildJsonObject { put("id", credentialId) })
+                }
+            val command = RecordingAddProofCommand()
+            val result = issuePrepared(command, preparedContext(version) { copy(preparedCredential = nested) })
+            assertTrue(result.isOk, "legitimate nested objects ($version) must pass: ${if (result.isErr) result.error else ""}")
+        }
+    }
+
+    @Test
+    fun refusesHolderBindingWithoutAPreparedCredential() = runTest {
+        val command = RecordingAddProofCommand()
+        val result = issuePrepared(command, context(VcdmProfiles.V2_0_CONTEXT).copy(bindHolderToCredentialSubject = true, verifiedHolderDid = provenHolderDid))
+        assertTrue(result.isErr)
+        assertTrue(result.error.message.defaultMessage.contains("requires a prepared credential"), result.error.message.defaultMessage)
+        assertEquals(0, command.calls)
+    }
+
+    @Test
+    fun signsPreparedVcdm20CredentialWithIssuerObjectAndTwoContexts() = runTest {
+        val command = RecordingAddProofCommand()
+        val prepared = preparedV20()
+        val result = issuePrepared(command, preparedContext(VcdmProfiles.V2_0_CONTEXT) { copy(preparedCredential = prepared) })
+
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+        assertEquals(prepared, command.lastInput!!.unsecuredDocument, "the supplied document is signed as is")
+        val credential = result.value.credential.jsonObject
+        assertEquals("Profile", credential["issuer"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals(issuerId, credential["issuer"]!!.jsonObject["id"]!!.jsonPrimitive.content)
+        assertEquals(listOf(VcdmProfiles.V2_0_CONTEXT, exampleContext), credential["@context"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertNotNull(credential["proof"])
+        assertEquals("eddsa-jcs-2022", command.lastInput!!.proofs.single().cryptosuite)
+    }
+
+    @Test
+    fun signsPreparedVcdm11CredentialAsIs() = runTest {
+        val command = RecordingAddProofCommand()
+        val prepared = preparedV11()
+        val result = issuePrepared(command, preparedContext(VcdmProfiles.V1_1_CONTEXT) { copy(preparedCredential = prepared) })
+
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+        val signed = command.lastInput!!.unsecuredDocument
+        assertEquals(prepared, signed)
+        assertEquals("Organisation", signed["issuer"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun acceptsPreparedIssuerAsConfiguredString() = runTest {
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) { copy(preparedCredential = preparedV20() + ("issuer" to JsonPrimitive(issuerId))) },
+            )
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+    }
+
+    @Test
+    fun comparesPreparedDatesAsInstantsAgainstTheIssuanceWindow() = runTest {
+        val command = RecordingAddProofCommand()
+        val sameInstant = preparedV20() + ("validFrom" to JsonPrimitive("2026-01-01T01:00:00+01:00"))
+        val ok =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(preparedCredential = sameInstant, validFrom = Instant.parse("2026-01-01T00:00:00Z"))
+                },
+            )
+        assertTrue(ok.isOk, "equal instants in different notation must be accepted: ${if (ok.isErr) ok.error else ""}")
+
+        assertPreparedRefused(
+            preparedV20(),
+            expectedMessagePart = "validFrom must equal",
+        ) { copy(validFrom = Instant.parse("2026-02-01T00:00:00Z")) }
+        assertPreparedRefused(
+            preparedV20(),
+            expectedMessagePart = "validUntil is required",
+        ) { copy(validUntil = Instant.parse("2027-01-01T00:00:00Z")) }
+        assertPreparedRefused(
+            preparedV20() + ("validUntil" to JsonPrimitive("2027-01-02T00:00:00Z")),
+            expectedMessagePart = "validUntil must equal",
+        ) { copy(validUntil = Instant.parse("2027-01-01T00:00:00Z")) }
+    }
+
+    @Test
+    fun refusesPreparedJsonLdAliasesAndKeywordsAtTheTopLevel() = runTest {
+        val aliases =
+            listOf(
+                "cred:issuer" to JsonPrimitive("did:example:attacker"),
+                "https://www.w3.org/2018/credentials#issuer" to JsonPrimitive("did:example:attacker"),
+                "cred:credentialStatus" to buildJsonObject { put("id", "https://attacker.example/status#1") },
+                "sec:proof" to buildJsonObject { put("type", "DataIntegrityProof") },
+                "@id" to JsonPrimitive("https://attacker.example/credential"),
+                "@type" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("VerifiableCredential"))),
+            )
+        for ((key, value) in aliases) {
+            assertPreparedRefused(preparedV20() + (key to value), expectedMessagePart = "JSON-LD keywords or IRI-valued keys")
+        }
+    }
+
+    @Test
+    fun checksVcdm11ValidFromAndValidUntilLikeTheOtherDates() = runTest {
+        val command = RecordingAddProofCommand()
+        val ok =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V1_1_CONTEXT) {
+                    copy(
+                        preparedCredential =
+                            preparedV11() + ("validFrom" to JsonPrimitive("2026-01-01T00:00:00Z")) + ("validUntil" to JsonPrimitive("2027-01-01T00:00:00Z")) +
+                                ("expirationDate" to JsonPrimitive("2027-01-01T00:00:00Z")),
+                    )
+                },
+            )
+        assertTrue(ok.isOk, "equal 1.1 and base-context dates must be accepted: ${if (ok.isErr) ok.error else ""}")
+
+        assertPreparedRefused(
+            preparedV11() + ("validFrom" to JsonPrimitive("2026-03-01T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "must be equal when both are present",
+        )
+        assertPreparedRefused(
+            preparedV11() + ("expirationDate" to JsonPrimitive("2027-01-01T00:00:00Z")) + ("validUntil" to JsonPrimitive("2027-06-01T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "must be equal when both are present",
+        )
+        assertPreparedRefused(
+            preparedV11() + ("validUntil" to JsonPrimitive("2027-01-02T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "validUntil must equal",
+        ) { copy(validUntil = Instant.parse("2027-01-01T00:00:00Z")) }
+        assertPreparedRefused(
+            preparedV11() + ("validFrom" to JsonPrimitive("2026-01-02T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "validFrom must equal",
+        ) { copy(validFrom = Instant.parse("2026-01-01T00:00:00Z")) }
+    }
+
+    @Test
+    fun requiresPreparedValidityEndWhenAnExpirationPeriodIsConfigured() = runTest {
+        assertPreparedRefused(
+            preparedV20(),
+            expectedMessagePart = "validUntil is required because the issuance configures an expiration period",
+        ) { copy(expirationInDays = 30) }
+        assertPreparedRefused(
+            preparedV11(),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "expirationDate is required because the issuance configures an expiration period",
+        ) { copy(expirationInDays = 30) }
+    }
+
+    @Test
+    fun boundsPreparedValidityEndByTheExpirationPeriodFromTheDocumentStart() = runTest {
+        val command = RecordingAddProofCommand()
+        // The start is the document's own (past) date, not the issuance time.
+        val within = preparedV20() + ("validUntil" to JsonPrimitive("2026-01-31T00:00:00Z"))
+        val ok = issuePrepared(command, preparedContext(VcdmProfiles.V2_0_CONTEXT) { copy(preparedCredential = within, expirationInDays = 30) })
+        assertTrue(ok.isOk, "an end exactly 30 days after the start must be accepted: ${if (ok.isErr) ok.error else ""}")
+
+        assertPreparedRefused(
+            preparedV20() + ("validUntil" to JsonPrimitive("2026-02-01T00:00:00Z")),
+            expectedMessagePart = "must not be later than the validity start plus 30 days",
+        ) { copy(expirationInDays = 30) }
+        assertPreparedRefused(
+            preparedV11() + ("expirationDate" to JsonPrimitive("2026-02-01T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "must not be later than the validity start plus 30 days",
+        ) { copy(expirationInDays = 30) }
+    }
+
+    @Test
+    fun refusesPreparedValidityEndBeforeStart() = runTest {
+        assertPreparedRefused(
+            preparedV20() + ("validUntil" to JsonPrimitive("2025-12-31T00:00:00Z")),
+            expectedMessagePart = "validUntil must not precede validFrom",
+        )
+        assertPreparedRefused(
+            preparedV11() + ("expirationDate" to JsonPrimitive("2025-12-31T00:00:00Z")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "expirationDate must not precede issuanceDate",
+        )
+    }
+
+    @Test
+    fun refusesPreparedCredentialMixedWithBuiltInputs() = runTest {
+        val message = "cannot be combined"
+        assertPreparedRefused(preparedV20(), expectedMessagePart = message) { copy(attributes = mapOf("name" to JsonPrimitive("Alice"))) }
+        assertPreparedRefused(preparedV20(), expectedMessagePart = message) {
+            copy(credentialSubjects = listOf(buildJsonObject { put("name", "Alice") }))
+        }
+        assertPreparedRefused(preparedV20(), expectedMessagePart = message) {
+            copy(vcdmProperties = buildJsonObject { put("description", "x") })
+        }
+    }
+
+    @Test
+    fun refusesPreparedContextThatDiffersFromConfigurationInContentOrOrder() = runTest {
+        val message = "@context must equal credential_definition.@context"
+        val reordered =
+            preparedV20() +
+                ("@context" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(exampleContext), JsonPrimitive(VcdmProfiles.V2_0_CONTEXT))))
+        val missing = preparedV20() + ("@context" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(VcdmProfiles.V2_0_CONTEXT))))
+        val inlineObject =
+            preparedV20() +
+                (
+                    "@context" to
+                        kotlinx.serialization.json.JsonArray(
+                            listOf(JsonPrimitive(VcdmProfiles.V2_0_CONTEXT), JsonPrimitive(exampleContext), buildJsonObject { put("x", "https://example.org/x") }),
+                        )
+                    )
+        assertPreparedRefused(reordered, expectedMessagePart = message)
+        assertPreparedRefused(missing, expectedMessagePart = message)
+        assertPreparedRefused(inlineObject, expectedMessagePart = message)
+        assertPreparedRefused(preparedV20().without("@context"), expectedMessagePart = message)
+    }
+
+    @Test
+    fun refusesPreparedTypeThatDiffersFromConfiguration() = runTest {
+        val message = "type must equal credential_definition.type"
+        assertPreparedRefused(
+            preparedV20() + ("type" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("VerifiableCredential"), JsonPrimitive("Other")))),
+            expectedMessagePart = message,
+        )
+        assertPreparedRefused(preparedV20() + ("type" to JsonPrimitive("ExampleCredential")), expectedMessagePart = message)
+    }
+
+    @Test
+    fun refusesPreparedIssuerThatIsNotTheConfiguredIdentifier() = runTest {
+        val message = "issuer must be the configured issuer identifier"
+        assertPreparedRefused(preparedV20() + ("issuer" to JsonPrimitive("did:example:attacker")), expectedMessagePart = message)
+        assertPreparedRefused(
+            preparedV20() + ("issuer" to buildJsonObject { put("id", "did:example:attacker") }),
+            expectedMessagePart = message,
+        )
+        assertPreparedRefused(preparedV20() + ("issuer" to buildJsonObject { put("name", "No id") }), expectedMessagePart = message)
+        assertPreparedRefused(preparedV20().without("issuer"), expectedMessagePart = message)
+    }
+
+    @Test
+    fun refusesPreparedIdThatDiffersFromTheIssuanceCredentialId() = runTest {
+        assertPreparedRefused(
+            preparedV20() + ("id" to JsonPrimitive("https://example.com/credentials/other")),
+            expectedMessagePart = "id must equal the credential id",
+        ) { copy(credentialId = "https://example.com/credentials/42") }
+        assertPreparedRefused(
+            preparedV20() + ("id" to JsonPrimitive("not a uri")),
+            expectedMessagePart = "id must be an absolute URI",
+        )
+    }
+
+    @Test
+    fun usesPreparedIdAsStatusBindingAndMintsOneWhenAbsent() = runTest {
+        val binding = StatusListBinding("status-list", StatusListSpec.BITSTRING_STATUS_LIST)
+
+        val withId = RecordingStatusEnricher()
+        val command = RecordingAddProofCommand()
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(preparedCredential = preparedV20() + ("id" to JsonPrimitive("https://example.com/credentials/7")), statusListBinding = binding)
+                },
+                withId,
+            )
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+        assertEquals("https://example.com/credentials/7", withId.boundCredentialId)
+        assertEquals("https://example.com/credentials/7", command.lastInput!!.unsecuredDocument["id"]!!.jsonPrimitive.content)
+        assertNotNull(command.lastInput!!.unsecuredDocument["credentialStatus"], "status is added by the handler")
+
+        val minted = RecordingStatusEnricher()
+        val mintedCommand = RecordingAddProofCommand()
+        val mintedResult =
+            issuePrepared(
+                mintedCommand,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) { copy(preparedCredential = preparedV20(), statusListBinding = binding) },
+                minted,
+            )
+        assertTrue(mintedResult.isOk)
+        assertTrue(minted.boundCredentialId!!.startsWith("urn:uuid:"))
+        assertEquals(minted.boundCredentialId, mintedCommand.lastInput!!.unsecuredDocument["id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun refusesPreparedVcdm11CredentialWithoutIssuanceDate() = runTest {
+        assertPreparedRefused(
+            preparedV11().without("issuanceDate"),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "issuanceDate is required",
+        )
+        assertPreparedRefused(
+            preparedV11() + ("issuanceDate" to JsonPrimitive("yesterday")),
+            baseContext = VcdmProfiles.V1_1_CONTEXT,
+            expectedMessagePart = "issuanceDate must be an XML Schema dateTimeStamp",
+        )
+    }
+
+    @Test
+    fun refusesPreparedProofAndCredentialStatusBecauseTheIssuerAddsThem() = runTest {
+        assertPreparedRefused(
+            preparedV20() + ("proof" to buildJsonObject { put("type", "DataIntegrityProof") }),
+            expectedMessagePart = "must not carry proof",
+        )
+        assertPreparedRefused(
+            preparedV20() + ("credentialStatus" to buildJsonObject { put("type", "BitstringStatusListEntry") }),
+            expectedMessagePart = "must not carry credentialStatus",
+        )
+    }
+
+    @Test
+    fun refusesPreparedCredentialSubjectWithRelativeId() = runTest {
+        assertPreparedRefused(
+            preparedV20() + ("credentialSubject" to buildJsonObject { put("id", "alice"); put("name", "Alice") }),
+            expectedMessagePart = "credentialSubject[0].id must be an absolute URI",
+        )
+        assertPreparedRefused(
+            preparedV20() + ("credentialSubject" to JsonPrimitive("Alice")),
+            expectedMessagePart = "credentialSubject must be an object",
+        )
+    }
+
+    @Test
+    fun appendsFederationTermsOfUseToPreparedCredentialAndRefusesASuppliedEntry() = runTest {
+        val command = RecordingAddProofCommand()
+        val supplied = buildJsonObject { put("type", "ExampleTerms"); put("id", "https://example.org/terms") }
+        val result =
+            issuePrepared(
+                command,
+                preparedContext(VcdmProfiles.V2_0_CONTEXT) {
+                    copy(
+                        preparedCredential = preparedV20() + ("termsOfUse" to supplied),
+                        federationEntityIdentifier = "https://issuer.example/oid4vci",
+                    )
+                },
+            )
+        assertTrue(result.isOk, "issuance must succeed: ${if (result.isErr) result.error else ""}")
+        val terms = command.lastInput!!.unsecuredDocument["termsOfUse"]!!.jsonArray
+        assertEquals(2, terms.size)
+        assertEquals(supplied, terms[0])
+        assertEquals("OpenIDFederation", terms[1].jsonObject["type"]!!.jsonPrimitive.content)
+
+        assertPreparedRefused(
+            preparedV20() + ("termsOfUse" to buildJsonObject { put("type", "OpenIDFederation"); put("policyId", "https://x.example") }),
+            expectedMessagePart = "OpenIDFederation",
+        ) { copy(federationEntityIdentifier = "https://issuer.example/oid4vci") }
+    }
+
+    /**
+     * The VCDM 2.0 base context defines no `@vocab`, so a raw design's own claim and type names have no IRI under it.
+     * RDF canonicalisation cannot represent them: the issuer refuses before signing and names each one.
+     */
+    @Test
+    fun rdfCanonicalisationRefusesClaimsAndTypesNoContextDefinesBeforeSigning() = runTest {
+        val command = RecordingAddProofCommand()
+        val raw = rawMembershipContext(listOf(VcdmProfiles.V2_0_CONTEXT), cryptosuite = "eddsa-rdfc-2022")
+        val result = DiHandler(command, testLoader).issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), raw)
+
+        assertTrue(result.isErr, "an RDF-canonicalisation suite must refuse undefined terms")
+        val message = result.error.message.defaultMessage
+        for (expected in listOf("property 'memberNumber'", "property 'membershipLevel'", "type 'ClubMembershipCredential'", "eddsa-jcs-2022")) {
+            assertTrue(message.contains(expected), "the refusal names $expected: $message")
+        }
+        assertFalse(message.contains("did:example"), "absolute identifiers are not reported: $message")
+        assertEquals(0, command.calls, "nothing is signed")
+
+        // The same raw credential signs with a JCS suite, which canonicalises the JSON itself.
+        val jcs = RecordingAddProofCommand()
+        val signed = DiHandler(jcs, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            raw.copy(dataIntegrityCryptosuite = "eddsa-jcs-2022"),
+        )
+        assertTrue(signed.isOk, "JCS signing needs no vocabulary: ${if (signed.isErr) signed.error else ""}")
+        assertEquals(1, jcs.calls)
+    }
+
+    @Test
+    fun rdfCanonicalisationSignsWhenAContextDefinesEveryTerm() = runTest {
+        val command = RecordingAddProofCommand()
+        // The extension context declares @vocab, so the same claim and type names expand to absolute IRIs.
+        val raw = rawMembershipContext(listOf(VcdmProfiles.V2_0_CONTEXT, "https://example.org/ctx/v1"), cryptosuite = "eddsa-rdfc-2022")
+        val result = DiHandler(command, testLoader).issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), raw)
+
+        assertTrue(result.isOk, "every term has an IRI: ${if (result.isErr) result.error else ""}")
+        assertEquals("eddsa-rdfc-2022", command.lastInput!!.proofs.single().cryptosuite)
+        // The VCDM 2.0 base context defines the proof vocabulary, so the signed context is the configured one.
+        assertEquals(
+            listOf(VcdmProfiles.V2_0_CONTEXT, "https://example.org/ctx/v1"),
+            command.lastInput!!.unsecuredDocument["@context"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    /**
+     * The VCDM 1.1 base context defines `proof` but not `DataIntegrityProof` or `cryptosuite`. An RDF-canonicalisation
+     * suite hashes the proof configuration under the credential's own context, so the issuer adds the Data Integrity
+     * context to the document it signs.
+     */
+    @Test
+    fun rdfCanonicalisationAddsTheDataIntegrityContextToAVcdm11Credential() = runTest {
+        val command = RecordingAddProofCommand()
+        // The top-level name of the shared fixture is a VCDM 2.0 property.
+        val raw =
+            rawMembershipContext(listOf(VcdmProfiles.V1_1_CONTEXT, "https://example.org/ctx/v1"), cryptosuite = "ecdsa-rdfc-2019")
+                .copy(vcdmProperties = buildJsonObject { })
+        val result = DiHandler(command, testLoader).issueCredential(CredentialRequest(format = CredentialFormat.LDP_VC.value), raw)
+
+        assertTrue(result.isOk, "a VCDM 1.1 credential signs with an RDF suite: ${if (result.isErr) result.error else ""}")
+        assertEquals(
+            listOf(VcdmProfiles.V1_1_CONTEXT, "https://example.org/ctx/v1", "https://w3id.org/security/data-integrity/v2"),
+            command.lastInput!!.unsecuredDocument["@context"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+
+        // A JCS suite canonicalises the JSON itself and needs no proof vocabulary.
+        val jcs = RecordingAddProofCommand()
+        DiHandler(jcs, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.LDP_VC.value),
+            raw.copy(dataIntegrityCryptosuite = "eddsa-jcs-2022"),
+        )
+        assertEquals(
+            listOf(VcdmProfiles.V1_1_CONTEXT, "https://example.org/ctx/v1"),
+            jcs.lastInput!!.unsecuredDocument["@context"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+    }
+
+    private fun rawMembershipContext(contexts: List<String>, cryptosuite: String): IssuanceContext =
+        contextWithDefinition(CredentialDefinition(context = contexts, type = listOf("VerifiableCredential", "ClubMembershipCredential")))
+            .copy(
+                attributes = emptyMap(),
+                credentialSubjects = listOf(
+                    buildJsonObject {
+                        put("id", "did:example:holder")
+                        put("memberNumber", "M-1")
+                        put("membershipLevel", "full")
+                    },
+                ),
+                vcdmProperties = buildJsonObject { put("name", "Club membership card") },
+                dataIntegrityCryptosuite = cryptosuite,
+            )
+
     private fun context(
         baseContext: String,
         extraContext: String? = null,
@@ -513,6 +1613,7 @@ class LdpVcFormatHandlerTest {
             ),
         ).copy(
             issuerIdentifier = issuer,
+            dataIntegrityControllerUrl = issuer.takeIf { it.startsWith("https://") },
             signingVerificationMethodId = verificationMethod,
         )
 
@@ -524,7 +1625,8 @@ class LdpVcFormatHandlerTest {
             credentialConfigurationId = "example-ldp-vc",
             credentialConfiguration =
                 CredentialConfigurationSupported(
-                    format = CredentialFormat.LDP_VC.value,
+                    // The identifier follows the VCDM version of the base context: ldp_vc is 1.1, vc is 2.0.
+                    format = if (definition?.context?.contains(VcdmProfiles.V2_0_CONTEXT) == true) CredentialFormat.VC.value else CredentialFormat.LDP_VC.value,
                     credentialDefinition = definition,
                 ),
             holderBindingKey = null,
@@ -533,6 +1635,102 @@ class LdpVcFormatHandlerTest {
             signingVerificationMethodId = "https://issuer.example/keys#assertion",
             dataIntegrityCryptosuite = "eddsa-jcs-2022",
         )
+}
+
+/**
+ * The two Data Integrity handlers behind one seam: `ldp_vc` serves VCDM 1.1 and `vc` serves VCDM 2.0 over the same
+ * engine, so the version-agnostic cases in this file pick the handler by the configuration's format.
+ */
+private class DiHandler private constructor(
+    private val ldp: LdpVcFormatHandler,
+    private val vc: VcFormatHandler,
+) {
+    constructor(command: AddProofServiceCommand, loader: LinkedDataDocumentLoader, status: Provider<CredentialStatusEnricher>? = null) :
+        this(LdpVcFormatHandler(command, loader, status), VcFormatHandler(command, loader, status))
+
+    constructor(signer: IssuerCredentialSigner, loader: LinkedDataDocumentLoader, status: Provider<CredentialStatusEnricher>? = null) :
+        this(LdpVcFormatHandler(signer, loader, status), VcFormatHandler(signer, loader, status))
+
+    suspend fun issueCredential(request: CredentialRequest, context: IssuanceContext): IdkResult<CredentialEnvelope, IdkError> =
+        (if (context.credentialConfiguration.format == CredentialFormat.VC.value) vc else ldp).issueCredential(request, context)
+}
+
+private class RecordingIssuerCredentialSigner(
+    private val delegate: IssuerCredentialSigner,
+    private val publicJwkForThumbprint: Jwk? = null,
+) : IssuerCredentialSigner by delegate {
+    var dataIntegrityCalls = 0
+    var lastKey: IssuerSigningKey? = null
+    var lastInput: AddProofInput? = null
+
+    override suspend fun addDataIntegrityProof(
+        request: IssuerDataIntegrityProofSigningRequest,
+    ): IdkResult<AddProofOutput, IdkError> {
+        dataIntegrityCalls++
+        lastKey = request.key
+        val method = when (request.key.mode) {
+            SigningKeyMode.JwkThumbprint -> {
+                val publicJwk = publicJwkForThumbprint
+                    ?: return Err(IdkError.fromString(code = "test_key_missing", message = "test thumbprint key is missing"))
+                generateJwkThumbprintUri(publicJwk)
+            }
+            else -> request.key.signingVerificationMethodId
+                ?: return Err(IdkError.fromString(code = "test_method_missing", message = "test verification method is missing"))
+        }
+        val input = AddProofInput(
+            unsecuredDocument = request.unsecuredDocument,
+            proofs = listOf(ProofOptions(request.cryptosuite, method, request.proofPurpose, request.key.keyAlias, created = request.created)),
+        )
+        lastInput = input
+        return delegate.addDataIntegrityProof(request.key, input)
+    }
+
+    override suspend fun addDataIntegrityProof(
+        key: IssuerSigningKey,
+        input: AddProofInput,
+    ): IdkResult<AddProofOutput, IdkError> {
+        dataIntegrityCalls++
+        lastKey = key
+        val signingInput =
+            if (key.mode == SigningKeyMode.JwkThumbprint) {
+                val publicJwk = publicJwkForThumbprint
+                    ?: return Err(IdkError.fromString(code = "test_key_missing", message = "test thumbprint key is missing"))
+                val verificationMethod = generateJwkThumbprintUri(publicJwk)
+                input.copy(proofs = input.proofs.map { it.copy(verificationMethod = verificationMethod) })
+            } else {
+                input
+            }
+        lastInput = signingInput
+        return delegate.addDataIntegrityProof(key, signingInput)
+    }
+}
+
+private class StaticIssuerKeyIdResolver(
+    private val publicJwk: JsonObject,
+) : IssuerKeyIdResolver {
+    override suspend fun resolveDidVerificationMethodId(
+        keyAlias: String,
+        didMethod: String,
+    ): IdkResult<String, IdkError> = Err(IdkError.fromString(code = "test_did_unavailable", message = "No DID key is configured"))
+
+    override suspend fun resolvePublicJwk(keyAlias: String): IdkResult<JsonObject, IdkError> = Ok(publicJwk)
+}
+
+private class CapturingIssuerCredentialSigner(
+    private val delegate: IssuerCredentialSigner,
+) : IssuerCredentialSigner by delegate {
+    var dataIntegrityCalls: Int = 0
+    var lastKey: IssuerSigningKey? = null
+    var lastRequest: IssuerDataIntegrityProofSigningRequest? = null
+
+    override suspend fun addDataIntegrityProof(
+        request: IssuerDataIntegrityProofSigningRequest,
+    ): IdkResult<AddProofOutput, IdkError> {
+        dataIntegrityCalls++
+        lastKey = request.key
+        lastRequest = request
+        return delegate.addDataIntegrityProof(request)
+    }
 }
 
 private class RecordingAddProofCommand(
@@ -602,4 +1800,35 @@ private class RecordingStatusEnricher(
         cancelledHandle = handle
         return Ok(Unit)
     }
+}
+
+/**
+ * The extension context of the prepared-credential tests, with terms that alias server-controlled
+ * VCDM IRIs. Bundled contexts come from the default registry; nothing is fetched.
+ */
+private val testLoader: LinkedDataDocumentLoader by lazy {
+    val bundled = DefaultBuiltInContextRegistry()
+    val extension =
+        kotlinx.serialization.json.Json.parseToJsonElement(
+            """
+            {
+              "@context": {
+                "@vocab": "https://example.org/vocab#",
+                "awardedBy": {"@id": "https://www.w3.org/2018/credentials#issuer", "@type": "@id"},
+                "statusRef": {"@id": "https://www.w3.org/2018/credentials#credentialStatus", "@type": "@id"},
+                "securedBy": {"@id": "https://w3id.org/security#proof", "@type": "@id"},
+                "expiresOn": {"@id": "https://www.w3.org/2018/credentials#validUntil", "@type": "http://www.w3.org/2001/XMLSchema#dateTime"},
+                "startsOn": {"@id": "https://www.w3.org/2018/credentials#validFrom", "@type": "http://www.w3.org/2001/XMLSchema#dateTime"},
+                "kind": "@type",
+                "identifier": "@id",
+                "included": "@included",
+                "graphOf": "@graph",
+                "awardedOf": {"@reverse": "https://www.w3.org/2018/credentials#issuer", "@type": "@id"}
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+    BuiltInContextLinkedDataDocumentLoader(
+        MapBackedBuiltInContextRegistry(bundled.listIris().associateWith { checkNotNull(bundled.get(it)) } + ("https://example.org/ctx/v1" to extension)),
+    )
 }

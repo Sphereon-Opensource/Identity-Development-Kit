@@ -10,11 +10,10 @@
 
 package com.sphereon.wallet.provider
 
-import com.sphereon.di.session.SessionScope
-import dev.zacsweers.metro.ContributesTo
 
 /**
- * Session-graph accessor for [WalletProvider]: consumers that only hold an
+ * Opt-in session-graph accessor for [WalletProvider]. Provider/application capabilities contribute
+ * this contract; importing provider models alone does not require a provider. Consumers that only hold an
  * [com.sphereon.di.session.SessionInstance] (not a constructor-injected [WalletProvider]) reach the
  * session's bound provider by casting `SessionInstance.graph` to this interface, mirroring
  * `WalletUnitStoresGraph`'s (`lib-wallet-impl`) same cast-accessor pattern.
@@ -27,7 +26,6 @@ import dev.zacsweers.metro.ContributesTo
  * passes it into `ProfileProvisioner.provision(request, session)`, which casts `session.graph` to
  * this interface instead.
  */
-@ContributesTo(SessionScope::class)
 interface WalletProviderGraph {
     val walletProvider: WalletProvider
 }

@@ -19,11 +19,15 @@ package com.sphereon.oauth2.server.authorization.impl.command.discovery
 import com.sphereon.oauth2.common.config.FeaturePolicy
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
+import com.sphereon.oauth2.common.model.AuthorizationServerMetadata
 import com.sphereon.oauth2.server.authorization.command.BuildServerMetadataArgs
 import com.sphereon.oauth2.server.authorization.impl.testutil.OAuth2ServerTestContext
 import com.sphereon.oauth2.server.authorization.impl.testutil.TestOAuth2ServersConfigProvider
 import com.sphereon.oauth2.server.authorization.impl.testutil.newBuildServerMetadataCommand
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -42,8 +46,12 @@ class MetadataCapabilityTest {
     private val ctx = OAuth2ServerTestContext("metadata-capability-test", this)
 
     // ========================================================================
-    // IAE (Interactive Authorization Endpoint) — OID4VCI 1.1 Section 13.3
+    // OID4VCI 1.1 Interactive Authorization, advertised via the FiPA
+    // authorization_challenge_endpoint
     // ========================================================================
+
+    private fun wireMetadata(metadata: AuthorizationServerMetadata) =
+        Json.encodeToJsonElement(AuthorizationServerMetadata.serializer(), metadata).jsonObject
 
     @Test
     fun iaeDisabledOmitsEndpoint() =
@@ -63,9 +71,13 @@ class MetadataCapabilityTest {
 
             assertTrue(result.isOk)
             assertNull(
-                result.value.interactiveAuthorizationEndpoint,
-                "IAE endpoint must be absent when iae=DISABLED",
+                result.value.authorizationChallengeEndpoint,
+                "authorization_challenge_endpoint must be absent when iae=DISABLED",
             )
+            val wire = wireMetadata(result.value)
+            assertFalse("authorization_challenge_endpoint" in wire, "authorization_challenge_endpoint must not be serialized when iae=DISABLED")
+            assertFalse("require_interactive_authorization" in wire, "require_interactive_authorization must not be present without authorization_challenge_endpoint")
+            assertFalse("interactive_authorization_endpoint" in wire, "the pre-1.1 interactive_authorization_endpoint must never be emitted")
         }
 
     @Test
@@ -87,9 +99,14 @@ class MetadataCapabilityTest {
             assertTrue(result.isOk)
             assertEquals(
                 "https://auth.example.com/iae",
-                result.value.interactiveAuthorizationEndpoint,
-                "IAE endpoint must be present when iae=SUPPORTED",
+                result.value.authorizationChallengeEndpoint,
+                "authorization_challenge_endpoint must be present when iae=SUPPORTED",
             )
+            val wire = wireMetadata(result.value)
+            assertEquals("https://auth.example.com/iae", wire["authorization_challenge_endpoint"]?.jsonPrimitive?.content)
+            assertFalse("interactive_authorization_endpoint" in wire, "the pre-1.1 interactive_authorization_endpoint must never be emitted")
+            assertFalse("require_interactive_authorization_request" in wire, "the pre-1.1 require_interactive_authorization_request must never be emitted")
+            assertFalse("require_interactive_authorization" in wire, "require_interactive_authorization is not configured, so it must stay absent")
         }
 
     // ========================================================================
@@ -187,7 +204,7 @@ class MetadataCapabilityTest {
             assertNull(metadata.pushedAuthorizationRequestEndpoint, "PAR endpoint should be absent")
             assertNull(metadata.dpopSigningAlgValuesSupported, "DPoP alg values should be absent")
             assertNull(metadata.codeChallengeMethodsSupported, "PKCE methods should be absent")
-            assertNull(metadata.interactiveAuthorizationEndpoint, "IAE endpoint should be absent")
+            assertNull(metadata.authorizationChallengeEndpoint, "authorization_challenge_endpoint (IA) should be absent")
             assertNull(metadata.userinfoEndpoint, "userinfo endpoint should be absent")
             assertNull(metadata.subjectTypesSupported, "subject types should be absent")
             assertNull(metadata.idTokenSigningAlgValuesSupported, "id_token signing alg values should be absent")
@@ -246,7 +263,7 @@ class MetadataCapabilityTest {
             assertEquals("https://auth.example.com/introspect", metadata.introspectionEndpoint)
             assertEquals("https://auth.example.com/revoke", metadata.revocationEndpoint)
             assertEquals("https://auth.example.com/par", metadata.pushedAuthorizationRequestEndpoint)
-            assertEquals("https://auth.example.com/iae", metadata.interactiveAuthorizationEndpoint)
+            assertEquals("https://auth.example.com/iae", metadata.authorizationChallengeEndpoint)
             assertEquals("https://auth.example.com/userinfo", metadata.userinfoEndpoint)
             assertEquals("https://auth.example.com/attestation-challenge", metadata.challengeEndpoint)
 

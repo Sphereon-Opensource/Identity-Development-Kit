@@ -122,6 +122,25 @@ class InMemoryClientRegistrationStoreTest {
             assertTrue(reactivated.isErr, "a revoked client must not be resurrected by saving over it")
         }
 
+    @Test
+    fun theReservedAnonymousPreAuthorizedClientIdCannotBeRegistered() =
+        runTest {
+            // RFC 9068 §5: no registration may claim the client id every anonymous pre-authorized token names.
+            val reserved = com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess.CLIENT_ID
+            val store = InMemoryClientRegistrationStore()
+            assertTrue(store.save(TENANT, registration(SERVER_A, reserved)).isErr, "the store must refuse the reserved client id")
+            assertNull(store.findByClientId(TENANT, SERVER_A, reserved).value)
+
+            val registry = InMemoryClientRegistryImpl(InMemoryOAuth2BackingStorageImpl())
+            val refused =
+                registry.registerClient(
+                    com.sphereon.oauth2.server.authorization.impl.TestFixtures.confidentialClient.copy(clientId = " $reserved "),
+                )
+            assertTrue(refused.isErr, "the registry must refuse the reserved client id")
+            assertEquals("invalid_client_metadata", refused.error.code)
+            assertNull(registry.getClient(reserved).value)
+        }
+
     private fun registration(
         authorizationServerId: String,
         clientId: String,

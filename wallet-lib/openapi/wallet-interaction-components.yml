@@ -102,7 +102,10 @@ components:
         parsedType:
           type: string
           nullable: true
-          description: Type discriminator for an already parsed entry-point object.
+          description: >-
+            Type discriminator for an already parsed entry-point object. `europass-edc+jades` is a Europass
+            EDC credential file sealed with JAdES (JWS JSON general serialization, unencoded payload); its
+            `raw` is the exact file text, which the wallet stores unchanged after checking the seal.
         parsed:
           $ref: '#/components/schemas/JsonValue'
         source:
@@ -625,6 +628,13 @@ components:
           type: string
           nullable: true
           description: Stable Party identifier assigned by the wallet Party registry after resolution.
+        contactName:
+          type: string
+          nullable: true
+          description: >
+            The name of the holder's contact for this party: the name the holder chose, otherwise the
+            contact default taken from the party's metadata. Present from the first encounter on, and
+            shown instead of displayName and identifier wherever the counterparty is named.
         displayNameSource:
           $ref: '#/components/schemas/WalletAttributeSource'
         detail:
@@ -780,6 +790,8 @@ components:
           default: []
         branding:
           $ref: '#/components/schemas/WalletCredentialBranding'
+        receipt:
+          $ref: './wallet-credential-components.yml#/components/schemas/WalletCredentialReceipt'
 
     WalletRequestedClaim:
       type: object
@@ -1486,12 +1498,36 @@ components:
           $ref: '#/components/schemas/WalletCounterpartyOrganisation'
         issuerAuthentication:
           $ref: '#/components/schemas/WalletIssuerAuthenticationResult'
+        clientAuthentication:
+          $ref: '#/components/schemas/WalletCounterpartyClientAuthentication'
+
+    WalletCounterpartyClientAuthentication:
+      type: object
+      description: >
+        How an OID4VP Verifier authenticated its client identifier, split into the OID4VP 1.0 client
+        identifier prefix and the bare identifier, with the Request Object x5c chain for X.509 prefixes.
+      required: [identifier]
+      properties:
+        scheme:
+          type: string
+          nullable: true
+          description: The client identifier prefix, for example x509_san_dns; null for a pre-registered client without a prefix.
+        identifier:
+          type: string
+          minLength: 1
+          description: The client identifier without its prefix.
+        certificateChain:
+          type: array
+          description: The Request Object x5c chain, base64 DER, leaf first.
+          items:
+            type: string
+          default: []
 
     WalletIssuerAuthenticationResult:
       type: object
       description: >
         Issuer-authentication material resolved for the counterparty, used as the cryptographic
-        input when an issued JWT VC is accepted. Separate from the trust decision above. Keys
+        input when an issued credential is accepted. Separate from the trust decision above. Keys
         embedded in jwk or x5c credential headers are never copied into this object.
       required: [issuer, trustedJwks, provenance]
       properties:
@@ -1501,7 +1537,22 @@ components:
         trustedJwks:
           type: object
           additionalProperties: true
-          description: JWK Set with a non-empty keys array of JWK objects.
+          description: >
+            Admitted JOSE JWK Set. JWT verification uses only this set, with the existing named-key
+            admission rules. Its keys array may be empty only when credentialIssuerPublicKeys
+            supplies a non-empty admitted Data Integrity key projection.
+        credentialIssuerPublicKeys:
+          type: array
+          nullable: true
+          minItems: 1
+          description: >
+            Optional public JWK objects admitted for this exact credential issuer and the
+            credential-issuer trust purpose, for CID Data Integrity verification. A JWK kid is
+            not required here. These keys do not authorize JWT verification and are never copied
+            from credential headers. Omitted by legacy responses; an explicit empty array is invalid.
+          items:
+            type: object
+            additionalProperties: true
         provenance:
           type: array
           minItems: 1
@@ -1652,6 +1703,10 @@ components:
           $ref: '#/components/schemas/WalletInteractionSensitiveInputRef'
         completionHandoffRef:
           $ref: '#/components/schemas/WalletInteractionSensitiveInputRef'
+        completionHandoffTransport:
+          type: string
+          enum: [BROWSER_REDIRECT, DIGITAL_CREDENTIALS_API]
+          description: Nonsecret transport of the private completion value. Browser hosts consume only BROWSER_REDIRECT.
         txCode:
           $ref: '#/components/schemas/WalletTxCodeSpec'
         deferred:

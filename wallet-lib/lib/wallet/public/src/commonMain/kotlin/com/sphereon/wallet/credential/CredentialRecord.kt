@@ -316,6 +316,32 @@ data class CredentialValidityWindow(
         }
 }
 
+/**
+ * Where a credential instance's status is published, read from the credential when the wallet
+ * stored it. Status checks use it without opening the credential body again.
+ */
+@Serializable
+data class CredentialStatusPointer(
+    /** `token_status_list` or `bitstring_status_list`. */
+    val mechanism: String,
+    /** The status list (token or credential) URI. */
+    val uri: String,
+    val index: Long,
+    /** `revocation`, `suspension` or another declared purpose; absent when the entry names none. */
+    val purpose: String? = null,
+) {
+    init {
+        require(mechanism.isNotBlank()) { "CredentialStatusPointer.mechanism must not be blank" }
+        require(uri.isNotBlank()) { "CredentialStatusPointer.uri must not be blank" }
+        require(index >= 0) { "CredentialStatusPointer.index must not be negative" }
+    }
+
+    companion object {
+        const val TOKEN_STATUS_LIST: String = "token_status_list"
+        const val BITSTRING_STATUS_LIST: String = "bitstring_status_list"
+    }
+}
+
 @Serializable
 data class CredentialStatusSnapshot(
     val status: String,
@@ -328,6 +354,8 @@ data class CredentialBindingRef(
     val verifierRef: IdentifierRef,
     val boundAt: Instant,
     val presentationId: String? = null,
+    /** The interaction session that presented the instance. */
+    val interactionId: String? = null,
 )
 
 @Serializable
@@ -433,6 +461,103 @@ data class RecordSyncState(
     }
 }
 
+/** Untrusted persisted lookup candidate; authenticate the actual body before using it for rendering. */
+@Serializable
+data class CredentialTypeMetadataCandidate(
+    val vct: String,
+    val integrity: String,
+    val bodySha256: String,
+)
+
+/** How the wallet obtained a credential body. */
+@Serializable
+enum class CredentialReceiptChannel {
+    OID4VCI,
+    FILE_IMPORT,
+}
+
+/**
+ * How far a recognised profile was checked. [FULL] means every rule of the profile was evaluated;
+ * [STRUCTURAL] means only the structural rules were evaluated and [RecognisedCredentialProfile.notes]
+ * names what was not applied.
+ */
+@Serializable
+enum class ProfileValidationLevel {
+    FULL,
+    STRUCTURAL,
+}
+
+/** A public credential profile (for example Open Badges 3.0.3) the received body was recognised as. */
+@Serializable
+data class RecognisedCredentialProfile(
+    val id: String,
+    val version: String,
+    val validation: ProfileValidationLevel,
+    val notes: List<String> = emptyList(),
+) {
+    init {
+        require(id.isNotBlank()) { "RecognisedCredentialProfile.id must not be blank" }
+        require(version.isNotBlank()) { "RecognisedCredentialProfile.version must not be blank" }
+    }
+}
+
+/** Whether the certificate chain of a sealed credential was admitted by the holder's trust configuration. */
+@Serializable
+enum class SealChainTrust {
+    /** A configured trust source admitted the signing certificate chain; see [CredentialSealStatus.trustSource]. */
+    TRUSTED,
+
+    /** Trust sources were configured and none admitted the chain. */
+    UNTRUSTED,
+
+    /** No trust source was configured, so the chain was not evaluated. */
+    NOT_EVALUATED,
+}
+
+/**
+ * Result of checking the electronic seal over a sealed credential file (for example a JAdES seal).
+ * [signatureValid] covers the signature over the exact payload with the signing certificate only;
+ * [chainTrust] is reported separately. [level] is the signature level actually achieved by the
+ * checks the wallet ran (for example `B-B`), never the level the file claims: archive timestamps
+ * and revocation data are not verified, so long-term levels are never reported.
+ */
+@Serializable
+data class CredentialSealStatus(
+    val signatureValid: Boolean,
+    val chainTrust: SealChainTrust,
+    val trustSource: String? = null,
+    val signingTime: Instant? = null,
+    val level: String,
+) {
+    init {
+        require(level.isNotBlank()) { "CredentialSealStatus.level must not be blank" }
+    }
+}
+
+/**
+ * Receipt of the exact credential body as the wallet received it. [sha256] is the lowercase hex
+ * SHA-256 over the UTF-8 bytes of [CredentialInstance.raw] exactly as stored, so a later reader can
+ * prove the stored body is the received body.
+ */
+@Serializable
+data class CredentialReceipt(
+    val sha256: String,
+    val channel: CredentialReceiptChannel,
+    val credentialConfigurationId: String? = null,
+    val profile: RecognisedCredentialProfile? = null,
+    val receivedAt: Instant,
+    /** Seal check of a sealed credential file; null for bodies secured by their own format (OID4VCI). */
+    val seal: CredentialSealStatus? = null,
+) {
+    init {
+        require(SHA256_HEX.matches(sha256)) { "CredentialReceipt.sha256 must be 64 lowercase hex characters" }
+    }
+
+    private companion object {
+        val SHA256_HEX = Regex("^[0-9a-f]{64}$")
+    }
+}
+
 @Serializable
 data class CredentialInstance(
     val id: String,
@@ -445,11 +570,17 @@ data class CredentialInstance(
     val lifecycleState: CredentialLifecycleState,
     val validity: CredentialValidityWindow = CredentialValidityWindow(),
     val status: CredentialStatusSnapshot? = null,
+    /** Status references read from the credential when it was stored. */
+    val statusPointers: List<CredentialStatusPointer> = emptyList(),
     val bindingRefs: List<CredentialBindingRef> = emptyList(),
     val replacesInstanceId: String? = null,
     val issuedAt: Instant? = null,
+    /** The interaction session that received the instance; instances of one session form one card version. */
+    val issuanceSessionId: String? = null,
     val storedAt: Instant,
     val updatedAt: Instant,
+    val typeMetadataCandidate: CredentialTypeMetadataCandidate? = null,
+    val receipt: CredentialReceipt? = null,
 ) {
     init {
         require(id.isNotBlank()) { "CredentialInstance.id must not be blank" }

@@ -73,6 +73,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
+import kotlin.coroutines.cancellation.CancellationException
+
 import dev.zacsweers.metro.ExposeImplBinding
 @Inject
 @SingleIn(SessionScope::class)
@@ -102,7 +104,33 @@ class ResolveAuthorizationRequestCommandImpl(
     override suspend fun doExecute(
         args: AuthorizationRequest,
         applyDuring: (AuthorizationRequest) -> AuthorizationRequest,
-    ): IdkResult<ResolvedOid4vpRequest, IdkError> = withCounterpartyEgress { executeUnderEgressRule(args, applyDuring) }
+    ): IdkResult<ResolvedOid4vpRequest, IdkError> = withCounterpartyEgress {
+        val result = executeUnderEgressRule(args, applyDuring)
+        if (result.isErr) logRefusal("RESOLVE", result.error)
+        result
+    }
+
+    private fun logRefusal(stage: String, error: IdkError) {
+        val text = error.message.defaultMessage
+        val guard = when {
+            text.startsWith("Failed to parse transaction_data:") -> "TX_ARRAY_PARSE_FAILED"
+            text.startsWith("Transaction data at index ") && "references unknown " in text -> "TX_CREDENTIAL_QUERY_UNKNOWN"
+            text.startsWith("Transaction data at index ") && "require_cryptographic_holder_binding is false" in text -> "TX_HOLDER_BINDING_DISABLED"
+            text.startsWith("Failed to parse DCQL query:") -> "DCQL_PARSE_FAILED"
+            text.startsWith("Invalid DCQL query:") -> "DCQL_INVALID"
+            text.startsWith("Failed to parse embedded client_metadata:") -> "CLIENT_METADATA_PARSE_FAILED"
+            text.startsWith("Failed to parse client_metadata_uri:") -> "CLIENT_METADATA_URI_INVALID"
+            text.startsWith("Failed to fetch client metadata from ") -> "CLIENT_METADATA_FETCH_FAILED"
+            text == "JAR typ header is invalid" -> "JAR_TYPE_INVALID"
+            text == "JAR kid is not a verification method of the client_id DID" -> "JAR_DID_MISMATCH"
+            text == "DID resolution failed" || text == "DID document not found" -> "DID_RESOLUTION_FAILED"
+            error.code == "FORBIDDEN_ERROR" || error.code == "UNAUTHORIZED_ERROR" -> "AUTHORIZATION_REFUSED"
+            error.code == "COMMAND_ARG_NOT_SUPPORTED_ERROR" || error.code == "UNSUPPORTED_OPERATION" -> "OPERATION_UNSUPPORTED"
+            else -> "NATIVE_REFUSAL"
+        }
+        val code = error.code.takeIf { it.matches(Regex("[A-Za-z0-9_.-]{1,80}")) } ?: "UNCLASSIFIED"
+        log.warn("OID4VP_HOLDER_REQUEST_REFUSED stage=$stage guard=$guard code=$code")
+    }
 
     private suspend fun executeUnderEgressRule(
         args: AuthorizationRequest,
@@ -219,8 +247,11 @@ class ResolveAuthorizationRequestCommandImpl(
                     parseTransactionDataCommand
                         .execute(ParseTransactionDataArgs(encodedEntries))
                         .getOrElse { error ->
+                            logRefusal("TX_PARSE_RESULT", error)
                             return Err(error)
                         }.entries
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (expected: Exception) {
                     return Err(
                         IdkError.ILLEGAL_ARGUMENT_ERROR(
@@ -230,7 +261,10 @@ class ResolveAuthorizationRequestCommandImpl(
                 }
             }
 
-        validateTransactionDataHolderBinding(dcqlQuery, transactionData).getOrElse { return Err(it) }
+        validateTransactionDataHolderBinding(dcqlQuery, transactionData).getOrElse {
+            logRefusal("TX_BINDING", it)
+            return Err(it)
+        }
 
         // 4. Resolve client metadata
         val resolvedMetadata =

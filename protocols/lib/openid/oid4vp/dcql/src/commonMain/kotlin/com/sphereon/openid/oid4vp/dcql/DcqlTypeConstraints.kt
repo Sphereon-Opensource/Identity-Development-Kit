@@ -23,7 +23,7 @@ import kotlinx.serialization.json.JsonPrimitive
 fun DcqlCredentialQuery.vctValues(): List<String>? = stringArray(meta["vct_values"] as? JsonArray)
 
 /**
- * The `type_values` of a W3C query (`jwt_vc_json`, `ldp_vc`): each inner list is one alternative, or null
+ * The `type_values` of a W3C query (`jwt_vc_json`, `jwt_vc_json-ld`, `ldp_vc`, `vc`, `vc+jwt`): each inner list is one alternative, or null
  * when the shape is wrong.
  */
 fun DcqlCredentialQuery.typeValueAlternatives(): List<List<String>>? {

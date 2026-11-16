@@ -109,13 +109,15 @@ class IssuerConformanceFixtureTest {
     /**
      * Fake SdJwtService that captures the issuance args and returns a valid-looking SD-JWT string.
      */
-    private class FakeSdJwtService : SdJwtService {
+    internal class FakeSdJwtService : SdJwtService {
         var lastArgs: IssueSdJwtArgs? = null
+        var issueCalls: Int = 0
 
         override val commands: SdJwtService.Commands
             get() = throw UnsupportedOperationException("not used in tests")
 
         override suspend fun issueSdJwt(args: IssueSdJwtArgs): IdkResult<IssueSdJwtResult, IdkError> {
+            issueCalls++
             lastArgs = args
             return Ok(
                 IssueSdJwtResult(
@@ -156,7 +158,7 @@ class IssuerConformanceFixtureTest {
     /**
      * Creates an SdJwtVcFormatHandler with in-memory KMS for tests.
      */
-    private fun createSdJwtVcHandler(sdJwtService: SdJwtService): SdJwtVcFormatHandler =
+    internal fun createSdJwtVcHandler(sdJwtService: SdJwtService): SdJwtVcFormatHandler =
         SdJwtVcFormatHandler(
             sdJwtService = sdJwtService,
             kms = TestKmsMock(),
@@ -219,9 +221,75 @@ class IssuerConformanceFixtureTest {
         signingKeyAlias = SERVER_RESOLVED_SIGNING_KEY,
     )
 
+    @Test
+    fun vcldSignsExplicitNestedLeafPoliciesAndRejectsMissingPolicy() = runTest {
+        val ld = kotlinx.serialization.json.Json.parseToJsonElement("""{
+          "@context": ["https://www.w3.org/ns/credentials/v2"],
+          "credentialSubject": {"fullName": {"nl": "Alice", "en": "Alicia"},
+             "contactPoint": [{"emailAddress": [{"id": "alice@example.invalid", "label": "private"}]}],
+             "occupation": "nurse"}}
+        """)
+        val policies = mapOf(
+            "ld.@context.0" to SdPolicy.ALWAYS_DISCLOSED,
+            "ld.credentialSubject.fullName.nl" to SdPolicy.SELECTIVELY_DISCLOSABLE,
+            "ld.credentialSubject.fullName.en" to SdPolicy.SELECTIVELY_DISCLOSABLE,
+            "ld.credentialSubject.contactPoint.0.emailAddress.0.id" to SdPolicy.SELECTIVELY_DISCLOSABLE,
+            "ld.credentialSubject.contactPoint.0.emailAddress.0.label" to SdPolicy.SELECTIVELY_DISCLOSABLE,
+            "ld.credentialSubject.occupation" to SdPolicy.SELECTIVELY_DISCLOSABLE,
+        )
+        val signer = FakeSdJwtService()
+        val handler = createSdJwtVcHandler(signer)
+        val context = makeContext(makeSdJwtVcConfig("https://example.invalid/vct/elm"), mapOf("ld" to ld), sdPolicies = policies)
+        assertTrue(handler.issueCredential(makeRequest("dc+sd-jwt"), context).isOk)
+        val payload = signer.lastArgs!!.payload
+        assertFalse("ld" in payload.sdClaims)
+        assertEquals(policies.filterValues { it == SdPolicy.SELECTIVELY_DISCLOSABLE }.keys, payload.sdClaims)
+        val deniedSigner = FakeSdJwtService()
+        val denied = createSdJwtVcHandler(deniedSigner).issueCredential(makeRequest("dc+sd-jwt"), context.copy(sdPolicies = policies - "ld.credentialSubject.occupation"))
+        assertTrue(denied.isErr)
+        assertEquals(null, deniedSigner.lastArgs)
+    }
+
     // ========================================================================
     // IETF SD-JWT VC conformance
     // ========================================================================
+
+    @Test
+    fun sdJwtVcPreservesTypedClearSubjectStructureAtTheSigningBoundary() = runTest {
+        val claims = listOf(
+            com.sphereon.data.store.credential.design.model.ClaimPresentation(path = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("a.b")), labels = emptyList(), sdPolicy = com.sphereon.data.store.credential.design.model.SdPolicy.NEVER),
+            com.sphereon.data.store.credential.design.model.ClaimPresentation(path = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("object"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("0")), labels = emptyList(), sdPolicy = com.sphereon.data.store.credential.design.model.SdPolicy.NEVER),
+            com.sphereon.data.store.credential.design.model.ClaimPresentation(path = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("items"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Index(0)), labels = emptyList(), sdPolicy = com.sphereon.data.store.credential.design.model.SdPolicy.NEVER),
+        )
+        val subject = mapOf<String, JsonElement>(
+            "a.b" to JsonPrimitive("literal"),
+            "object" to kotlinx.serialization.json.JsonObject(mapOf("0" to JsonPrimitive("numeric"))),
+            "items" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("indexed"))),
+        )
+        val policy = com.sphereon.openid.oid4vci.issuer.impl.command.typedSdPolicyProjection(claims, subject)!!
+        val signer = FakeSdJwtService()
+        val result = createSdJwtVcHandler(signer).issueCredential(makeRequest("dc+sd-jwt"), makeContext(makeSdJwtVcConfig("urn:test:typed"), subject, sdPolicies = policy))
+        assertTrue(result.isOk)
+        val payload = signer.lastArgs!!.payload
+        assertEquals(subject["a.b"], payload.claims["a.b"])
+        assertEquals(subject["object"], payload.claims["object"])
+        assertEquals(subject["items"], payload.claims["items"])
+        assertFalse(payload.sdClaims.any { it in subject.keys })
+    }
+
+    @Test
+    fun sdJwtVcRefusesAGovernedCredentialTransformerInsteadOfIgnoringIt() = runTest {
+        val signer = FakeSdJwtService()
+        val result = createSdJwtVcHandler(signer).issueCredential(
+            makeRequest("dc+sd-jwt"),
+            makeContext(makeSdJwtVcConfig("urn:test:transformed"), mapOf("name" to JsonPrimitive("Alice")))
+                .copy(governedCredentialTransformer = recordingGovernedTransformer { Ok(it) }),
+        )
+        assertTrue(result.isErr, "a transformer must not be silently ignored")
+        assertEquals("invalid_credential_configuration", result.error.code)
+        assertTrue(result.error.message.defaultMessage.contains("dc+sd-jwt"))
+        assertEquals(null, signer.lastArgs, "nothing is signed")
+    }
 
     @Test
     fun sdJwtVcOmitsExpirationWhenNoValidityPeriodIsConfigured() =
@@ -382,6 +450,42 @@ class IssuerConformanceFixtureTest {
             assertTrue(result.isErr)
             assertEquals(null, signer.lastArgs, "nothing may be signed")
         }
+
+    @Test
+    fun governedValidatorSeesFinalDisclosedValuesAndRejectsBeforeSigning() = runTest {
+        val signer = FakeSdJwtService()
+        val handler = createSdJwtVcHandler(signer)
+        var observed: kotlinx.serialization.json.JsonObject? = null
+        val context = makeContext(config = makeSdJwtVcConfig(vct = "urn:test"), attributes = mapOf(
+            "visible" to kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(2))),
+            "hidden" to JsonPrimitive("secret"),
+        )).copy(sdPolicies = mapOf("hidden" to SdPolicy.NEVER_DISCLOSED), governedContentValidator =
+            com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidator { claims ->
+                observed = claims
+                com.sphereon.core.api.Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "invalid governed content"))
+            })
+        assertTrue(handler.issueCredential(makeRequest("dc+sd-jwt"), context).isErr)
+        assertEquals(null, signer.lastArgs)
+        assertEquals(context.attributes["visible"], observed?.get("visible"))
+        assertFalse(observed!!.containsKey("hidden"))
+    }
+
+    @Test
+    fun governedValidatedClaimsRemainFrozenWhenCallerMutatesInput() = runTest {
+        val signer = FakeSdJwtService()
+        val handler = createSdJwtVcHandler(signer)
+        val attributes = mutableMapOf<String, kotlinx.serialization.json.JsonElement>("visible" to JsonPrimitive("original"))
+        val policies = mutableMapOf("visible" to SdPolicy.ALWAYS_DISCLOSED)
+        val context = makeContext(config = makeSdJwtVcConfig(vct = "urn:test"), attributes = attributes)
+            .copy(sdPolicies = policies, governedContentValidator = com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidator { claims ->
+                assertEquals(JsonPrimitive("original"), claims["visible"])
+                attributes["visible"] = JsonPrimitive("changed")
+                policies["visible"] = SdPolicy.NEVER_DISCLOSED
+                Ok(Unit)
+            })
+        assertTrue(handler.issueCredential(makeRequest("dc+sd-jwt"), context).isOk)
+        assertEquals(JsonPrimitive("original"), signer.lastArgs!!.payload.claims["visible"])
+    }
 
     @Test
     fun sdJwtVcRequiresVct() =

@@ -19,6 +19,7 @@ package com.sphereon.data.store.credential.design
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.data.store.credential.design.model.AssetFilter
 import com.sphereon.data.store.asset.model.AssetInfo
 import com.sphereon.data.store.asset.model.AssetReference
@@ -54,6 +55,11 @@ import kotlin.uuid.Uuid
 
 @JsExportCompat
 interface CredentialDesignService {
+    /** Exact-version origin must be supplied by the same owner as this service's design history. */
+    @JsExportIgnoreCompat
+    suspend fun readCredentialDesignVersionOrigin(tenantId: String, id: Uuid, version: Int): IdkResult<com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin, IdkError> =
+        com.sphereon.core.api.Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design origin is unavailable"))
+
     // Credential designs
     suspend fun createCredentialDesign(
         tenantId: String,

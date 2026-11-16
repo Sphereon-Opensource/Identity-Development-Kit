@@ -17,7 +17,12 @@
 package com.sphereon.conf.yaml
 
 import com.sphereon.core.api.conf.ConfigLevel
+import com.sphereon.core.api.conf.DefaultConfigBinder
+import com.sphereon.core.api.conf.DefaultPropertySources
+import com.sphereon.core.api.conf.MapPropertySource
+import com.sphereon.core.api.conf.ProtectedPropertySourcesResolver
 import kotlinx.io.files.Path
+import kotlinx.serialization.Serializable
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -379,4 +384,135 @@ class YamlPropertySourceTest {
             )
         assertEquals(ConfigLevel.TENANT, tenantSource.configLevel)
     }
+
+    @Test
+    fun yamlProfileListsReplaceWholeArraysWhileMapsDeepMergeInFileOrder() {
+        val directory = Files.createTempDirectory("yaml-list-overlay")
+        Files.writeString(
+            directory.resolve("application.yml"),
+            """
+            settings:
+              paths: [base-first, base-stale]
+              nested:
+                left: base-left
+                right: base-right
+            """.trimIndent(),
+        )
+        Files.writeString(
+            directory.resolve("application-prod.yml"),
+            """
+            settings:
+              paths: [profile-first, profile-stale]
+              nested:
+                left: profile-left
+            """.trimIndent(),
+        )
+        Files.writeString(
+            directory.resolve("application-prod.yaml"),
+            """
+            settings:
+              paths: [last-file-first]
+            """.trimIndent(),
+        )
+
+        val source = YamlPropertySourceImpl("yaml.app", ConfigLevel.APP, Path(directory.toString()), profile = "prod")
+
+        assertEquals("last-file-first", source.getPropertyAsString("settings.paths[0]"))
+        assertNull(source.getPropertyAsString("settings.paths[1]"), "shorter profile list must remove inherited indexed tail")
+        assertEquals("profile-left", source.getPropertyAsString("settings.nested.left"))
+        assertEquals("base-right", source.getPropertyAsString("settings.nested.right"), "map siblings still deep-merge")
+        val lower = MapPropertySource(
+            "lower.shape",
+            mapOf(
+                "settings.paths" to "lower-scalar",
+                "settings.paths.child" to "lower-map-child",
+                "settings.nested.other" to "unrelated-sibling",
+            ),
+            order = 100,
+        )
+        val resolver = ProtectedPropertySourcesResolver(DefaultPropertySources().apply { add(source); add(lower) }, ConfigLevel.APP)
+        assertNull(resolver.getProperty("settings.paths", String::class), "higher list must shadow a lower scalar at the same root")
+        assertNull(resolver.getProperty("settings.paths.child", String::class), "higher list must shadow lower map descendants at its root")
+        val bound = DefaultConfigBinder(resolver).getConfig("settings", ProfileListBindingFixture.serializer())
+        assertEquals(listOf("last-file-first"), bound?.paths)
+        val properties = resolver.getSubProperties(setOf("settings"), stripPrefix = true)
+        assertFalse(properties.containsKey("paths"))
+        assertFalse(properties.containsKey("paths.child"))
+        assertEquals("unrelated-sibling", properties["nested.other"], "a sibling outside the list root remains visible")
+        Files.deleteIfExists(directory.resolve("application.yml"))
+        Files.deleteIfExists(directory.resolve("application-prod.yml"))
+        Files.deleteIfExists(directory.resolve("application-prod.yaml"))
+        Files.deleteIfExists(directory)
+    }
+
+    @Test
+    fun emptyYamlProfileListBindsAsEmptyAndShadowsLowerIndexedValuesEverywhere() {
+        val directory = Files.createTempDirectory("yaml-empty-list-overlay")
+        Files.writeString(directory.resolve("application.yml"), "settings:\n  paths: [base-path]\n")
+        Files.writeString(directory.resolve("application-prod.yml"), "settings:\n  paths: []\n")
+        val yaml = YamlPropertySourceImpl("yaml.app", ConfigLevel.APP, Path(directory.toString()), profile = "prod")
+        val lower = MapPropertySource(
+            "lower.list",
+            mapOf(
+                "settings.paths[0]" to "lower-zero",
+                "settings.paths[1]" to "lower-one",
+                "settings.paths.from-map" to "lower-map-child",
+            ),
+            order = 100,
+        )
+        val resolver = ProtectedPropertySourcesResolver(DefaultPropertySources().apply { add(yaml); add(lower) }, ConfigLevel.APP)
+
+        assertEquals(emptyList<Any>(), yaml.getProperty("settings.paths", List::class))
+        assertEquals(emptyList<Any>(), resolver.getProperty("settings.paths", List::class))
+        assertNull(resolver.getProperty("settings.paths[0]", String::class), "single-key lookup must stop at the empty list override")
+        assertNull(resolver.getProperty("settings.paths[1]", String::class))
+        assertFalse(resolver.containsProperty("settings.paths[0]"))
+        val properties = resolver.getSubProperties(setOf("settings"), stripPrefix = true)
+        assertEquals(emptyList<Any>(), properties["paths"])
+        assertFalse(properties.containsKey("paths[0]"))
+        assertFalse(properties.containsKey("paths[1]"))
+        assertFalse(properties.containsKey("paths.from.map"))
+
+        val binder = DefaultConfigBinder(resolver)
+        val bound = binder.getConfig("settings", EmptyListBindingFixture.serializer())
+        assertEquals(emptyList<String>(), bound?.paths, "explicit [] must override the target's non-empty default")
+
+        Files.deleteIfExists(directory.resolve("application.yml"))
+        Files.deleteIfExists(directory.resolve("application-prod.yml"))
+        Files.deleteIfExists(directory)
+    }
+
+    @Test
+    fun emptyProtectedListRetainsRootProtectionAndYamlProvenanceWithoutLeakingLowerTails() {
+        val directory = Files.createTempDirectory("yaml-protected-empty-list")
+        Files.writeString(directory.resolve("application.yml"), "settings:\n  paths: [base-path]\n")
+        Files.writeString(directory.resolve("application-prod.yml"), "protected.settings.paths: []\n")
+        val yaml = YamlPropertySourceImpl("yaml.app", ConfigLevel.APP, Path(directory.toString()), profile = "prod")
+        val lower = MapPropertySource("lower.list", mapOf("settings.paths[0]" to "lower-zero"), order = 100)
+        val sources = DefaultPropertySources().apply { add(yaml); add(lower) }
+        val appResolver = ProtectedPropertySourcesResolver(sources, ConfigLevel.APP)
+        val tenantResolver = ProtectedPropertySourcesResolver(sources, ConfigLevel.TENANT)
+
+        val resolved = appResolver.resolvePropertyWithScope("settings.paths", ConfigLevel.APP)
+        assertEquals("yaml.app", resolved?.sourceName)
+        assertEquals(ConfigLevel.APP, resolved?.sourceScope)
+        assertEquals(emptyList<Any>(), resolved?.rawValue)
+        assertTrue(yaml.getProtection("settings.paths")?.isInterpolationProtected == true)
+        assertNull(tenantResolver.getProperty("settings.paths[0]", String::class), "protected empty list must still shadow lower indexed values")
+        assertFalse(tenantResolver.getSubProperties(setOf("settings"), stripPrefix = true).containsKey("paths[0]"))
+
+        Files.deleteIfExists(directory.resolve("application.yml"))
+        Files.deleteIfExists(directory.resolve("application-prod.yml"))
+        Files.deleteIfExists(directory)
+    }
+
+    @Serializable
+    private data class EmptyListBindingFixture(
+        val paths: List<String> = listOf("non-empty-default"),
+    )
+
+    @Serializable
+    private data class ProfileListBindingFixture(
+        val paths: List<String> = listOf("non-empty-default"),
+    )
 }

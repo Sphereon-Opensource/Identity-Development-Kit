@@ -33,6 +33,22 @@ class CreateCredentialOfferInputStaticOfferFieldsTest {
         }
 
     @Test
+    fun expectedDesignSelectionsRoundTripPinnedAndExplicitNoDesign() {
+        val input = CreateCredentialOfferInput(
+            credentialConfigurationIds = listOf("PID", "RAW"),
+            expectedDesignSelections = mapOf(
+                "PID" to ExpectedOfferDesignSelection.Pinned("00000000-0000-4000-8000-000000000001", 3),
+                "RAW" to ExpectedOfferDesignSelection.NoDesign,
+            ),
+        )
+        val encoded = json.encodeToString(CreateCredentialOfferInput.serializer(), input)
+        val body = json.parseToJsonElement(encoded).toString()
+        assertTrue(body.contains("\"expected_design_selections\""))
+        assertTrue(body.contains("\"no_design\""))
+        assertEquals(input.expectedDesignSelections, json.decodeFromString(CreateCredentialOfferInput.serializer(), encoded).expectedDesignSelections)
+    }
+
+    @Test
     fun uriLifecycleDefaultsToSingleUse() {
         val input =
             CreateCredentialOfferInput(
@@ -48,6 +64,29 @@ class CreateCredentialOfferInputStaticOfferFieldsTest {
                 credentialConfigurationIds = listOf("PID"),
             )
         assertTrue(input.initialConnectorFields.isEmpty())
+    }
+
+    @Test
+    fun trustedContextCannotBeSuppliedInARequestBody() {
+        val input =
+            json.decodeFromString(
+                CreateCredentialOfferInput.serializer(),
+                """{"credential_configuration_ids":["PID"],"trustedContext":{"entries":{"connector.scope":{"issuanceTemplateId":"other"}}},"trusted_context":{"entries":{"connector.scope":{}}}}""",
+            )
+        assertTrue(input.trustedContext.isEmpty)
+    }
+
+    @Test
+    fun trustedContextIsNotEncodedIntoARequestBody() {
+        val encoded =
+            json.encodeToString(
+                CreateCredentialOfferInput.serializer(),
+                CreateCredentialOfferInput(
+                    credentialConfigurationIds = listOf("PID"),
+                    trustedContext = com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext(mapOf("k" to JsonPrimitive("v"))),
+                ),
+            )
+        assertTrue(!encoded.contains("trusted"))
     }
 
     @Test

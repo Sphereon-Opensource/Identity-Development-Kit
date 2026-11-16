@@ -42,6 +42,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 import kotlin.time.Clock
+import com.sphereon.core.api.time.nowAtMicroseconds
+import com.sphereon.oauth2.server.authorization.impl.time.OAUTH2_ARTIFACT_CLOCK
+import dev.zacsweers.metro.Named
 import kotlin.time.Duration.Companion.seconds
 
 import dev.zacsweers.metro.ExposeImplBinding
@@ -85,6 +88,11 @@ class CreateAuthorizationSessionCommandImpl(
     private val clientApplicationResolver: ClientApplicationResolver,
     // 15 minutes default
     private val sessionLifetimeSeconds: Int = 900,
+    /**
+     * The clock the session stores also read, so a session's `createdAt` never lies after the
+     * store's `now()`. The wall clock can run ahead of this monotonic clock.
+     */
+    @param:Named(OAUTH2_ARTIFACT_CLOCK) private val artifactClock: Clock = Clock.System,
 ) : TypedServiceCommandAdapter<VerifiedAuthorizationRequest, AuthorizationSession, IdkError>(
         commandId = CreateAuthorizationSessionCommand.COMMAND_ID,
         execution = execution,
@@ -105,7 +113,8 @@ class CreateAuthorizationSessionCommandImpl(
     }
 
     private suspend fun executeInternal(request: VerifiedAuthorizationRequest): IdkResult<AuthorizationSession, AuthorizationServerError> {
-        val now = Clock.System.now()
+        // Microsecond precision matches the durable stores (PostgreSQL), so the stored instant equals this one.
+        val now = artifactClock.nowAtMicroseconds()
         val expiresAt = now + sessionLifetimeSeconds.seconds
 
         // Generate cryptographically secure random session ID

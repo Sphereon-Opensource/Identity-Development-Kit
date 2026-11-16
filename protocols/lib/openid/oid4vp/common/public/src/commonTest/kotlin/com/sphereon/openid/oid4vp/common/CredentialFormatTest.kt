@@ -72,18 +72,52 @@ class CredentialFormatTest {
     }
 
     @Test
-    fun `fromValueLenient handles partial mDoc matches`() {
-        assertEquals(CredentialFormat.MSO_MDOC, CredentialFormat.fromValueLenient("mdoc"))
-        assertEquals(CredentialFormat.MSO_MDOC, CredentialFormat.fromValueLenient("MDOC"))
-        assertEquals(CredentialFormat.MSO_MDOC, CredentialFormat.fromValueLenient("some_mdoc_variant"))
+    fun fromValueLenientDoesNotGuessMdocFragments() {
+        assertNull(CredentialFormat.fromValueLenient("mdoc"))
+        assertNull(CredentialFormat.fromValueLenient("MDOC"))
+        assertNull(CredentialFormat.fromValueLenient("some_mdoc_variant"))
     }
 
     @Test
-    fun `fromValueLenient handles JWT matches`() {
-        assertEquals(CredentialFormat.JWT_VC_JSON, CredentialFormat.fromValueLenient("jwt_vc"))
+    fun fromValueLenientDoesNotGuessJwtFragments() {
+        assertNull(CredentialFormat.fromValueLenient("jwt_vc"))
         assertEquals(CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.fromValueLenient("jwt_vc_json-ld"))
         assertNull(CredentialFormat.fromValueLenient("jwt_vp"))
         assertNull(CredentialFormat.fromValueLenient("jwt_vp_json"))
+    }
+
+    @Test
+    fun vcdmIdentifiersFollowTheVersionOfTheCredential() {
+        // VCDM 1.1 keeps the OpenID4VCI 1.0 identifiers.
+        for (format in listOf(CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.LDP_VC)) {
+            assertEquals("1.1", format.vcdmVersion, format.value)
+        }
+        // VCDM 2.0 uses the media-type identifiers.
+        for (format in listOf(CredentialFormat.VC, CredentialFormat.VC_JWT, CredentialFormat.W3C_VC_SD_JWT, CredentialFormat.VC_COSE)) {
+            assertEquals("2.0", format.vcdmVersion, format.value)
+        }
+        // IETF SD-JWT VC and mdoc are not VCDM.
+        assertNull(CredentialFormat.SD_JWT_VC.vcdmVersion)
+        assertNull(CredentialFormat.MSO_MDOC.vcdmVersion)
+        assertEquals(CredentialFormat.VC, CredentialFormat.fromValueLenient("vc"))
+        assertEquals(CredentialFormat.VC_JWT, CredentialFormat.fromValueLenient("vc+jwt"))
+        assertEquals(CredentialFormat.VC_COSE, CredentialFormat.fromValueLenient("vc+cose"))
+        assertEquals(CredentialFormat.VC_JWT, CredentialFormat.fromValueLenient("application/vc+jwt"))
+    }
+
+    @Test
+    fun aVcdm20FormatNeverMatchesAVcdm11Identifier() {
+        assertFalse("vc".matchesCredentialFormat(CredentialFormat.LDP_VC))
+        assertFalse("ldp_vc".matchesCredentialFormat(CredentialFormat.VC))
+        assertFalse("vc+jwt".matchesCredentialFormat(CredentialFormat.JWT_VC_JSON_LD))
+        assertFalse("jwt_vc_json-ld".matchesCredentialFormat(CredentialFormat.VC_JWT))
+        assertFalse(CredentialFormat.LDP_VC.isCompatibleWithVcdmVersion("2.0"))
+        assertFalse(CredentialFormat.VC.isCompatibleWithVcdmVersion("1.1"))
+        assertTrue(CredentialFormat.VC.isCompatibleWithVcdmVersion("2.0"))
+        assertTrue(CredentialFormat.LDP_VC.isDataIntegrity)
+        assertTrue(CredentialFormat.VC.isDataIntegrity)
+        assertFalse(CredentialFormat.VC_JWT.isDataIntegrity)
+        assertTrue(CredentialFormat.VC_JWT.isJwtVc)
     }
 
     @Test

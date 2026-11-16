@@ -65,18 +65,18 @@ class ValueObjectsTest {
 
     @Test
     fun iaeInteractionTypeFromUrnVpPresentation() {
-        val type = IaeInteractionType.fromUrn("urn:openid:dcp:iae:openid4vp_presentation")
+        val type = IaeInteractionType.fromUrn("urn:openid:dcp:ia:openid4vp_presentation")
         assertNotNull(type)
         assertEquals(IaeInteractionType.OPENID4VP_PRESENTATION, type)
-        assertEquals("urn:openid:dcp:iae:openid4vp_presentation", type.urn)
+        assertEquals("urn:openid:dcp:ia:openid4vp_presentation", type.urn)
     }
 
     @Test
-    fun iaeInteractionTypeFromUrnRedirectToWeb() {
-        val type = IaeInteractionType.fromUrn("urn:openid:dcp:iae:redirect_to_web")
+    fun iaeInteractionTypeFromUrnAuthViaWeb() {
+        val type = IaeInteractionType.fromUrn("urn:openid:dcp:ia:auth_via_web")
         assertNotNull(type)
-        assertEquals(IaeInteractionType.REDIRECT_TO_WEB, type)
-        assertEquals("urn:openid:dcp:iae:redirect_to_web", type.urn)
+        assertEquals(IaeInteractionType.AUTH_VIA_WEB, type)
+        assertEquals("urn:openid:dcp:ia:auth_via_web", type.urn)
     }
 
     @Test

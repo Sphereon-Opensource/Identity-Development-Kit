@@ -153,7 +153,7 @@ data class DcqlCredentialQuery(
                 }
             }
 
-            "jwt_vc_json", "ldp_vc" -> {
+            "jwt_vc_json", "jwt_vc_json-ld", "ldp_vc", "vc", "vc+jwt" -> {
                 val alternatives = meta["type_values"] as? JsonArray
                 require(
                     alternatives != null && alternatives.isNotEmpty() && alternatives.all { alternative ->

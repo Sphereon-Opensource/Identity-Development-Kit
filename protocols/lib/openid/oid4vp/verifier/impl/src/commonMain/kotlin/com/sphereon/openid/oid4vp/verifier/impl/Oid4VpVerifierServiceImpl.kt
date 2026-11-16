@@ -70,6 +70,7 @@ import dev.zacsweers.metro.binding
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<Oid4vpVerifierService>())
+@ContributesBinding(SessionScope::class, binding = binding<Oid4vpVerifierService?>())
 class Oid4VpVerifierServiceImpl(
     private val createAuthorizationRequestCommand: CreateAuthorizationRequestCommand,
     private val parseAuthorizationResponseCommand: ParseAuthorizationResponseCommand,

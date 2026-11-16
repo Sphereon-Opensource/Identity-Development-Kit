@@ -18,6 +18,7 @@ import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class JsonLdProcessorTest {
@@ -507,6 +508,93 @@ class JsonLdProcessorTest {
         val dataset = processor().toRdf(input)
         assertEquals(1, dataset.quads.size)
         assertEquals(RdfIri("https://example.test/graph"), dataset.quads.single().graphName)
+    }
+
+    /**
+     * JSON-LD 1.1 API expand(): a top-level map that holds only @graph (after its @context is processed) expands to the
+     * graph's node objects, so its statements are in the default graph. Same shapes as the SKOS vocabulary sources
+     * that exposed the defect: with an inline @context and with no @context.
+     */
+    @Test
+    fun topLevelGraphWithoutIdExpandsToTheDefaultGraph() = runTest {
+        val withContext = json.parseToJsonElement(
+            """{"@context":{"p":"https://example.test/p"},"@graph":[{"@id":"https://example.test/a","p":"1"},{"@id":"https://example.test/b","p":"2"}]}""",
+        )
+        assertEquals(
+            """[{"@id":"https://example.test/a","https://example.test/p":[{"@value":"1"}]},{"@id":"https://example.test/b","https://example.test/p":[{"@value":"2"}]}]""",
+            processor().expand(withContext).toString(),
+        )
+        val dataset = processor().toRdf(withContext)
+        assertEquals(2, dataset.quads.size)
+        assertTrue(dataset.quads.all { it.graphName == null }, dataset.quads.toString())
+        assertEquals(setOf(RdfIri("https://example.test/a"), RdfIri("https://example.test/b")), dataset.quads.map { it.subject }.toSet())
+
+        val bare = json.parseToJsonElement("""{"@graph":{"@id":"https://example.test/a","https://example.test/p":"1"}}""")
+        val bareDataset = processor().toRdf(bare)
+        assertEquals(1, bareDataset.quads.size)
+        assertNull(bareDataset.quads.single().graphName)
+    }
+
+    /** A top-level @graph next to any other entry is a node with a named graph; only the @graph-only map is unwrapped. */
+    @Test
+    fun topLevelGraphNextToOtherEntriesStaysANamedGraph() = runTest {
+        val typed = json.parseToJsonElement(
+            """{"@type":"https://example.test/T","@graph":[{"@id":"https://example.test/s","https://example.test/p":"v"}]}""",
+        )
+        val dataset = processor().toRdf(typed)
+        val inner = dataset.quads.single { it.predicate == RdfIri("https://example.test/p") }
+        assertTrue(inner.graphName is RdfBlankNode, dataset.quads.toString())
+        val typedNode: Any = dataset.quads.single { it.objectTerm == RdfIri("https://example.test/T") }.subject
+        assertEquals<Any?>(typedNode, inner.graphName)
+    }
+
+    /**
+     * Deserialize JSON-LD to RDF relabels every input blank-node identifier through the blank node identifier issuer
+     * that also labels nodes without @id, so input `_:b0`/`_:b1` cannot collide with generated labels.
+     */
+    @Test
+    fun inputBlankNodeLabelsAndAnonymousNodesNeverCollide() = runTest {
+        val input = json.parseToJsonElement(
+            """[
+              {"https://example.test/p":"anonymous-1"},
+              {"@id":"_:b0","https://example.test/p":"labelled-b0"},
+              {"https://example.test/p":"anonymous-2"},
+              {"@id":"_:b1","https://example.test/p":"labelled-b1"}
+            ]""",
+        )
+        val dataset = processor().toRdf(input)
+        val subjects = dataset.quads.associate { (it.objectTerm as RdfLiteral).lexicalForm to it.subject }
+        assertEquals(4, subjects.size)
+        assertTrue(subjects.values.all { it is RdfBlankNode }, subjects.toString())
+        assertEquals(4, subjects.values.toSet().size, "every node is a distinct blank node: $subjects")
+    }
+
+    @Test
+    fun aRepeatedInputBlankNodeLabelIsOneNode() = runTest {
+        val input = json.parseToJsonElement(
+            """{"@context":{"p":"https://example.test/p","knows":{"@id":"https://example.test/knows","@type":"@id"}},"@graph":[
+              {"@id":"_:b1","p":"first"},
+              {"@id":"https://example.test/a","knows":"_:b1"},
+              {"p":"anonymous"},
+              {"@id":"_:b1","p":"second"}
+            ]}""",
+        )
+        val dataset = processor().toRdf(input)
+        val p = RdfIri("https://example.test/p")
+        val first = dataset.quads.single { it.predicate == p && (it.objectTerm as RdfLiteral).lexicalForm == "first" }.subject
+        val second = dataset.quads.single { it.predicate == p && (it.objectTerm as RdfLiteral).lexicalForm == "second" }.subject
+        val known = dataset.quads.single { it.predicate == RdfIri("https://example.test/knows") }.objectTerm
+        val anonymous = dataset.quads.single { it.predicate == p && (it.objectTerm as RdfLiteral).lexicalForm == "anonymous" }.subject
+        assertEquals<Any>(first, second)
+        assertEquals<Any>(first, known)
+        assertTrue(anonymous != first, "the anonymous node is not the labelled one")
+
+        // Node map generation uses the same issuer: the labelled node and its reference share one relabelled id.
+        val nodes = processor().nodeMap(input).graphs.getValue("@default")
+        val blankIds = nodes.keys.filter { it.startsWith("_:") }
+        assertEquals(2, blankIds.size, nodes.keys.toString())
+        val reference = nodes.getValue("https://example.test/a").getValue("https://example.test/knows").toString()
+        assertTrue(blankIds.any { reference.contains("\"$it\"") }, "the reference uses the relabelled id: $reference in $blankIds")
     }
 
     @Test

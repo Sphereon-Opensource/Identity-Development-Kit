@@ -22,6 +22,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.MetadataSearchQuery
 import com.sphereon.di.session.SessionScope
 import com.sphereon.wallet.credential.IssuanceSession
@@ -53,14 +54,18 @@ private const val META_CREDENTIAL_CONFIGURATION_ID = "credentialConfigurationId"
 private const val META_CREDENTIAL_RECORD_ID = "credentialRecordId"
 
 /**
- * Blob-backed wallet issuance session persistence rooted in the wallet namespace.
+ * Blob-backed wallet issuance session persistence rooted in the wallet namespace, in the blob store
+ * named by [WALLET_STORE_ID_KEY].
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<LocalWalletIssuanceSessionStore>())
 class BlobWalletIssuanceSessionStore(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : LocalWalletIssuanceSessionStore {
+    private fun walletStoreId(): String = storeIds.requireStoreId(WALLET_STORE_ID_KEY)
+
     override suspend fun putSession(
         walletUnitId: String,
         session: IssuanceSession,
@@ -108,7 +113,7 @@ class BlobWalletIssuanceSessionStore(
                     },
                 maxResults = 1000,
             )
-        val findResult = blobService.findByMetadata(info = BlobInfo(), query = query)
+        val findResult = blobService.findByMetadata(info = BlobInfo(storeId = walletStoreId()), query = query)
         if (findResult.isErr) return Err(findResult.error)
 
         val sessions = mutableListOf<IssuanceSession>()
@@ -136,6 +141,7 @@ class BlobWalletIssuanceSessionStore(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = walletStoreId(),
                         path = path,
                         contentType = SECRET_CONTENT_TYPE,
                         metadata =
@@ -150,7 +156,7 @@ class BlobWalletIssuanceSessionStore(
         return Ok(
             SecretRef(
                 id = path,
-                storeRef = StoreRef(id = blobService.defaultStoreId(), type = "blob"),
+                storeRef = StoreRef(id = result.value.storeId, type = "blob"),
             ),
         )
     }
@@ -175,6 +181,7 @@ class BlobWalletIssuanceSessionStore(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = walletStoreId(),
                         path = path,
                         contentType = SECRET_CONTENT_TYPE,
                         metadata =
@@ -189,7 +196,7 @@ class BlobWalletIssuanceSessionStore(
         return Ok(
             SecretRef(
                 id = path,
-                storeRef = StoreRef(id = blobService.defaultStoreId(), type = "blob"),
+                storeRef = StoreRef(id = result.value.storeId, type = "blob"),
             ),
         )
     }
@@ -210,20 +217,20 @@ class BlobWalletIssuanceSessionStore(
     ): IdkResult<Boolean, IdkError> {
         // Failed older filesystem writes left the session path as a directory containing this
         // secret. Remove that child before deleting the session file or empty legacy directory.
-        val legacySecret = blobService.deleteBlob(BlobInfo(path = walletIssuanceSessionPath(walletUnitId, issuanceSessionId) + "/access-token"))
+        val legacySecret = blobService.deleteBlob(BlobInfo(storeId = walletStoreId(), path = walletIssuanceSessionPath(walletUnitId, issuanceSessionId) + "/access-token"))
         if (legacySecret.isErr) return Err(legacySecret.error)
         val sessionResult = blobService.deleteBlob(sessionBlobInfoRef(walletUnitId, issuanceSessionId))
         if (sessionResult.isErr) return Err(sessionResult.error)
-        val secretResult = blobService.deleteBlob(BlobInfo(path = walletDeferredAccessTokenPath(walletUnitId, issuanceSessionId)))
+        val secretResult = blobService.deleteBlob(BlobInfo(storeId = walletStoreId(), path = walletDeferredAccessTokenPath(walletUnitId, issuanceSessionId)))
         if (secretResult.isErr) return Err(secretResult.error)
         return Ok(sessionResult.value || secretResult.value || legacySecret.value)
     }
 
     private suspend fun readSecret(path: String, legacyPath: String): IdkResult<String?, IdkError> {
-        val current = blobService.getBlob(BlobInfo(path = path))
+        val current = blobService.getBlob(BlobInfo(storeId = walletStoreId(), path = path))
         if (current.isOk) return Ok(current.value.data.decodeToString())
         if (current.error.code != "BLOB_NOT_FOUND") return Err(current.error)
-        val legacy = blobService.getBlob(BlobInfo(path = legacyPath))
+        val legacy = blobService.getBlob(BlobInfo(storeId = walletStoreId(), path = legacyPath))
         return when {
             legacy.isOk -> Ok(legacy.value.data.decodeToString())
             legacy.error.code == "BLOB_NOT_FOUND" -> Ok(null)
@@ -236,6 +243,7 @@ class BlobWalletIssuanceSessionStore(
         session: IssuanceSession,
     ): BlobInfo =
         BlobInfo(
+            storeId = walletStoreId(),
             path = walletIssuanceSessionPath(walletUnitId, session.id),
             contentType = SESSION_CONTENT_TYPE,
             metadata =
@@ -250,5 +258,5 @@ class BlobWalletIssuanceSessionStore(
     private fun sessionBlobInfoRef(
         walletUnitId: String,
         issuanceSessionId: String,
-    ): BlobInfo = BlobInfo(path = walletIssuanceSessionPath(walletUnitId, issuanceSessionId))
+    ): BlobInfo = BlobInfo(storeId = walletStoreId(), path = walletIssuanceSessionPath(walletUnitId, issuanceSessionId))
 }

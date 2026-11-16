@@ -34,6 +34,7 @@ import com.sphereon.data.store.asset.model.UploadAssetInput
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
@@ -48,6 +49,8 @@ import dev.zacsweers.metro.binding
  * Identical bytes collapse to ONE hash (and ONE public URL) within a tenant and namespace, so
  * clients download byte-identical images exactly once. Tenants stay isolated: the blob path
  * carries the tenant segment and dedup never crosses tenants.
+ *
+ * Asset bytes live in the blob store named by [ASSET_STORE_ID_KEY]; there is no default store.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -55,7 +58,10 @@ import dev.zacsweers.metro.binding
 @ContributesBinding(SessionScope::class, binding = binding<TenantAssetService?>())
 class DefaultTenantAssetService(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : TenantAssetService {
+    private fun assetStoreId(): String = storeIds.requireStoreId(ASSET_STORE_ID_KEY)
+
     override suspend fun uploadAsset(
         tenantId: String,
         input: UploadAssetInput,
@@ -69,11 +75,11 @@ class DefaultTenantAssetService(
         // Dedup with putIfAbsent semantics: only write when this content is not already stored
         // for the tenant and namespace. The content type is persisted with the blob so it can be
         // served back later by hash.
-        val existing = blobService.getBlobInfo(BlobInfo(path = blobPath, tenantId = tenantId))
+        val existing = blobService.getBlobInfo(BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId))
         if (existing.isErr) {
             val storeResult =
                 blobService.storeBlob(
-                    target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = input.contentType),
+                    target = BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId, contentType = input.contentType),
                     data = input.data,
                 )
             if (storeResult.isErr) return Err(storeResult.error)
@@ -90,7 +96,7 @@ class DefaultTenantAssetService(
                 uri = publicUri,
                 integrity = "sha256-$b64",
                 contentType = input.contentType,
-                localBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                localBlob = BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId),
             ),
         )
     }
@@ -107,7 +113,7 @@ class DefaultTenantAssetService(
         val byHashPrefix = assetBlobPath(tenantId, namespace, "")
         val listResult =
             blobService.listBlobs(
-                info = BlobInfo(tenantId = tenantId),
+                info = BlobInfo(storeId = assetStoreId(), tenantId = tenantId),
                 options = ListOptions(prefix = byHashPrefix, recursive = true),
             )
         if (listResult.isErr) return Err(listResult.error)
@@ -128,7 +134,7 @@ class DefaultTenantAssetService(
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found"))
         }
         val blobPath = assetBlobPath(tenantId, namespace, hash)
-        val infoResult = blobService.getBlobInfo(BlobInfo(path = blobPath, tenantId = tenantId))
+        val infoResult = blobService.getBlobInfo(BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId))
         if (infoResult.isErr) {
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found for hash: $hash"))
         }
@@ -154,7 +160,7 @@ class DefaultTenantAssetService(
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found"))
         }
         val blobPath = assetBlobPath(tenantId, namespace, hash)
-        val blobResult = blobService.getBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        val blobResult = blobService.getBlob(BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId))
         if (blobResult.isErr) {
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found for hash: $hash"))
         }
@@ -185,7 +191,7 @@ class DefaultTenantAssetService(
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found"))
         }
         val blobPath = assetBlobPath(tenantId, namespace, hash)
-        val deleteResult = blobService.deleteBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        val deleteResult = blobService.deleteBlob(BlobInfo(storeId = assetStoreId(), path = blobPath, tenantId = tenantId))
         if (deleteResult.isErr) return Err(deleteResult.error)
         if (!deleteResult.value) {
             return Err(IdkError.NOT_FOUND_ERROR(message = "Asset not found for hash: $hash"))
@@ -235,5 +241,10 @@ class DefaultTenantAssetService(
                 .trim()
                 .lowercase()
         return mediaType.startsWith(contentTypeFilter.substringBefore(';').trim().lowercase())
+    }
+
+    companion object {
+        /** Configuration key naming the blob store that holds tenant asset bytes. */
+        const val ASSET_STORE_ID_KEY: String = "asset.store-id"
     }
 }

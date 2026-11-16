@@ -25,6 +25,7 @@ import com.sphereon.core.api.http.GenericHttpResponse
 import com.sphereon.core.api.http.LazyMap
 import com.sphereon.core.api.http.command.CommandBackedHttpAdapter
 import com.sphereon.ktor.server.inject.resolveHttpRequestBodyFraming
+import com.sphereon.ktor.server.inject.respondWithGenericResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -231,76 +232,9 @@ private suspend fun ApplicationCall.receiveBodyBytes(): ByteArray {
 }
 
 /**
- * Respond with a GenericHttpResponse.
- *
- * Converts a framework-agnostic GenericHttpResponse to a Ktor response.
- *
- * Performance optimization: Single header iteration (not duplicated for body != null case).
+ * Respond with a GenericHttpResponse: the same conversion as [respondWithGenericResponse], which owns it (engine-managed
+ * headers such as Content-Length are written once, from the response content).
  *
  * @param response The GenericHttpResponse from an HttpAdapter
  */
-suspend fun ApplicationCall.respondWithGeneric(response: GenericHttpResponse) {
-    val status = HttpStatusCode.fromValue(response.statusCode)
-    val contentType = ContentType.parse(response.contentType ?: "application/json")
-
-    // Add headers once (not duplicated between if/else branches)
-    this.response.headers.apply {
-        val repeatedNames = response.multiValueHeaders.keys.map(String::lowercase).toSet()
-        response.headers.forEach { (key, value) ->
-            if (key.lowercase() !in repeatedNames) append(key, value)
-        }
-        response.multiValueHeaders.forEach { (key, values) ->
-            values.forEach { value -> append(key, value) }
-        }
-    }
-
-    // Respond based on body content type
-    when (val bodyContent = response.bodyContent) {
-        is GenericHttpBody.Bytes -> {
-            this.respondBytes(
-                bytes = bodyContent.value,
-                contentType = contentType,
-                status = status,
-            )
-        }
-
-        is GenericHttpBody.LazyBytes -> {
-            val bytes = bodyContent.value
-            if (bytes != null) {
-                this.respondBytes(bytes = bytes, contentType = contentType, status = status)
-            } else {
-                this.respond(status)
-            }
-        }
-
-        is GenericHttpBody.Text -> {
-            this.respondText(
-                text = bodyContent.value,
-                contentType = contentType,
-                status = status,
-            )
-        }
-
-        is GenericHttpBody.LazyText -> {
-            val text = bodyContent.value
-            if (text != null) {
-                this.respondText(text = text, contentType = contentType, status = status)
-            } else {
-                this.respond(status)
-            }
-        }
-
-        is GenericHttpBody.Empty -> {
-            this.respond(status)
-        }
-
-        is GenericHttpBody.TextStream -> {
-            this.respondBytesWriter(contentType = contentType, status = status) {
-                bodyContent.flow.collect { chunk ->
-                    writeFully(chunk.encodeToByteArray())
-                    flush()
-                }
-            }
-        }
-    }
-}
+suspend fun ApplicationCall.respondWithGeneric(response: GenericHttpResponse) = respondWithGenericResponse(response)

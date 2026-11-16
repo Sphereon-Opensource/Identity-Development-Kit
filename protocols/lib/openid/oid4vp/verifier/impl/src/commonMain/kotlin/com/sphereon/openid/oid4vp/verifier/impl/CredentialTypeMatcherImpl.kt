@@ -55,7 +55,13 @@ class CredentialTypeMatcherImpl(
     ): IdkResult<Boolean, IdkError> =
         when (query.format) {
             CredentialFormat.SD_JWT_VC.value -> matchesSdJwtVc(credential, query)
-            CredentialFormat.JWT_VC_JSON.value, CredentialFormat.LDP_VC.value -> matchesW3c(credential, query)
+            CredentialFormat.JWT_VC_JSON.value,
+            CredentialFormat.JWT_VC_JSON_LD.value,
+            CredentialFormat.LDP_VC.value,
+            CredentialFormat.VC.value,
+            CredentialFormat.VC_JWT.value,
+            CredentialFormat.VC_COSE.value,
+            -> matchesW3c(credential, query)
             else -> Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential type matching is not defined for format '${query.format}'"))
         }
 

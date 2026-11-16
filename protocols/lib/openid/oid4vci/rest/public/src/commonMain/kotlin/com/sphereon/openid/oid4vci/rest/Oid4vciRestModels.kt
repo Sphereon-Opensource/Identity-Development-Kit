@@ -36,6 +36,15 @@ import kotlin.native.ObjCName
  * Creates a new OID4VCI credential offer session. The caller specifies which
  * credential configurations to offer and optionally supplies subject data.
  */
+/** Caller-observed selection; the issuer independently selects before accepting an offer. */
+@Serializable
+sealed interface ExpectedOfferDesignSelection {
+    @Serializable @SerialName("pinned")
+    data class Pinned(val designId: String, val version: Int) : ExpectedOfferDesignSelection
+    @Serializable @SerialName("no_design")
+    data object NoDesign : ExpectedOfferDesignSelection
+}
+
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("CreateCredentialOfferInput", exact = true)
 @JsExportCompat
@@ -136,6 +145,17 @@ data class CreateCredentialOfferInput(
     val templateAuthorizationServerId: String? = null,
     @kotlinx.serialization.Transient
     val templateAuthorizationServerAllowedGrants: Set<com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationGrant>? = null,
+    @SerialName("expected_design_selections")
+    @JsExportIgnoreCompat
+    val expectedDesignSelections: Map<String, ExpectedOfferDesignSelection> = emptyMap(),
+    /**
+     * Context that trusted server code attaches for the lifecycle hook. Never part of the public JSON request contract:
+     * it is transient, so a request body cannot carry it.
+     */
+    @kotlinx.serialization.Transient
+    @JsExportIgnoreCompat
+    val trustedContext: com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext =
+        com.sphereon.openid.oid4vci.issuer.lifecycle.OfferTrustedContext.EMPTY,
 )
 
 /**

@@ -100,7 +100,7 @@ private val OPAQUE_SECRET_ID_PATTERN = Regex("""^sec_[A-Za-z0-9_-]{16,128}$""")
  * ```properties
  * blob.stores.remote.type=http
  * blob.stores.remote.baseUrl=http://service-data:8080
- * blob.stores.remote.defaultStoreId=documents
+ * blob.stores.remote.remoteStoreId=documents
  * blob.stores.remote.auth.mode=BEARER
  * ```
  */
@@ -117,9 +117,9 @@ data class HttpBlobServiceClientConfig(
     /** Base URL of the blob service (e.g., http://service-data:8080) */
     @SerialName("baseUrl")
     val baseUrl: String = "",
-    /** Default store ID used when no explicit store ID is provided */
-    @SerialName("defaultStoreId")
-    val defaultStoreId: String = "default",
+    /** Store id on the remote blob service that this client reads and writes. Required; there is no default store. */
+    @SerialName("remoteStoreId")
+    val remoteStoreId: String,
     /** Authentication configuration */
     val auth: HttpBlobAuthConfig = HttpBlobAuthConfig(),
     /** Connection timeout in milliseconds */

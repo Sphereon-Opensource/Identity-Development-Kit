@@ -677,4 +677,96 @@ class JsonSchemaDesignMapperTest {
         assertTrue(kinds.contains(ClaimValueKind.INTEGER))
         assertTrue(kinds.contains(ClaimValueKind.BOOLEAN))
     }
+    @Test
+    fun derivesNestedBadgeHintsWithTypedArrayPathsAndExplicitMedia() {
+        val schema = buildJsonObject {
+            putJsonObject("properties") {
+                putJsonObject("achievement") {
+                    put("type", "object")
+                    putJsonObject("properties") {
+                        putJsonObject("criteria") { put("type", "string"); put("contentMediaType", "text/markdown") }
+                        putJsonObject("outcomes") {
+                            put("type", "array"); put("minItems", 0); put("maxItems", 1)
+                            putJsonObject("items") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    putJsonObject("evidence") { put("type", "string"); put("contentMediaType", "image/png") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val hints = mapper.deriveHints(schema).fieldHints.associateBy { it.path }
+        fun prop(name: String) = ClaimPathSegment.Property(name)
+        assertEquals(ClaimValueKind.MARKDOWN, hints[listOf(prop("achievement"), prop("criteria"))]?.valueKind)
+        val outcomes = hints[listOf(prop("achievement"), prop("outcomes"))]
+        assertEquals(0, outcomes?.cardinality?.min)
+        assertEquals(1, outcomes?.cardinality?.max)
+        assertEquals(ClaimValueKind.IMAGE, hints[listOf(prop("achievement"), prop("outcomes"), ClaimPathSegment.AnyArrayElement, prop("evidence"))]?.valueKind)
+    }
+
+    @Test
+    fun doesNotResolveRemoteReferenceOrTraverseItsSiblingShape() {
+        val schema = buildJsonObject {
+            putJsonObject("properties") {
+                putJsonObject("remote") {
+                    put("$" + "ref", "https://example.invalid/schema")
+                    put("type", "object")
+                    putJsonObject("properties") { putJsonObject("untrusted") { put("type", "string") } }
+                }
+            }
+        }
+        val hints = mapper.deriveHints(schema).fieldHints
+        assertTrue(hints.none { it.path.size > 1 })
+    }
+
+    @Test
+    fun preservesNestedArrayZeroMaximum() {
+        val schema = buildJsonObject {
+            putJsonObject("properties") { putJsonObject("details") {
+                put("type", "object")
+                putJsonObject("properties") { putJsonObject("items") { put("type", "array"); put("maxItems", 0) } }
+            } }
+        }
+        val path = listOf(ClaimPathSegment.Property("details"), ClaimPathSegment.Property("items"))
+        assertEquals(0, mapper.deriveHints(schema).fieldHints.single { it.path == path }.cardinality?.max)
+    }
+
+    @Test
+    fun deeplyNestedSchemaExceedsBoundInsteadOfSilentlyDroppingHints() {
+        var child = buildJsonObject { put("type", "string") }
+        repeat(40) { child = buildJsonObject {
+            put("type", "object")
+            putJsonObject("properties") { put("child", child) }
+        } }
+        val schema = buildJsonObject { putJsonObject("properties") { put("root", child) } }
+        kotlin.test.assertFailsWith<IllegalArgumentException> { mapper.deriveHints(schema) }
+    }
+
+    @Test
+    fun rootReferenceDoesNotExposeSiblingPropertiesAsAuthoritativeHints() {
+        val schema = buildJsonObject {
+            put("$" + "ref", "https://example.invalid/schema")
+            putJsonObject("properties") { putJsonObject("untrusted") { put("type", "string") } }
+        }
+        assertTrue(mapper.deriveHints(schema).fieldHints.isEmpty())
+    }
+
+    @Test
+    fun mediaAnnotationsDoNotChangeNonStringStructure() {
+        val schema = buildJsonObject { putJsonObject("properties") {
+            putJsonObject("records") { put("type", "array"); put("contentMediaType", "image/png"); put("contentEncoding", "base64") }
+            putJsonObject("details") { put("type", "object"); put("contentMediaType", "text/markdown") }
+            putJsonObject("image") { put("type", "string"); put("contentMediaType", "image/png"); put("contentEncoding", "base64") }
+        } }
+        val hints = mapper.deriveHints(schema).fieldHints.associateBy { it.path }
+        assertEquals(ClaimValueKind.ARRAY, hints[listOf(ClaimPathSegment.Property("records"))]?.valueKind)
+        assertEquals(ClaimValueKind.OBJECT, hints[listOf(ClaimPathSegment.Property("details"))]?.valueKind)
+        val image = hints[listOf(ClaimPathSegment.Property("image"))]
+        assertEquals(ClaimValueKind.IMAGE, image?.valueKind)
+        assertEquals("base64", image?.contentEncoding)
+    }
+
 }

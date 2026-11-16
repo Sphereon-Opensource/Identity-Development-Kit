@@ -84,6 +84,7 @@ class RefreshTokenGrantHandlerImpl(
     ): IdkResult<TokenResponse, IdkError> {
         val rtParams = params as GrantParameters.RefreshToken
         val tokenRequest = context.tokenRequest
+        val clientId = context.requireClientId().getOrElse { error -> return Err(error) }
         val applied = context.applied
         val proofJkt = context.proofJkt
         val certThumbprint = context.certThumbprintS256
@@ -105,7 +106,7 @@ class RefreshTokenGrantHandlerImpl(
                 .execute(
                     VerifyRefreshTokenGrantArgs(
                         refreshToken = rtParams.refreshToken,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         clientInstanceKeyJkt = context.clientInstanceKeyJkt,
                         requestedScope = rtParams.scope,
                         requestedResource = rtParams.resource,
@@ -134,7 +135,7 @@ class RefreshTokenGrantHandlerImpl(
                 auditEmitter.emit(
                     type = OAuth2AuditEventType.REFRESH_TOKEN_REUSE_DETECTED,
                     tenantId = context.tenantId,
-                    clientId = tokenRequest.clientId,
+                    clientId = clientId,
                     metadata = mapOf("grant_type" to GrantType.REFRESH_TOKEN.value),
                     errorCode = error.code,
                     errorMessage = error.message.defaultMessage,
@@ -201,7 +202,7 @@ class RefreshTokenGrantHandlerImpl(
                 .execute(
                     CreateAccessTokenArgs(
                         subject = verified.subject,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         scope = verified.scope,
                         audience =
                             verified.resource
@@ -228,7 +229,7 @@ class RefreshTokenGrantHandlerImpl(
                             .execute(
                                 CreateRefreshTokenArgs(
                                     subject = verified.subject,
-                                    clientId = tokenRequest.clientId,
+                                    clientId = clientId,
                                     scope = verified.scope,
                                     resource = verified.resource,
                                     defaultAccessTokenAudience = verified.defaultAccessTokenAudience,
@@ -273,7 +274,7 @@ class RefreshTokenGrantHandlerImpl(
                     .execute(
                         CreateIdTokenArgs(
                             subject = verified.subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             nonce = verified.nonce,
                             authTime = verified.authTime,
                             acr = verified.acr,

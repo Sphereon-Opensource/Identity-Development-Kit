@@ -29,6 +29,7 @@ import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.compat.Uuid
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.cose.CoseSign1CborCodec
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.tryGenerateJwkThumbprint
 import com.sphereon.crypto.dataintegrity.command.AddProofServiceCommand
@@ -55,12 +56,15 @@ import com.sphereon.mdoc.oid4vp.Oid4VPSupportedAlgorithm
 import com.sphereon.oauth2.common.model.AuthorizationResponse
 import com.sphereon.oauth2.common.jarm.JarmConfig
 import com.sphereon.openid.oid4vc.common.PresentationFormat
+import com.sphereon.openid.oid4vc.common.vcdm.VcCose
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmClassifier
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmDocumentKind
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmProfiles
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmVersion
 import com.sphereon.openid.oid4vp.common.CredentialFormat
 import com.sphereon.openid.oid4vp.common.ResponseMode
+import com.sphereon.openid.oid4vp.holder.interactiveAuthorizationViolation
+import com.sphereon.openid.oid4vp.holder.presentationAudience
 import com.sphereon.openid.oid4vp.common.VpToken
 import com.sphereon.openid.oid4vp.common.buildOid4vpAuthorizationResponse
 import com.sphereon.openid.oid4vp.common.responseUri
@@ -111,7 +115,7 @@ private sealed interface MdocPresentationResolution {
  *
  * Creates an authorization response by:
  * - Matching selected credentials against DCQL query
- * - Building VP tokens in the appropriate format (jwt_vc, ldp_vc, mso_mdoc, etc.)
+ * - Building VP tokens in the appropriate format (jwt_vc_json, ldp_vc, vc, vc+jwt, mso_mdoc, etc.)
  * - Applying holder binding if required
  * - Constructing the response parameters
  *
@@ -149,6 +153,8 @@ class CreateAuthorizationResponseCommandImpl(
     private val deviceResponseCborCodec: DeviceResponseCborCodec,
     /** Reads the issued MSO (docType + device key) out of the stored `IssuerSigned`. */
     private val mobileSecurityObjectCborCodec: MobileSecurityObjectCborCodec,
+    /** Decodes a stored `vc+cose` credential (base64url(COSE_Sign1)) before it is enveloped in a VP. */
+    private val coseSign1CborCodec: CoseSign1CborCodec,
 ) : TypedServiceCommandAdapter<CreateAuthorizationResponseArgs, AuthorizationResponse, IdkError>(
         commandId = CreateAuthorizationResponseCommand.COMMAND_ID,
         execution = execution,
@@ -243,6 +249,10 @@ class CreateAuthorizationResponseCommandImpl(
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "An invalid authorization request cannot receive a credential presentation"))
         }
         val request = processedArgs.request
+        // Inside OID4VCI 1.1 Interactive Authorization the presentation is bound to the endpoint the wallet posted to.
+        request.interactiveAuthorizationViolation()?.let {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Cannot answer the Interactive Authorization request: $it"))
+        }
         val selectedCredentials = processedArgs.selectedCredentials
         val preparedPresentations = processedArgs.preparedPresentations
 
@@ -441,9 +451,7 @@ class CreateAuthorizationResponseCommandImpl(
             return if (signatures.isEmpty()) Ok(emptyMap())
             else Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "JWT VP signatures require their prepared inputs"))
         }
-        val selected = credentials.filter {
-            it.credentialFormat == CredentialFormat.JWT_VC_JSON || it.credentialFormat == CredentialFormat.JWT_VC_JSON_LD
-        }
+        val selected = credentials.filter { it.credentialFormat.isPresentedInJwtVp }
         if (prepared.state != request.request.state || selected.isEmpty() ||
             prepared.presentations.map { it.credentialQueryId to it.credentialId } !=
             selected.map { it.credentialQueryId to it.credentialId } || signatures.size != selected.size) {
@@ -525,8 +533,8 @@ class CreateAuthorizationResponseCommandImpl(
                 return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Prepared presentation query IDs must exactly match its selected credentials"))
             }
             when (prepared.presentationFormat) {
-                PresentationFormat.LDP_VP -> if (selected.any { it.credentialFormat != CredentialFormat.LDP_VC }) {
-                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Prepared ldp_vp may contain only ldp_vc credentials"))
+                PresentationFormat.LDP_VP -> if (selected.any { !it.credentialFormat.isDataIntegrity }) {
+                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Prepared ldp_vp may contain only Data Integrity credentials (ldp_vc or vc)"))
                 }
                 PresentationFormat.JWT_VP_JSON -> {
                     return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "JWT VPs must be produced separately for each selected JWT credential"))
@@ -549,7 +557,7 @@ class CreateAuthorizationResponseCommandImpl(
      *   over the OID4VP §B.2.6 `OpenID4VPHandover` SessionTranscript (bound to `client_id`,
      *   `nonce`, `response_uri`) using the holder's device key, and submits base64url(CBOR) of
      *   that `DeviceResponse`. See [resolveMdocPresentation].
-     * - `dc+sd-jwt` / `vc+sd-jwt`: the holder validates a presentation prepared by the caller's
+     * - `dc+sd-jwt`: the holder validates a presentation prepared by the caller's
      *   holder-signing surface. Wallet callers prepare it through WSCA and WSCD; this protocol
      *   command never resolves or uses holder keys itself.
      * - everything else is submitted as stored.
@@ -597,12 +605,23 @@ class CreateAuthorizationResponseCommandImpl(
             }
         }
 
-        if (format == CredentialFormat.JWT_VC_JSON || format == CredentialFormat.JWT_VC_JSON_LD) {
+        // VCDM 2.0 vc+sd-jwt has no holder presentation here. It is refused by name, never presented
+        // as dc+sd-jwt (IETF SD-JWT VC) or as an unmodified stored credential.
+        if (format == CredentialFormat.W3C_VC_SD_JWT) {
+            return Err(
+                IdkError.ILLEGAL_ARGUMENT_ERROR(
+                    message = "Selected credential '${credential.credentialId}' is ${format.value}, which cannot be presented",
+                ),
+            )
+        }
+
+        // vc+cose is enveloped in the same holder-signed VCDM 2.0 vp+jwt as vc+jwt.
+        if (format.isPresentedInJwtVp) {
             val presentation = resolveVcdmJwtPresentation(request, credential, format).getOrElse { return Err(it) }
             return Ok(JsonPrimitive(presentation))
         }
 
-        if (format == CredentialFormat.LDP_VC) {
+        if (format.isDataIntegrity) {
             return resolveVcdmDataIntegrityPresentation(request, credential)
         }
 
@@ -695,7 +714,17 @@ class CreateAuthorizationResponseCommandImpl(
                 ),
             )
         }
-        val audience = if (requireHolderBinding) request.verifierInfo.clientId else null
+        val audience =
+            if (requireHolderBinding) {
+                request.presentationAudience(credential.credentialFormat.value)
+                    ?: return Err(
+                        IdkError.ILLEGAL_ARGUMENT_ERROR(
+                            message = "Cannot bind SD-JWT presentation for query '${credential.credentialQueryId}': the request has no audience",
+                        ),
+                    )
+            } else {
+                null
+            }
 
         if (appliedKeyBindingJwt != null) {
             if (requireHolderBinding && appliedKeyBindingJwt.audience != audience) {
@@ -755,7 +784,7 @@ class CreateAuthorizationResponseCommandImpl(
         }
         if (credentials.isEmpty() || credentials.map { it.credentialId }.distinct().size != credentials.size ||
             parsePresentationDefinition(request) != null || credentials.any {
-                it.credentialFormat != CredentialFormat.JWT_VC_JSON && it.credentialFormat != CredentialFormat.JWT_VC_JSON_LD
+                !it.credentialFormat.isPresentedInJwtVp
             }) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "JWT VP preparation requires unique JWT credentials and a DCQL response"))
         validateSelectedCredentialFormats(request, credentials).getOrElse { return Err(it) }
         val presentations = credentials.map { credential ->
@@ -801,9 +830,53 @@ class CreateAuthorizationResponseCommandImpl(
         val compactCredential = credential.presentation.compactStringOrNull()
             ?: return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
-                    message = "Selected ${format.value} credential '${credential.credentialId}' must be a compact JWT string",
+                    message =
+                        if (format == CredentialFormat.VC_COSE) {
+                            "Selected ${format.value} credential '${credential.credentialId}' must be a base64url COSE_Sign1 string"
+                        } else {
+                            "Selected ${format.value} credential '${credential.credentialId}' must be a compact JWT string"
+                        },
                 ),
             )
+        // A vc+cose credential is enveloped by its COSE_Sign1 bytes; a compact JWS credential by its compact form.
+        val coseCredentialBytes =
+            if (format == CredentialFormat.VC_COSE) {
+                validateVcCoseCredential(credential, compactCredential).getOrElse { return Err(it) }
+            } else {
+                validateCompactJwsCredential(credential, format, compactCredential).getOrElse { return Err(it) }
+                null
+            }
+        return prepareVcdmJwtPresentationPayload(request, credential, format, compactCredential, coseCredentialBytes)
+    }
+
+    /**
+     * Decodes a stored `vc+cose` credential and checks its structure and VCDM 2.0 profile through [VcCose]. The
+     * issuer signature was verified when the wallet received the credential; it is not re-verified here.
+     */
+    private fun validateVcCoseCredential(
+        credential: SelectedCredential,
+        wireValue: String,
+    ): IdkResult<ByteArray, IdkError> {
+        val decoded = VcCose.decodeWireValue(wireValue, coseSign1CborCodec)
+        if (decoded.isErr) {
+            return Err(
+                IdkError.ILLEGAL_ARGUMENT_ERROR(
+                    message =
+                        "Selected credential '${credential.credentialId}' is not a valid vc+cose credential: " +
+                            decoded.error.message.defaultMessage,
+                ),
+            )
+        }
+        val bytes = VcCose.bytesFromWireValue(wireValue)
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Selected credential '${credential.credentialId}' is not base64url COSE_Sign1 bytes"))
+        return Ok(bytes)
+    }
+
+    private fun validateCompactJwsCredential(
+        credential: SelectedCredential,
+        format: CredentialFormat,
+        compactCredential: String,
+    ): IdkResult<Unit, IdkError> {
         val classifiedCredential = VcdmClassifier.classifyCompactJws(compactCredential).getOrElse { return Err(it) }
         if (classifiedCredential.document.kind != VcdmDocumentKind.CREDENTIAL) {
             return Err(
@@ -812,7 +885,10 @@ class CreateAuthorizationResponseCommandImpl(
                 ),
             )
         }
-        if (classifiedCredential.credentialFormat != format) {
+        // A VCDM 1.1 JWT is classified `jwt_vc_json` and may also be declared `jwt_vc_json-ld`; a VCDM 2.0
+        // JWT is `vc+jwt` only. A version that does not match the declared format is refused.
+        val classifiedFormat = classifiedCredential.credentialFormat
+        if (classifiedFormat != format && !(format == CredentialFormat.JWT_VC_JSON_LD && classifiedFormat == CredentialFormat.JWT_VC_JSON)) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
                     message =
@@ -836,6 +912,16 @@ class CreateAuthorizationResponseCommandImpl(
                 ),
             )
         }
+        return Ok(Unit)
+    }
+
+    private fun prepareVcdmJwtPresentationPayload(
+        request: ResolvedOid4vpRequest,
+        credential: SelectedCredential,
+        format: CredentialFormat,
+        compactCredential: String,
+        coseCredentialBytes: ByteArray?,
+    ): IdkResult<HolderJwtVpSigningRequest, IdkError> {
         val holderKeyRef = credential.holderKeyRef?.takeIf { it.isNotBlank() }
         if (holderKeyRef == null) {
             return Err(
@@ -895,7 +981,7 @@ class CreateAuthorizationResponseCommandImpl(
                 ),
             )
         }
-        val audience = request.verifierInfo.clientId.takeIf { it.isNotBlank() }
+        val audience = request.presentationAudience(format.value)
         if (audience == null) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
@@ -906,7 +992,7 @@ class CreateAuthorizationResponseCommandImpl(
 
         val vpPayload =
             when (format) {
-                CredentialFormat.JWT_VC_JSON ->
+                CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD ->
                     buildJsonObject {
                         put("iss", holderId)
                         put("aud", audience)
@@ -920,7 +1006,7 @@ class CreateAuthorizationResponseCommandImpl(
                         }
                     }
 
-                CredentialFormat.JWT_VC_JSON_LD ->
+                CredentialFormat.VC_JWT, CredentialFormat.VC_COSE ->
                     buildJsonObject {
                         // VCDM 2.0 requires the base context to be first in the context array.
                         putJsonArray("@context") { add(JsonPrimitive(VcdmProfiles.V2_0_CONTEXT)) }
@@ -930,7 +1016,15 @@ class CreateAuthorizationResponseCommandImpl(
                             add(
                                 buildJsonObject {
                                     put("@context", VcdmProfiles.V2_0_CONTEXT)
-                                    put("id", "data:application/vc+jwt,$compactCredential")
+                                    // VCDM 2.0 section 4.13: the enveloped credential is a data URI of its securing media type.
+                                    put(
+                                        "id",
+                                        if (coseCredentialBytes != null) {
+                                            VcCose.envelopedCredentialId(coseCredentialBytes)
+                                        } else {
+                                            "data:application/vc+jwt,$compactCredential"
+                                        },
+                                    )
                                     put("type", "EnvelopedVerifiableCredential")
                                 },
                             )
@@ -962,8 +1056,8 @@ class CreateAuthorizationResponseCommandImpl(
                         identifier = identifier,
                         protectedHeader =
                             buildJsonObject {
-                                if (format == CredentialFormat.JWT_VC_JSON) {
-                                    // VC-JOSE-COSE / VCDM 1.1 JWT VP representation.
+                                if (format != CredentialFormat.VC_JWT && format != CredentialFormat.VC_COSE) {
+                                    // VCDM 1.1 JWT VP representation.
                                     put("typ", "JWT")
                                 } else {
                                     // VCDM 2.0 VP secured by JOSE.
@@ -974,6 +1068,13 @@ class CreateAuthorizationResponseCommandImpl(
                         operationBinding = credential.holderJwtVpOperationBinding,
                     ))
     }
+
+    /**
+     * The credential formats the holder presents inside a holder-signed JWT VP: the compact JWS VCDM formats and
+     * `vc+cose`, whose COSE_Sign1 is enveloped in the VCDM 2.0 `vp+jwt` exactly as a `vc+jwt` is.
+     */
+    private val CredentialFormat.isPresentedInJwtVp: Boolean
+        get() = isJwtVc || this == CredentialFormat.VC_COSE
 
     private fun validateSignedJwtVp(
         prepared: HolderJwtVpSigningRequest,
@@ -1044,8 +1145,8 @@ class CreateAuthorizationResponseCommandImpl(
 
     /**
      * Creates one independently holder-secured Data Integrity VP for one selected Data Integrity
-     * VC. OID4VP 1.0 Final uses `ldp_vc` for both the VC and the holder-bound VP; the VCDM type
-     * selects assertion versus authentication proof semantics.
+     * VC. OID4VP 1.0 Final uses `ldp_vc` (VCDM 1.1) and the VCDM 2.0 identifier `vc` for both the VC
+     * and the holder-bound VP; the VCDM type selects assertion versus authentication proof semantics.
      */
     private suspend fun resolveVcdmDataIntegrityPresentation(
         request: ResolvedOid4vpRequest,
@@ -1054,21 +1155,23 @@ class CreateAuthorizationResponseCommandImpl(
         val vc = credential.presentation as? JsonObject
             ?: return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
-                    message = "Selected ldp_vc credential '${credential.credentialId}' must be a JSON object",
+                    message = "Selected ${credential.credentialFormat.value} credential '${credential.credentialId}' must be a JSON object",
                 ),
             )
         if (!credential.dataIntegrityProofApplied) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
-                    message = "Selected ldp_vc credential '${credential.credentialId}' must be holder-bound by the WSCA before response assembly",
+                    message = "Selected ${credential.credentialFormat.value} credential '${credential.credentialId}' must be holder-bound by the WSCA before response assembly",
                 ),
             )
         }
         val classification = VcdmClassifier.classifyDocument(vc).getOrElse { return Err(it) }
+        // `ldp_vc` carries VCDM 1.1 and `vc` carries VCDM 2.0; a document of the other version is refused.
+        VcdmClassifier.requireFormatMatchesVersion(credential.credentialFormat, classification.version).getOrElse { return Err(it) }
         if (classification.kind != VcdmDocumentKind.PRESENTATION || vc["proof"] == null) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
-                    message = "Selected ldp_vc credential '${credential.credentialId}' is not an already-secured VerifiablePresentation",
+                    message = "Selected ${credential.credentialFormat.value} credential '${credential.credentialId}' is not an already-secured VerifiablePresentation",
                 ),
             )
         }
@@ -1392,6 +1495,7 @@ class CreateAuthorizationResponseCommandImpl(
                 redirectUri = redirectUri,
                 callerOrigin = callerOrigin,
                 verifierEncryptionJwkThumbprint = verifierEncryptionJwkThumbprint,
+                interactiveAuthorizationEndpoint = request.interactiveAuthorizationEndpoint,
             )
 
         if (prepareOnly) {

@@ -39,6 +39,12 @@ import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
+import com.sphereon.crypto.dataintegrity.resolution.TrustedVerificationMethod
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.CoseCryptoService
+import com.sphereon.crypto.core.cose.CoseSign1CborCodec
+import com.sphereon.crypto.resolution.IdentifierService
+import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
 import com.sphereon.crypto.resolution.IdentifierMethodDefaults
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
 import com.sphereon.di.session.SessionScope
@@ -52,11 +58,19 @@ import com.sphereon.jsonld.command.ValidateJsonLdSchemaInput
 import com.sphereon.mdoc.data.device.DeviceResponseCborCodec
 import com.sphereon.mdoc.data.mso.MobileSecurityObjectCborCodec
 import com.sphereon.oauth2.common.model.AuthorizationRequest
+import com.sphereon.openid.oid4vp.common.ParseTransactionDataArgs
+import com.sphereon.openid.oid4vp.common.ParseTransactionDataCommand
+import com.sphereon.openid.oid4vp.common.ParsedTransactionDataEntry
+import com.sphereon.openid.oid4vp.common.TransactionDataHashes
+import com.sphereon.openid.oid4vp.common.VerifyTransactionDataArgs
+import com.sphereon.openid.oid4vp.common.VerifyTransactionDataCommand
 import com.sphereon.openid.oid4vp.common.CredentialFormat
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import com.sphereon.openid.oid4vp.common.clientMetadata
 import com.sphereon.openid.oid4vp.common.responseUri
+import com.sphereon.openid.oid4vc.common.vcdm.VcCose
+import com.sphereon.openid.oid4vc.common.vcdm.VcCoseCredential
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmClassifier
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmClassification
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmDocumentKind
@@ -76,6 +90,7 @@ import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationResolution
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
 import com.sphereon.openid.oid4vp.verifier.TrustedAuthenticationPurpose
 import com.sphereon.openid.oid4vp.verifier.MatchedCredential
+import com.sphereon.openid.oid4vp.verifier.VerifiedPresentation
 import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialTemporalFacts
 import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialEvidence
 import com.sphereon.openid.oid4vp.verifier.VerifiedCredentialStatus
@@ -126,6 +141,79 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 import dev.zacsweers.metro.ExposeImplBinding
+
+/**
+ * Why a query format cannot be verified as a presentation, or null when it can. `vc+sd-jwt` is a
+ * VCDM 2.0 format this verifier does not implement; it is refused by name and is never routed to the
+ * `dc+sd-jwt` (IETF SD-JWT VC) or any other path. `vc+cose` credentials are verified as
+ * EnvelopedVerifiableCredential children of a VCDM 2.0 presentation.
+ */
+private fun unsupportedPresentationFormat(queryFormat: String): String? =
+    when (CredentialFormat.fromValueLenient(queryFormat)) {
+        CredentialFormat.W3C_VC_SD_JWT -> "VCDM 2.0 vc+sd-jwt presentations cannot be verified; use dc+sd-jwt for IETF SD-JWT VC"
+        else -> null
+    }
+
+/**
+ * True when a compact credential classified as [classified] satisfies a query for [requested]. The
+ * identifiers must match exactly, except that a VCDM 1.1 JWT (classified `jwt_vc_json`) also
+ * satisfies `jwt_vc_json-ld`, the VCDM 1.1 JWT with JSON-LD processing. A VCDM 2.0 JWT (`vc+jwt`)
+ * never satisfies a VCDM 1.1 identifier.
+ */
+private fun compactCredentialFormatMatches(requested: CredentialFormat?, classified: CredentialFormat?): Boolean =
+    requested != null && classified != null &&
+        (requested == classified || (requested == CredentialFormat.JWT_VC_JSON_LD && classified == CredentialFormat.JWT_VC_JSON))
+
+/** True when this credential format pins a VCDM version different from [requested]'s. */
+private fun CredentialFormat.versionConflictsWith(requested: CredentialFormat): Boolean {
+    val version = vcdmVersion ?: return false
+    return !requested.isCompatibleWithVcdmVersion(version)
+}
+
+private fun hasAdmittedCredentialIssuer(
+    issuer: String,
+    admitted: List<TrustedAuthenticationResolution>,
+): Boolean = admitted.count {
+    it.controller == issuer &&
+        it.purpose == TrustedAuthenticationPurpose.CREDENTIAL_ISSUER &&
+        it.controllerClaim == CredentialIssuerControllerClaim.ISSUER
+} == 1
+
+/** Builds policy for one credential from that exact issuer's admitted trust material. */
+internal fun admittedCredentialIssuerPolicy(
+    issuer: String?,
+    admitted: List<TrustedAuthenticationResolution>,
+    configured: VerificationMethodResolutionPolicy,
+): VerificationMethodResolutionPolicy {
+    if (issuer.isNullOrBlank() || !hasAdmittedCredentialIssuer(issuer, admitted)) return VerificationMethodResolutionPolicy.empty()
+    // DID documents provide their own controller and proof-purpose relationships. An issuer trust
+    // result is still required above, but HTTPS key material must never rewrite DID resolution.
+    if (issuer.startsWith("did:", ignoreCase = true)) return VerificationMethodResolutionPolicy.empty()
+    val admission = admitted.single {
+        it.controller == issuer &&
+            it.purpose == TrustedAuthenticationPurpose.CREDENTIAL_ISSUER &&
+            it.controllerClaim == CredentialIssuerControllerClaim.ISSUER
+    }
+    // Prefer the explicit kid-independent projection from the same issuer admission. Legacy
+    // trusted JWKS remains a compatibility source only when that already-admitted key set is valid.
+    val publicKeys = admission.credentialIssuerPublicKeys ?: admission.trustedJwks?.let { jwks ->
+        val admittedJwks = jwks["keys"] as? JsonArray ?: return VerificationMethodResolutionPolicy.empty()
+        admittedJwks.map { element ->
+            val key = element as? JsonObject ?: return VerificationMethodResolutionPolicy.empty()
+            if (!hasWellFormedPublicJwkMaterial(key)) return VerificationMethodResolutionPolicy.empty()
+            runCatching { Jwk.fromJsonObject(key) }.getOrNull() ?: return VerificationMethodResolutionPolicy.empty()
+        }
+    } ?: (admission.identifier as? com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts)
+        ?.let { listOf(it.identifier) } ?: return VerificationMethodResolutionPolicy.empty()
+    val issuerPolicy = runCatching {
+        VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(issuer, publicKeys)
+    }.getOrNull() ?: VerificationMethodResolutionPolicy.empty()
+    val merged = linkedMapOf<String, TrustedVerificationMethod>()
+    (issuerPolicy.entriesForController(issuer) + configured.entriesForController(issuer).filter {
+        ProofPurpose.ASSERTION_METHOD in it.authorizedProofPurposes
+    }).forEach { if (it.reference !in merged) merged[it.reference] = it }
+    return VerificationMethodResolutionPolicy.of(merged.values)
+}
 
 /**
  * Status references as stored on the verification evidence. Kept: every field the later re-check needs to address the
@@ -183,6 +271,8 @@ class ValidateAuthorizationResponseCommandImpl(
     execution: SessionExecution,
     private val authorizationSessionStore: AuthorizationSessionStore,
     private val verifyHolderBindingCommand: VerifyHolderBindingCommand,
+    private val parseTransactionDataCommand: ParseTransactionDataCommand,
+    private val verifyTransactionDataCommand: VerifyTransactionDataCommand,
     private val verifyJwsCommand: VerifyJwsCommand,
     private val jsonLdContextValidator: JsonLdContextValidator,
     private val jsonLdSchemaValidator: JsonLdSchemaValidator,
@@ -211,6 +301,12 @@ class ValidateAuthorizationResponseCommandImpl(
     private val credentialTrustValidators: Set<Oid4vpCredentialTrustValidator>,
     private val businessAuthorizations: Set<com.sphereon.openid.oid4vp.verifier.Oid4vpBusinessAuthorization>,
     private val credentialTypeMatcher: CredentialTypeMatcher,
+    /** Decodes `vc+cose` COSE_Sign1 credentials carried as EnvelopedVerifiableCredential children. */
+    private val coseSign1CborCodec: CoseSign1CborCodec,
+    /** Verifies a `vc+cose` signature with an issuer key admitted by verifier trust. */
+    private val coseCryptoService: CoseCryptoService,
+    /** Resolves the admitted issuer source (DID, X.509, JWKS) of a `vc+cose` credential. */
+    private val identifierService: IdentifierService,
     private val eventService: SessionEventService? = null,
 ) : TypedServiceCommandAdapter<ValidateAuthorizationResponseArgs, ValidationResult, IdkError>(
         commandId = ValidateAuthorizationResponseCommand.COMMAND_ID,
@@ -388,19 +484,29 @@ class ValidateAuthorizationResponseCommandImpl(
         effectiveTemplateId: String?,
         statusPolicies: Map<String, CredentialStatusPolicy>,
         persistedJwtIssuerAlgorithms: Set<String>?,
+        transactionDataEntries: List<ParsedTransactionDataEntry>,
+        authenticatedTransactionHashes: MutableMap<String, MutableList<TransactionDataHashes>>,
+        absentTransactionHashAlgorithms: MutableSet<Pair<String, Int>>,
         errors: MutableList<String>,
         accepted: MutableList<AcceptedCredential>,
         rejections: MutableList<CredentialValidationRejection>,
         trustDecisions: MutableList<CredentialTrustDecision>,
     ) {
-        // OID4VP ldp_vc values are JSON objects. The value can be either a credential or
-        // a holder-bound presentation, so classify the VCDM document itself before
-        // selecting assertionMethod versus authentication proof semantics before
+        // Formats that carry a VCDM document but have no presentation verifier here are refused by
+        // name; they must never fall through to an unrelated format path.
+        unsupportedPresentationFormat(matchingQuery.format)?.let {
+            errors.add("Credential format '${matchingQuery.format}' for query '$queryId' is not supported: $it")
+            return
+        }
+        // Data Integrity values are JSON objects: `ldp_vc` for VCDM 1.1 and `vc` for VCDM 2.0. The value
+        // can be either a credential or a holder-bound presentation, so classify the VCDM document itself
+        // before selecting assertionMethod versus authentication proof semantics before
         // trust/status or DCQL result processing; never route an object through a
         // compact-JWT holder-binding path.
         if (presentationElement is JsonObject) {
-            if (matchingQuery.format != LDP_VC_FORMAT) {
-                errors.add("JSON-object presentation for query '$queryId' requires ldp_vc format")
+            val requestedDataIntegrityFormat = CredentialFormat.fromValueLenient(matchingQuery.format)?.takeIf { it.isDataIntegrity }
+            if (requestedDataIntegrityFormat == null) {
+                errors.add("JSON-object presentation for query '$queryId' requires a Data Integrity format (ldp_vc or vc)")
                 return
             }
             val classifiedDocument = VcdmClassifier.classifyDocument(presentationElement)
@@ -411,15 +517,40 @@ class ValidateAuthorizationResponseCommandImpl(
                 )
                 return
             }
+            // A VCDM 2.0 document is never `ldp_vc` and a VCDM 1.1 document is never `vc`.
+            val versionMismatch = VcdmClassifier.requireFormatMatchesVersion(requestedDataIntegrityFormat, classifiedDocument.value.version)
+            if (versionMismatch.isErr) {
+                errors.add(
+                    "Credential format '${matchingQuery.format}' for query '$queryId' at index $presentationIndex does not match the " +
+                        "VCDM ${classifiedDocument.value.version.value} document: ${versionMismatch.error.message.defaultMessage}",
+                )
+                return
+            }
             val documentKind = classifiedDocument.value.kind
+            val dataIntegrityCredentialFormat = VcdmClassifier.embeddedProofCredentialFormat(classifiedDocument.value) ?: requestedDataIntegrityFormat
             if (documentKind == VcdmDocumentKind.CREDENTIAL && matchingQuery.require_cryptographic_holder_binding) {
                 errors.add(
                     "Presentation for query '$queryId' at index $presentationIndex rejected: " +
-                        "a bare ldp_vc credential cannot satisfy cryptographic holder binding; return a holder-bound VerifiablePresentation",
+                        "a bare ${dataIntegrityCredentialFormat.value} credential cannot satisfy cryptographic holder binding; return a holder-bound VerifiablePresentation",
                 )
                 return
             }
             val declaredDataIntegrityController = dataIntegrityController(presentationElement, documentKind)
+            if (documentKind == VcdmDocumentKind.CREDENTIAL &&
+                (declaredDataIntegrityController == null || !hasAdmittedCredentialIssuer(declaredDataIntegrityController, processedArgs.trustedAuthentications))
+            ) {
+                errors.add("Data Integrity credential issuer is not admitted by verifier credential-issuer trust")
+                return
+            }
+            val verificationPolicy = if (documentKind == VcdmDocumentKind.CREDENTIAL) {
+                admittedCredentialIssuerPolicy(
+                    issuer = declaredDataIntegrityController,
+                    admitted = processedArgs.trustedAuthentications,
+                    configured = processedArgs.verificationMethodResolutionPolicy,
+                )
+            } else {
+                processedArgs.verificationMethodResolutionPolicy
+            }
             val diArgs =
                 VcdmDataIntegrityVerificationArgs(
                     document = presentationElement,
@@ -432,7 +563,7 @@ class ValidateAuthorizationResponseCommandImpl(
                     expectedDomain = if (documentKind == VcdmDocumentKind.PRESENTATION) holderBindingClientId else null,
                     expectedChallenge = if (documentKind == VcdmDocumentKind.PRESENTATION) bindingNonce else null,
                     requireDomainAndChallenge = documentKind == VcdmDocumentKind.PRESENTATION,
-                    verificationMethodResolutionPolicy = processedArgs.verificationMethodResolutionPolicy,
+                    verificationMethodResolutionPolicy = verificationPolicy,
                 )
             val diResult = try {
                 vcdmDataIntegrityVerifier.verify(diArgs)
@@ -509,6 +640,13 @@ class ValidateAuthorizationResponseCommandImpl(
                     errors.add("Data Integrity presentation for query '$queryId' at index $presentationIndex carries no verified credential")
                     return
                 }
+                dataIntegrityRecursionState.credentials.firstOrNull { it.format.versionConflictsWith(requestedDataIntegrityFormat) }?.let { child ->
+                    errors.add(
+                        "Credential format '${matchingQuery.format}' for query '$queryId' at index $presentationIndex does not match " +
+                            "the presented ${child.format.value} credential (VCDM ${child.format.vcdmVersion})",
+                    )
+                    return
+                }
                 dataIntegrityRecursionState.credentials.forEach { child ->
                     accepted.add(
                         acceptedVcdmChild(
@@ -526,7 +664,7 @@ class ValidateAuthorizationResponseCommandImpl(
                 templateId = effectiveTemplateId,
                 credentialQueryId = queryId,
                 presentation = renderedPresentation,
-                format = LDP_VC_FORMAT,
+                format = dataIntegrityCredentialFormat.value,
                 issuer = objectIssuer,
             )
             trustDecisions.recordTrustDecision(queryId, renderedPresentation, objectIssuer, objectTrust)
@@ -560,7 +698,7 @@ class ValidateAuthorizationResponseCommandImpl(
                 AcceptedCredential(
                     MatchedCredential(
                         credentialQueryId = queryId,
-                        credentialFormat = CredentialFormat.LDP_VC,
+                        credentialFormat = dataIntegrityCredentialFormat,
                         presentation = renderedPresentation,
                         disclosedClaims = objectProjection.claims.toClaimValues(),
                         issuer = objectIssuer,
@@ -617,15 +755,25 @@ class ValidateAuthorizationResponseCommandImpl(
 
         // Validate the required Credential Format Identifier.
         //
-        // A compact VCDM 2.0 credential is classified directly as
-        // `jwt_vc_json-ld`; the JSON-LD shape validator below still
-        // enforces the requested schema and context.
+        // A compact VCDM 2.0 credential is classified as `vc+jwt`, a compact VCDM 1.1 credential as
+        // `jwt_vc_json` (also requestable as `jwt_vc_json-ld`, the VCDM 1.1 JWT with JSON-LD processing).
+        // A credential whose VCDM version does not match the queried format is refused; the VCDM 2.0
+        // JSON-LD shape validator below still enforces the requested schema and context.
         val queryFormat = matchingQuery.format
         val requestedCredentialFormat = CredentialFormat.fromValueLenient(queryFormat)
+        // A `vc+cose` credential is a COSE_Sign1, never a top-level vp_token value: it is presented as
+        // an EnvelopedVerifiableCredential child of a holder-signed VCDM 2.0 presentation.
+        if (requestedCredentialFormat == CredentialFormat.VC_COSE && compactClassification?.document?.kind != VcdmDocumentKind.PRESENTATION) {
+            errors.add(
+                "Presentation for query '$queryId' at index $presentationIndex rejected: a vc+cose credential must be " +
+                    "presented as an EnvelopedVerifiableCredential inside a vp+jwt VerifiablePresentation",
+            )
+            return
+        }
         val formatMatches = if (compactClassification?.document?.kind == VcdmDocumentKind.PRESENTATION) {
             requestedCredentialFormat != null
         } else if (compactClassification != null) {
-            requestedCredentialFormat == compactClassification.credentialFormat
+            compactCredentialFormatMatches(requestedCredentialFormat, compactClassification.credentialFormat)
         } else {
             requestedCredentialFormat == detectedCredentialFormat
         }
@@ -794,6 +942,16 @@ class ValidateAuthorizationResponseCommandImpl(
                 )
                 return
             }
+            // Only read transaction claims after this exact presentation's issuer and holder
+            // proofs have verified. Raw response claims never supply transaction evidence.
+            val transactionFailure = collectAuthenticatedTransactionHashes(
+                queryId, presentation, detectedCredentialFormat, transactionDataEntries,
+                authenticatedTransactionHashes, absentTransactionHashAlgorithms,
+            )
+            if (transactionFailure != null) {
+                errors.add("Transaction data for query '$queryId' at index $presentationIndex rejected: $transactionFailure")
+                return
+            }
         }
 
         // A VCDM VP may contain multiple VC/EnvelopedVC entries. J4 recursively verifies
@@ -838,8 +996,18 @@ class ValidateAuthorizationResponseCommandImpl(
                     errors.add("Credential format '$queryFormat' is not supported for query '$queryId'")
                     return
                 }
-            if (matchedCredentialFormat !in recursiveResult.credentialFormats) {
+            if (recursiveResult.credentialFormats.none { compactCredentialFormatMatches(matchedCredentialFormat, it) }) {
                 errors.add("Credential format '$queryFormat' for query '$queryId' does not match any verified presentation child")
+                return
+            }
+            // A COSE-secured child answers only a `vc+cose` query, and a `vc+cose` query only COSE-secured
+            // children: a vc+jwt sibling never satisfies it, nor a vc+cose child a vc+jwt query.
+            val requestsCose = matchedCredentialFormat == CredentialFormat.VC_COSE
+            if (recursiveResult.credentials.any { (it.format == CredentialFormat.VC_COSE) != requestsCose }) {
+                errors.add(
+                    "Credential format '$queryFormat' for query '$queryId' at index $presentationIndex does not match every verified " +
+                        "presentation child: vc+cose and other securing formats cannot answer each other's query",
+                )
                 return
             }
             verifiedPresentationChildren = recursiveResult.credentials
@@ -847,10 +1015,12 @@ class ValidateAuthorizationResponseCommandImpl(
 
         // VCDM 2.0 + JSON-LD: enforce the same `@context` and JSON
         // Schema validators that the issuer side runs. Only runs
-        // when the verifier asked for `jwt_vc_json-ld`; SD-JWT,
+        // when the verifier asked for `vc+jwt`; SD-JWT,
         // mdoc, and VCDM 1.1 jwt_vc_json presentations skip the
         // JWT-body decode entirely.
-        if (queryFormat == CredentialFormat.JWT_VC_JSON_LD.value) {
+        // A `vc+cose` query is answered by the same `vp+jwt` envelope, so its presentation gets the
+        // same check.
+        if (queryFormat == CredentialFormat.VC_JWT.value || queryFormat == CredentialFormat.VC_COSE.value) {
             val vcLdViolation = validateVcLdJsonShape(presentation)
             if (vcLdViolation != null) {
                 errors.add(
@@ -1001,7 +1171,7 @@ class ValidateAuthorizationResponseCommandImpl(
         val temporalFacts =
             verifiedCredentialTemporalFacts(
                 statusInput?.claims?.takeIf { detectedCredentialFormat != CredentialFormat.MSO_MDOC },
-                vcdm = detectedCredentialFormat == CredentialFormat.JWT_VC_JSON || detectedCredentialFormat == CredentialFormat.JWT_VC_JSON_LD,
+                vcdm = detectedCredentialFormat?.isJwtVc == true,
             )
         projections.forEachIndexed { index, projection ->
             val entryIssuer = if (documentIssuers.size == projections.size) documentIssuers[index] else resolvedIssuer
@@ -1050,6 +1220,7 @@ class ValidateAuthorizationResponseCommandImpl(
                 credentialType = type,
             ),
             projection.queryRoot,
+            authenticatedHolder = child.boundHolder,
         )
     }
 
@@ -1136,11 +1307,21 @@ class ValidateAuthorizationResponseCommandImpl(
         val persistedRequest = authorizationSession.authorizationRequest
         val bindingRequest = persistedRequest
         val bindingNonce = persistedRequest.nonce ?: callerExpectedNonce
+        val isIae = bindingRequest.responseMode == ResponseMode.IAE_POST.value || bindingRequest.responseMode == ResponseMode.IAE_POST_JWT.value
+        val iaeEndpoint = authorizationSession.iaeChallengeEndpoint
+        if ((isIae && (iaeEndpoint.isNullOrBlank() || bindingRequest.nonce.isNullOrBlank())) ||
+            (!isIae && iaeEndpoint != null)) {
+            errors.add("Invalid persisted IA challenge binding")
+            return Ok(ValidationResult(valid = false, errors = errors))
+        }
         val holderBindingClientId = holderBindingClientId(bindingRequest)
         if (holderBindingClientId == null) {
             errors.add("Digital Credentials request has no single valid expected browser origin")
             return Ok(ValidationResult(valid = false, errors = errors))
         }
+        val transactionDataEntries = parsePersistedTransactionData(bindingRequest, dcqlQuery, errors)
+        val authenticatedTransactionHashes = mutableMapOf<String, MutableList<TransactionDataHashes>>()
+        val absentTransactionHashAlgorithms = mutableSetOf<Pair<String, Int>>()
         if (persistedRequest.clientId != originalRequest.clientId) {
             errors.add("Authorization request client_id does not match the persisted session")
         }
@@ -1181,7 +1362,7 @@ class ValidateAuthorizationResponseCommandImpl(
                         vpToken.presentationElements.values.flatten(),
                         processedArgs.trustedAuthentications,
                         lookup,
-                    )
+                    ) { id -> VcCose.bytesFromEnvelopedCredentialId(id)?.let { VcCose.decode(it, coseSign1CborCodec).getOrNull()?.document } }
                 if (resolved.isEmpty()) processedArgs else processedArgs.copy(trustedAuthentications = processedArgs.trustedAuthentications + resolved)
             } ?: processedArgs
 
@@ -1201,6 +1382,15 @@ class ValidateAuthorizationResponseCommandImpl(
                 errors.add("Credential query '$queryId' allows one presentation but ${presentationElements.size} were submitted")
                 continue
             }
+            val queryHolderBinding =
+                if (isIae) {
+                    iaeHolderBindingAudience(matchingQuery.format, requireNotNull(iaeEndpoint)) ?: run {
+                        errors.add("Credential format '${matchingQuery.format}' has no Interactive Authorization binding")
+                        null
+                    }
+                } else {
+                    holderBindingClientId
+                } ?: continue
             // The persisted verifier metadata is the sole issuer-JWS algorithm authority. Thread
             // this per-query value through every VCDM child recursion boundary, including VCDM 2
             // nested presentations and envelopes.
@@ -1221,13 +1411,16 @@ class ValidateAuthorizationResponseCommandImpl(
                     matchingQuery = matchingQuery,
                     processedArgs = effectiveArgs,
                     bindingRequest = bindingRequest,
-                    holderBindingClientId = holderBindingClientId,
+                    holderBindingClientId = queryHolderBinding,
                     bindingNonce = bindingNonce ?: processedArgs.expectedNonce,
                     effectiveVerifierId = effectiveVerifierId,
                     effectiveDcqlQueryId = effectiveDcqlQueryId,
                     effectiveTemplateId = effectiveTemplateId,
                     statusPolicies = statusPolicies,
                     persistedJwtIssuerAlgorithms = persistedJwtIssuerAlgorithms,
+                    transactionDataEntries = transactionDataEntries,
+                    authenticatedTransactionHashes = authenticatedTransactionHashes,
+                    absentTransactionHashAlgorithms = absentTransactionHashAlgorithms,
                     errors = errors,
                     accepted = presented,
                     rejections = rejections,
@@ -1236,15 +1429,47 @@ class ValidateAuthorizationResponseCommandImpl(
                 if (errors.size > errorsBefore) continue
                 // Every credential of the presentation must hold the claims the query asks for on its own,
                 // so one complete credential never hides an incomplete sibling, and none is kept otherwise.
-                if (presented.any { !satisfiesRequestedClaims(matchingQuery, it.queryRoot) }) {
-                    errors.add("Credential for query '$queryId' at index $presentationIndex does not contain the requested claims")
+                // This runs after signature, holder binding, status and issuer trust succeeded: a valid signature alone
+                // never accepts a credential whose requested outcome, assessment or organisation claim is missing or
+                // holds a value outside the query's `values`. The error names the claim, never its value.
+                val claimFailure =
+                    presented.firstNotNullOfOrNull { credential ->
+                        evaluateRequestedClaims(matchingQuery, credential.queryRoot).takeUnless { it.satisfied }
+                    }
+                if (claimFailure != null) {
+                    errors.add(
+                        "Credential for query '$queryId' at index $presentationIndex does not contain the requested claims: " +
+                            claimFailure.describe(),
+                    )
                     continue
                 }
                 accepted.addAll(presented)
             }
         }
 
-        val matchedCredentials = accepted.map { it.matched }
+        val matchedCredentials = accepted.map { it.matched.copy(verifiedPresentation = verifiedPresentationOf(it)) }
+
+        if (transactionDataEntries.isNotEmpty()) {
+            val transactionVerification = verifyTransactionDataCommand.execute(
+                VerifyTransactionDataArgs(transactionDataEntries.map { it.encoded }, authenticatedTransactionHashes),
+            )
+            if (transactionVerification.isErr) {
+                errors.add("Transaction data verification failed: ${transactionVerification.error.message.defaultMessage}")
+            } else if (!transactionVerification.value.verified) {
+                errors.add("Transaction data verification failed: " + transactionVerification.value.errors.joinToString("; ") { it.message })
+            } else {
+                // Appendix B.3.3.1 permits an omitted response algorithm only when the
+                // request omitted the algorithm list. Check the selected credential only:
+                // credential_ids are authorization alternatives (Section 5.1).
+                for (entry in transactionVerification.value.verifiedEntries) {
+                    if (entry.transactionDataEntry.transactionData.transactionDataHashesAlg != null &&
+                        entry.presentations.any { entry.credentialId to it.presentationIndex in absentTransactionHashAlgorithms }
+                    ) {
+                        errors.add("Transaction data verification failed: selected KB-JWT for '${entry.credentialId}' is missing transaction_data_hashes_alg")
+                    }
+                }
+            }
+        }
 
         // Validate all required credentials are present
         val requiredCredentials =
@@ -1291,6 +1516,65 @@ class ValidateAuthorizationResponseCommandImpl(
             )
 
         return Ok(result)
+    }
+
+    private suspend fun parsePersistedTransactionData(
+        request: AuthorizationRequest,
+        query: com.sphereon.openid.oid4vp.dcql.DcqlQuery,
+        errors: MutableList<String>,
+    ): List<ParsedTransactionDataEntry> {
+        val parameter = request.additionalParameters["transaction_data"] ?: return emptyList()
+        val array = parameter as? JsonArray
+        if (array.isNullOrEmpty() || array.any { it !is JsonPrimitive || !it.isString || it.content.isBlank() }) {
+            errors.add("Persisted transaction_data must be a non-empty array of encoded strings")
+            return emptyList()
+        }
+        val parsed = parseTransactionDataCommand.execute(ParseTransactionDataArgs(array.map { (it as JsonPrimitive).content }))
+            .getOrElse {
+                errors.add("Persisted transaction_data is invalid: ${it.message.defaultMessage}")
+                return emptyList()
+            }.entries
+        for (id in parsed.flatMap { it.transactionData.credentialIds }.distinct()) {
+            val credentialQuery = query.credentials.find { it.id == id }
+            if (credentialQuery == null) {
+                errors.add("Persisted transaction_data references unknown credential query '$id'")
+            } else if (!credentialQuery.require_cryptographic_holder_binding) {
+                errors.add("Transaction data requires cryptographic holder binding for credential query '$id'")
+            }
+        }
+        return parsed
+    }
+
+    private fun collectAuthenticatedTransactionHashes(
+        queryId: String,
+        presentation: String,
+        format: CredentialFormat?,
+        entries: List<ParsedTransactionDataEntry>,
+        hashes: MutableMap<String, MutableList<TransactionDataHashes>>,
+        absentAlgorithms: MutableSet<Pair<String, Int>>,
+    ): String? {
+        if (entries.none { queryId in it.transactionData.credentialIds }) return null
+        // Other transaction-data profiles need their own authenticated extraction. No
+        // evidence is emitted for them, so a transaction without a supported proof fails.
+        if (format != CredentialFormat.SD_JWT_VC && format != CredentialFormat.W3C_VC_SD_JWT) return null
+        val kbJwt = SdJwtCodec.parse(presentation).getOrNull()?.keyBindingJwt?.jwt ?: return null
+        val payload = decodeJwtPayloadOrNull(kbJwt) ?: return "malformed Key Binding JWT payload"
+        val rawHashes = payload["transaction_data_hashes"] ?: return null
+        val array = rawHashes as? JsonArray
+        if (array.isNullOrEmpty() || array.any { it !is JsonPrimitive || !it.isString || it.content.isBlank() }) {
+            return "transaction_data_hashes must be a non-empty array of strings"
+        }
+        val rawAlgorithm = payload["transaction_data_hashes_alg"]
+        val algorithm = if (rawAlgorithm == null) {
+            "sha-256"
+        } else {
+            (rawAlgorithm as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+                ?: return "transaction_data_hashes_alg must be a non-empty string"
+        }
+        val credentialHashes = hashes.getOrPut(queryId) { mutableListOf() }
+        if (rawAlgorithm == null) absentAlgorithms.add(queryId to credentialHashes.size)
+        credentialHashes.add(TransactionDataHashes(array.map { (it as JsonPrimitive).content }, algorithm))
+        return null
     }
 
     /**
@@ -1445,6 +1729,14 @@ class ValidateAuthorizationResponseCommandImpl(
                 return "verifiableCredential child[$index] nested presentations require VCDM 2.0 at both levels"
             }
             val childController = dataIntegrityController(childObject, childKind)
+            val childPolicy = if (childKind == VcdmDocumentKind.CREDENTIAL) {
+                if (childController == null || !hasAdmittedCredentialIssuer(childController, trustedAuthentications)) {
+                    return "verifiableCredential child[$index] issuer is not admitted by verifier credential-issuer trust"
+                }
+                admittedCredentialIssuerPolicy(childController, trustedAuthentications, verificationMethodResolutionPolicy)
+            } else {
+                verificationMethodResolutionPolicy
+            }
             val childResult = try {
                 vcdmDataIntegrityVerifier.verify(
                     VcdmDataIntegrityVerificationArgs(
@@ -1458,7 +1750,7 @@ class ValidateAuthorizationResponseCommandImpl(
                         expectedDomain = if (childKind == VcdmDocumentKind.PRESENTATION) expectedDomain else null,
                         expectedChallenge = if (childKind == VcdmDocumentKind.PRESENTATION) expectedChallenge else null,
                         requireDomainAndChallenge = childKind == VcdmDocumentKind.PRESENTATION,
-                        verificationMethodResolutionPolicy = verificationMethodResolutionPolicy,
+                        verificationMethodResolutionPolicy = childPolicy,
                     ),
                 )
             } catch (cancelled: CancellationException) {
@@ -1497,6 +1789,8 @@ class ValidateAuthorizationResponseCommandImpl(
                 if (nestedFailure != null) return "verifiableCredential child[$index] rejected: $nestedFailure"
             } else {
                 holderSubjectBindingFailure(verifiedChild, state)?.let { return "verifiableCredential child[$index] $it" }
+                val childDataIntegrityFormat = VcdmClassifier.embeddedProofCredentialFormat(childClassification)
+                    ?: return "verifiableCredential child[$index] has no Data Integrity credential format"
                 val issuer = extractDataIntegrityIssuer(childObject) ?: extractDataIntegrityIssuer(verifiedChild)
                 val trust = validateCredentialTrustForFormat(
                     verifierId = verifierId,
@@ -1504,7 +1798,7 @@ class ValidateAuthorizationResponseCommandImpl(
                     templateId = templateId,
                     credentialQueryId = queryId,
                     presentation = JSON_LENIENT.encodeToString(JsonElement.serializer(), childObject),
-                    format = LDP_VC_FORMAT,
+                    format = childDataIntegrityFormat.value,
                     issuer = issuer,
                 )
                 state.trustDecisions.recordTrustDecision(queryId, state.presentation, issuer, trust)
@@ -1514,7 +1808,8 @@ class ValidateAuthorizationResponseCommandImpl(
                 val statusEvaluation =
                     evaluateChildStatus(queryId, state) { evaluateCredentialStatus(credentialStatusVerifiers, verifiedChild, statusPolicy) }
                         ?: return "verifiableCredential child[$index] status rejected"
-                state.credentials += dataIntegrityCredential(verifiedChild, issuer, trust, statusEvaluation)
+                state.credentialFormats += childDataIntegrityFormat
+                state.credentials += dataIntegrityCredential(verifiedChild, childDataIntegrityFormat, issuer, trust, statusEvaluation, state.boundHolder)
                 credentialTypeFailure(verifiedChild, state.credentialQuery)?.let { return "verifiableCredential child[$index] $it" }
             }
         }
@@ -1542,16 +1837,19 @@ class ValidateAuthorizationResponseCommandImpl(
 
     private fun dataIntegrityCredential(
         verifiedDocument: JsonObject,
+        format: CredentialFormat,
         issuer: CredentialIssuerRef?,
         trust: CredentialTrustValidation,
         statusEvaluation: CredentialStatusEvaluation,
+        boundHolder: String?,
     ) = VerifiedVcdmCredential(
         document = verifiedDocument,
-        format = CredentialFormat.LDP_VC,
+        format = format,
         issuer = issuer,
         trust = trust,
         statusEvaluation = statusEvaluation,
         temporalFacts = verifiedCredentialTemporalFacts(verifiedDocument, vcdm = true),
+        boundHolder = boundHolder,
     )
 
     private fun dataIntegrityChildren(document: JsonObject): JsonElement? {
@@ -1676,12 +1974,12 @@ class ValidateAuthorizationResponseCommandImpl(
             typ != null &&
             typ !in setOf("vc+jwt", "application/vc+jwt")
         ) {
-            return "VCDM 2.0 jwt_vc_json-ld typ must be vc+jwt or application/vc+jwt when present"
+            return "VCDM 2.0 vc+jwt typ must be vc+jwt or application/vc+jwt when present"
         }
         if (resolvedClassification.document.version == VcdmVersion.V2_0 &&
             cty !in setOf(null, "vc", "application/vc")
         ) {
-            return "VCDM 2.0 jwt_vc_json-ld cty must identify a verifiable credential"
+            return "VCDM 2.0 vc+jwt cty must identify a verifiable credential"
         }
         if (header.containsKey("jwk")) {
             // A JWK carried by the protected header is attacker-controlled. It is not an issuer
@@ -1916,6 +2214,7 @@ class ValidateAuthorizationResponseCommandImpl(
                 dcqlQueryId = dcqlQueryId,
                 templateId = templateId,
                 statusPolicy = statusPolicy,
+                trustedAuthentications = trustedAuthentications,
                 verificationMethodResolutionPolicy = verificationMethodResolutionPolicy,
                 issuerAlgAllowlist = issuerAlgAllowlist,
                 state = state,
@@ -1955,6 +2254,7 @@ class ValidateAuthorizationResponseCommandImpl(
         dcqlQueryId: String?,
         templateId: String?,
         statusPolicy: CredentialStatusPolicy,
+        trustedAuthentications: List<TrustedAuthenticationResolution>,
         verificationMethodResolutionPolicy: VerificationMethodResolutionPolicy,
         issuerAlgAllowlist: Set<String>?,
         state: VcdmRecursionState,
@@ -1969,13 +2269,17 @@ class ValidateAuthorizationResponseCommandImpl(
             return "VCDM 1.1 presentation child must be a VCDM 1.1 credential"
         }
         val controller = dataIntegrityController(child, VcdmDocumentKind.CREDENTIAL)
+        if (controller == null || !hasAdmittedCredentialIssuer(controller, trustedAuthentications)) {
+            return "VCDM 1.1 JSON child issuer is not admitted by verifier credential-issuer trust"
+        }
+        val issuerPolicy = admittedCredentialIssuerPolicy(controller, trustedAuthentications, verificationMethodResolutionPolicy)
         val verification = try {
             vcdmDataIntegrityVerifier.verify(
                 VcdmDataIntegrityVerificationArgs(
                     document = child,
                     expectedProofPurpose = ProofPurpose.ASSERTION_METHOD,
                     expectedController = controller,
-                    verificationMethodResolutionPolicy = verificationMethodResolutionPolicy,
+                    verificationMethodResolutionPolicy = issuerPolicy,
                 ),
             )
         } catch (cancelled: CancellationException) {
@@ -1994,7 +2298,7 @@ class ValidateAuthorizationResponseCommandImpl(
             templateId = templateId,
             credentialQueryId = queryId,
             presentation = child.toString(),
-            format = LDP_VC_FORMAT,
+            format = CredentialFormat.LDP_VC.value,
             issuer = issuer,
         )
         state.trustDecisions.recordTrustDecision(queryId, state.presentation, issuer, trust)
@@ -2006,7 +2310,7 @@ class ValidateAuthorizationResponseCommandImpl(
                 ?: return "VCDM 1.1 JSON child status rejected"
         credentialTypeFailure(verifiedDocument, state.credentialQuery)?.let { return "VCDM 1.1 JSON child $it" }
         state.credentialFormats += CredentialFormat.LDP_VC
-        state.credentials += dataIntegrityCredential(verifiedDocument, issuer, trust, statusEvaluation)
+        state.credentials += dataIntegrityCredential(verifiedDocument, CredentialFormat.LDP_VC, issuer, trust, statusEvaluation, state.boundHolder)
         return null
     }
 
@@ -2057,6 +2361,19 @@ class ValidateAuthorizationResponseCommandImpl(
         if (type.size != 1 || type[0] !in VCDM2_ENVELOPED_TYPES) return "unsupported VCDM 2.0 enveloped child type"
         val id = (envelope["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: return "malformed VCDM 2.0 enveloped child id"
+        if (type[0] == VCDM2_ENVELOPED_VC_TYPE && id.startsWith(VcCose.ENVELOPED_CREDENTIAL_DATA_URI_PREFIX)) {
+            return verifyVcCoseEnvelopedChild(
+                id = id,
+                queryId = queryId,
+                verifierId = verifierId,
+                dcqlQueryId = dcqlQueryId,
+                templateId = templateId,
+                statusPolicy = statusPolicy,
+                trustedAuthentications = trustedAuthentications,
+                issuerAlgAllowlist = issuerAlgAllowlist,
+                state = state,
+            )
+        }
         val prefix = if (type[0] == VCDM2_ENVELOPED_VC_TYPE) VCDM2_VC_DATA_URI_PREFIX else VCDM2_VP_DATA_URI_PREFIX
         if (!id.startsWith(prefix)) return "VCDM 2.0 enveloped child id has an incorrect media type"
         val compact = id.removePrefix(prefix).takeIf { it.isNotBlank() }
@@ -2121,6 +2438,14 @@ class ValidateAuthorizationResponseCommandImpl(
             .getOrElse { return "direct Data Integrity child classification failed: ${it.message.defaultMessage}" }
         if (classification.version != VcdmVersion.V2_0) return "direct Data Integrity child has the wrong VCDM version"
         val controller = dataIntegrityController(child, classification.kind)
+        val childPolicy = if (classification.kind == VcdmDocumentKind.CREDENTIAL) {
+            if (controller == null || !hasAdmittedCredentialIssuer(controller, trustedAuthentications)) {
+                return "direct Data Integrity credential issuer is not admitted by verifier credential-issuer trust"
+            }
+            admittedCredentialIssuerPolicy(controller, trustedAuthentications, verificationMethodResolutionPolicy)
+        } else {
+            verificationMethodResolutionPolicy
+        }
         val verification =
             try {
                 vcdmDataIntegrityVerifier.verify(
@@ -2135,7 +2460,7 @@ class ValidateAuthorizationResponseCommandImpl(
                         expectedDomain = if (classification.kind == VcdmDocumentKind.PRESENTATION) expectedAudience else null,
                         expectedChallenge = if (classification.kind == VcdmDocumentKind.PRESENTATION) expectedNonce else null,
                         requireDomainAndChallenge = classification.kind == VcdmDocumentKind.PRESENTATION,
-                        verificationMethodResolutionPolicy = verificationMethodResolutionPolicy,
+                        verificationMethodResolutionPolicy = childPolicy,
                     ),
                 )
             } catch (cancelled: CancellationException) {
@@ -2185,6 +2510,8 @@ class ValidateAuthorizationResponseCommandImpl(
             }
         }
 
+        val directDataIntegrityFormat = VcdmClassifier.embeddedProofCredentialFormat(classification)
+            ?: return "direct Data Integrity child has no Data Integrity credential format"
         val issuer = extractDataIntegrityIssuer(child) ?: extractDataIntegrityIssuer(verifiedChild)
         val trust = validateCredentialTrustForFormat(
             verifierId = verifierId,
@@ -2192,7 +2519,7 @@ class ValidateAuthorizationResponseCommandImpl(
             templateId = templateId,
             credentialQueryId = queryId,
             presentation = JSON_LENIENT.encodeToString(JsonElement.serializer(), child),
-            format = LDP_VC_FORMAT,
+            format = directDataIntegrityFormat.value,
             issuer = issuer,
         )
         state.trustDecisions.recordTrustDecision(queryId, state.presentation, issuer, trust)
@@ -2204,8 +2531,8 @@ class ValidateAuthorizationResponseCommandImpl(
                 ?: return "direct Data Integrity child status rejected"
         if (classification.kind == VcdmDocumentKind.CREDENTIAL) {
             credentialTypeFailure(verifiedChild, state.credentialQuery)?.let { return "direct Data Integrity child $it" }
-            state.credentialFormats += CredentialFormat.LDP_VC
-            state.credentials += dataIntegrityCredential(verifiedChild, issuer, trust, statusEvaluation)
+            state.credentialFormats += directDataIntegrityFormat
+            state.credentials += dataIntegrityCredential(verifiedChild, directDataIntegrityFormat, issuer, trust, statusEvaluation, state.boundHolder)
         }
         return null
     }
@@ -2318,8 +2645,166 @@ class ValidateAuthorizationResponseCommandImpl(
                 trust = trust,
                 statusEvaluation = statusEvaluation,
                 temporalFacts = verifiedCredentialTemporalFacts(classification.rawPayload, vcdm = true),
+                boundHolder = state.boundHolder,
             )
         return null
+    }
+
+    /**
+     * Verifies a `vc+cose` EnvelopedVerifiableCredential child (VC-JOSE-COSE section 3.3): the COSE_Sign1
+     * structure, the issuer signature with a key from verifier trust only, then the same holder subject
+     * binding, trust, status, type and VCDM 2.0 checks a `vc+jwt` child gets.
+     */
+    private suspend fun verifyVcCoseEnvelopedChild(
+        id: String,
+        queryId: String,
+        verifierId: String?,
+        dcqlQueryId: String?,
+        templateId: String?,
+        statusPolicy: CredentialStatusPolicy,
+        trustedAuthentications: List<TrustedAuthenticationResolution>,
+        issuerAlgAllowlist: Set<String>?,
+        state: VcdmRecursionState,
+    ): String? {
+        val bytes = VcCose.bytesFromEnvelopedCredentialId(id)
+            ?: return "vc+cose EnvelopedVerifiableCredential id must carry base64 COSE_Sign1 bytes"
+        if (!state.artifacts.add(id)) return "duplicate or cyclic child artifact"
+        state.decodedBytes += bytes.size
+        if (state.decodedBytes > VCDM_MAX_DECODED_BYTES) return "maximum VCDM decoded byte size exceeded"
+        state.nodes++
+        val credential = VcCose.decode(bytes, coseSign1CborCodec)
+            .getOrElse { return "vc+cose child credential rejected: ${it.message.defaultMessage}" }
+        val wireValue = VcCose.wireValue(bytes)
+        val issuer = withFederationEntityForPayload(vcCoseIssuerRef(credential), credential.document, trustedAuthentications)
+        // The issuer proof is verified before any trust or status callback sees the credential.
+        verifyVcCoseCredential(credential, issuer, trustedAuthentications, issuerAlgAllowlist)
+            ?.let { return "vc+cose child credential rejected: $it" }
+        // VC-JOSE-COSE defines no confirmation claim for vc+cose: the credential subject names the holder.
+        holderSubjectBindingFailure(credential.document, state)?.let { return "vc+cose child credential rejected: $it" }
+        val trust = validateCredentialTrust(
+            verifierId, dcqlQueryId, templateId, queryId, wireValue, CredentialFormat.VC_COSE, issuer,
+        )
+        state.trustDecisions.recordTrustDecision(queryId, state.presentation, issuer, trust)
+        if (trust.enabled && trust.mode == CredentialTrustValidationMode.DEFAULT_ENFORCE && trust.trusted != true) {
+            return "vc+cose child credential trust validation failed: ${trust.details ?: trust.status ?: "issuer is not trusted"}"
+        }
+        val statusEvaluation =
+            evaluateChildStatus(queryId, state) {
+                evaluateCredentialStatus(
+                    credentialStatusVerifiers,
+                    credentialStatusInputFor(wireValue, CredentialFormat.VC_COSE) ?: CredentialStatusInput(),
+                    statusPolicy,
+                )
+            } ?: return "vc+cose child credential status rejected"
+        credentialTypeFailure(credential.document, state.credentialQuery)?.let { return "vc+cose child credential rejected: $it" }
+        state.credentials +=
+            VerifiedVcdmCredential(
+                document = credential.document,
+                format = CredentialFormat.VC_COSE,
+                issuer = issuer,
+                trust = trust,
+                statusEvaluation = statusEvaluation,
+                temporalFacts = verifiedCredentialTemporalFacts(credential.document, vcdm = true),
+                boundHolder = state.boundHolder,
+            )
+        state.credentialFormats += CredentialFormat.VC_COSE
+        return null
+    }
+
+    /** The issuer reference of a decoded `vc+cose` credential, from its document and protected header. */
+    private fun vcCoseIssuerRef(credential: VcCoseCredential): CredentialIssuerRef? {
+        val issuer = VcCose.issuerOf(credential) ?: return null
+        val x5c = credential.x5c.orEmpty()
+        val did = issuer.extractDid() ?: credential.kid?.extractDid()
+        return CredentialIssuerRef(
+            issuer = issuer,
+            method = when {
+                x5c.isNotEmpty() -> "x509"
+                did != null -> "did"
+                issuer.isHttpUrl() -> "issuer_uri"
+                else -> null
+            },
+            did = did,
+            kid = credential.kid,
+            x5c = x5c,
+        )
+    }
+
+    /**
+     * The issuer rules [verifyVcdmCredential] applies to a `vc+jwt` credential, for a `vc+cose` one: at
+     * most one admitted source (direct or through the issuer's OpenID Federation entity), the persisted
+     * issuer algorithm allowlist, a DID issuer signing with an absolute DID URL of that DID, `x5chain`
+     * only with an exactly matching configured X.509 source, and a non-DID issuer only with a configured
+     * source. The key comes from that source, never from the credential.
+     */
+    private suspend fun verifyVcCoseCredential(
+        credential: VcCoseCredential,
+        issuer: CredentialIssuerRef?,
+        trustedAuthentications: List<TrustedAuthenticationResolution>,
+        issuerAlgAllowlist: Set<String>?,
+    ): String? {
+        val issuerId = issuer?.issuer ?: return "vc+cose credential issuer is required"
+        val matchingTrustedAuthentications = trustedAuthentications.filter {
+            it.purpose == TrustedAuthenticationPurpose.CREDENTIAL_ISSUER &&
+                it.controllerClaim == CredentialIssuerControllerClaim.ISSUER &&
+                it.controller == issuerId
+        }
+        if (matchingTrustedAuthentications.size > 1) {
+            return "multiple configured issuer-authentication sources match the credential issuer"
+        }
+        val federated = FederatedCredentialIssuer.applicableSources(issuerId, credential.document, trustedAuthentications)
+        if (federated != null && federated.sources.size > 1) {
+            return "multiple configured issuer-authentication sources match federation entity '${federated.entity}'"
+        }
+        val configuredIssuerAuthentication = federated?.sources?.single() ?: matchingTrustedAuthentications.singleOrNull()
+        val alg = (credential.classification.protectedHeader["alg"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: return "vc+cose issuer COSE algorithm has no supported JOSE equivalent"
+        if (issuerAlgAllowlist.isNullOrEmpty() || alg !in issuerAlgAllowlist) {
+            return "vc+cose issuer alg '$alg' is not in the persisted verifier allowlist for vc+cose: ${issuerAlgAllowlist ?: emptySet<String>()}"
+        }
+        val kid = credential.kid
+        val x5c = credential.x5c.orEmpty()
+        if (x5c.isNotEmpty() && configuredIssuerAuthentication?.identifier?.method != IdentifierMethodDefaults.X5C) {
+            return "vc+cose issuer x5chain requires verifier-configured X.509 issuer authentication"
+        }
+        if (x5c.isNotEmpty()) {
+            val configuredChain =
+                (configuredIssuerAuthentication?.identifier?.identifier as? List<*>)?.mapNotNull { it as? String }
+            if (configuredChain == null || x5c != configuredChain) {
+                return "vc+cose issuer x5chain does not match the verifier-configured X.509 chain"
+            }
+        }
+        val issuerDid = issuerId.extractDid()
+        if (issuerDid == null && configuredIssuerAuthentication == null) {
+            return "non-DID vc+cose credential issuer requires verifier-configured issuer authentication"
+        }
+        val kidDid = kid?.extractDid()
+        if (issuerDid == null && kidDid != null) return "vc+cose issuer DID kid does not match the credential issuer"
+        if (x5c.isEmpty() && issuerDid != null && (kid == null || kidDid != issuerDid || !kid.startsWith("$issuerDid#"))) {
+            return "vc+cose issuer kid must be an absolute DID URL of the issuer DID"
+        }
+        // As for vc+jwt: when the admitted source is the issuer's DID itself, resolve exactly the
+        // verification method the kid names. Without an admitted source a DID issuer resolves its kid.
+        val source = configuredIssuerAuthentication?.identifier
+        val issuerIdentifier =
+            when {
+                source is ExternalIdentifierDidOpts && issuerDid != null && source.identifier == issuerDid &&
+                    kid != null && kid.startsWith("$issuerDid#") -> ExternalIdentifierDidOpts(identifier = kid)
+                source != null -> source
+                issuerDid != null && kid != null -> ExternalIdentifierDidOpts(identifier = kid)
+                else -> null
+            }
+        val issuerKey = resolveVcCoseIssuerKey(
+            trustedJwks = configuredIssuerAuthentication?.trustedJwks,
+            identifier = issuerIdentifier,
+            kid = kid,
+            joseAlgorithm = alg,
+            identifierService = identifierService,
+        )
+        val key = issuerKey.key ?: return "vc+cose issuer key was not established: ${issuerKey.failure ?: "no key"}"
+        val signature = VcCose.verifySignature(credential, key, coseCryptoService)
+        if (signature.isErr) return signature.error.message.defaultMessage
+        return validateVcdmCredentialSemantics(credential.document, credential.classification)
     }
 
     /** VCDM permits both a single string and an array of strings for @context and type. */
@@ -2350,6 +2835,8 @@ class ValidateAuthorizationResponseCommandImpl(
         val trust: CredentialTrustValidation,
         val statusEvaluation: CredentialStatusEvaluation,
         val temporalFacts: VerifiedCredentialTemporalFacts?,
+        /** The DID holder this credential was verified to be bound to, when holder binding applied. */
+        val boundHolder: String? = null,
     )
 
     private class VcdmRecursionState(
@@ -2546,6 +3033,38 @@ class ValidateAuthorizationResponseCommandImpl(
     private data class TemporalParseFailure(val message: String) : TemporalClaim
 
 
+    /**
+     * The decoded form of an accepted presentation, built only after it verified: the credential the claim
+     * paths were evaluated against, plus the holder's presentation envelope (an SD-JWT key binding JWT, a VP
+     * JWT or a W3C presentation document). An mdoc DeviceResponse has no JSON envelope.
+     */
+    private fun verifiedPresentationOf(accepted: AcceptedCredential): VerifiedPresentation =
+        decodedPresentationOf(accepted).copy(holder = accepted.authenticatedHolder)
+
+    private fun decodedPresentationOf(accepted: AcceptedCredential): VerifiedPresentation {
+        val raw = accepted.matched.presentation
+        val trimmed = raw.trimStart()
+        return when {
+            accepted.matched.credentialFormat == CredentialFormat.SD_JWT_VC && accepted.matched.presentationFormat == null -> {
+                val keyBinding = SdJwtCodec.parse(raw).let { if (it.isOk) it.value.keyBindingJwt else null }
+                VerifiedPresentation(accepted.queryRoot, keyBinding?.header, keyBinding?.payload)
+            }
+            trimmed.startsWith("{") ->
+                VerifiedPresentation(
+                    credential = accepted.queryRoot,
+                    presentation =
+                        try {
+                            JSON_LENIENT.parseToJsonElement(trimmed) as? JsonObject
+                        } catch (_: kotlinx.serialization.SerializationException) {
+                            null
+                        },
+                )
+            !raw.contains('~') && raw.count { it == '.' } == 2 ->
+                VerifiedPresentation(accepted.queryRoot, decodeJwtHeaderOrNull(raw), decodeJwtPayloadOrNull(raw))
+            else -> VerifiedPresentation(accepted.queryRoot)
+        }
+    }
+
     private fun decodeJwtPayloadOrNull(presentation: String): JsonObject? {
         val parts = presentation.split(".")
         if (parts.size != 3) return null
@@ -2602,7 +3121,7 @@ class ValidateAuthorizationResponseCommandImpl(
         format: CredentialFormat,
     ): IdkResult<List<CredentialClaimProjection>, IdkError> =
         when (format) {
-            CredentialFormat.SD_JWT_VC, CredentialFormat.W3C_VC_SD_JWT ->
+            CredentialFormat.SD_JWT_VC ->
                 SdJwtCodec.parse(presentation).map { sdJwt -> listOf(sdJwtClaimProjection(sdJwt.payload.fullPayload)) }
 
             CredentialFormat.MSO_MDOC -> mdocClaimProjections(presentation)
@@ -2622,7 +3141,7 @@ class ValidateAuthorizationResponseCommandImpl(
         mdocAuthentications: List<TrustedAuthenticationResolution> = emptyList(),
     ): CredentialStatusInput? =
         when (format) {
-            CredentialFormat.SD_JWT_VC, CredentialFormat.W3C_VC_SD_JWT -> {
+            CredentialFormat.SD_JWT_VC -> {
                 SdJwtCodec
                     .parse(presentation)
                     .getOrNull()
@@ -2631,8 +3150,14 @@ class ValidateAuthorizationResponseCommandImpl(
                     ?.let { CredentialStatusInput(claims = it) }
             }
 
-            CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD -> {
+            CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.VC_JWT -> {
                 decodeJwtPayloadOrNull(presentation)?.let { CredentialStatusInput(claims = it) }
+            }
+
+            // The OID4VCI wire value of a COSE_Sign1 credential; its VCDM 2.0 document carries
+            // `credentialStatus` at the root, as the vc+jwt payload does.
+            CredentialFormat.VC_COSE -> {
+                VcCose.documentOf(presentation, coseSign1CborCodec)?.let { CredentialStatusInput(claims = it) }
             }
 
             CredentialFormat.MSO_MDOC -> {
@@ -2818,12 +3343,12 @@ class ValidateAuthorizationResponseCommandImpl(
         format: CredentialFormat,
     ): CredentialIssuerRef? =
         when (format) {
-            CredentialFormat.SD_JWT_VC, CredentialFormat.W3C_VC_SD_JWT -> {
+            CredentialFormat.SD_JWT_VC -> {
                 val issuerJwt = presentation.substringBefore("~").takeIf { it.contains(".") }
                 issuerJwt?.let(::extractJwtIssuer)
             }
 
-            CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD -> {
+            CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.VC_JWT -> {
                 extractJwtIssuer(presentation)
             }
 
@@ -2846,11 +3371,17 @@ class ValidateAuthorizationResponseCommandImpl(
         issuer: CredentialIssuerRef?,
         compact: String,
         trustedAuthentications: List<TrustedAuthenticationResolution>,
+    ): CredentialIssuerRef? =
+        withFederationEntityForPayload(issuer, decodeJwtPayloadOrNull(compact.substringBefore('~')), trustedAuthentications)
+
+    /** [withFederationEntity] for a credential whose claims are already decoded, such as a `vc+cose` document. */
+    private fun withFederationEntityForPayload(
+        issuer: CredentialIssuerRef?,
+        payload: JsonObject?,
+        trustedAuthentications: List<TrustedAuthenticationResolution>,
     ): CredentialIssuerRef? {
         val ref = issuer ?: return null
-        val federated = FederatedCredentialIssuer.applicableSources(
-            ref.issuer, decodeJwtPayloadOrNull(compact.substringBefore('~')), trustedAuthentications,
-        ) ?: return ref
+        val federated = FederatedCredentialIssuer.applicableSources(ref.issuer, payload, trustedAuthentications) ?: return ref
         // Without exactly one admitted source the credential has already failed issuer verification.
         if (federated.sources.size != 1) return ref
         return ref.copy(method = FEDERATION_ISSUER_METHOD, oidfedEntityId = federated.entity)
@@ -3035,7 +3566,15 @@ class ValidateAuthorizationResponseCommandImpl(
 
         /** Query formats whose credential type constraint is enforced through [CredentialTypeMatcher]. */
         val TYPE_CHECKED_FORMATS: Set<String> =
-            setOf(CredentialFormat.SD_JWT_VC.value, CredentialFormat.JWT_VC_JSON.value, CredentialFormat.LDP_VC.value)
+            setOf(
+                CredentialFormat.SD_JWT_VC.value,
+                CredentialFormat.JWT_VC_JSON.value,
+                CredentialFormat.JWT_VC_JSON_LD.value,
+                CredentialFormat.LDP_VC.value,
+                CredentialFormat.VC.value,
+                CredentialFormat.VC_JWT.value,
+                CredentialFormat.VC_COSE.value,
+            )
 
         const val MDOC_MIN_ENCODED_LENGTH = 20
         const val VCDM_MAX_RECURSION_DEPTH = 4
@@ -3045,7 +3584,6 @@ class ValidateAuthorizationResponseCommandImpl(
         const val VCDM2_ENVELOPED_VP_TYPE = "EnvelopedVerifiablePresentation"
         const val VCDM2_VC_DATA_URI_PREFIX = "data:application/vc+jwt,"
         const val VCDM2_VP_DATA_URI_PREFIX = "data:application/vp+jwt,"
-        const val LDP_VC_FORMAT = "ldp_vc"
 
         /** [CredentialIssuerRef.method] of an issuer admitted as an OpenID Federation entity. */
         const val FEDERATION_ISSUER_METHOD = "openid_federation"

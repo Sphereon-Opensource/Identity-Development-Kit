@@ -20,7 +20,9 @@ import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.encodeTo
 import com.sphereon.crypto.core.json.cryptoJsonSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +35,8 @@ import kotlinx.serialization.json.put
  * Utility object for JWS operations
  */
 object JwsUtils {
+    private val jsonNumberPattern = Regex("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
     /**
      * Converts payload to ByteArray
      */
@@ -56,7 +60,7 @@ object JwsUtils {
             }
 
             is JsonObject -> {
-                cryptoJsonSerializer.encodeToString(JsonObject.serializer(), payload).encodeToByteArray()
+                encodeJsonElementPreservingNumberTokens(payload).encodeToByteArray()
             }
 
             is Map<*, *> -> {
@@ -125,6 +129,43 @@ object JwsUtils {
         val jsonString = cryptoJsonSerializer.encodeToString(JsonObject.serializer(), json)
         return jsonString.encodeToByteArray().encodeTo(Encoding.BASE64URL)
     }
+
+    /**
+     * Serializes the JSON tree for JWS bytes without parsing JSON number tokens through a
+     * floating-point representation. `JsonPrimitive.content` retains the source token, while
+     * kotlinx serialization's JsonElement writer may normalize large or fractional values.
+     * Strings still use the configured JSON serializer for correct escaping.
+     */
+    /**
+     * Serializes a JSON tree while preserving validated numeric token text.
+     *
+     * This is used where JSON bytes become cryptographic input: a parsed JsonPrimitive retains
+     * its original numeric token, but kotlinx serialization may normalize it through a numeric
+     * representation. Strings and object keys still use the configured serializer for correct
+     * JSON escaping. Invalid unquoted primitive tokens are rejected.
+     */
+    fun encodeJsonElementPreservingNumberTokens(element: JsonElement): String =
+        when (element) {
+            JsonNull -> "null"
+            is JsonPrimitive -> {
+                if (element.isString) {
+                    cryptoJsonSerializer.encodeToString(String.serializer(), element.content)
+                } else {
+                    val token = element.content
+                    require(token == "true" || token == "false" || token == "null" || jsonNumberPattern.matches(token)) {
+                        "Invalid JSON primitive token in JWS payload"
+                    }
+                    token
+                }
+            }
+            is JsonArray -> element.joinToString(separator = ",", prefix = "[", postfix = "]") { child ->
+                encodeJsonElementPreservingNumberTokens(child)
+            }
+            is JsonObject -> element.entries.joinToString(separator = ",", prefix = "{", postfix = "}") { (key, value) ->
+                val encodedKey = cryptoJsonSerializer.encodeToString(String.serializer(), key)
+                "$encodedKey:${encodeJsonElementPreservingNumberTokens(value)}"
+            }
+        }
 
     /**
      * Encodes bytes to base64url

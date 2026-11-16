@@ -174,7 +174,7 @@ class ParseTokenRequestCommandImpl(
         return Ok(
             TokenRequestData(
                 grantType = grantType,
-                clientId = finalClientId ?: "",
+                clientId = finalClientId,
                 clientAuthentication = clientAuthentication,
                 grantParameters = grantParameters,
                 dpopProof = dpopProof,

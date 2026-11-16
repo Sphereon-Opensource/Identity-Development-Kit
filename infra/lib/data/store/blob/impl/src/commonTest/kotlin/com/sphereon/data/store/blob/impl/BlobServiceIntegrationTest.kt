@@ -58,6 +58,7 @@ class BlobServiceIntegrationTest {
                 blobService.storeBlob(
                     target =
                         BlobInfo(
+                            storeId = "memory",
                             tenantId = "t1",
                             path = "lifecycle/doc.txt",
                             contentType = "text/plain",
@@ -71,29 +72,29 @@ class BlobServiceIntegrationTest {
             assertEquals(data.size.toLong(), descriptor.sizeBytes)
 
             // Get
-            val getResult = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "lifecycle/doc.txt"))
+            val getResult = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "lifecycle/doc.txt"))
             assertTrue(getResult.isOk, "getBlob should succeed")
             assertEquals("lifecycle-content", getResult.value.data.decodeToString())
             assertEquals(data.size.toLong(), getResult.value.descriptor.sizeBytes)
 
             // Stat (getBlobInfo)
-            val statResult = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "lifecycle/doc.txt"))
+            val statResult = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "lifecycle/doc.txt"))
             assertTrue(statResult.isOk, "getBlobInfo should succeed")
             assertEquals("text/plain", statResult.value.contentType)
             assertEquals(data.size.toLong(), statResult.value.sizeBytes)
             assertEquals("draft", statResult.value.metadata.custom["stage"])
 
             // Delete
-            val deleteResult = blobService.deleteBlob(info = BlobInfo(tenantId = "t1", path = "lifecycle/doc.txt"))
+            val deleteResult = blobService.deleteBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "lifecycle/doc.txt"))
             assertTrue(deleteResult.isOk, "deleteBlob should succeed")
             assertTrue(deleteResult.value, "deleteBlob should return true for existing blob")
 
             // Verify get returns error after delete
-            val getAfterDelete = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "lifecycle/doc.txt"))
+            val getAfterDelete = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "lifecycle/doc.txt"))
             assertTrue(getAfterDelete.isErr, "getBlob should fail after delete")
 
             // Verify stat returns error after delete
-            val statAfterDelete = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "lifecycle/doc.txt"))
+            val statAfterDelete = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "lifecycle/doc.txt"))
             assertTrue(statAfterDelete.isErr, "getBlobInfo should fail after delete")
         }
 
@@ -106,39 +107,39 @@ class BlobServiceIntegrationTest {
             // Store blob with same path for both tenants
             val putA =
                 blobService.storeBlob(
-                    target = BlobInfo(tenantId = "tenantA", path = "shared/file.txt"),
+                    target = BlobInfo(storeId = "memory", tenantId = "tenantA", path = "shared/file.txt"),
                     data = dataA,
                 )
             assertTrue(putA.isOk, "storeBlob for tenantA should succeed")
 
             val putB =
                 blobService.storeBlob(
-                    target = BlobInfo(tenantId = "tenantB", path = "shared/file.txt"),
+                    target = BlobInfo(storeId = "memory", tenantId = "tenantB", path = "shared/file.txt"),
                     data = dataB,
                 )
             assertTrue(putB.isOk, "storeBlob for tenantB should succeed")
 
             // Get from A returns A's data
-            val getA = blobService.getBlob(info = BlobInfo(tenantId = "tenantA", path = "shared/file.txt"))
+            val getA = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "tenantA", path = "shared/file.txt"))
             assertTrue(getA.isOk, "getBlob for tenantA should succeed")
             assertEquals("tenant-A-data", getA.value.data.decodeToString())
 
             // Get from B returns B's data
-            val getB = blobService.getBlob(info = BlobInfo(tenantId = "tenantB", path = "shared/file.txt"))
+            val getB = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "tenantB", path = "shared/file.txt"))
             assertTrue(getB.isOk, "getBlob for tenantB should succeed")
             assertEquals("tenant-B-data", getB.value.data.decodeToString())
 
             // Delete from A
-            val deleteA = blobService.deleteBlob(info = BlobInfo(tenantId = "tenantA", path = "shared/file.txt"))
+            val deleteA = blobService.deleteBlob(info = BlobInfo(storeId = "memory", tenantId = "tenantA", path = "shared/file.txt"))
             assertTrue(deleteA.isOk, "deleteBlob for tenantA should succeed")
             assertTrue(deleteA.value)
 
             // A is gone
-            val getAAfterDelete = blobService.getBlob(info = BlobInfo(tenantId = "tenantA", path = "shared/file.txt"))
+            val getAAfterDelete = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "tenantA", path = "shared/file.txt"))
             assertTrue(getAAfterDelete.isErr, "tenantA blob should be gone after delete")
 
             // B still exists
-            val getBAfterDelete = blobService.getBlob(info = BlobInfo(tenantId = "tenantB", path = "shared/file.txt"))
+            val getBAfterDelete = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "tenantB", path = "shared/file.txt"))
             assertTrue(getBAfterDelete.isOk, "tenantB blob should still exist after deleting tenantA")
             assertEquals("tenant-B-data", getBAfterDelete.value.data.decodeToString())
         }
@@ -151,7 +152,7 @@ class BlobServiceIntegrationTest {
             // Put original
             val putResult =
                 blobService.storeBlob(
-                    target = BlobInfo(tenantId = "t1", path = "original.txt"),
+                    target = BlobInfo(storeId = "memory", tenantId = "t1", path = "original.txt"),
                     data = data,
                 )
             assertTrue(putResult.isOk, "storeBlob should succeed")
@@ -159,39 +160,39 @@ class BlobServiceIntegrationTest {
             // Copy to new path
             val copyResult =
                 blobService.copyBlob(
-                    source = BlobInfo(tenantId = "t1", path = "original.txt"),
-                    destination = BlobInfo(tenantId = "t1", path = "copied.txt"),
+                    source = BlobInfo(storeId = "memory", tenantId = "t1", path = "original.txt"),
+                    destination = BlobInfo(storeId = "memory", tenantId = "t1", path = "copied.txt"),
                 )
             assertTrue(copyResult.isOk, "copyBlob should succeed: ${if (copyResult.isErr) copyResult.error else ""}")
 
             // Verify both exist with same data
-            val getOriginal = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "original.txt"))
+            val getOriginal = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "original.txt"))
             assertTrue(getOriginal.isOk, "original should still exist after copy")
             assertEquals("copy-move-data", getOriginal.value.data.decodeToString())
 
-            val getCopied = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "copied.txt"))
+            val getCopied = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "copied.txt"))
             assertTrue(getCopied.isOk, "copy destination should exist")
             assertEquals("copy-move-data", getCopied.value.data.decodeToString())
 
             // Move original to third path
             val moveResult =
                 blobService.moveBlob(
-                    source = BlobInfo(tenantId = "t1", path = "original.txt"),
-                    destination = BlobInfo(tenantId = "t1", path = "moved.txt"),
+                    source = BlobInfo(storeId = "memory", tenantId = "t1", path = "original.txt"),
+                    destination = BlobInfo(storeId = "memory", tenantId = "t1", path = "moved.txt"),
                 )
             assertTrue(moveResult.isOk, "moveBlob should succeed: ${if (moveResult.isErr) moveResult.error else ""}")
 
             // Verify original is gone
-            val getOriginalAfterMove = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "original.txt"))
+            val getOriginalAfterMove = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "original.txt"))
             assertTrue(getOriginalAfterMove.isErr, "original should not exist after move")
 
             // Copy destination still exists
-            val getCopiedAfterMove = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "copied.txt"))
+            val getCopiedAfterMove = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "copied.txt"))
             assertTrue(getCopiedAfterMove.isOk, "copy destination should still exist after moving original")
             assertEquals("copy-move-data", getCopiedAfterMove.value.data.decodeToString())
 
             // Moved blob at third path
-            val getMoved = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "moved.txt"))
+            val getMoved = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "moved.txt"))
             assertTrue(getMoved.isOk, "moved blob should exist at new path")
             assertEquals("copy-move-data", getMoved.value.data.decodeToString())
         }
@@ -206,6 +207,7 @@ class BlobServiceIntegrationTest {
                 blobService.storeBlob(
                     target =
                         BlobInfo(
+                            storeId = "memory",
                             tenantId = "t1",
                             contentType = "application/octet-stream",
                         ),
@@ -220,22 +222,22 @@ class BlobServiceIntegrationTest {
             assertTrue(assignedPath.isNotBlank(), "assigned path (without tenant prefix) should not be blank")
 
             // Get blob by that path succeeds
-            val getResult = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = assignedPath))
+            val getResult = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = assignedPath))
             assertTrue(getResult.isOk, "getBlob by server-assigned path should succeed")
             assertEquals("server-assigned-content", getResult.value.data.decodeToString())
 
             // Stat by that path succeeds
-            val statResult = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = assignedPath))
+            val statResult = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = assignedPath))
             assertTrue(statResult.isOk, "getBlobInfo by server-assigned path should succeed")
             assertEquals(data.size.toLong(), statResult.value.sizeBytes)
 
             // Delete by that path succeeds
-            val deleteResult = blobService.deleteBlob(info = BlobInfo(tenantId = "t1", path = assignedPath))
+            val deleteResult = blobService.deleteBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = assignedPath))
             assertTrue(deleteResult.isOk, "deleteBlob by server-assigned path should succeed")
             assertTrue(deleteResult.value)
 
             // Verify it is gone
-            val getAfterDelete = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = assignedPath))
+            val getAfterDelete = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = assignedPath))
             assertTrue(getAfterDelete.isErr, "blob should not exist after delete")
         }
 
@@ -246,6 +248,7 @@ class BlobServiceIntegrationTest {
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = "memory",
                         tenantId = "t1",
                         path = "search/img1.png",
                         contentType = "image/png",
@@ -256,6 +259,7 @@ class BlobServiceIntegrationTest {
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = "memory",
                         tenantId = "t1",
                         path = "search/img2.png",
                         contentType = "image/png",
@@ -266,6 +270,7 @@ class BlobServiceIntegrationTest {
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = "memory",
                         tenantId = "t1",
                         path = "search/doc1.pdf",
                         contentType = "application/pdf",
@@ -276,6 +281,7 @@ class BlobServiceIntegrationTest {
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = "memory",
                         tenantId = "t1",
                         path = "search/doc2.pdf",
                         contentType = "application/pdf",
@@ -286,6 +292,7 @@ class BlobServiceIntegrationTest {
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = "memory",
                         tenantId = "t1",
                         path = "search/readme.txt",
                         contentType = "text/plain",
@@ -297,7 +304,7 @@ class BlobServiceIntegrationTest {
             // Search by contentType returns correct subset
             val pngResult =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(contentType = "image/png"),
                 )
             assertTrue(pngResult.isOk, "findByMetadata for image/png should succeed")
@@ -305,7 +312,7 @@ class BlobServiceIntegrationTest {
 
             val pdfResult =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(contentType = "application/pdf"),
                 )
             assertTrue(pdfResult.isOk)
@@ -314,7 +321,7 @@ class BlobServiceIntegrationTest {
             // Search by custom key/value returns correct subset
             val photoResult =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(customMetadata = mapOf("category" to "photo")),
                 )
             assertTrue(photoResult.isOk)
@@ -322,21 +329,21 @@ class BlobServiceIntegrationTest {
 
             val reportResult =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(customMetadata = mapOf("category" to "report")),
                 )
             assertTrue(reportResult.isOk)
             assertEquals(1, reportResult.value.size, "should find 1 blob with category=report")
 
             // Delete a blob
-            val deleteResult = blobService.deleteBlob(info = BlobInfo(tenantId = "t1", path = "search/img1.png"))
+            val deleteResult = blobService.deleteBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "search/img1.png"))
             assertTrue(deleteResult.isOk)
             assertTrue(deleteResult.value)
 
             // Search no longer returns it
             val pngAfterDelete =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(contentType = "image/png"),
                 )
             assertTrue(pngAfterDelete.isOk)
@@ -344,7 +351,7 @@ class BlobServiceIntegrationTest {
 
             val photoAfterDelete =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(customMetadata = mapOf("category" to "photo")),
                 )
             assertTrue(photoAfterDelete.isOk)
@@ -360,7 +367,7 @@ class BlobServiceIntegrationTest {
             // CAS store data with SHA256
             val store1 =
                 blobService.casStore(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     data = data1,
                     algorithm = DigestAlg.SHA256,
                 )
@@ -368,19 +375,19 @@ class BlobServiceIntegrationTest {
             val address1 = store1.value.contentAddress
 
             // Retrieve by address
-            val get1 = blobService.casGet(info = BlobInfo(tenantId = "t1"), address = address1)
+            val get1 = blobService.casGet(info = BlobInfo(storeId = "memory", tenantId = "t1"), address = address1)
             assertTrue(get1.isOk, "casGet should succeed")
             assertTrue(data1.contentEquals(get1.value.data), "retrieved data should match stored data")
 
             // Verify returns true
-            val verify1 = blobService.casVerify(info = BlobInfo(tenantId = "t1"), address = address1)
+            val verify1 = blobService.casVerify(info = BlobInfo(storeId = "memory", tenantId = "t1"), address = address1)
             assertTrue(verify1.isOk, "casVerify should succeed")
             assertTrue(verify1.value, "casVerify should return true for existing content")
 
             // Store same data again (dedup - same address)
             val storeDup =
                 blobService.casStore(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     data = data1,
                     algorithm = DigestAlg.SHA256,
                 )
@@ -390,7 +397,7 @@ class BlobServiceIntegrationTest {
             // Store different data (different address)
             val store2 =
                 blobService.casStore(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     data = data2,
                     algorithm = DigestAlg.SHA256,
                 )
@@ -402,7 +409,7 @@ class BlobServiceIntegrationTest {
             )
 
             // Verify second address
-            val verify2 = blobService.casVerify(info = BlobInfo(tenantId = "t1"), address = address2)
+            val verify2 = blobService.casVerify(info = BlobInfo(storeId = "memory", tenantId = "t1"), address = address2)
             assertTrue(verify2.isOk)
             assertTrue(verify2.value)
         }
@@ -452,6 +459,7 @@ class BlobServiceIntegrationTest {
                 retainedService.storeBlob(
                     target =
                         BlobInfo(
+                            storeId = "memory",
                             tenantId = "t1",
                             path = "retained.txt",
                             contentType = "text/plain",
@@ -461,21 +469,21 @@ class BlobServiceIntegrationTest {
             assertTrue(putResult.isOk, "storeBlob should succeed")
 
             // Get succeeds
-            val getResult = retainedService.getBlob(info = BlobInfo(tenantId = "t1", path = "retained.txt"))
+            val getResult = retainedService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "retained.txt"))
             assertTrue(getResult.isOk, "getBlob should succeed despite retention policy")
             assertEquals("retained-content", getResult.value.data.decodeToString())
 
             // Stat succeeds
-            val statResult = retainedService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "retained.txt"))
+            val statResult = retainedService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "retained.txt"))
             assertTrue(statResult.isOk, "getBlobInfo should succeed despite retention policy")
             assertEquals("text/plain", statResult.value.contentType)
 
             // Delete is denied
-            val deleteResult = retainedService.deleteBlob(info = BlobInfo(tenantId = "t1", path = "retained.txt"))
+            val deleteResult = retainedService.deleteBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "retained.txt"))
             assertTrue(deleteResult.isErr, "deleteBlob should be denied by retention policy")
 
             // Blob still exists
-            val getAfterDeniedDelete = retainedService.getBlob(info = BlobInfo(tenantId = "t1", path = "retained.txt"))
+            val getAfterDeniedDelete = retainedService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "retained.txt"))
             assertTrue(getAfterDeniedDelete.isOk, "blob should still exist after denied delete")
             assertEquals("retained-content", getAfterDeniedDelete.value.data.decodeToString())
         }
@@ -488,7 +496,7 @@ class BlobServiceIntegrationTest {
             // Store with digestAlgorithm=SHA256
             val putResult =
                 blobService.storeBlob(
-                    target = BlobInfo(tenantId = "t1", path = "hashed-doc.txt"),
+                    target = BlobInfo(storeId = "memory", tenantId = "t1", path = "hashed-doc.txt"),
                     data = data,
                     options = PutOptions(digestAlgorithm = DigestAlg.SHA256),
                 )
@@ -498,7 +506,7 @@ class BlobServiceIntegrationTest {
             assertTrue(descriptor.contentHash!!.isNotBlank(), "contentHash should not be blank")
 
             // getBlobInfo also returns the contentHash
-            val infoResult = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "hashed-doc.txt"))
+            val infoResult = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "hashed-doc.txt"))
             assertTrue(infoResult.isOk, "getBlobInfo should succeed")
             assertNotNull(infoResult.value.contentHash, "getBlobInfo should also return contentHash")
             assertEquals(
@@ -518,6 +526,7 @@ class BlobServiceIntegrationTest {
                 blobService.storeBlob(
                     target =
                         BlobInfo(
+                            storeId = "memory",
                             tenantId = "t1",
                             path = "meta-src.json",
                             contentType = "application/json",
@@ -530,17 +539,17 @@ class BlobServiceIntegrationTest {
             // Copy it
             val copyResult =
                 blobService.copyBlob(
-                    source = BlobInfo(tenantId = "t1", path = "meta-src.json"),
-                    destination = BlobInfo(tenantId = "t1", path = "meta-dst.json"),
+                    source = BlobInfo(storeId = "memory", tenantId = "t1", path = "meta-src.json"),
+                    destination = BlobInfo(storeId = "memory", tenantId = "t1", path = "meta-dst.json"),
                 )
             assertTrue(copyResult.isOk, "copyBlob should succeed: ${if (copyResult.isErr) copyResult.error else ""}")
 
             // Stat the original
-            val srcInfo = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "meta-src.json"))
+            val srcInfo = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "meta-src.json"))
             assertTrue(srcInfo.isOk, "source getBlobInfo should succeed")
 
             // Stat the copy
-            val dstInfo = blobService.getBlobInfo(info = BlobInfo(tenantId = "t1", path = "meta-dst.json"))
+            val dstInfo = blobService.getBlobInfo(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "meta-dst.json"))
             assertTrue(dstInfo.isOk, "destination getBlobInfo should succeed")
 
             // Verify contentType matches
@@ -554,7 +563,7 @@ class BlobServiceIntegrationTest {
             assertEquals("application/json", dstInfo.value.contentType)
 
             // Verify data is the same
-            val dstGet = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "meta-dst.json"))
+            val dstGet = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "meta-dst.json"))
             assertTrue(dstGet.isOk)
             assertEquals("""{"key":"value"}""", dstGet.value.data.decodeToString())
         }
@@ -567,6 +576,7 @@ class BlobServiceIntegrationTest {
                 blobService.storeBlob(
                     target =
                         BlobInfo(
+                            storeId = "memory",
                             tenantId = "t1",
                             path = "move-idx/source.csv",
                             contentType = "text/csv",
@@ -579,7 +589,7 @@ class BlobServiceIntegrationTest {
             // Verify findByMetadata returns it
             val findBefore =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(customMetadata = mapOf("department" to "finance")),
                 )
             assertTrue(findBefore.isOk)
@@ -592,19 +602,19 @@ class BlobServiceIntegrationTest {
             // Move it
             val moveResult =
                 blobService.moveBlob(
-                    source = BlobInfo(tenantId = "t1", path = "move-idx/source.csv"),
-                    destination = BlobInfo(tenantId = "t1", path = "move-idx/destination.csv"),
+                    source = BlobInfo(storeId = "memory", tenantId = "t1", path = "move-idx/source.csv"),
+                    destination = BlobInfo(storeId = "memory", tenantId = "t1", path = "move-idx/destination.csv"),
                 )
             assertTrue(moveResult.isOk, "moveBlob should succeed: ${if (moveResult.isErr) moveResult.error else ""}")
 
             // Source path should be gone from the store
-            val getSource = blobService.getBlob(info = BlobInfo(tenantId = "t1", path = "move-idx/source.csv"))
+            val getSource = blobService.getBlob(info = BlobInfo(storeId = "memory", tenantId = "t1", path = "move-idx/source.csv"))
             assertTrue(getSource.isErr, "source should not exist after move")
 
             // findByMetadata with metadata query still finds it (at new path)
             val findAfter =
                 blobService.findByMetadata(
-                    info = BlobInfo(tenantId = "t1"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1"),
                     query = MetadataSearchQuery(customMetadata = mapOf("department" to "finance")),
                 )
             assertTrue(findAfter.isOk)
@@ -619,21 +629,21 @@ class BlobServiceIntegrationTest {
     fun listBlobsWithTenantScoping() =
         runTest {
             // Store 3 blobs for tenant A
-            blobService.storeBlob(target = BlobInfo(tenantId = "listA", path = "file1.txt"), data = byteArrayOf(1))
-            blobService.storeBlob(target = BlobInfo(tenantId = "listA", path = "file2.txt"), data = byteArrayOf(2))
-            blobService.storeBlob(target = BlobInfo(tenantId = "listA", path = "file3.txt"), data = byteArrayOf(3))
+            blobService.storeBlob(target = BlobInfo(storeId = "memory", tenantId = "listA", path = "file1.txt"), data = byteArrayOf(1))
+            blobService.storeBlob(target = BlobInfo(storeId = "memory", tenantId = "listA", path = "file2.txt"), data = byteArrayOf(2))
+            blobService.storeBlob(target = BlobInfo(storeId = "memory", tenantId = "listA", path = "file3.txt"), data = byteArrayOf(3))
 
             // Store 2 blobs for tenant B
-            blobService.storeBlob(target = BlobInfo(tenantId = "listB", path = "fileX.txt"), data = byteArrayOf(10))
-            blobService.storeBlob(target = BlobInfo(tenantId = "listB", path = "fileY.txt"), data = byteArrayOf(20))
+            blobService.storeBlob(target = BlobInfo(storeId = "memory", tenantId = "listB", path = "fileX.txt"), data = byteArrayOf(10))
+            blobService.storeBlob(target = BlobInfo(storeId = "memory", tenantId = "listB", path = "fileY.txt"), data = byteArrayOf(20))
 
             // listBlobs for A returns 3
-            val listA = blobService.listBlobs(info = BlobInfo(tenantId = "listA"))
+            val listA = blobService.listBlobs(info = BlobInfo(storeId = "memory", tenantId = "listA"))
             assertTrue(listA.isOk, "listBlobs for listA should succeed")
             assertEquals(3, listA.value.descriptors.size, "listA should return 3 blobs")
 
             // listBlobs for B returns 2
-            val listB = blobService.listBlobs(info = BlobInfo(tenantId = "listB"))
+            val listB = blobService.listBlobs(info = BlobInfo(storeId = "memory", tenantId = "listB"))
             assertTrue(listB.isOk, "listBlobs for listB should succeed")
             assertEquals(2, listB.value.descriptors.size, "listB should return 2 blobs")
 
@@ -661,14 +671,14 @@ class BlobServiceIntegrationTest {
         runTest {
             // Store a blob
             blobService.storeBlob(
-                target = BlobInfo(tenantId = "t1", path = "tempurl-target.txt"),
+                target = BlobInfo(storeId = "memory", tenantId = "t1", path = "tempurl-target.txt"),
                 data = "temp-url-content".encodeToByteArray(),
             )
 
             // Call createTempUrl
             val tempUrlResult =
                 blobService.createTempUrl(
-                    info = BlobInfo(tenantId = "t1", path = "tempurl-target.txt"),
+                    info = BlobInfo(storeId = "memory", tenantId = "t1", path = "tempurl-target.txt"),
                     options = TempUrlOptions.DEFAULT,
                 )
 

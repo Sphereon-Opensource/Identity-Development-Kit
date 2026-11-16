@@ -71,10 +71,13 @@ class JsonLdProcessor(
         val state = State()
         val base = options.baseIri?.let { absoluteIri(it, "base IRI") }
         val expanded = expandElement(input, Context(base = base), null, state, 0, applyContextToNode = true)
-        return when (expanded) {
+        // JSON-LD 1.1 API, expand(): "If expanded output is a map that contains only an @graph entry, set expanded
+        // output that value." A top-level @graph without @id is the default graph, not a blank-node named graph.
+        val output = if (expanded is JsonObject && expanded.keys == setOf("@graph")) expanded.getValue("@graph") else expanded
+        return when (output) {
             null -> JsonArray(emptyList())
-            is JsonArray -> expanded
-            else -> JsonArray(listOf(expanded))
+            is JsonArray -> output
+            else -> JsonArray(listOf(output))
         }
     }
 
@@ -671,6 +674,8 @@ class JsonLdProcessor(
         if (colon > 0) {
             val prefix = raw.substring(0, colon)
             val suffix = raw.substring(colon + 1)
+            // IRI Expansion step 6.2: a blank node identifier, or an IRI whose suffix starts with "//", is returned as is.
+            if (prefix == "_" || suffix.startsWith("//")) return raw
             context.terms[prefix]?.let { definition ->
                 if (definition.prefix && definition.id != null) return definition.id + suffix
             }
@@ -693,7 +698,7 @@ class JsonLdProcessor(
 
     private inner class NodeMapBuilder(private val limits: JsonLdProcessingLimits) {
         private val graphs = linkedMapOf<String, LinkedHashMap<String, JsonObject>>()
-        private var blankCounter = 0
+        private val issuer = BlankNodeIssuer()
         private var nodes = 0
 
         fun build(expanded: JsonArray): JsonLdNodeMap {
@@ -703,10 +708,12 @@ class JsonLdProcessor(
 
         private fun add(node: JsonObject, graph: String) {
             if (++nodes > limits.maxNodes) fail("JSON-LD node limit exceeded")
-            val id = node["@id"]?.let { requireString(it, "@id") } ?: "_:b${blankCounter++}"
+            val id = node["@id"]?.let { requireString(it, "@id") }?.let { if (it.startsWith("_:")) "_:" + issuer.issue(it) else it }
+                ?: "_:" + issuer.fresh()
             val target = graphs.getOrPut(graph) { linkedMapOf() }
             val existing = target[id]
-            target[id] = if (existing == null) JsonObject(LinkedHashMap(node).apply { put("@id", JsonPrimitive(id)) }) else mergeNodes(existing, node)
+            val relabelled = relabelValues(node)
+            target[id] = if (existing == null) JsonObject(LinkedHashMap(relabelled).apply { put("@id", JsonPrimitive(id)) }) else mergeNodes(existing, relabelled)
             node["@graph"]?.let { nested ->
                 val nestedGraph = id
                 val values = if (nested is JsonArray) nested else JsonArray(listOf(nested))
@@ -716,6 +723,27 @@ class JsonLdProcessor(
                 val values = if (included is JsonArray) included else JsonArray(listOf(included))
                 values.forEach { add(it as? JsonObject ?: fail("@included item is not an object"), graph) }
             }
+        }
+
+        /**
+         * Relabels blank-node identifiers in a node's values (node references, nested node objects and `@type`) through
+         * the issuer. `@graph` and `@included` members are relabelled when their nodes are added.
+         */
+        private fun relabelValues(node: JsonObject): JsonObject = JsonObject(node.mapValues { (key, value) ->
+            if (key == "@id" || key == "@graph" || key == "@included") value else relabel(value, key == "@type")
+        })
+
+        private fun relabel(element: JsonElement, typeValue: Boolean = false): JsonElement = when (element) {
+            is JsonArray -> JsonArray(element.map { relabel(it, typeValue) })
+            is JsonObject -> if (element.containsKey("@value")) element else JsonObject(element.mapValues { (key, value) ->
+                when {
+                    key == "@id" && value is JsonPrimitive && value.isString && value.content.startsWith("_:") ->
+                        JsonPrimitive("_:" + issuer.issue(value.content))
+                    key == "@id" -> value
+                    else -> relabel(value, key == "@type")
+                }
+            })
+            is JsonPrimitive -> if (typeValue && element.isString && element.content.startsWith("_:")) JsonPrimitive("_:" + issuer.issue(element.content)) else element
         }
 
         private fun mergeNodes(left: JsonObject, right: JsonObject): JsonObject {
@@ -736,7 +764,7 @@ class JsonLdProcessor(
         private val limits: JsonLdProcessingLimits,
     ) {
         val quads = mutableListOf<RdfQuad>()
-        var blankCounter = 0
+        private val issuer = BlankNodeIssuer()
         var nodeCount = 0
 
         suspend fun emitNode(node: JsonObject, graph: RdfGraphName?, processor: JsonLdProcessor, forcedSubject: RdfSubject? = null) {
@@ -824,7 +852,7 @@ class JsonLdProcessor(
         }
 
         private fun term(value: String): RdfTermAny {
-            if (value.startsWith("_:")) return RdfBlankNode(value.removePrefix("_:"))
+            if (value.startsWith("_:")) return RdfBlankNode(issuer.issue(value))
             return RdfIri(value)
         }
 
@@ -834,7 +862,21 @@ class JsonLdProcessor(
             if (quads.size > limits.maxQuads) fail("JSON-LD RDF quad limit exceeded")
         }
 
-        private fun newBlank(): RdfBlankNode = RdfBlankNode("b${blankCounter++}")
+        private fun newBlank(): RdfBlankNode = RdfBlankNode(issuer.fresh())
+    }
+
+    /**
+     * The JSON-LD 1.1 blank node identifier issuer (prefix `b`). Every input blank-node identifier is relabelled
+     * through it, and anonymous nodes draw fresh identifiers from the same counter, so an input label such as `_:b0`
+     * can never collide with a generated one. The same input label within one operation maps to the same identifier.
+     */
+    private class BlankNodeIssuer {
+        private val issued = HashMap<String, String>()
+        private var counter = 0
+
+        fun issue(existing: String): String = issued.getOrPut(existing) { fresh() }
+
+        fun fresh(): String = "b${counter++}"
     }
 
     private fun checkDepth(depth: Int) { if (depth > limits.maxDepth) fail("JSON-LD recursion depth limit exceeded") }

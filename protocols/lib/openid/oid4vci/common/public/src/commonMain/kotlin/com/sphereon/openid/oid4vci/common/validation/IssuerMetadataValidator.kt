@@ -17,6 +17,9 @@
 package com.sphereon.openid.oid4vci.common.validation
 
 import com.sphereon.core.api.http.util.validateHttpsUrlSyntax
+import com.sphereon.openid.oid4vc.common.CredentialFormat
+import com.sphereon.openid.oid4vc.common.vcdm.VcdmProfiles
+import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
 import com.sphereon.openid.oid4vci.common.model.BatchCredentialIssuance
 import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.openid.oid4vci.common.model.MetadataCredentialResponseEncryption
@@ -43,6 +46,9 @@ val issuerMetadataValidator =
         }
         CredentialIssuerMetadata::credentialConfigurationsSupported {
             constrain("credential_configurations_supported must not be empty") { it.isNotEmpty() }
+            constrain("a VCDM credential format must carry the VCDM version of its credential_definition @context") { configurations ->
+                configurations.values.all(::formatMatchesDefinitionVcdmVersion)
+            }
         }
         CredentialIssuerMetadata::credentialResponseEncryption ifPresent {
             MetadataCredentialResponseEncryption::encValuesSupported {
@@ -64,3 +70,20 @@ private fun isHttpsIssuerIdentifier(value: String): Boolean =
 
 private fun isHttpsEndpoint(value: String): Boolean =
     validateHttpsUrlSyntax(value, allowQuery = true).isOk
+
+/**
+ * VCDM 1.1 is advertised as `jwt_vc_json`, `jwt_vc_json-ld` or `ldp_vc`; VCDM 2.0 as `vc`, `vc+jwt`, `vc+sd-jwt` or `vc+cose`. A configuration
+ * whose `credential_definition.@context` names the base context of the other VCDM version is inconsistent. Formats that do
+ * not pin a VCDM version (`dc+sd-jwt`, `mso_mdoc`) and unknown formats are not judged here.
+ */
+private fun formatMatchesDefinitionVcdmVersion(configuration: CredentialConfigurationSupported): Boolean {
+    val format = CredentialFormat.fromValueLenient(configuration.format) ?: return true
+    val contexts = configuration.credentialDefinition?.context ?: return true
+    return contexts.all { context ->
+        when (context) {
+            VcdmProfiles.V1_1_CONTEXT -> format.isCompatibleWithVcdmVersion("1.1")
+            VcdmProfiles.V2_0_CONTEXT -> format.isCompatibleWithVcdmVersion("2.0")
+            else -> true
+        }
+    }
+}

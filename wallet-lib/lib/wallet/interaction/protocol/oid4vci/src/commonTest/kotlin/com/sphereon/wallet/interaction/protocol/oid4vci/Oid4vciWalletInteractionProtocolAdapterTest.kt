@@ -7,9 +7,11 @@
 package com.sphereon.wallet.interaction.protocol.oid4vci
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.wallet.interaction.admitForIssuer
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.jose.jws.JwsIdentifierMode
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.openid.oid4vci.common.model.AuthorizationCodeOfferGrant
@@ -39,6 +41,7 @@ import com.sphereon.openid.oid4vci.holder.FollowUpIaeArgs
 import com.sphereon.openid.oid4vci.holder.IaeHolderResult
 import com.sphereon.openid.oid4vci.holder.InitiateIaeArgs
 import com.sphereon.openid.oid4vci.holder.Oid4vciHolderService
+import com.sphereon.openid.oid4vci.holder.ReceivedCredentialResponse
 import com.sphereon.openid.oid4vci.holder.ResolvedAuthorizationServer
 import com.sphereon.openid.oid4vci.holder.ResolvedCredentialOffer
 import com.sphereon.openid.oid4vci.holder.TokenResponseWithContext
@@ -74,6 +77,10 @@ import com.sphereon.wallet.interaction.WalletAttributeSourceKind
 import com.sphereon.wallet.interaction.WalletAttendedAuthorizationRegistry
 import com.sphereon.wallet.interaction.emittedAttributeSources
 import com.sphereon.wallet.interaction.WalletCredentialPreview
+import com.sphereon.wallet.interaction.WalletCredentialReceipt
+import com.sphereon.wallet.interaction.WalletCredentialReceiptChannel
+import com.sphereon.wallet.interaction.WalletProfileValidationLevel
+import com.sphereon.wallet.interaction.WalletRecognisedCredentialProfile
 import com.sphereon.wallet.interaction.WalletCounterpartyAssociationCandidate
 import com.sphereon.wallet.interaction.WalletCounterpartyAssociationDecision
 import com.sphereon.wallet.interaction.WalletCounterpartyAssociationRequest
@@ -83,6 +90,10 @@ import com.sphereon.wallet.interaction.WalletCounterpartyEncounterResult
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustResolver
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationProvenance
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResolver
+import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.WalletCredentialRequirement
 import com.sphereon.wallet.interaction.WalletCredentialSelection
 import com.sphereon.wallet.interaction.WalletCredentialSelectionRequest
@@ -124,12 +135,14 @@ import com.sphereon.wallet.interaction.WalletTrustStatus
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import com.sphereon.openid.oid4vci.common.model.ClaimDisplay
 import com.sphereon.openid.oid4vci.common.model.CredentialMetadata as IssuerCredentialMetadata
@@ -143,6 +156,69 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 
 class Oid4vciWalletInteractionProtocolAdapterTest {
+    @Test
+    fun matchingPolicyAndTrustSourcesPreserveBothIssuerIdentitiesAfterKeyNormalization() = runTest {
+        val authentication = issuerAuthentication("did:example:credential-issuer")
+        val keys = authentication.trustedJwks["keys"] as kotlinx.serialization.json.JsonArray
+        val keyWithExtension = JsonObject((keys.single() as JsonObject) + ("fixture_annotation" to JsonPrimitive("independent-source")))
+        val trust = authentication.copy(trustedJwks = buildJsonObject { put("keys", kotlinx.serialization.json.JsonArray(listOf(keyWithExtension))) })
+        val normalizedPolicy = assertNotNull(authentication.admitForIssuer(authentication.issuer))
+        val normalizedTrust = assertNotNull(trust.admitForIssuer(authentication.issuer))
+        assertEquals(normalizedPolicy.trustedJwks, normalizedTrust.trustedJwks)
+        val accepted = startWithIssuerAuthentication(trust, authentication)
+        assertNotNull(accepted)
+        assertEquals(authentication.issuer, accepted.issuer)
+        assertEquals(authentication.credentialIssuer, accepted.credentialIssuer)
+    }
+
+    @Test
+    fun conflictingCredentialIssuerOrCounterpartyOrKeysNeverMergeAcrossTrustSources() = runTest {
+        val authentication = issuerAuthentication("did:example:credential-issuer")
+        val keys = authentication.trustedJwks["keys"] as kotlinx.serialization.json.JsonArray
+        val changedKey = JsonObject((keys.single() as JsonObject) + ("x" to JsonPrimitive("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")))
+        val keyWithNullUse = JsonObject((keys.single() as JsonObject) + ("use" to kotlinx.serialization.json.JsonNull))
+        val disagreements = listOf(
+            authentication.copy(credentialIssuer = "did:example:other-issuer"),
+            authentication.copy(issuer = "https://other-issuer.example"),
+            authentication.copy(trustedJwks = buildJsonObject { put("keys", kotlinx.serialization.json.JsonArray(listOf(changedKey))) }),
+            authentication.copy(credentialIssuer = authentication.issuer),
+            authentication.copy(trustedJwks = buildJsonObject { put("keys", kotlinx.serialization.json.JsonArray(listOf(keyWithNullUse))) }),
+        )
+        for (policy in disagreements) assertNull(startWithIssuerAuthentication(authentication, policy))
+    }
+
+    @Test
+    fun existingDefaultUrlBindingAndSingleAdmittedSourcesRetainTheirIdentity() = runTest {
+        val default = issuerAuthentication()
+        assertEquals(default.issuer, default.credentialIssuer)
+        assertEquals(default.issuer, startWithIssuerAuthentication(default, default)?.credentialIssuer)
+        val did = issuerAuthentication("did:example:credential-issuer")
+        assertEquals(did.credentialIssuer, startWithIssuerAuthentication(did, null)?.credentialIssuer)
+        assertEquals(did.credentialIssuer, startWithIssuerAuthentication(null, did)?.credentialIssuer)
+    }
+
+    private suspend fun startWithIssuerAuthentication(trust: WalletIssuerAuthenticationResult?, policy: WalletIssuerAuthenticationResult?): WalletIssuerAuthenticationResult? {
+        val adapter = Oid4vciWalletInteractionProtocolAdapter(holder = RecordingOid4vciHolderService(),
+            issuanceExecutor = Oid4vciIssuanceExecutor.notConfigured)
+        val context = WalletInteractionContext(sessionId = WalletInteractionSessionId("issuer-identity-agreement"),
+            walletUnitId = "wallet", executionOwner = ProtocolExecutionOwner.WALLET_APP,
+            sensitiveInputAuthority = Oid4vciTestSensitiveInputAuthority,
+            trustResolver = object : WalletCounterpartyTrustResolver {
+                override suspend fun resolve(input: WalletCounterpartyTrustRequest) =
+                    WalletCounterpartyTrustSummary(input.counterparty, WalletTrustStatus.TRUSTED, issuerAuthentication = trust)
+            },
+            issuerAuthenticationResolver = object : WalletIssuerAuthenticationResolver {
+                override suspend fun resolve(input: WalletIssuerAuthenticationRequest) = policy
+            })
+        return adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=fixture")).state.issuerAuthentication
+    }
+
+    private fun issuerAuthentication(credentialIssuer: String = "https://issuer.example") = WalletIssuerAuthenticationResult(
+        issuer = "https://issuer.example",
+        trustedJwks = Json.parseToJsonElement("""{"keys":[{"kty":"EC","crv":"P-256","kid":"issuer-key","x":"axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY","y":"T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"}]}""") as JsonObject,
+        provenance = listOf(WalletIssuerAuthenticationProvenance("host-policy", "independent-fixture")),
+        credentialIssuer = credentialIssuer)
+
     @Test
     fun credentialOfferLinksAreStrongMatches() =
         runTest {
@@ -613,6 +689,62 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun issuerTrustAndPolicyMustAgreeOnTheExactDataIntegrityKeyProjection() = runTest {
+        val issuer = "https://issuer.example"
+        val sameJwks = Json.parseToJsonElement(
+            """{"keys":[{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0","kid":"issuer-key"}]}""",
+        ).jsonObject
+        val trustKey = Jwk.fromJsonObject(
+            Json.parseToJsonElement(
+                """{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}""",
+            ).jsonObject,
+        )
+        val policyKey = Jwk.fromJsonObject(
+            Json.parseToJsonElement(
+                """{"kty":"EC","crv":"P-256","x":"YP7UuiVanTHJYet0xjVtaMBJuJI7Yfps5mliLmDyn7Y","y":"eQP-EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk"}""",
+            ).jsonObject,
+        )
+        fun authentication(key: Jwk) = WalletIssuerAuthenticationResult(
+            issuer = issuer,
+            trustedJwks = sameJwks,
+            provenance = listOf(WalletIssuerAuthenticationProvenance("trust-domain.credential-issuer", issuer)),
+            credentialIssuerPublicKeys = listOf(key),
+        )
+        val trustAuthentication = authentication(trustKey)
+        val policyAuthentication = authentication(policyKey)
+        val context = WalletInteractionContext(
+            sessionId = WalletInteractionSessionId("issuer-di-projection-mismatch"),
+            walletUnitId = "wallet",
+            executionOwner = ProtocolExecutionOwner.WALLET_APP,
+            trustResolver = object : WalletCounterpartyTrustResolver {
+                override suspend fun resolve(input: WalletCounterpartyTrustRequest): WalletCounterpartyTrustSummary =
+                    WalletCounterpartyTrustSummary(
+                        counterparty = input.counterparty,
+                        status = WalletTrustStatus.UNKNOWN,
+                        issuerAuthentication = trustAuthentication,
+                    )
+            },
+            issuerAuthenticationResolver = object : WalletIssuerAuthenticationResolver {
+                override suspend fun resolve(input: WalletIssuerAuthenticationRequest): WalletIssuerAuthenticationResult =
+                    policyAuthentication
+            },
+            sensitiveInputAuthority = Oid4vciTestSensitiveInputAuthority,
+        )
+        val adapter = Oid4vciWalletInteractionProtocolAdapter(
+            holder = RecordingOid4vciHolderService(),
+            issuanceExecutor = Oid4vciIssuanceExecutor.notConfigured,
+        )
+
+        val state = adapter.start(
+            context,
+            WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=issuer-di-projection-mismatch"),
+        ).state
+
+        assertNull(state.issuerAuthentication, "equal JOSE JWKS must not let either source lend a different CID DI key")
+        assertNull(state.trust?.issuerAuthentication)
+    }
+
+    @Test
     fun issuerUrlAssociationCandidateRequiresResolutionBeforeTrustAndOfferReview() =
         runTest {
             var associationRequest: WalletCounterpartyAssociationRequest? = null
@@ -875,6 +1007,102 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun theInteractiveAuthorizationPresentationIsApprovedOnceForItsListedSignaturesBeforeAnythingIsSigned() =
+        runTest {
+            // A wallet whose holder keys need approval (a remote WSCD) approves the presentation an Interactive
+            // Authorization asks for exactly as a direct presentation: one passkey approval listing its signatures.
+            val operations = listOf(WalletApprovalOperation(keyRef = "badge-holder-key", operationHash = "sha256:key-binding-jwt"))
+            val executor = NestedApprovalIssuanceExecutor(operations)
+            val gateRequests = mutableListOf<WalletSecurityGateRequest>()
+            val attendedAuthorization = RecordingAttendedAuthorizationRegistry()
+            val privateStore = RecordingPrivateSessionStore()
+            val adapter = Oid4vciWalletInteractionProtocolAdapter(issuanceExecutor = executor, attendedAuthorizationRegistry = attendedAuthorization)
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("ia1"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                    securityGate =
+                        object : WalletSecurityGate {
+                            override suspend fun authorize(request: WalletSecurityGateRequest): WalletSecurityGateResult {
+                                gateRequests += request
+                                return WalletSecurityGateResult.ChallengeRequired(
+                                    WalletSecurityChallenge(
+                                        challengeId = request.operationId,
+                                        kind = WalletSecurityChallengeKind.PASSKEY,
+                                        reasonKey = "wallet.interaction.security.authorization_required",
+                                    ),
+                                )
+                            }
+                        },
+                    privateSessionStore = privateStore,
+                )
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=x"))
+            val existing = privateStore.get(context.sessionId, Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID)?.values.orEmpty()
+            privateStore.put(
+                context.sessionId,
+                WalletInteractionPrivateSessionData(
+                    namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    values = existing + (Oid4vciWalletInteractionProtocolAdapter.SECURITY_OPERATION_BINDING_PRIVATE_KEY to "operation:ia1-holder-proof"),
+                ),
+            )
+            val selecting = session.state.copy(status = WalletInteractionStatus.CredentialSelection)
+
+            val waiting =
+                adapter.handle(context, selecting, WalletInteractionAction.selectCredentials(WalletCredentialSelection(mapOf("employee" to listOf("badge-1")))))
+
+            assertEquals(WalletInteractionStatus.SecurityUnlockRequired, waiting.status)
+            assertEquals(WalletSecurityChallengeKind.PASSKEY, waiting.securityChallenge?.kind)
+            assertEquals(operations, waiting.securityChallenge?.operations)
+            assertEquals(1, executor.prepareCalls)
+            assertEquals(0, executor.requestCalls, "nothing is signed before the holder approves")
+            val gateRequest = gateRequests.single()
+            assertEquals(operations, gateRequest.operations)
+            assertEquals(WalletSecurityOperation.PRESENT_CREDENTIALS, gateRequest.operation)
+            assertEquals("operation:ia1-holder-proof", gateRequest.operationBinding)
+
+            val challenge = requireNotNull(waiting.securityChallenge)
+            val grantRef =
+                context.sensitiveInputAuthority.registerSecurityGrant(
+                    context.sessionId,
+                    WalletSecurityGrant(
+                        grantId = challenge.challengeId,
+                        assurance = challenge.requiredAssurance,
+                        expiresAtEpochSeconds = Clock.System.now().epochSeconds + 60,
+                        evidence = mapOf("challenge_id" to challenge.challengeId),
+                    ),
+                )
+
+            // A state whose challenge lists other operations than the server prepared is refused, and nothing is signed.
+            val forged = waiting.copy(securityChallenge = challenge.copy(operations = listOf(WalletApprovalOperation("client-chosen-key", "sha256:forged"))))
+            val refused = adapter.handle(context, forged, WalletInteractionAction.approveSecurityChallenge(grantRef))
+            assertEquals(WalletInteractionFailureCodes.OID4VCI_SECURITY_GRANT_REF_INVALID, refused.error?.code)
+            assertEquals(0, executor.requestCalls)
+            assertEquals(null, attendedAuthorization.grant)
+            val retryRef =
+                context.sensitiveInputAuthority.registerSecurityGrant(
+                    context.sessionId,
+                    WalletSecurityGrant(
+                        grantId = challenge.challengeId,
+                        assurance = challenge.requiredAssurance,
+                        expiresAtEpochSeconds = Clock.System.now().epochSeconds + 60,
+                        evidence = mapOf("challenge_id" to challenge.challengeId),
+                    ),
+                )
+
+            val completed = adapter.handle(context, waiting, WalletInteractionAction.approveSecurityChallenge(retryRef))
+
+            assertEquals(WalletInteractionStatus.Completed, completed.status)
+            assertEquals(1, executor.requestCalls, "the approved presentation is signed and the authorization continues")
+            assertEquals("operation:ia1-holder-proof", attendedAuthorization.operationBinding)
+            assertEquals(
+                WalletApprovalOperations.encode(operations),
+                attendedAuthorization.grant?.evidence?.get(WalletApprovalOperations.EVIDENCE_KEY),
+                "the signer receives the approved list from the server challenge",
+            )
+        }
+
+    @Test
     fun aClientComposedApprovalListCannotAuthorizeDifferentPendingProofs() =
         runTest {
             val preparedOperation = WalletApprovalOperation("holder-proof-key", "sha256:prepared-proof")
@@ -971,6 +1199,43 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun receiptIsCarriedOnTheReceivedPreviewOnlyAndSerializesAsTheReceiptContract() =
+        runTest {
+            val receipt =
+                WalletCredentialReceipt(
+                    sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    channel = WalletCredentialReceiptChannel.OID4VCI,
+                    credentialConfigurationId = "OpenBadgeCredential_ldp_vc",
+                    profile = WalletRecognisedCredentialProfile("ob3", "3.0.3", WalletProfileValidationLevel.FULL),
+                    receivedAt = kotlin.time.Instant.parse("2026-11-06T10:00:00Z"),
+                )
+            val acceptedPreview = WalletCredentialPreview(id = "stored-credential-1", name = "Stored credential", receipt = receipt)
+            val executor = RecordingIssuanceExecutor(Oid4vciIssuanceExecutionResult.Received(listOf(acceptedPreview)))
+            val adapter = Oid4vciWalletInteractionProtocolAdapter(issuanceExecutor = executor)
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("s-receipt"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                    privateSessionStore = RecordingPrivateSessionStore(),
+                )
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=x"))
+            assertTrue(session.state.credentialPreview.all { it.receipt == null }, "offer previews never carry a receipt")
+
+            val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+            assertEquals(receipt, next.receivedCredentialPreview.single().receipt)
+            assertTrue(next.credentialPreview.all { it.receipt == null }, "the credential preview stays receipt-free")
+            val state = Json.parseToJsonElement(Json.encodeToString(next)) as JsonObject
+            val received = (state["receivedCredentialPreview"] as JsonArray).single() as JsonObject
+            val receiptJson = received["receipt"] as JsonObject
+            assertEquals(setOf("sha256", "channel", "credentialConfigurationId", "profile", "receivedAt"), receiptJson.keys)
+            assertEquals("OID4VCI", (receiptJson["channel"] as JsonPrimitive).content)
+            assertEquals("2026-11-06T10:00:00Z", (receiptJson["receivedAt"] as JsonPrimitive).content)
+            assertEquals("FULL", ((receiptJson["profile"] as JsonObject)["validation"] as JsonPrimitive).content)
+        }
+
+    @Test
     fun issuanceExecutorDeferredResultProjectsDeferredRetrievalState() =
         runTest {
             val executor =
@@ -1035,6 +1300,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertEquals(WalletInteractionStatus.Completed, next.status)
             assertEquals(null, holder.exchangedTxCode)
             assertEquals("access-token-secret", holder.requestedAccessToken)
+            assertNull(holder.receivedCredentialProofClientId, "anonymous exchange must not assert the configured wallet client")
             assertEquals(CredentialNotificationEvent.CREDENTIAL_ACCEPTED, holder.notificationEvent)
             assertEquals(
                 listOf<String?>("notification-dpop-initial", "notification-dpop-nonce-notification-dpop-nonce"),
@@ -1043,6 +1309,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertEquals("https://issuer.example/notification", dpopProofsProvider.requestedUrls.last())
             assertEquals("notification-dpop-nonce", dpopProofsProvider.requestedNonces.last())
             assertEquals("credential-secret", receiver.receivedCredentialValue)
+            assertEquals(RECORDED_CREDENTIAL_RESPONSE_BODY, receiver.receivedCredentialResponseText, "the executor hands the exact response text to the receiver")
             assertFalse(encoded.contains("tx-secret"))
             assertFalse(encoded.contains("access-token-secret"))
             assertFalse(encoded.contains("proof-secret"))
@@ -1112,34 +1379,41 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
-    fun holderKeysAreNotProvisionedWhenTheTokenExchangeFails() =
+    fun holderKeysExistBeforeTheGrantIsRedeemedEvenWhenTheExchangeFails() =
         runTest {
             val holder = RecordingOid4vciHolderService(tokenEndpointErrors = mutableListOf("invalid_grant"))
             val provider = LazyHolderKeyOptionsProvider()
+            var exchangesWhenProvisioned: Int? = null
+            provider.beforeProvisioning = { exchangesWhenProvisioned = holder.exchangedDpopProofJwtHistory.size }
             val adapter = lazyKeyAdapter(holder, provider)
-            val context = lazyKeyContext("no-key-on-token-failure")
+            val context = lazyKeyContext("key-before-token-failure")
             val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
 
             val failed = adapter.handle(context, session.state, session.state.acceptOfferAction())
 
             assertEquals(WalletInteractionFailureCodes.OID4VCI_TOKEN_EXCHANGE_FAILED, failed.error?.code)
             assertEquals(1, provider.optionsCalls)
-            assertEquals(0, provider.holderKeyCalls)
+            assertEquals(1, provider.holderKeyCalls)
+            assertEquals(0, exchangesWhenProvisioned, "the keys are provisioned before the grant is sent to the token endpoint")
         }
 
     @Test
-    fun holderKeysAreProvisionedAfterTheTokenExchangeAndSignTheProof() =
+    fun holderKeysAreProvisionedBeforeTheTokenExchangeAndSignTheProof() =
         runTest {
             val holder = RecordingOid4vciHolderService()
             val provider = LazyHolderKeyOptionsProvider()
+            var exchangesWhenProvisioned: Int? = null
+            provider.beforeProvisioning = { exchangesWhenProvisioned = holder.exchangedDpopProofJwtHistory.size }
             val adapter = lazyKeyAdapter(holder, provider)
-            val context = lazyKeyContext("key-after-token")
+            val context = lazyKeyContext("key-before-token")
             val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
 
             val issued = adapter.handle(context, session.state, session.state.acceptOfferAction())
 
             assertEquals(WalletInteractionStatus.Completed, issued.status)
             assertEquals(1, provider.holderKeyCalls)
+            assertEquals(0, exchangesWhenProvisioned)
+            assertEquals(1, holder.exchangedDpopProofJwtHistory.size)
             assertEquals(listOf(listOf("lazy-key-1")), holder.requestedCredentialProofKeyIds)
             assertEquals("access-token-secret", holder.requestedAccessToken)
         }
@@ -1297,7 +1571,10 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             val prepareFailed = adapter.handle(context, waiting, WalletInteractionAction.approveSecurityChallenge(firstGrant))
 
             assertEquals(WalletInteractionStatus.Failed, prepareFailed.status)
-            assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED, prepareFailed.error?.code)
+            // The grant was redeemed before this failure: the offer is spent and only this session continues.
+            assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION, prepareFailed.error?.code)
+            assertEquals(WalletFailureDisposition.RESUMABLE, prepareFailed.error?.disposition)
+            assertFalse(prepareFailed.terminal)
             assertEquals(1, refreshProvider.callCount)
             assertEquals("legacy-refresh-token", refreshProvider.lastRequest?.refreshToken)
             assertEquals("legacy-refreshed-access", context.oid4vciState().tokens?.accessToken)
@@ -1473,6 +1750,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertFalse(failed.terminal)
             assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED, failed.error?.code)
             assertEquals(WalletFailureDisposition.REPEATABLE, failed.error?.disposition)
+            assertEquals(0, holder.exchangedDpopProofJwtHistory.size, "a repeatable failure has not spent the pre-authorized code")
             val logged = diagnostics.events.single { it.event == "oid4vci.request_credential.failed" }
             assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED, logged.details["code"])
             assertTrue(logged.details.getValue("provider.exception").contains("wallet.holder_verification_method_atomic_store_required"))
@@ -1480,7 +1758,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
-    fun retryAfterHolderKeyProvisioningFailureReusesTheStoredTokenInsteadOfExchangingTheGrantAgain() =
+    fun retryAfterHolderKeyProvisioningFailureRedeemsTheStillUnspentGrantOnce() =
         runTest {
             val holder = RecordingOid4vciHolderService()
             val provider = LazyHolderKeyOptionsProvider(provisioningFailure = IllegalStateException("keystore locked"))
@@ -1499,17 +1777,52 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
 
             assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED, failed.error?.code)
             assertFalse(failed.terminal)
-            assertEquals(1, holder.exchangedDpopProofJwtHistory.size)
-            assertEquals("access-token-secret", privateStore.oid4vciState(failed.sessionId).tokens?.accessToken)
-            assertTrue(privateStore.oid4vciState(failed.sessionId).holderKeyAliases.isEmpty())
+            assertEquals(0, holder.exchangedDpopProofJwtHistory.size, "the grant is not redeemed without holder keys")
+            assertEquals(null, privateStore.oid4vciState(failed.sessionId).tokens)
 
             provider.provisioningFailure = null
             val retried = adapter.handle(context, failed, WalletInteractionAction.continueFlow())
 
             assertEquals(WalletInteractionStatus.Completed, retried.status)
-            assertEquals(1, holder.exchangedDpopProofJwtHistory.size, "the spent pre-authorized code must not be exchanged again")
+            assertEquals(1, holder.exchangedDpopProofJwtHistory.size, "the pre-authorized code is redeemed exactly once")
             assertEquals(2, provider.holderKeyCalls)
             assertEquals(listOf(listOf("lazy-key-2")), holder.requestedCredentialProofKeyIds)
+            assertEquals("access-token-secret", holder.requestedAccessToken)
+            assertNull(holder.receivedCredentialProofClientId, "resume must retain the anonymous token binding")
+        }
+
+    @Test
+    fun aRetryAfterTheExchangeSignsWithTheKeysProvisionedBeforeIt() =
+        runTest {
+            val holder = RecordingOid4vciHolderService()
+            val provider = LazyHolderKeyOptionsProvider()
+            val adapter = lazyKeyAdapter(holder, provider)
+            val privateStore = RecordingPrivateSessionStore()
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("keys-kept-after-exchange"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                    privateSessionStore = privateStore,
+                )
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+            holder.failProofPreparationOnce = true
+
+            val failed = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+            assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION, failed.error?.code)
+            assertEquals(WalletFailureDisposition.RESUMABLE, failed.error?.disposition)
+            assertFalse(failed.terminal)
+            assertEquals(1, holder.exchangedDpopProofJwtHistory.size)
+            assertEquals("access-token-secret", privateStore.oid4vciState(failed.sessionId).tokens?.accessToken, "the issued token is kept for the continued request")
+            assertEquals(listOf("lazy-key-1"), privateStore.oid4vciState(failed.sessionId).preRedemptionHolderKeyAliases)
+
+            val retried = adapter.handle(context, failed, WalletInteractionAction.continueFlow())
+
+            assertEquals(WalletInteractionStatus.Completed, retried.status)
+            assertEquals(1, holder.exchangedDpopProofJwtHistory.size, "the spent pre-authorized code is never exchanged again")
+            assertEquals(1, provider.holderKeyCalls, "the retry reuses the keys provisioned before the exchange")
+            assertEquals(listOf(listOf("lazy-key-1")), holder.requestedCredentialProofKeyIds)
             assertEquals("access-token-secret", holder.requestedAccessToken)
         }
 
@@ -1904,6 +2217,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertEquals("attestation.jwt", holder.exchangedClientAttestationJwt)
             assertEquals("pop.jwt", holder.exchangedClientAttestationPopJwt)
             val auth = holder.exchangedClientAuthentication as ClientAuthenticationConfig.PrivateKeyJwt
+            assertEquals(auth.assertion.clientId, holder.receivedCredentialProofClientId)
             assertEquals("urn:ietf:params:oauth:client-assertion-type:jwt-bearer", auth.assertion.assertionType)
             assertEquals("client.assertion.jwt", auth.assertion.assertion)
             assertEquals("credential-dpop.jwt", holder.requestedDpopProofJwt)
@@ -2288,6 +2602,34 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun discoveredAsHookSuppliesIdentityBeforeMissingClientGuard() = runTest {
+        val holder = RecordingOid4vciHolderService(offer = RecordingOid4vciHolderService.authorizationCodeOffer(), requirePar = true)
+        var discoveries = 0
+        val provider = object : Oid4vciIssuanceOptionsProvider {
+            override suspend fun options(context: WalletInteractionContext, state: WalletInteractionState, resolvedOffer: ResolvedCredentialOffer, existingHolderKeyAliases: List<String>) =
+                Oid4vciHolderIssuanceOptions(signingKeyIds = listOf("key-1"))
+            override suspend fun afterAuthorizationServerDiscovery(context: WalletInteractionContext, state: WalletInteractionState, resolvedOffer: ResolvedCredentialOffer, options: Oid4vciHolderIssuanceOptions, authorizationServer: ResolvedAuthorizationServer): Oid4vciHolderIssuanceOptions {
+                assertEquals("https://as.example", authorizationServer.issuer)
+                assertEquals("https://as.example/token", authorizationServer.tokenEndpoint)
+                assertEquals(null, options.clientId)
+                discoveries++
+                return options.copy(clientId = "server-owned-client", redirectUri = "wallet://callback")
+            }
+        }
+        val adapter = Oid4vciWalletInteractionProtocolAdapter(holder = holder, issuanceExecutor = Oid4vciHolderIssuanceExecutor(
+            holder = holder, credentialRequestProofProvider = HolderServiceOid4vciCredentialRequestProofProvider(holder), optionsProvider = provider,
+            credentialReceiver = RecordingCredentialResponseReceiver(), nestedPresentationExecutor = WalletNestedPresentationExecutor.notConfigured,
+            credentialStore = RecordingWalletCredentialStore(existingRecord = null), issuanceSessionStore = RecordingWalletIssuanceSessionStore(refreshToken = null),
+            refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported, keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported))
+        val context = WalletInteractionContext(sessionId = WalletInteractionSessionId("discovery-hook"), walletUnitId = "wallet", executionOwner = ProtocolExecutionOwner.WALLET_APP, privateSessionStore = RecordingPrivateSessionStore())
+        val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=auth-code"))
+        val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+        assertEquals(WalletInteractionStatus.AuthorizationRequired, next.status)
+        assertEquals(1, discoveries)
+        assertEquals(true, holder.authorizationRequestUsePar)
+    }
+
+    @Test
     fun holderIssuanceExecutorBuildsAuthorizationRedirectForAuthorizationCodeGrant() =
         runTest {
             val privateStore = RecordingPrivateSessionStore()
@@ -2465,7 +2807,9 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertEquals(WalletInteractionStatus.CredentialSelection, challenge.status)
             assertEquals("auth-session-secret", privateStore.oid4vciState(challenge.sessionId).iae?.authSession)
             assertEquals("https://as.example/iae", holder.lastInitiateIaeArgs?.iaeEndpoint)
+            assertEquals(listOf("urn:openid:dcp:ia:openid4vp_presentation"), holder.lastInitiateIaeArgs?.interactionTypesSupported)
             assertEquals("auth-session-secret", holder.lastFollowUpIaeArgs?.authSession)
+            assertEquals(listOf("urn:openid:dcp:ia:openid4vp_presentation"), holder.lastFollowUpIaeArgs?.interactionTypesSupported)
             assertEquals(
                 "vp-token-secret",
                 holder.lastFollowUpIaeArgs
@@ -2475,7 +2819,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                     ?.trim('"')
             )
             assertEquals("iae-authorization-code-secret", holder.exchangedAuthorizationCode)
-            assertEquals("iae-code-verifier-secret", holder.exchangedCodeVerifier)
+            assertEquals("iae-code-verifier-secret-0123456789abcdefghijk", holder.exchangedCodeVerifier)
             assertEquals("access-token-from-code-secret", holder.requestedAccessToken)
             assertEquals("credential-secret", receiver.receivedCredentialValue)
             assertEquals(mapOf("identity" to listOf("presentation-cred-1")), nestedExecutor.lastSelection?.selectedCredentialIdsByRequirement)
@@ -2483,7 +2827,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             listOf(
                 "auth-session-secret",
                 "vp-token-secret",
-                "iae-code-verifier-secret",
+                "iae-code-verifier-secret-0123456789abcdefghijk",
                 "access-token-from-code-secret",
                 "credential-secret",
             ).forEach { forbidden ->
@@ -3071,6 +3415,32 @@ private class RecordingIssuanceExecutor(
     }
 }
 
+/** Prepares the listed signatures of an Interactive Authorization presentation and receives the credential afterwards. */
+private class NestedApprovalIssuanceExecutor(
+    private val operations: List<WalletApprovalOperation>,
+) : Oid4vciIssuanceExecutor {
+    var prepareCalls: Int = 0
+    var requestCalls: Int = 0
+
+    override suspend fun prepareInteractiveAuthorizationPresentation(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletNestedPresentationExecutionResult<List<WalletApprovalOperation>> {
+        prepareCalls += 1
+        return WalletNestedPresentationExecutionResult.Success(operations)
+    }
+
+    override suspend fun requestCredential(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        action: WalletInteractionAction?,
+    ): Oid4vciIssuanceExecutionResult {
+        requestCalls += 1
+        return Oid4vciIssuanceExecutionResult.Received()
+    }
+}
+
 /**
  * Prepares proofs on the first request (writing the prepared batch to private state, as the real
  * executor does) and receives the credential once they are approved.
@@ -3181,7 +3551,7 @@ private class StaticIssuanceOptionsProvider(
             clientId = "wallet-client",
             redirectUri = "wallet://callback",
             credentialConfigurationId = credentialConfigurationId,
-            iaeCodeVerifier = "iae-code-verifier-secret",
+            iaeCodeVerifier = "iae-code-verifier-secret-0123456789abcdefghijk",
             iaeCodeChallenge = "iae-code-challenge",
             iaeCodeChallengeMethod = "S256",
             haipTokenProofs = haipTokenProofs,
@@ -3244,8 +3614,11 @@ private class RecordingDeferredDpopProofsProvider : Oid4vciTokenEndpointProofsPr
     }
 }
 
+private const val RECORDED_CREDENTIAL_RESPONSE_BODY = "{\"credentials\":[{\"credential\":\"credential-secret\"}]}"
+
 private class RecordingCredentialResponseReceiver : Oid4vciCredentialResponseReceiver {
     var receivedCredentialValue: String? = null
+    var receivedCredentialResponseText: String? = null
     var receivedCredentialValues: List<String> = emptyList()
 
     override suspend fun receiveCredentialResponse(
@@ -3253,7 +3626,9 @@ private class RecordingCredentialResponseReceiver : Oid4vciCredentialResponseRec
         state: WalletInteractionState,
         resolvedOffer: ResolvedCredentialOffer,
         credentialResponse: CredentialResponse,
+        credentialResponseText: String?,
     ): List<WalletCredentialPreview> {
+        receivedCredentialResponseText = credentialResponseText
         receivedCredentialValues = credentialResponse.credentials.orEmpty().mapNotNull { it.credential?.toString()?.trim('"') }
         receivedCredentialValue = receivedCredentialValues.singleOrNull()
         return listOf(WalletCredentialPreview(id = "cred-1", name = "wallet.interaction.test.credential"))
@@ -3345,6 +3720,7 @@ private class RecordingOid4vciHolderService(
     val exchangedDpopProofJwtHistory = mutableListOf<String?>()
     val exchangedClientAuthenticationHistory = mutableListOf<ClientAuthenticationConfig?>()
     var requestedAccessToken: String? = null
+    var receivedCredentialProofClientId: String? = "not-prepared"
     var requestedDpopProofJwt: String? = null
     var requestedCredentialEndpoint: String? = null
     var requestedCredentialConfigurationId: String? = null
@@ -3395,7 +3771,7 @@ private class RecordingOid4vciHolderService(
                         authorizationEndpoint = "https://as.example/authorize",
                         requirePushedAuthorizationRequests = requirePar,
                         pushedAuthorizationRequestEndpoint = if (requirePar) "https://as.example/par" else null,
-                        interactiveAuthorizationEndpoint = if (interactiveAuthorization) "https://as.example/iae" else null,
+                        authorizationChallengeEndpoint = if (interactiveAuthorization) "https://as.example/iae" else null,
                     ),
             ),
         ).asResult()
@@ -3496,6 +3872,7 @@ private class RecordingOid4vciHolderService(
                 ),
             )
         }
+        receivedCredentialProofClientId = request.clientId
         receivedCredentialProofIssuerUrl = request.issuerUrl
         receivedKeyAttestationJwt = request.keyAttestationJwt
         requestedCredentialProofKeyIds += request.signingKeyIds
@@ -3586,6 +3963,31 @@ private class RecordingOid4vciHolderService(
         return Ok(deferredCredentialResponse).asResult()
     }
 
+    override suspend fun requestCredentialWithBody(
+        credentialEndpoint: String,
+        accessToken: String,
+        dpopProofJwt: String?,
+        credentialConfigurationId: String?,
+        credentialIdentifier: String?,
+        proofs: CredentialRequestProofs?,
+        credentialResponseEncryption: RequestedCredentialResponseEncryption?,
+        requestEncryptionJwk: JsonObject?,
+        requestEncryptionAlg: String?,
+        requestEncryptionEnc: String?,
+        decryptionKeyId: String?,
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
+        val result =
+            requestCredential(
+                credentialEndpoint, accessToken, dpopProofJwt, credentialConfigurationId, credentialIdentifier, proofs,
+                credentialResponseEncryption, requestEncryptionJwk, requestEncryptionAlg, requestEncryptionEnc, decryptionKeyId,
+            )
+        return if (result.isErr) {
+            Err(result.error).asResult()
+        } else {
+            Ok(ReceivedCredentialResponse(result.value, RECORDED_CREDENTIAL_RESPONSE_BODY)).asResult()
+        }
+    }
+
     override suspend fun sendNotification(
         notificationEndpoint: String,
         accessToken: String,
@@ -3617,13 +4019,13 @@ private class RecordingOid4vciHolderService(
         lastInitiateIaeArgs = args
         return Ok(
             IaeHolderResult.InteractionRequired(
-                type = "urn:openid:dcp:iae:openid4vp_presentation",
+                interactionTypeRequired = "urn:openid:dcp:ia:openid4vp_presentation",
                 authSession = "auth-session-secret",
                 openid4vpRequest =
                     buildJsonObject {
                         put("client_id", JsonPrimitive("verifier"))
                         put("response_type", JsonPrimitive("vp_token"))
-                        put("response_mode", JsonPrimitive("iae_post"))
+                        put("response_mode", JsonPrimitive("ia_post"))
                         put("state", JsonPrimitive("presentation-state"))
                     },
                 expiresIn = 60,
@@ -3812,6 +4214,7 @@ private class LazyHolderKeyOptionsProvider(
 ) : Oid4vciIssuanceOptionsProvider {
     var optionsCalls = 0
     var holderKeyCalls = 0
+    var beforeProvisioning: () -> Unit = {}
 
     override suspend fun options(
         context: WalletInteractionContext,
@@ -3835,6 +4238,7 @@ private class LazyHolderKeyOptionsProvider(
         options: Oid4vciHolderIssuanceOptions,
     ): List<String> {
         holderKeyCalls += 1
+        beforeProvisioning()
         provisioningFailure?.let { throw it }
         return List(options.batchSize) { index -> "lazy-key-${holderKeyCalls + index}" }
     }

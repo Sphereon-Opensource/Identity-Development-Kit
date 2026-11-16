@@ -16,7 +16,9 @@
 
 package com.sphereon.data.store.credential.design.impl.resolution
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
+import com.sphereon.data.store.credential.design.model.SdPolicy
 import com.sphereon.data.store.credential.design.model.ClaimLabel
 import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.data.store.credential.design.model.ClaimPresentation
@@ -160,8 +162,9 @@ class DesignResolutionEngineTest {
             assertTrue(result is Ok)
             val resolved = result.value
 
-            // The original base design is preserved as-is in the output
-            assertEquals(design, resolved.design)
+            assertEquals(design.copy(displays = design.displays + providerDisplay, claims = listOf(providerClaim)), resolved.design)
+            assertTrue(design.claims.isEmpty())
+            assertEquals(listOf("en"), design.displays.map { it.locale })
 
             // The single provider is recorded in applied layers
             assertEquals(1, resolved.appliedLayers.size)
@@ -205,6 +208,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
+            assertEquals(listOf(highPriorityDisplay), resolved.design.displays)
             assertEquals(2, resolved.appliedLayers.size)
             assertEquals(DesignSourceType.SCHEMA_INFERENCE, resolved.appliedLayers[0].sourceType)
             assertEquals(0, resolved.appliedLayers[0].priority)
@@ -246,6 +250,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
+            assertEquals(listOf(authoritativeDisplay), resolved.design.displays)
 
             // The locked field should be recorded
             assertTrue("display:en" in resolved.lockedFields)
@@ -265,6 +270,8 @@ class DesignResolutionEngineTest {
                 ClaimPresentation(
                     path = path,
                     labels = listOf(ClaimLabel(locale = "en", label = "Family Name")),
+                    defaultValue = "original-default",
+                    exampleValue = "original-example",
                 )
             val claim2 =
                 ClaimPresentation(
@@ -274,6 +281,7 @@ class DesignResolutionEngineTest {
                             ClaimLabel(locale = "en", label = "Surname"),
                             ClaimLabel(locale = "de", label = "Nachname"),
                         ),
+                    exampleValue = "higher-example",
                 )
 
             val provider1 =
@@ -300,18 +308,19 @@ class DesignResolutionEngineTest {
             val result = engine.resolveCredential("test-tenant", defaultInput, design)
 
             assertTrue(result is Ok)
-            // The engine processes providers in order. Provider 1 adds claim1 (en label "Family Name").
-            // Provider 2 merges onto the same path. In mergeClaim(), the "en" label is replaced by "Surname"
-            // and "de" label "Nachname" is added.
-            // We cannot directly inspect the merged claims from the public API; they live
-            // inside the mutable list within resolveCredential. But we can verify the layers applied.
-            assertEquals(2, resolved(result).appliedLayers.size)
+            val effective = resolved(result)
+            assertEquals(2, effective.appliedLayers.size)
+            val claim = effective.design.claims.single()
+            assertEquals(listOf(ClaimLabel("en", "Surname"), ClaimLabel("de", "Nachname")), claim.labels)
+            assertEquals("original-default", claim.defaultValue)
+            assertEquals("higher-example", claim.exampleValue)
+            assertTrue(design.claims.isEmpty())
         }
 
-    // -- 5. Entry codes from higher priority replace lower ----------------
+    // -- 5. Provider constraints narrow the allowed entry-code domain -------
 
     @Test
-    fun entryCodesFromHigherPriorityReplaceLower() =
+    fun providerEntryCodesIntersectExistingDomain() =
         runTest {
             val path = claimPath("status")
             val claim1 =
@@ -324,7 +333,7 @@ class DesignResolutionEngineTest {
                 ClaimPresentation(
                     path = path,
                     labels = emptyList(),
-                    entryCodes = listOf("X", "Y", "Z"),
+                    entryCodes = listOf("B", "C"),
                 )
 
             val provider1 =
@@ -351,9 +360,45 @@ class DesignResolutionEngineTest {
             val result = engine.resolveCredential("test-tenant", defaultInput, design)
 
             assertTrue(result is Ok)
-            // Verify layers applied from both providers
+            assertEquals(listOf("B"), resolved(result).design.claims.single().entryCodes)
             assertEquals(2, resolved(result).appliedLayers.size)
         }
+
+    @Test
+    fun optionalDisclosureMetadataCannotWeakenExistingPolicy() = runTest {
+        val original = ClaimPresentation(path = claimPath("result"), labels = emptyList(), sdPolicy = SdPolicy.NEVER)
+        val provider = TestCredentialProvider(
+            sourceType = DesignSourceType.LOCAL_OVERRIDE,
+            credentialResult = CredentialDesignLayerResult(
+                claims = listOf(original.copy(sdPolicy = SdPolicy.ALLOWED)), providedFields = emptySet(),
+            ),
+        )
+        val result = DesignResolutionEngine(listOf(provider)).resolveCredential(
+            "test-tenant", defaultInput, baseDesign(claims = listOf(original)),
+        )
+        assertTrue(result is Ok)
+        assertEquals(SdPolicy.NEVER, result.value.design.claims.single().sdPolicy)
+    }
+
+    @Test
+    fun conflictingClaimConstraintsRejectResolution() = runTest {
+        val original = ClaimPresentation(path = claimPath("result"), labels = emptyList(),
+            sdPolicy = SdPolicy.NEVER, entryCodes = listOf("PASS"), unit = "ECTS")
+        for (incoming in listOf(
+            original.copy(sdPolicy = SdPolicy.ALWAYS),
+            original.copy(entryCodes = listOf("FAIL")),
+            original.copy(unit = "hours"),
+        )) {
+            val provider = TestCredentialProvider(
+                sourceType = DesignSourceType.LOCAL_OVERRIDE,
+                credentialResult = CredentialDesignLayerResult(claims = listOf(incoming), providedFields = emptySet()),
+            )
+            val result = DesignResolutionEngine(listOf(provider)).resolveCredential(
+                "test-tenant", defaultInput, baseDesign(claims = listOf(original)),
+            )
+            assertTrue(result is Err, "Conflicting claim constraints must fail: $incoming")
+        }
+    }
 
     // -- 6. Render variants accumulate ------------------------------------
 
@@ -456,7 +501,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
-            assertEquals(design, resolved.design)
+            assertEquals(design.copy(displays = design.displays + issuerDisplay), resolved.design)
             assertEquals(1, resolved.appliedLayers.size)
             assertEquals(DesignSourceType.OID4VCI_ISSUER_METADATA, resolved.appliedLayers[0].sourceType)
             assertTrue(resolved.appliedLayers[0].authoritative)
@@ -499,7 +544,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
-            assertEquals(design, resolved.design)
+            assertEquals(design.copy(displays = design.displays + verifierDisplay), resolved.design)
             assertEquals(1, resolved.appliedLayers.size)
             assertEquals(DesignSourceType.OIDC_DISCOVERY, resolved.appliedLayers[0].sourceType)
             assertEquals(1, resolved.renderVariants.size)
@@ -644,6 +689,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
+            assertEquals(listOf(claim1), resolved.design.claims)
 
             // The claim path should be locked by the authoritative provider
             val claimKey = "claim:$path"
@@ -685,6 +731,7 @@ class DesignResolutionEngineTest {
 
             assertTrue(result is Ok)
             val resolved = result.value
+            assertEquals(listOf(authDisplay), resolved.design.displays)
 
             // Both providers are applied
             assertEquals(2, resolved.appliedLayers.size)
@@ -764,6 +811,43 @@ class DesignResolutionEngineTest {
         }
 
     // -- utility ----------------------------------------------------------
+
+    @Test
+    fun changedEffectiveDesignDoesNotReuseStoredContentHash() = runTest {
+        val provider = TestCredentialProvider(sourceType = DesignSourceType.LOCAL_OVERRIDE,
+            credentialResult = CredentialDesignLayerResult(
+                displays = listOf(LocalizedCredentialDisplay(locale = "en", name = "Effective")),
+                providedFields = emptySet(),
+            ))
+        val issuerProvider = TestIssuerProvider(sourceType = DesignSourceType.LOCAL_OVERRIDE,
+            issuerResult = IssuerDesignLayerResult(
+                displays = listOf(EntityLocaleDesign(locale = "en", displayName = "Effective issuer")),
+                providedFields = emptySet(),
+            ))
+        val verifierProvider = TestVerifierProvider(sourceType = DesignSourceType.LOCAL_OVERRIDE,
+            verifierResult = VerifierDesignLayerResult(
+                displays = listOf(EntityLocaleDesign(locale = "en", displayName = "Effective verifier")),
+                providedFields = emptySet(),
+            ))
+        val engine = DesignResolutionEngine(listOf(provider, issuerProvider, verifierProvider))
+        val original = baseDesign().copy(contentHash = "stored-credential-hash", sourceSnapshotIds = listOf(Uuid.random()))
+        val effective = engine.resolveCredential("test-tenant", defaultInput, original)
+        assertTrue(effective is Ok)
+        assertNull(effective.value.design.contentHash)
+        assertEquals(original.sourceSnapshotIds, effective.value.design.sourceSnapshotIds)
+        assertEquals("stored-credential-hash", original.contentHash)
+        val issuer = baseIssuerDesign().copy(contentHash = "stored-issuer-hash")
+        val verifier = baseVerifierDesign().copy(contentHash = "stored-verifier-hash")
+        val effectiveIssuer = engine.resolveIssuer("test-tenant", defaultEntityInput, issuer)
+        val effectiveVerifier = engine.resolveVerifier("test-tenant", defaultEntityInput, verifier)
+        assertTrue(effectiveIssuer is Ok)
+        assertTrue(effectiveVerifier is Ok)
+        assertNull(effectiveIssuer.value.design.contentHash)
+        assertNull(effectiveVerifier.value.design.contentHash)
+        val unchanged = DesignResolutionEngine(emptyList()).resolveCredential("test-tenant", defaultInput, original)
+        assertTrue(unchanged is Ok)
+        assertEquals(original, unchanged.value.design)
+    }
 
     private fun resolved(result: com.sphereon.core.api.IdkResult<ResolvedCredentialDesign, *>): ResolvedCredentialDesign {
         assertTrue(result is Ok)

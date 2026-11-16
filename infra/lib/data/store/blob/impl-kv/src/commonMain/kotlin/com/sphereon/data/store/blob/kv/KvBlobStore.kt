@@ -73,10 +73,9 @@ internal data class KvBlobRevision(
  * Best for small blobs (configs, certificates, small documents) where a separate storage backend
  * is overkill. The backing KvStore can be in-memory (testing) or Kottage (persistent via SQLite).
  *
- * When the KvStore offers optimistic version chains ([KvStoreVersioning]), every blob carries a
- * revision and a put may name the revision it expects ([PutOptions.expectedRevision]). The revision
- * is the head of the blob's version chain; a write first appends the next revision against the head
- * it read, so two writers holding the same revision cannot both succeed.
+ * Some backing stores expose a separate revision chain, but appending it and writing the blob
+ * value are not one atomic operation. This adapter therefore does not advertise conditional
+ * writes or revisions and rejects expected-revision writes until an atomic value primitive exists.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("KvBlobStore", exact = true)
@@ -90,8 +89,10 @@ class KvBlobStore(
 
     override val capabilities: BlobStoreCapabilities =
         BlobStoreCapabilities(
-            supportsConditionalWrites = versioning != null,
-            supportsRevisions = versioning != null,
+            // The revision chain and blob entry are separate writes, so it cannot
+            // provide an atomic compare-and-swap of the blob value.
+            supportsConditionalWrites = false,
+            supportsRevisions = false,
             supportsCopy = true,
             supportsMove = true,
             supportsBulkDelete = true,
@@ -153,7 +154,7 @@ class KvBlobStore(
         data: ByteArray,
         options: PutOptions,
     ): IdkResult<BlobDescriptor, IdkError> {
-        if (options.ifMatch != null || (options.expectedRevision != null && versioning == null)) {
+        if (options.ifMatch != null || options.expectedRevision != null) {
             return Err(BlobStoreError.Unsupported("conditional KV write").toIdkError())
         }
         if (maxBlobSizeBytes > 0 && data.size > maxBlobSizeBytes) {
@@ -258,25 +259,13 @@ class KvBlobStore(
         }
 
         val prefix = options.prefix ?: ""
-        val descriptors =
-            allResult.value.entries
-                .filter { (key, _) -> key.startsWith(prefix) }
-                .sortedBy { it.key }
-                .take(options.maxResults)
-                .map { (key, entry) ->
-                    toDescriptor(key, entry)
-                }
-
-        val allMatching =
-            allResult.value.keys
-                .filter { it.startsWith(prefix) }
-                .sorted()
-        val nextPageToken =
-            if (allMatching.size > options.maxResults) {
-                allMatching[options.maxResults]
-            } else {
-                null
-            }
+        val token = options.pageToken
+        if (options.maxResults <= 0) return Err(IdkError.fromString(message = "maxResults must be positive", code = "BLOB_KV_LIST_INVALID"))
+        val matching = allResult.value.entries
+            .filter { (key, _) -> key.startsWith(prefix) && (token == null || key >= token) }
+            .sortedBy { it.key }
+        val descriptors = matching.take(options.maxResults).map { (key, entry) -> toDescriptor(key, entry) }
+        val nextPageToken = matching.getOrNull(options.maxResults)?.key
 
         return Ok(ListResult(descriptors = descriptors, nextPageToken = nextPageToken))
     }

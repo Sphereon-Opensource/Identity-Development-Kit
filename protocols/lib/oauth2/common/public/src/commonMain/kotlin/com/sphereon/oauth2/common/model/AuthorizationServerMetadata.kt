@@ -87,9 +87,8 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
             // RFC 9101 (JAR) discovery metadata
             "require_request_uri_registration",
             "request_object_signing_alg_values_supported",
-            // OID4VCI 1.1 Section 13.3 — IAE
-            "interactive_authorization_endpoint",
-            "require_interactive_authorization_request",
+            // OID4VCI 1.1 Interactive Authorization (authorization_challenge_endpoint is listed above)
+            "require_interactive_authorization",
             // OIDC RP-Initiated Logout 1.0 + Front-Channel Logout 1.0 + Back-Channel Logout 1.0
             "end_session_endpoint",
             "frontchannel_logout_supported",
@@ -163,9 +162,8 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
                 value.requireRequestUriRegistration?.let { put("require_request_uri_registration", JsonPrimitive(it)) }
                 value.requestObjectSigningAlgValuesSupported?.let { put("request_object_signing_alg_values_supported", JsonArray(it.map { JsonPrimitive(it) })) }
 
-                // OID4VCI 1.1 Section 13.3 — IAE
-                value.interactiveAuthorizationEndpoint?.let { put("interactive_authorization_endpoint", JsonPrimitive(it)) }
-                value.requireInteractiveAuthorizationRequest?.let { put("require_interactive_authorization_request", JsonPrimitive(it)) }
+                // OID4VCI 1.1 Interactive Authorization
+                value.requireInteractiveAuthorization?.let { put("require_interactive_authorization", JsonPrimitive(it)) }
 
                 // OIDC RP-Initiated Logout 1.0 + Front-Channel Logout 1.0 + Back-Channel Logout 1.0
                 value.endSessionEndpoint?.let { put("end_session_endpoint", JsonPrimitive(it)) }
@@ -259,9 +257,8 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
             requestUriParameterSupported = jsonObject["request_uri_parameter_supported"]?.jsonPrimitive?.content?.toBoolean(),
             requireRequestUriRegistration = jsonObject["require_request_uri_registration"]?.jsonPrimitive?.content?.toBoolean(),
             requestObjectSigningAlgValuesSupported = jsonObject["request_object_signing_alg_values_supported"]?.jsonArray?.map { it.jsonPrimitive.content },
-            // OID4VCI 1.1 Section 13.3 — IAE
-            interactiveAuthorizationEndpoint = jsonObject["interactive_authorization_endpoint"]?.jsonPrimitive?.content,
-            requireInteractiveAuthorizationRequest = jsonObject["require_interactive_authorization_request"]?.jsonPrimitive?.content?.toBoolean(),
+            // OID4VCI 1.1 Interactive Authorization
+            requireInteractiveAuthorization = jsonObject["require_interactive_authorization"]?.jsonPrimitive?.content?.toBoolean(),
             // OIDC RP-Initiated Logout 1.0 + Front-Channel Logout 1.0 + Back-Channel Logout 1.0
             endSessionEndpoint = jsonObject["end_session_endpoint"]?.jsonPrimitive?.content,
             frontchannelLogoutSupported = jsonObject["frontchannel_logout_supported"]?.jsonPrimitive?.content?.toBoolean(),
@@ -301,7 +298,10 @@ internal object AuthorizationServerMetadataSerializer : KSerializer<Authorizatio
  * @property introspectionEndpoint Token introspection endpoint URL (RFC 7662)
  * @property introspectionEndpointAuthMethodsSupported Introspection endpoint auth methods
  * @property introspectionEndpointAuthSigningAlgValuesSupported Introspection endpoint signing algorithms
- * @property authorizationChallengeEndpoint Authorization challenge endpoint (FiPA - experimental)
+ * @property authorizationChallengeEndpoint Authorization challenge endpoint (OAuth 2.0 for First-Party Applications,
+ *   draft-ietf-oauth-first-party-apps). OID4VCI 1.1 Interactive Authorization uses its presence to advertise IA support.
+ * @property requireInteractiveAuthorization OID4VCI 1.1: when `true`, the AS only accepts Interactive Authorization for
+ *   credential issuance. Defaults to `false` when absent and MUST NOT be present without [authorizationChallengeEndpoint].
  * @property preAuthorizedGrantAnonymousAccessSupported Anonymous access for pre-authorized grants (OpenID4VCI)
  * @property revocationEndpoint Token revocation endpoint URL (RFC 7009)
  * @property revocationEndpointAuthMethodsSupported Revocation endpoint auth methods
@@ -410,11 +410,9 @@ data class AuthorizationServerMetadata(
     val requireRequestUriRegistration: Boolean? = null,
     @SerialName("request_object_signing_alg_values_supported")
     val requestObjectSigningAlgValuesSupported: List<String>? = null,
-    // OID4VCI 1.1 Section 13.3 — Interactive Authorization Endpoint
-    @SerialName("interactive_authorization_endpoint")
-    val interactiveAuthorizationEndpoint: String? = null,
-    @SerialName("require_interactive_authorization_request")
-    val requireInteractiveAuthorizationRequest: Boolean? = null,
+    // OID4VCI 1.1 Interactive Authorization: only accept IA for issuance (requires authorization_challenge_endpoint)
+    @SerialName("require_interactive_authorization")
+    val requireInteractiveAuthorization: Boolean? = null,
     // OIDC RP-Initiated Logout 1.0 §2: end_session_endpoint
     @SerialName("end_session_endpoint")
     val endSessionEndpoint: String? = null,

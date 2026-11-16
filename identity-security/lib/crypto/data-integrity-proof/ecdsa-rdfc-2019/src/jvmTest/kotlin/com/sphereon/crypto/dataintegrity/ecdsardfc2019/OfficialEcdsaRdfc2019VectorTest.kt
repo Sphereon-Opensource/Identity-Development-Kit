@@ -28,6 +28,7 @@ import com.sphereon.jsonld.processor.JsonLdProcessor
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import java.math.BigInteger
@@ -42,6 +43,7 @@ import java.security.spec.ECFieldFp
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** Production RDFC and verifier checks against W3C Recommendation Appendix A.1/A.3. */
@@ -58,6 +60,45 @@ class OfficialEcdsaRdfc2019VectorTest {
 
     @Test
     fun p384RecommendationVectorMatchesHashesAndSignature() = runTest { verifyVector("p384", JwaCurve.P_384) }
+
+    @Test
+    fun externalPublicKeysAreVerifiedInProcessAndTamperedDocumentsAreRefusedWithoutTheSignatureService() = runTest {
+        for ((name, curve) in listOf("p256" to JwaCurve.P_256, "p384" to JwaCurve.P_384)) {
+            val vector = loadVector()[name]!!.jsonObject
+            val document = vector["unsecuredDocument"]!!.jsonObject
+            val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+            val signatureService = CountingSignatureService(delegate = null)
+            val verifier = EcdsaRdfc2019Verifier(
+                verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"].toString().trim('"'), curve), external = true),
+                signatureService = signatureService,
+                linkedDataDocumentLoader = offlineContextLoader,
+            )
+
+            val verified = verifier.verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+            assertTrue(verified.verified, "$name: a real signature verifies against external public material: ${verified.errors}")
+            val tampered = JsonObject(document + ("description" to JsonPrimitive("tampered")))
+            val refused = verifier.verifyProof(tampered, proof, VerificationMethodResolutionPolicy.empty()).value
+            assertFalse(refused.verified, "$name: a tampered document is refused")
+            assertEquals(listOf("signature mismatch"), refused.errors, name)
+            assertEquals(0, signatureService.calls, "$name: external material never reaches the managed-key signature command")
+        }
+    }
+
+    @Test
+    fun managedKeyIsVerifiedThroughTheSignatureService() = runTest {
+        val vector = loadVector()["p256"]!!.jsonObject
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val signatureService = CountingSignatureService(delegate = JcaEcdsaSignatureService)
+        val result = EcdsaRdfc2019Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"].toString().trim('"'), JwaCurve.P_256), external = false),
+            signatureService = signatureService,
+            linkedDataDocumentLoader = offlineContextLoader,
+        ).verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+
+        assertTrue(result.verified, "a managed key verifies through the signature service: ${result.errors}")
+        assertEquals(1, signatureService.calls, "a managed key is not verified through the public path")
+    }
 
     private suspend fun verifyVector(name: String, curve: JwaCurve) {
         val vector = loadVector()[name]!!.jsonObject
@@ -188,10 +229,25 @@ private fun BigInteger.toFixedBytes(size: Int): ByteArray {
     return ByteArray(size - source.size) + source
 }
 
-private class StaticResolver(private val reference: String, private val key: Jwk) : VerificationMethodResolver {
+private class StaticResolver(private val reference: String, private val key: Jwk, private val external: Boolean = false) : VerificationMethodResolver {
     override suspend fun resolve(reference: String): IdkResult<VerificationMethodResolution, com.sphereon.core.api.error.IdkErrorType> {
         check(reference == this.reference)
-        return Ok(VerificationMethodResolution(reference, key, "did:key:controller", setOf(ProofPurpose.ASSERTION_METHOD))).asResult()
+        return Ok(VerificationMethodResolution(reference, key, "did:key:controller", setOf(ProofPurpose.ASSERTION_METHOD), externalPublicMaterial = external)).asResult()
+    }
+}
+
+/** Counts calls; without a [delegate] any call fails, so a test can prove the service was never used. */
+private class CountingSignatureService(
+    private val delegate: SimpleSignatureService?,
+) : SimpleSignatureService {
+    var calls = 0
+
+    override suspend fun createRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, requireX5Chain: Boolean): ByteArray =
+        error("verification test does not sign")
+
+    override suspend fun isValidRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, signature: ByteArray): Boolean {
+        calls++
+        return delegate?.isValidRawSignature(keyInfo, input, signature) ?: error("the managed-key signature service must not be called")
     }
 }
 

@@ -19,6 +19,7 @@ package com.sphereon.oauth2.server.authorization.impl.storage.memory
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistrationStore
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistrationStoreError
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistrationStatus
@@ -61,6 +62,9 @@ class InMemoryClientRegistrationStore(
         tenantId: String,
         registration: StoredClientRegistration,
     ): IdkResult<Unit, ClientRegistrationStoreError> {
+        if (PreAuthorizedAnonymousAccess.isReservedClientId(registration.clientId)) {
+            return Err(ClientRegistrationStoreError.StorageFailure(operation = "save", details = reservedClientIdRefusal("save").details))
+        }
         val key = registration.authorizationServerId to registration.clientId
         val existing = findByClientId(tenantId, registration.authorizationServerId, registration.clientId)
         if (existing.isErr) return Err(existing.error)

@@ -98,7 +98,8 @@ class SdJwtVctDesignMapper : CredentialDesignMapper<SdJwtVcTypeMetadata> {
 
     fun fromCanonical(resolved: ResolvedCredentialDesign): SdJwtVcTypeMetadata {
         val design = resolved.design
-        val vct = design.bindings.firstNotNullOfOrNull { it.vct } ?: ""
+        // The typed credentialType is the canonical identity; a legacy record without one falls back to its bindings.
+        val vct = design.credentialType?.vct ?: design.bindings.firstNotNullOfOrNull { it.vct } ?: ""
 
         val displays =
             design.displays.map { display ->

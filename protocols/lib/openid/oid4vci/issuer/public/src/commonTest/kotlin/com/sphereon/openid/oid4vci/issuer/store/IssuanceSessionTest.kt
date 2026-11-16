@@ -35,6 +35,10 @@ class IssuanceSessionTest {
                 createdAt = 0,
                 expiresAt = 1,
             )
+        assertNull(s.designSelections)
+        val selected = s.copy(designSelections = mapOf("PID" to IssuanceDesignSelection.Pinned("00000000-0000-0000-0000-000000000001", 3),
+            "RAW" to IssuanceDesignSelection.NoDesign))
+        assertEquals(selected, Json.decodeFromString(IssuanceSession.serializer(), Json.encodeToString(IssuanceSession.serializer(), selected)))
         assertNull(s.lifecycleCorrelationId)
         val linked = s.copy(lifecycleCorrelationId = "corr-1")
         val json = Json.encodeToString(IssuanceSession.serializer(), linked)

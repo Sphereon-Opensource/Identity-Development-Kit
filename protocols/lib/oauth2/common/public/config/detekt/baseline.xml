@@ -63,7 +63,6 @@
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"frontchannel_logout_supported"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"grant_types_supported"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"id_token_signing_alg_values_supported"</ID>
-    <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"interactive_authorization_endpoint"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"introspection_endpoint"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"introspection_endpoint_auth_methods_supported"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"introspection_endpoint_auth_signing_alg_values_supported"</ID>
@@ -75,7 +74,7 @@
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"request_object_signing_alg_values_supported"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"request_parameter_supported"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"request_uri_parameter_supported"</ID>
-    <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"require_interactive_authorization_request"</ID>
+    <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"require_interactive_authorization"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"require_pushed_authorization_requests"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"require_request_uri_registration"</ID>
     <ID>StringLiteralDuplication:AuthorizationServerMetadata.kt$AuthorizationServerMetadataSerializer$"response_modes_supported"</ID>

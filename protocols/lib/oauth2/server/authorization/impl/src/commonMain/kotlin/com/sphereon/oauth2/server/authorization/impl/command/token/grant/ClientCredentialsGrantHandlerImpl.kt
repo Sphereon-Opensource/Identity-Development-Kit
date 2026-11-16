@@ -75,7 +75,7 @@ class ClientCredentialsGrantHandlerImpl(
         clientAuthorization: VerifiedClientAuthorization?,
     ): IdkResult<TokenResponse, IdkError> {
         val ccParams = params as GrantParameters.ClientCredentials
-        val tokenRequest = context.tokenRequest
+        val clientId = context.requireClientId().getOrElse { error -> return Err(error) }
         val applied = context.applied
         val proofJkt = context.proofJkt
         val certThumbprint = context.certThumbprintS256
@@ -84,7 +84,7 @@ class ClientCredentialsGrantHandlerImpl(
             verifyClientCredentialsGrant
                 .executeWithTrustedClientAuthorization(
                     VerifyClientCredentialsGrantArgs(
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         requestedScope = ccParams.scope,
                         requestedAudience = ccParams.audiences,
                     ),
@@ -100,7 +100,7 @@ class ClientCredentialsGrantHandlerImpl(
                 .execute(
                     CreateAccessTokenArgs(
                         subject = verified.subject,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         scope = verified.scope,
                         audience = verified.audience,
                         dpopJkt = proofJkt,

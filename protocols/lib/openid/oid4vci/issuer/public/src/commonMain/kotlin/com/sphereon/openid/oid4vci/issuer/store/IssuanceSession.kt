@@ -95,11 +95,24 @@ data class IssuanceSession(
     val authorizationPolicySnapshot: Oid4vciAuthorizationPolicySnapshot? = null,
     val createdAt: Long,
     val expiresAt: Long,
+    /** Server-derived per-configuration selection. Null marks a pre-selection legacy session. */
+    @JsExportIgnoreCompat
+    val designSelections: Map<String, IssuanceDesignSelection>? = null,
 ) {
     init {
         Oid4vciSessionIdentity.requireCanonical("protocolSessionId", sessionId)
         Oid4vciSessionIdentity.requireCanonical("instanceId", instanceId)
     }
+}
+
+@Serializable
+sealed interface IssuanceDesignSelection {
+    @Serializable
+    @kotlinx.serialization.SerialName("pinned")
+    data class Pinned(val designId: String, val version: Int) : IssuanceDesignSelection
+    @Serializable
+    @kotlinx.serialization.SerialName("no_design")
+    data object NoDesign : IssuanceDesignSelection
 }
 
 @JsExportCompat
@@ -141,6 +154,16 @@ data class DeferredCredentialEntry(
     val retryAfterSeconds: Int = 5,
     val createdAt: Long,
     val expiresAt: Long,
+    val failureCode: DeferredCredentialFailureCode? = null,
+    @JsExportIgnoreCompat
+    val designSelection: IssuanceDesignSelection? = null,
+    /**
+     * The DID the holder proved at the original credential request (the DID of a DID `kid`, or the
+     * `did:jwk` of the proof key), kept so that a re-executed deferred issuance can bind a prepared
+     * credential to the holder. Never the raw key; null when the proof was not DID-bound or
+     * did:jwk-derivable. Immutable after creation.
+     */
+    val holderDid: String? = null,
 ) {
     init {
         Oid4vciSessionIdentity.requireCanonical("protocolSessionId", issuanceSessionId)
@@ -150,8 +173,19 @@ data class DeferredCredentialEntry(
 
 @JsExportCompat
 @Serializable
+enum class DeferredCredentialFailureCode {
+    UNSUPPORTED_TYPED_SD_POLICY,
+    ISSUANCE_DESIGN_REBIND_REQUIRED,
+    /** The prepared credential was refused by the format handler; the entry is terminal. */
+    INVALID_PREPARED_CREDENTIAL,
+}
+
+@JsExportCompat
+@Serializable
 enum class DeferredCredentialStatus {
     PENDING,
+    /** A poll has claimed re-execution; after this point an external signing outcome is ambiguous. */
+    ISSUING,
     READY,
     FAILED,
     EXPIRED,

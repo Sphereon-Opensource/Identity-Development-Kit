@@ -15,12 +15,14 @@ import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
 import com.sphereon.wallet.interaction.WalletTrustChain
+import com.sphereon.wallet.interaction.WalletVerifiedTrustMark
 import com.sphereon.wallet.interaction.WalletTrustChainHop
 import com.sphereon.wallet.interaction.WalletTrustChainHopPosition
 import com.sphereon.wallet.interaction.WalletTrustChainLinks
 import com.sphereon.wallet.interaction.WalletTrustSource
 import com.sphereon.wallet.interaction.WalletTrustSourceType
 import com.sphereon.wallet.interaction.WalletTrustStatus
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -87,6 +89,15 @@ class WalletSafePresentationModelsTest {
                                         WalletTrustChainHop("https://federation.example", WalletTrustChainHopPosition.INTERMEDIATE),
                                         WalletTrustChainHop("https://anchor.example", WalletTrustChainHopPosition.ANCHOR),
                                     ),
+                                verifiedMarks = listOf(
+                                    WalletVerifiedTrustMark(
+                                        type = "https://marks.example/org",
+                                        issuer = "https://issuer.example",
+                                        subject = "https://verifier.example",
+                                        displayName = "Zorgaanbieder",
+                                        issuerDisplayName = "IedereenZorgt keurmerkuitgever",
+                                    ),
+                                ),
                             ),
                     ),
             )
@@ -98,6 +109,19 @@ class WalletSafePresentationModelsTest {
             projection.trust.chain?.hops?.map { it.identifier },
         )
         assertEquals(WalletTrustChainLinksPresentation.VERIFIED, projection.trust.chain?.links)
+        assertEquals("Zorgaanbieder", projection.trust.chain?.verifiedMarks?.single()?.displayName)
+        assertEquals("IedereenZorgt keurmerkuitgever", projection.trust.chain?.verifiedMarks?.single()?.issuerDisplayName)
+    }
+
+    @Test
+    fun verifiedTrustMarkLabelsAreOptionalAndPreserveLegacyPayloads() {
+        val legacy = Json.decodeFromString<WalletVerifiedTrustMarkPresentation>(
+            """{"type":"https://marks.example/org","issuer":"https://issuer.example","subject":"https://subject.example"}""",
+        )
+        assertEquals(null, legacy.displayName)
+        assertEquals(null, legacy.issuerDisplayName)
+        val labelled = legacy.copy(displayName = "Zorgaanbieder", issuerDisplayName = "IedereenZorgt keurmerkuitgever")
+        assertEquals(labelled, Json.decodeFromString<WalletVerifiedTrustMarkPresentation>(Json.encodeToString(labelled)))
     }
 
     @Test

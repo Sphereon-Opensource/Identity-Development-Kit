@@ -37,6 +37,8 @@ import com.sphereon.crypto.resolution.extern.MultiExternalIdentifierService
 import com.sphereon.crypto.resolution.IIdentifierMethod
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierOpts
 import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
+import com.sphereon.openid.oid4vci.issuer.bridge.TokenClientIdentification
+import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedTokenContext
 import com.sphereon.openid.oid4vci.issuer.config.CredentialSigningConfig
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
@@ -86,7 +88,46 @@ class JwtProofVerifierF1Test {
 
         assertTrue(result.isOk, "a DID kid with its own key as jwk is accepted for a DID-signing issuer")
         assertEquals(DID_KID, result.value.keyId)
+        assertEquals(DID_KID.substringBefore('#'), result.value.verifiedHolderDid, "the resolved DID kid is the verified holder DID")
         assertEquals(holderJwk(), result.value.holderBindingKey)
+    }
+
+    private fun holderKeyAsJwk(): com.sphereon.crypto.core.jose.Jwk = com.sphereon.crypto.core.jose.Jwk.fromJsonObject(holderJwk())
+
+    private fun webKidHeader(kid: String): JsonObject = buildJsonObject {
+        putBaseHeader()
+        put("kid", kid)
+    }
+
+    @Test
+    fun aDidKidInAuthenticationIsTheVerifiedHolderDid() = runTest {
+        val kid = "did:web:holder.example#key-1"
+        val resolver = StubDidResolver(mapOf(kid to didResolution(kid, holderKeyAsJwk(), authentication = true, assertionMethod = false)))
+        val result = verifier(resolver = resolver)
+            .verify(proof(webKidHeader(kid)), ISSUER, CLIENT_ID, CONFIG_ID, null, null, NONCE, consumeNonce = false)
+
+        assertTrue(result.isOk, "a DID kid in authentication is accepted: ${if (result.isErr) result.error else ""}")
+        assertEquals("did:web:holder.example", result.value.verifiedHolderDid)
+        assertEquals(kid, result.value.keyId)
+    }
+
+    @Test
+    fun aDidKidOnlyInAssertionMethodIsRefused() = runTest {
+        val kid = "did:web:holder.example#key-1"
+        val resolver = StubDidResolver(mapOf(kid to didResolution(kid, holderKeyAsJwk(), authentication = false, assertionMethod = true)))
+        val result = verifier(resolver = resolver)
+            .verify(proof(webKidHeader(kid)), ISSUER, CLIENT_ID, CONFIG_ID, null, null, NONCE, consumeNonce = false)
+
+        assertTrue(result.isErr)
+        assertEquals("invalid_proof", result.error.code)
+        assertTrue(result.error.message.defaultMessage.contains("authentication"))
+    }
+
+    @Test
+    fun aPlainJwkProofHasNoVerifiedHolderDid() = runTest {
+        val result = verifier().verify(proof(validHeader()), ISSUER, CLIENT_ID, CONFIG_ID, null, null, NONCE, consumeNonce = false)
+        assertTrue(result.isOk)
+        assertEquals(null, result.value.verifiedHolderDid)
     }
 
     @Test
@@ -161,6 +202,76 @@ class JwtProofVerifierF1Test {
         assertEquals("invalid_proof", mismatched.error.code)
     }
 
+    private fun tokenContext(
+        clientId: String?,
+        identification: TokenClientIdentification,
+        claimedClientId: String? = null,
+    ) = ValidatedTokenContext(
+        subject = "pre-authorized:session-1",
+        clientId = clientId,
+        scope = null,
+        credentialConfigurationIds = listOf(CONFIG_ID),
+        clientIdentification = identification,
+        claimedClientId = claimedClientId,
+    )
+
+    private suspend fun verifyFor(
+        context: ValidatedTokenContext,
+        issuer: String?,
+        relaxed: Boolean = false,
+    ) = verifier(issuerConfigProvider = if (relaxed) IgnoreUnboundIssIssuerConfigProvider else TestIssuerConfigProvider)
+        .verify(proof(validHeader(), issuer = issuer?.let(::JsonPrimitive)), ISSUER, expectedProofIssuer(context), CONFIG_ID, null, null, NONCE, consumeNonce = false)
+
+    @Test
+    fun anAuthenticatedClientsProofIssuerMustEqualItsClientId() = runTest {
+        val authenticated = tokenContext(CLIENT_ID, TokenClientIdentification.AUTHENTICATED_CLIENT)
+        assertTrue(verifyFor(authenticated, CLIENT_ID).isOk, "iss equal to the token client_id is accepted")
+        assertTrue(verifyFor(authenticated, null).isOk, "iss is optional for an authenticated client")
+        val mismatched = verifyFor(authenticated, "another-client")
+        assertTrue(mismatched.isErr, "iss that differs from the token client_id is refused")
+        assertTrue(mismatched.error.message.defaultMessage.contains("does not match access-token client_id"))
+        assertTrue(verifyFor(authenticated, "another-client", relaxed = true).isErr, "the setting never accepts a mismatched iss")
+    }
+
+    @Test
+    fun anAnonymousRedemptionAcceptsAProofWithoutIssuer() = runTest {
+        assertTrue(verifyFor(tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS), null).isOk)
+        assertTrue(verifyFor(tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS, claimedClientId = CLIENT_ID), null).isOk)
+    }
+
+    @Test
+    fun anAnonymousRedemptionAcceptsAProofIssuerEqualToTheClaimedClientId() = runTest {
+        // The old behaviour: the token named the client_id the wallet sent, so a proof naming it was accepted.
+        val anonymous = tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS, claimedClientId = CLIENT_ID)
+        val matching = verifyFor(anonymous, CLIENT_ID)
+        assertTrue(matching.isOk, "iss equal to the claimed client_id is accepted")
+    }
+
+    @Test
+    fun anAnonymousRedemptionRefusesAProofIssuerOtherThanTheClaimedClientId() = runTest {
+        val anonymous = tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS, claimedClientId = CLIENT_ID)
+        assertTrue(verifyFor(anonymous, "someone-else").isErr)
+        assertTrue(verifyFor(anonymous, "someone-else", relaxed = true).isErr, "a mismatch with the claimed client_id stays refused")
+    }
+
+    @Test
+    fun anAnonymousRedemptionWithoutClaimedClientIdRefusesAProofIssuerUnlessUnboundIssuersAreIgnored() = runTest {
+        val anonymous = tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS)
+        val refused = verifyFor(anonymous, CLIENT_ID)
+        assertTrue(refused.isErr)
+        assertTrue(refused.error.message.defaultMessage.contains("without a token-bound client_id"))
+        val relaxed = verifyFor(anonymous, CLIENT_ID, relaxed = true)
+        assertTrue(relaxed.isOk, "ignoreUnboundProofIssuer accepts the unbound iss")
+        assertEquals(null, relaxed.value.holderIdentifier)
+    }
+
+    @Test
+    fun theAnonymousClientIdNeverBindsAProofIssuer() = runTest {
+        // Even a hand-built context that names the reserved anonymous client as identified binds nothing else.
+        val anonymous = tokenContext(ANONYMOUS_CLIENT, TokenClientIdentification.ANONYMOUS)
+        assertEquals(null, expectedProofIssuer(anonymous))
+    }
+
     @Test
     fun issuerClaimMustBeAStringWhenPresent() = runTest {
         val malformedClaims =
@@ -181,8 +292,8 @@ class JwtProofVerifierF1Test {
     private fun verifier(
         nonceStore: CredentialNonceStore = CountingNonceStore(),
         issuerConfigProvider: Oid4vciIssuerConfigProvider = TestIssuerConfigProvider,
+        resolver: MultiExternalIdentifierService = UnusedExternalIdentifierResolver,
     ): JwtProofVerifier {
-        val resolver = UnusedExternalIdentifierResolver
         return JwtProofVerifier(
             nonceManager = NonceManager(nonceStore),
             verifyJwsCommand = VerifiedJwsBoundaryCommand,
@@ -284,6 +395,7 @@ class JwtProofVerifierF1Test {
     private companion object {
         const val ISSUER = "https://issuer.example"
         const val CLIENT_ID = "wallet-client"
+        const val ANONYMOUS_CLIENT = "anonymous-pre-authorized-client"
         const val CONFIG_ID = "eupid"
         const val NONCE = "test-c-nonce"
         const val HOLDER_X = "nUWAoAv3XZith8E7i19OdaxOLYFOwM-Z2EuM02TirT4"

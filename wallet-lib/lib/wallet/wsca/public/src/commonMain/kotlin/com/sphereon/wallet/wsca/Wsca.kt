@@ -10,6 +10,13 @@
 
 package com.sphereon.wallet.wsca
 
+import com.sphereon.core.api.Err
+import com.sphereon.wallet.unit.attestation.ResolveWalletOid4vciClientProfileArgs
+import com.sphereon.wallet.unit.attestation.WalletOid4vciClientIdentity
+import com.sphereon.wallet.unit.attestation.AuthenticateWalletOid4vciClientArgs
+import com.sphereon.wallet.unit.attestation.WalletOid4vciClientAuthenticationResult
+import com.sphereon.wallet.unit.attestation.CreateWalletOid4vciDpopProofArgs
+import com.sphereon.wallet.unit.attestation.WalletOid4vciDpopProofResult
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
@@ -181,6 +188,17 @@ class WscaPreparedSigning internal constructor(
  * inside the WSCD implementation.
  */
 interface Wsca {
+    /** Managed OAuth client identity is resolved by native authority after AS discovery. */
+    suspend fun resolveOid4vciClientProfile(args: ResolveWalletOid4vciClientProfileArgs): IdkResult<WalletOid4vciClientIdentity, IdkError> =
+        Err(IdkError.UNSUPPORTED_OPERATION_ERROR(operation = "wallet-oid4vci-client", reason = "Managed OID4VCI client profiles are unavailable"))
+
+    /** Does not expose a general client key or arbitrary signing surface. */
+    suspend fun authenticateOid4vciClient(args: AuthenticateWalletOid4vciClientArgs): IdkResult<WalletOid4vciClientAuthenticationResult, IdkError> =
+        Err(IdkError.UNSUPPORTED_OPERATION_ERROR(operation = "wallet-oid4vci-client", reason = "Managed OID4VCI client authentication is unavailable"))
+
+    suspend fun createOid4vciDpopProof(args: CreateWalletOid4vciDpopProofArgs): IdkResult<WalletOid4vciDpopProofResult, IdkError> =
+        Err(IdkError.UNSUPPORTED_OPERATION_ERROR(operation = "wallet-oid4vci-client", reason = "Managed OID4VCI DPoP is unavailable"))
+
     /**
      * The custody profile of the WSCD backing this WSCA (Software, LocalNative, Remote, ...).
      *

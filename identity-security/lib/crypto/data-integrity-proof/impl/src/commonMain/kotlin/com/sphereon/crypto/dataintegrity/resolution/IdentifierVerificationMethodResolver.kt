@@ -12,12 +12,17 @@ import com.sphereon.core.api.asErrorResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
 import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
+import com.sphereon.crypto.core.generic.Multikey
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.resolution.IdentifierMethodDefaults
 import com.sphereon.crypto.resolution.IdentifierOptsOrResult
 import com.sphereon.crypto.resolution.MultiIdentifierResolutionService
 import com.sphereon.crypto.resolution.managed.ManagedIdentifierResult
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierCidOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwksUrlOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierOIDFEntityIdOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierResult
@@ -76,7 +81,7 @@ class IdentifierVerificationMethodResolver(
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "verification method '$reference' must use unresolved canonical identifier options"))
         }
         if (trusted != null) {
-            val validation = validateTrustedOptions(reference, trusted.identifierOpts)
+            val validation = validateTrustedOptions(reference, trusted)
             if (validation != null) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = validation))
         }
         val resolved = try {
@@ -123,11 +128,12 @@ class IdentifierVerificationMethodResolver(
                         if (document.capabilityInvocation.orEmpty().authorizes(reference)) add(ProofPurpose.CAPABILITY_INVOCATION)
                         if (document.capabilityDelegation.orEmpty().authorizes(reference)) add(ProofPurpose.CAPABILITY_DELEGATION)
                     },
+                    externalPublicMaterial = true,
                 ),
             )
         }
         if (trusted == null) return missingPolicy(reference)
-        if (!matchesResolvedExternalMethod(trusted.identifierOpts, result)) {
+        if (!matchesResolvedExternalMethod(reference, trusted, result)) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "identifier resolver returned a different method than trusted configuration for '$reference'"))
         }
         if (result is ExternalIdentifierResult.JwksUrl) {
@@ -136,7 +142,7 @@ class IdentifierVerificationMethodResolver(
                 return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "JWKS resolver did not return the explicitly configured kid '$expectedKid' for '$reference'"))
             }
         }
-        return Ok(VerificationMethodResolution(reference, key, trusted.controller, trusted.authorizedProofPurposes))
+        return Ok(VerificationMethodResolution(reference, key, trusted.controller, trusted.authorizedProofPurposes, externalPublicMaterial = true))
     }
 
     private fun fromManaged(
@@ -156,8 +162,30 @@ class IdentifierVerificationMethodResolver(
         return Ok(VerificationMethodResolution(reference, key, trusted.controller, trusted.authorizedProofPurposes))
     }
 
-    private fun validateTrustedOptions(reference: String, options: IdentifierOptsOrResult): String? {
+    private fun validateTrustedOptions(reference: String, trusted: TrustedVerificationMethod): String? {
+        val options = trusted.identifierOpts
         when (options) {
+            is ExternalIdentifierJwkOpts -> {
+                val canonicalReference = runCatching {
+                    VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                        controller = trusted.controller,
+                        publicKeys = listOf(options.identifier),
+                    )
+                    generateJwkThumbprintUri(options.identifier)
+                }.getOrNull()
+                if (canonicalReference != reference) return "trusted JWK options do not canonically identify '$reference'"
+            }
+            is ExternalIdentifierCidOpts -> {
+                val canonicalReference = runCatching {
+                    VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(
+                        controllerUrl = options.controllerDocumentUrl,
+                        admittedPublicKeys = listOf(options.admittedPublicKey),
+                    ).entry(reference)?.reference
+                }.getOrNull()
+                if (options.controllerDocumentUrl != trusted.controller || options.verificationMethodId != reference || canonicalReference != reference) {
+                    return "trusted CID options do not canonically identify '$reference'"
+                }
+            }
             is ExternalIdentifierJwksUrlOpts -> {
                 val base = options.identifier
                 val kid = options.lookup.kid
@@ -175,14 +203,49 @@ class IdentifierVerificationMethodResolver(
     }
 
     private fun matchesResolvedExternalMethod(
-        options: IdentifierOptsOrResult,
+        reference: String,
+        trusted: TrustedVerificationMethod,
         result: ExternalIdentifierResult,
-    ): Boolean = when (options.method) {
+    ): Boolean {
+        val options = trusted.identifierOpts
+        if (options is ExternalIdentifierJwkOpts) {
+            val resolved = result as? ExternalIdentifierResult.Jwk ?: return false
+            val resolvedKey = resolved.keyInfo.key as? JwkType ?: return false
+            val validResolvedKey = runCatching {
+                VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                    controller = trusted.controller,
+                    publicKeys = listOf(resolvedKey),
+                )
+            }.isSuccess
+            return validResolvedKey && runCatching {
+                generateJwkThumbprintUri(resolvedKey) == generateJwkThumbprintUri(options.identifier)
+            }.getOrDefault(false)
+        }
+        if (options is ExternalIdentifierCidOpts) {
+            val resolved = result as? ExternalIdentifierResult.Cid ?: return false
+            if (resolved.identifierOpts != options || resolved.documentId != options.controllerDocumentUrl ||
+                resolved.verificationMethodId != reference || resolved.controller != options.controllerDocumentUrl ||
+                resolved.verificationMethodType != "Multikey" || resolved.publicKeyMultibase.isBlank() ||
+                reference !in resolved.assertionMethod
+            ) return false
+            val resolvedKey = resolved.keyInfo.key as? JwkType ?: return false
+            val decodedMultikey = Multikey.toPublicKey(resolved.publicKeyMultibase).getOrNull() ?: return false
+            return runCatching {
+                VerificationMethodResolutionPolicy.fromAdmittedIssuerPublicKeys(
+                    controller = options.controllerDocumentUrl,
+                    publicKeys = listOf(resolvedKey),
+                )
+                generateJwkThumbprint(resolvedKey) == generateJwkThumbprint(options.admittedPublicKey) &&
+                    generateJwkThumbprint(decodedMultikey) == generateJwkThumbprint(options.admittedPublicKey)
+            }.getOrDefault(false)
+        }
+        return when (options.method) {
         IdentifierMethodDefaults.JWKS_URL -> result is ExternalIdentifierResult.JwksUrl
         IdentifierMethodDefaults.X5C -> result is ExternalIdentifierResult.X5c
         IdentifierMethodDefaults.ENTITY_ID -> result is ExternalIdentifierResult.OIDFEntityId
         IdentifierMethodDefaults.DID -> result is ExternalIdentifierResult.Did
         else -> true
+        }
     }
 
     private fun missingPolicy(reference: String): IdkResult<VerificationMethodResolution, IdkErrorType> =

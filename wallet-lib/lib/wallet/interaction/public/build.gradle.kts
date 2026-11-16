@@ -53,6 +53,7 @@ kotlin {
             dependencies {
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-public:$version" else project(":lib-core-api-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-public:$version" else project(":lib-crypto-core-public"))
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-data-integrity-proof-public:$version" else project(":lib-crypto-data-integrity-proof-public"))
                 api(projects.libWalletUnitPublic)
                 api(sphereonlib.org.jetbrains.kotlinx.coroutines.core)
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)

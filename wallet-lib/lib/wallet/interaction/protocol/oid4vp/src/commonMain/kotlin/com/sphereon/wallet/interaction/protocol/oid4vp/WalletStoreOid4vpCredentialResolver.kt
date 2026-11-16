@@ -8,6 +8,7 @@ package com.sphereon.wallet.interaction.protocol.oid4vp
 
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
 import com.sphereon.openid.oid4vp.holder.SelectedCredential
@@ -39,24 +40,43 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlin.time.Clock
 
+/** Verifies the exact credential proof against keys admitted by one requested federation path. */
+fun interface Oid4vpCredentialAuthorityMatcher {
+    suspend fun matches(context: WalletInteractionContext, instance: com.sphereon.wallet.credential.CredentialInstance, query: DcqlCredentialQuery): Boolean
+
+    /** Returns a matcher whose trust-derived memoization, if any, is limited to one resolver invocation. */
+    fun forOperation(): Oid4vpCredentialAuthorityMatcher = this
+}
+
 class WalletStoreOid4vpCredentialResolver(
     private val credentialStore: WalletCredentialStore,
     private val holderIdentityResolver: WalletHolderIdentityResolver = WalletHolderIdentityResolver.none,
     private val holderVerificationMethodResolver: WalletHolderVerificationMethodResolver? = null,
     private val credentialClaimValuesResolver: WalletCredentialClaimValuesResolver? = null,
+    /**
+     * Resolves the `@context` documents of held W3C credentials to expand their types for `type_values` matching.
+     * Defaults to the IDK's bundled contexts only, so matching never fetches a context; a credential whose context
+     * is not available this way cannot be matched and is not offered.
+     */
+    w3cTypeContextLoader: LinkedDataDocumentLoader = W3cTypeValuesMatcher.bundledContextLoader(),
+    private val authorityMatcher: Oid4vpCredentialAuthorityMatcher? = null,
 ) : Oid4vpCredentialCandidateResolver,
     Oid4vpSelectedCredentialResolver,
     Oid4vpPresentationSecurityContextResolver {
+    private val w3cTypeValuesMatcher = W3cTypeValuesMatcher(w3cTypeContextLoader)
+
     override suspend fun candidateCredentialIds(
         context: WalletInteractionContext,
         resolvedRequest: ResolvedOid4vpRequest,
-    ): Map<String, List<String>> =
-        resolvedRequest.dcqlQuery
+    ): Map<String, List<String>> {
+        val operationMatcher = authorityMatcher?.forOperation()
+        return resolvedRequest.dcqlQuery
             ?.credentials
             .orEmpty()
             .associate { query ->
-                query.id to candidateMetadata(context.walletUnitId, resolvedRequest, query).map { it.credentialRecordId }
+                query.id to candidateMetadata(context, resolvedRequest, query, operationMatcher).map { it.credentialRecordId }
             }
+    }
 
     override suspend fun resolveSelectedCredentials(
         context: WalletInteractionContext,
@@ -64,6 +84,7 @@ class WalletStoreOid4vpCredentialResolver(
         resolvedRequest: ResolvedOid4vpRequest,
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
     ): List<SelectedCredential> {
+        val operationMatcher = authorityMatcher?.forOperation()
         val queries = resolvedRequest.dcqlQuery?.credentials.orEmpty()
         val selectedCredentials = mutableListOf<SelectedCredential>()
         val now = Clock.System.now()
@@ -71,15 +92,13 @@ class WalletStoreOid4vpCredentialResolver(
         for (query in queries) {
             for (credentialRecordId in selectedCredentialIdsByRequirement[query.id].orEmpty().distinct()) {
                 val record = credentialStore.requireCredential(context.walletUnitId, credentialRecordId)
-                val instance =
-                    record.presentableOid4vpInstance(now, query)
-                        ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
+                val candidateInstance =
+                    if (query.normalizedTrustedAuthorities == null) record.presentableOid4vpInstance(now, query)
+                    else eligibleInstance(context, resolvedRequest, query, record, now, operationMatcher)
+                val selectedInstance = candidateInstance ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
+                val instance = selectedInstance
                 val holderVerificationMethod =
-                    if (
-                        instance.format == CredentialFormat.JWT_VC_JSON ||
-                        instance.format == CredentialFormat.JWT_VC_JSON_LD ||
-                        instance.format == CredentialFormat.LDP_VC
-                    ) {
+                    if (instance.format.isHolderBoundVcdm()) {
                         val resolver = holderVerificationMethodResolver
                             ?: error("OID4VP VCDM selection requires an explicit holder signing-identifier association")
                         val holderKeyRef = instance.holderKeyRef
@@ -107,8 +126,8 @@ class WalletStoreOid4vpCredentialResolver(
                         holderJwtVpSigningIdentifier = holderVerificationMethod?.toJwtVpSigningIdentifier(),
                         holderSigningAlgorithm = holderVerificationMethod?.signingAlgorithm,
                         dataIntegrityCryptosuite =
-                            if (instance.format == CredentialFormat.LDP_VC) {
-                                selectDataIntegrityCryptosuite(resolvedRequest, requireNotNull(holderVerificationMethod))
+                            if (instance.format.isDataIntegrity) {
+                                selectDataIntegrityCryptosuite(resolvedRequest, instance.format, requireNotNull(holderVerificationMethod))
                             } else {
                                 null
                             },
@@ -124,7 +143,7 @@ class WalletStoreOid4vpCredentialResolver(
         state: WalletInteractionState,
     ): Oid4vpPresentationSecurityContext =
         Oid4vpPresentationSecurityContext(
-            keyRef = selectedHolderKeyAlias(context, state),
+            keyRef = context.securityAttribute(Oid4vpPresentationSecurityAttributes.KEY_REF),
             walletUnitId = context.securityAttribute(Oid4vpPresentationSecurityAttributes.WALLET_UNIT_ID),
             walletAccountId = context.securityAttribute(Oid4vpPresentationSecurityAttributes.WALLET_ACCOUNT_ID),
             activationDecisionId = context.securityAttribute(Oid4vpPresentationSecurityAttributes.ACTIVATION_DECISION_ID),
@@ -180,6 +199,7 @@ class WalletStoreOid4vpCredentialResolver(
                                                         verifierRef = verifierRef,
                                                         boundAt = boundAt,
                                                         presentationId = presentationId,
+                                                        interactionId = context.sessionId.value,
                                                     )
                                                 },
                                         updatedAt = boundAt,
@@ -196,10 +216,12 @@ class WalletStoreOid4vpCredentialResolver(
     }
 
     private suspend fun candidateMetadata(
-        walletUnitId: String,
+        context: WalletInteractionContext,
         resolvedRequest: ResolvedOid4vpRequest,
         query: DcqlCredentialQuery,
+        operationMatcher: Oid4vpCredentialAuthorityMatcher?,
     ): List<CredentialMetadata> {
+        val walletUnitId = context.walletUnitId
         val requestedTypeRefs = query.credentialTypeRefs()
         val metadata =
             if (requestedTypeRefs.isNotEmpty()) {
@@ -229,14 +251,21 @@ class WalletStoreOid4vpCredentialResolver(
 
         val now = Clock.System.now()
         val candidates = mutableListOf<CredentialMetadata>()
+        val typeConstrained = w3cTypeValuesMatcher.constrains(query)
         for (candidate in metadata) {
             if (!candidate.isPresentationCandidate()) continue
-            val record = if (candidate.format.isMdoc || query.claims != null) {
+            if (query.normalizedTrustedAuthorities != null) {
+                val record = credentialStore.requireCredential(walletUnitId, candidate.credentialRecordId)
+                if (eligibleInstance(context, resolvedRequest, query, record, now, operationMatcher) != null) candidates += candidate
+                continue
+            }
+            val record = if (candidate.format.isMdoc || query.claims != null || typeConstrained) {
                 credentialStore.requireCredential(walletUnitId, candidate.credentialRecordId)
             } else {
                 null
             }
             val presentableInstance = record?.presentableOid4vpInstance(now, query)
+            if (typeConstrained && !w3cTypeValuesMatcher.matches(query, presentableInstance)) continue
             if (candidate.format.isMdoc) {
                 if (presentableInstance == null) continue
             }
@@ -255,6 +284,31 @@ class WalletStoreOid4vpCredentialResolver(
         return candidates
     }
 
+    private suspend fun eligibleInstance(
+        context: WalletInteractionContext,
+        request: ResolvedOid4vpRequest,
+        query: DcqlCredentialQuery,
+        record: CredentialRecord,
+        now: kotlin.time.Instant,
+        operationMatcher: Oid4vpCredentialAuthorityMatcher?,
+    ): com.sphereon.wallet.credential.CredentialInstance? {
+        val matcher = operationMatcher ?: return null
+        val eligible = mutableListOf<com.sphereon.wallet.credential.CredentialInstance>()
+        for (instance in record.instances) {
+            val single = record.copy(instances = listOf(instance))
+            if (single.presentableOid4vpInstance(now, query) == null) continue
+            if (w3cTypeValuesMatcher.constrains(query) && !w3cTypeValuesMatcher.matches(query, instance)) continue
+            if (query.claims != null) {
+                val claims = credentialClaimValuesResolver ?: continue
+                if (!request.credentialDisclosurePathOptionsOrEmpty(query.id).any { option ->
+                        option.all { claims.containsDisclosurePath(record, instance.id, it) }
+                    }) continue
+            }
+            if (matcher.matches(context, instance, query)) eligible += instance
+        }
+        return record.copy(instances = eligible).presentableOid4vpInstance(now, query)
+    }
+
     private suspend fun WalletCredentialStore.requireCredential(
         walletUnitId: String,
         credentialRecordId: String,
@@ -264,34 +318,12 @@ class WalletStoreOid4vpCredentialResolver(
         return result.value ?: error("Wallet credential '$credentialRecordId' was not found")
     }
 
-    private suspend fun selectedHolderKeyAlias(
-        context: WalletInteractionContext,
-        state: WalletInteractionState,
-    ): String? {
-        val now = Clock.System.now()
-        val selectedCredentialIds =
-            state.disclosure
-                ?.selectedCredentialIds
-                .orEmpty()
-                .distinct()
-        for (credentialRecordId in selectedCredentialIds) {
-            val record = credentialStore.requireCredential(context.walletUnitId, credentialRecordId)
-            val alias =
-                record
-                    .presentableOid4vpInstance(now)
-                    ?.holderKeyRef
-                    ?.alias
-            if (!alias.isNullOrBlank()) return alias
-        }
-        return null
-    }
-
     private suspend fun selectedHolderId(
         walletUnitId: String,
         instance: com.sphereon.wallet.credential.CredentialInstance,
     ): String? {
         val format = instance.format
-        if (format != CredentialFormat.JWT_VC_JSON && format != CredentialFormat.JWT_VC_JSON_LD && format != CredentialFormat.LDP_VC) return null
+        if (!format.isHolderBoundVcdm()) return null
         val holderKeyRef = instance.holderKeyRef ?: error("VCDM credential '${instance.id}' holder key reference is missing")
         return holderIdentityResolver.resolve(walletUnitId, holderKeyRef)
             ?.takeIf { it.isNotBlank() }
@@ -345,8 +377,17 @@ private fun JsonElement.containsDisclosurePath(path: List<JsonElement>): Boolean
     return selected.isNotEmpty()
 }
 
+/**
+ * The VCDM credential formats the wallet holds and presents with a holder signing-identifier association:
+ * `jwt_vc_json`, `jwt_vc_json-ld` and `ldp_vc` (VCDM 1.1) and `vc`, `vc+jwt` and `vc+cose` (VCDM 2.0).
+ */
+private fun CredentialFormat.isHolderBoundVcdm(): Boolean =
+    this == CredentialFormat.JWT_VC_JSON || this == CredentialFormat.JWT_VC_JSON_LD || this == CredentialFormat.VC_JWT ||
+        this == CredentialFormat.VC_COSE || isDataIntegrity
+
 private fun selectDataIntegrityCryptosuite(
     resolvedRequest: ResolvedOid4vpRequest,
+    format: CredentialFormat,
     holderMethod: com.sphereon.wallet.credential.WalletHolderVerificationMethod,
 ): String {
     val compatible =
@@ -360,7 +401,7 @@ private fun selectDataIntegrityCryptosuite(
     val verifierAllowlist =
         resolvedRequest.clientMetadata
             ?.vpFormatsSupported
-            ?.get(CredentialFormat.LDP_VC.value)
+            ?.get(format.value)
             ?.cryptosuiteValues
     return compatible.firstOrNull { verifierAllowlist == null || it in verifierAllowlist }
         ?: error("OID4VP verifier and holder key have no mutually supported Data Integrity cryptosuite")
@@ -380,7 +421,7 @@ private fun com.sphereon.wallet.credential.WalletHolderVerificationMethod.toJwtV
 
 private fun com.sphereon.wallet.credential.CredentialInstance.presentationElement(): JsonElement {
     val raw = requireRaw()
-    if (format != CredentialFormat.LDP_VC) return JsonPrimitive(raw)
+    if (!format.isDataIntegrity) return JsonPrimitive(raw)
     val parsed = try {
         Json.parseToJsonElement(raw)
     } catch (expected: Exception) {
@@ -427,11 +468,14 @@ internal fun DcqlCredentialQuery.credentialTypeRefs(): Set<CredentialTypeRef> {
             )
         }
 
+        // `type_values` carry expanded type IRIs (OpenID4VP 1.0 Appendix B.1.1) while stored type references keep the
+        // types as the credential writes them, so they never select store entries; the W3C candidates of such a query
+        // come from the format listing and are filtered by their expanded types (see W3cTypeValuesMatcher).
         val w3cFormat = format?.takeUnless { it.isSdJwt || it.isMdoc } ?: CredentialFormat.JWT_VC_JSON
         addAll(
             credentialW3cTypeRefs(
                 format = w3cFormat,
-                types = jsonStringList(meta["type_values"]) + jsonStringList(meta["types"]),
+                types = jsonStringList(meta["types"]),
             ),
         )
     }

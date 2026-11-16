@@ -37,7 +37,11 @@ import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseCommand
+import com.sphereon.openid.oid4vp.verifier.hook.AcceptedCredential
 import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptance
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceRequest
+import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookExecutor
 import com.sphereon.openid.oid4vp.verifier.impl.hook.PostPresentationHookDispatcher
 import com.sphereon.openid.oid4vp.verifier.impl.event.emitOid4vpSessionHistoryEvent
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
@@ -87,6 +91,8 @@ class HandleDirectPostResponseCommandImpl(
     private val validateAuthorizationResponseCommand: ValidateAuthorizationResponseCommand,
     private val authorizationSessionStore: AuthorizationSessionStore,
     private val responseCodeStore: ResponseCodeStore,
+    /** Runs each post-presentation hook; a deployment may run some under the verifier's own principal. */
+    private val postPresentationHookExecutor: PostPresentationHookExecutor,
     private val eventService: SessionEventService? = null,
     /**
      * Optional service-command registry for post-presentation hook dispatch.
@@ -103,6 +109,8 @@ class HandleDirectPostResponseCommandImpl(
      */
     private val propertyResolver: PropertyResolver? = null,
     private val clock: Clock = Clock.System,
+    /** Decides whether a verified presentation is accepted, such as a single-use redemption. None accepts all. */
+    private val acceptanceGate: com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceGate? = null,
 ) : TypedServiceCommandAdapter<HandleDirectPostResponseArgs, DirectPostHandledResponse, IdkError>(
         commandId = HandleDirectPostResponseCommand.COMMAND_ID,
         execution = execution,
@@ -179,6 +187,7 @@ class HandleDirectPostResponseCommandImpl(
             resolver = discovery,
             sessionCommands = resolver,
             propertyResolver = propertyResolver,
+            executor = postPresentationHookExecutor,
         ).dispatch(
             args = hookArgs,
             sessionAllowList = session?.postPresentationHookAllowList,
@@ -320,6 +329,41 @@ class HandleDirectPostResponseCommandImpl(
         }
 
         log.info("Authorization response validated: ${validationResult.matchedCredentials.size} credentials matched")
+
+        // Step 2b: the acceptance gate decides last, so whatever it consumes is consumed only for a verified response.
+        acceptanceGate?.let { gate ->
+            val tenantId = execution.sessionContext.context.tenant.tenantId
+            val decision =
+                gate
+                    .decide(
+                        PresentationAcceptanceRequest(
+                            tenantId = tenantId,
+                            verifierClientId = processedArgs.originalRequest.clientId,
+                            verifierId = processedArgs.verifierId,
+                            authorizationSessionId = processedArgs.sessionCorrelationId ?: parsedResponse.state,
+                            queryId = processedArgs.dcqlQueryId,
+                            credentials =
+                                validationResult.matchedCredentials.mapNotNull { matched ->
+                                    matched.verifiedPresentation?.let { presentation ->
+                                        AcceptedCredential(
+                                            credentialQueryId = matched.credentialQueryId,
+                                            credentialFormat = matched.credentialFormat.value,
+                                            credentialType = matched.credentialType,
+                                            issuer = matched.issuer?.issuer,
+                                            verifiedPresentation = presentation,
+                                        )
+                                    }
+                                },
+                        ),
+                    ).getOrElse { error ->
+                        log.error("Presentation acceptance gate failed: ${error.message}")
+                        return Err(error)
+                    }
+            if (decision is PresentationAcceptance.Refuse) {
+                log.warn("Presentation refused by the acceptance gate: ${decision.code}")
+                return Err(IdkError.fromString(code = decision.code, message = decision.message))
+            }
+        }
 
         // Step 3: Store the parsed response with validation result and generate response_code
         val storeResult =

@@ -34,14 +34,23 @@ fun Oid4vpDeviceAuthenticationContext.toSessionTranscript(): SessionTranscript {
     }
     val jwkThumbprint = verifierEncryptionJwkThumbprint
     require(jwkThumbprint == null || jwkThumbprint.size == 32) { "OID4VP JWK thumbprint must be 32 bytes" }
+    if (responseMode == "ia_post" || responseMode == "ia_post.jwt") {
+        require((responseMode == "ia_post.jwt") == (jwkThumbprint != null)) {
+            "Interactive Authorization uses a JWK thumbprint exactly for ia_post.jwt"
+        }
+        require(responseUri == null && redirectUri == null) { "Interactive Authorization must not use a response endpoint" }
+        val endpoint = interactiveAuthorizationEndpoint
+        require(!endpoint.isNullOrBlank()) { "Interactive Authorization requires its endpoint" }
+        return SessionTranscript.fromOid4vciInteractiveAuthorization(endpoint, nonce, jwkThumbprint)
+    }
     return when (responseMode) {
-        "direct_post", "iae_post" -> {
+        "direct_post" -> {
             require(jwkThumbprint == null) { "Plain OID4VP response mode must not use a JWK thumbprint" }
             require(redirectUri == null) { "OID4VP direct-post response mode must use response_uri" }
             val uri = responseUri ?: error("OID4VP direct-post response mode requires response_uri")
             SessionTranscript.fromOid4vpClientIdAndResponseUri(clientId, nonce, null, uri)
         }
-        "direct_post.jwt", "iae_post.jwt" -> {
+        "direct_post.jwt" -> {
             require(jwkThumbprint != null) { "Encrypted OID4VP response mode requires a JWK thumbprint" }
             require(redirectUri == null) { "OID4VP direct-post response mode must use response_uri" }
             val uri = responseUri ?: error("OID4VP direct-post response mode requires response_uri")

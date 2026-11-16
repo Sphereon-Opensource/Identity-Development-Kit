@@ -444,7 +444,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
                         DcqlCredentialQuery(
                             id = VC11_QUERY,
                             format = first.value,
-                            meta = w3cVcMeta(listOf("VerifiableCredential", "VcdmCredential")),
+                            meta = w3cVcMeta(expandedTestTypeValues("VcdmCredential")),
                         ),
                     )
                     second?.let {
@@ -452,7 +452,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
                             DcqlCredentialQuery(
                                 id = VC20_QUERY,
                                 format = it.value,
-                                meta = w3cVcMeta(listOf("VerifiableCredential", "VcdmCredential")),
+                                meta = w3cVcMeta(expandedTestTypeValues("VcdmCredential")),
                             ),
                         )
                     }
@@ -620,7 +620,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             ?.content
     }
 
-    private fun vcdm20Format(): CredentialFormat = CredentialFormat.JWT_VC_JSON_LD
+    private fun vcdm20Format(): CredentialFormat = CredentialFormat.VC_JWT
 
     private data class IssuedCredential(
         val format: CredentialFormat,

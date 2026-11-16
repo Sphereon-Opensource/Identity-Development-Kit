@@ -126,6 +126,32 @@ class CredentialTypeMatcherImplTest {
         }
 
     @Test
+    fun shouldMatchTheTypeOfEveryW3cFormatIdentifier() =
+        runTest {
+            val vcdm20 = "https://www.w3.org/ns/credentials/v2"
+            for (format in listOf("jwt_vc_json", "jwt_vc_json-ld", "ldp_vc")) {
+                assertTrue(
+                    matches(credential(listOf("VerifiableCredential"), vcdm11), query(format, listOf(verifiableCredential))).accepted(),
+                    format,
+                )
+            }
+            // vc+cose type_values match like vc+jwt: both carry a VCDM 2.0 document.
+            for (format in listOf("vc", "vc+jwt", "vc+cose")) {
+                assertTrue(
+                    matches(credential(listOf("VerifiableCredential"), vcdm20), query(format, listOf(verifiableCredential))).accepted(),
+                    format,
+                )
+            }
+        }
+
+    @Test
+    fun shouldRefuseTypeMatchingForVcdm20SdJwtFormat() =
+        runTest {
+            val result = matches(credential(listOf("VerifiableCredential"), vcdm11), query("vc+sd-jwt", listOf(verifiableCredential)))
+            assertTrue(result.isErr)
+        }
+
+    @Test
     fun shouldMatchTheUniversityDegreeExampleForLdpVc() =
         runTest {
             val result =

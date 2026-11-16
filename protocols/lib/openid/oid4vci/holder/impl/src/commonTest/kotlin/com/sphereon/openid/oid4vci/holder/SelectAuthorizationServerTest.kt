@@ -225,7 +225,7 @@ class SelectAuthorizationServerTest {
             assertTrue(result.isOk)
             assertNull(result.value.pushedAuthorizationRequestEndpoint)
             assertNull(result.value.authorizationEndpoint)
-            assertNull(result.value.interactiveAuthorizationEndpoint)
+            assertNull(result.value.authorizationChallengeEndpoint)
             assertNull(result.value.jwksUri)
         }
 

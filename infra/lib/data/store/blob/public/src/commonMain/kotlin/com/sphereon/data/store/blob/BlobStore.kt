@@ -54,6 +54,9 @@ interface BlobStore {
         options: PutOptions = PutOptions.DEFAULT,
     ): IdkResult<BlobDescriptor, IdkError>
 
+    suspend fun atomicBatch(operations: List<BlobBatchOperation>): IdkResult<List<BlobDescriptor>, IdkError> =
+        Err(BlobStoreError.Unsupported("atomicBatch").toIdkError())
+
     suspend fun get(info: BlobInfo): IdkResult<ResolvedBlobInfo, IdkError>
 
     /** Opens a lazy body stream without materializing the entire blob at this API boundary. */

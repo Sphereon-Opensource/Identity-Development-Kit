@@ -20,6 +20,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
+import com.sphereon.crypto.resolution.IdentifierOptsOrResult
 import io.ktor.http.Parameters
 import kotlin.jvm.JvmOverloads
 
@@ -37,6 +38,8 @@ import kotlin.jvm.JvmOverloads
  * @property audience Expected audience (authorization server) for JWT validation
  * @property verificationKey Optional public key for signature verification
  * @property decryptionKey Optional private key for decryption (if encrypted)
+ * @property verificationIdentifier Typed verification source, preserving resolved external identity provenance.
+ * Cannot be combined with verificationKey; callers retain responsibility for admitting the source.
  */
 @JsExportCompat
 data class MergeRequestObjectArgs
@@ -48,6 +51,7 @@ data class MergeRequestObjectArgs
         val audience: String? = null,
         val verificationKey: com.sphereon.crypto.core.KeyInfoType<*>? = null,
         val decryptionKey: com.sphereon.crypto.core.KeyInfoType<*>? = null,
+        val verificationIdentifier: IdentifierOptsOrResult? = null,
     )
 
 /**

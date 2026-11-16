@@ -21,6 +21,7 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
@@ -30,21 +31,24 @@ import com.sphereon.oauth2.client.command.ParseJarCommand
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.server.authorization.command.HandleIaeInitialRequestCommand
 import com.sphereon.oauth2.server.authorization.command.HandleIaeInitialRequestArgs
+import com.sphereon.oauth2.server.authorization.command.IaeInitialChallengeVerifier
 import com.sphereon.oauth2.server.authorization.command.IaeResult
-import com.sphereon.oauth2.server.authorization.impl.store.KvIaeSessionStore
+import com.sphereon.oauth2.server.authorization.model.IaeChallengePin
+import com.sphereon.oauth2.server.authorization.storage.IaePendingChallengeStorage
 import com.sphereon.oauth2.server.authorization.model.IaeErrorResponse
 import com.sphereon.oauth2.server.authorization.model.IaeErrors
 import com.sphereon.oauth2.server.authorization.model.IaeInteractionRequiredResponse
 import com.sphereon.oauth2.server.authorization.model.IaeInteractionTypes
 import com.sphereon.oauth2.server.authorization.model.IaeSession
 import com.sphereon.oauth2.server.authorization.model.IaeSessionStatus
-import com.sphereon.oauth2.server.authorization.storage.IaeSessionStore
-import com.sphereon.openid.oid4vci.issuer.config.CredentialIssuancePolicyResolver
-import com.sphereon.openid.oid4vp.common.ResponseMode
-import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
-import com.sphereon.openid.oid4vp.dcql.DcqlQuery
-import com.sphereon.openid.oid4vp.verifier.CreateAuthorizationRequestArgs
-import com.sphereon.openid.oid4vp.verifier.Oid4vpVerifierService
+import com.sphereon.oauth2.common.command.VerifyDpopProofCommand
+import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.server.authorization.command.par.HandlePushedAuthorizationRequestArgs
+import com.sphereon.oauth2.server.authorization.command.par.HandlePushedAuthorizationRequestCommand
+import com.sphereon.oauth2.common.model.VerifyDpopProofOptions
+import com.sphereon.oauth2.common.config.isEnabled
+import com.sphereon.oauth2.server.authorization.provider.CredentialInteractiveAuthorization
+import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import dev.whyoleg.cryptography.random.CryptographyRandom
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -52,7 +56,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.experimental.ExperimentalObjCName
@@ -64,14 +67,8 @@ import dev.zacsweers.metro.ExposeImplBinding
 /**
  * Implementation of [HandleIaeInitialRequestCommand].
  *
- * Processes the initial IAE authorization request (OID4VCI 1.1 Section 6.2):
- * 1. Validates response_type == "code"
- * 2. Validates interactionTypesSupported is non-empty
- * 3. Determines the required interaction type (issuer policy; defaults to OPENID4VP_PRESENTATION)
- * 4. Checks wallet supports the required type
- * 5. Generates authSession token and vpNonce
- * 6. Creates and stores [IaeSession]
- * 7. Builds and returns [IaeResult.InteractionRequired]
+ * Validates the initial authorization request and obtains a signed OpenID4VP request from the
+ * configured verifier. It returns the challenge only after its exact bindings are stored durably.
  *
  * Registered via [com.sphereon.oauth2.server.authorization.impl.command.OAuth2AuthServerCommandDescriptors].
  */
@@ -82,11 +79,14 @@ import dev.zacsweers.metro.ExposeImplBinding
 @ExposeImplBinding
 class HandleIaeInitialRequestCommandImpl(
     execution: SessionExecution,
-    private val iaeSessionStore: IaeSessionStore,
     private val parseJarCommand: ParseJarCommand? = null,
-    private val verifierService: Oid4vpVerifierService? = null,
-    private val policyResolver: CredentialIssuancePolicyResolver? = null,
+    private val credentialIssuers: CredentialIssuerAudienceResolver,
+    private val configProvider: OAuth2ServersConfigProvider,
+    private val verifyDpopProof: VerifyDpopProofCommand,
+    private val pushAuthorizationRequest: HandlePushedAuthorizationRequestCommand,
     private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider,
+    private val initialVerifier: IaeInitialChallengeVerifier? = null,
+    private val pendingChallenges: IaePendingChallengeStorage? = null,
 ) : TypedServiceCommandAdapter<HandleIaeInitialRequestArgs, IaeResult, IdkError>(
         commandId = HandleIaeInitialRequestCommand.COMMAND_ID,
         execution = execution,
@@ -191,314 +191,147 @@ class HandleIaeInitialRequestCommandImpl(
     }
 
     private suspend fun executeInternal(args: HandleIaeInitialRequestArgs): IdkResult<IaeResult, IdkError> {
-        // Step 1: Validate response_type
-        if (args.responseType != "code") {
-            return Ok(
-                IaeResult.Error(
-                    IaeErrorResponse(
-                        error = IaeErrors.INVALID_REQUEST,
-                        errorDescription = "response_type must be 'code', got '${args.responseType}'",
-                    ),
-                ),
-            )
-        }
-
-        // Step 2: Validate interactionTypesSupported is non-empty
-        if (args.interactionTypesSupported.isEmpty()) {
-            return Ok(
-                IaeResult.Error(
-                    IaeErrorResponse(
-                        error = IaeErrors.MISSING_INTERACTION_TYPE,
-                        errorDescription = "interaction_types_supported must not be empty",
-                    ),
-                ),
-            )
-        }
-
-        // Step 3: Determine required interaction type from per-credential policy (default OPENID4VP_PRESENTATION)
-        val requiredInteractionType = determineRequiredInteractionType(args)
-
-        // Step 3b: Resolve the required verifier once. There is no unverifiable fallback request.
-        val requiredVerifierService =
-            if (requiredInteractionType == IaeInteractionTypes.OPENID4VP_PRESENTATION) {
-                verifierService
-                    ?: return Err(
-                        IdkError.INVALID_STATE(
-                            message = "IAE OpenID4VP presentation is enabled without an OID4VP verifier service",
-                        ),
-                    )
-            } else {
-                null
+        if (args.responseType != "code" || args.codeChallenge.isNullOrBlank() || args.codeChallengeMethod != "S256")
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "IA authorization requires code and S256 PKCE"))
+        val details = args.authorizationDetails.orEmpty().mapNotNull { runCatching { it.jsonObject }.getOrNull() }
+        val ids = details.mapNotNull { it["credential_configuration_id"]?.jsonPrimitive?.contentOrNull }
+            .filter { it.isNotBlank() }.distinct()
+        if (ids.size != 1) return Err(IdkError.INVALID_STATE(message = "IA requires one configured credential type"))
+        val configurationId = ids.single()
+        // OID4VCI `locations`: an authorization server serving several credential issuers is told which one is meant.
+        val locations = details.flatMap { detail ->
+            (detail["locations"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.trimEnd('/') }.orEmpty()
+        }.toSet()
+        val interactive = interactiveAuthorizationFor(configurationId, locations).getOrElse { return Err(it) }
+        if (interactive.interactionType == IaeInteractionTypes.AUTH_VIA_WEB) return continueViaWeb(args)
+        val queryId = requireNotNull(interactive.dcqlQueryId)
+        if (IaeInteractionTypes.OPENID4VP_PRESENTATION !in args.interactionTypesSupported)
+            return Ok(IaeResult.Error(IaeErrorResponse(error = IaeErrors.MISSING_INTERACTION_TYPE,
+                errorDescription = "Wallet does not support the required interaction")))
+        val asId = asInstanceIdProvider.currentAsInstanceId()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return Err(IdkError.INVALID_STATE(message = "IA authorization server unavailable"))
+        if (!configProvider.serverConfig.iae.isEnabled)
+            return Err(IdkError.INVALID_STATE(message = "IA is not enabled on the authorization server"))
+        // The endpoint as the wallet reached it, derived like discovery's base URL; the presentation request is bound to it
+        // (expected_origins, ia: audience) and it is the DPoP htu.
+        val challengeEndpoint = args.challengeEndpoint?.trim()?.takeIf { it.startsWith("https://") }
+            ?: return Err(IdkError.INVALID_STATE(message = "IA requires the https authorization challenge endpoint"))
+        // OID4VCI 1.1: with DPoP, the auth_session is bound to the proved key for the rest of the sequence.
+        val dpopJkt =
+            args.dpopProof?.let { proof ->
+                verifyDpopProof.execute(VerifyDpopProofOptions(dpopProof = proof, httpMethod = "POST", httpUrl = challengeEndpoint))
+                    .getOrElse {
+                        return Ok(IaeResult.Error(IaeErrorResponse(error = IaeErrors.INVALID_DPOP_PROOF, errorDescription = "Invalid DPoP proof")))
+                    }.jwkThumbprint
             }
-
-        // Step 4: Check wallet supports the required type
-        if (!args.interactionTypesSupported.contains(requiredInteractionType)) {
-            return Ok(
-                IaeResult.Error(
-                    IaeErrorResponse(
-                        error = IaeErrors.MISSING_INTERACTION_TYPE,
-                        errorDescription = "Wallet does not support required interaction type: $requiredInteractionType",
-                    ),
-                ),
-            )
-        }
-
-        // The embedded OID4VP protocol session is owned by the active authorization-server
-        // instance. Resolve that identity once, before either the verifier session or the IAE
-        // session is created, and pass the captured value through the complete create operation.
-        // A missing routing identity is a configuration error; inventing a default would make
-        // the resulting history impossible to attribute to its owning instance.
-        val verifierInstanceId =
-            if (requiredInteractionType == IaeInteractionTypes.OPENID4VP_PRESENTATION) {
-                asInstanceIdProvider.currentAsInstanceId()?.trim()?.takeIf(String::isNotEmpty)
-                    ?: return Err(
-                        IdkError.INVALID_STATE(
-                            message = "No authorization-server instance is active for the embedded OpenID4VP session",
-                        ),
-                    )
-            } else {
-                null
-            }
-
-        // Step 5: Generate unique authSession token and vpNonce
+        val verifier = initialVerifier ?: return Err(IdkError.INVALID_STATE(message = "IA verifier bridge unavailable"))
+        val storage = pendingChallenges ?: return Err(IdkError.INVALID_STATE(message = "IA durable storage unavailable"))
         val authSession = generateToken("iae")
-        val vpNonce = generateToken("nonce")
+        val nonce = generateToken("nonce")
         val sessionId = generateToken("session")
-
-        // Step 6: Build interaction-specific data before persisting the session,
-        // so that verifier session IDs can be captured up front.
-        data class VpRequestData(
-            val openid4vpRequest: JsonObject,
-            val vpSessionId: String?,
-        )
-
-        val dcqlQueryId = resolveDcqlQueryId(args)
-        val vpRequestData: VpRequestData? =
-            when (requiredInteractionType) {
-                IaeInteractionTypes.OPENID4VP_PRESENTATION -> {
-                    val pair =
-                        buildOpenid4vpRequest(
-                            nonce = vpNonce,
-                            clientId = args.clientId,
-                            responseUri = args.redirectUri,
-                            dcqlQueryId = dcqlQueryId,
-                            instanceId = requireNotNull(verifierInstanceId),
-                            verifierService = requireNotNull(requiredVerifierService),
-                        )
-                    if (pair == null) {
-                        return Ok(
-                            IaeResult.Error(
-                                IaeErrorResponse(
-                                    error = IaeErrors.INVALID_REQUEST,
-                                    errorDescription = "Failed to build OpenID4VP authorization request",
-                                ),
-                            ),
-                        )
-                    }
-                    VpRequestData(openid4vpRequest = pair.first, vpSessionId = pair.second)
-                }
-
-                else -> {
-                    null
-                }
-            }
-
-        // Step 7: Create IaeSession and store it
+        val created = verifier.create(asId, configurationId, requireNotNull(interactive.verifierId), queryId, challengeEndpoint, sessionId, nonce)
+            .getOrElse { return Err(it) }
+        if (created.verifierId != interactive.verifierId || created.verifierSessionId.isBlank() || created.queryId != queryId ||
+            created.challengeEndpoint != challengeEndpoint ||
+            created.queryVersion <= 0 || created.nonce != nonce ||
+            !created.challengeEndpoint.matches(Regex("^https://[^/?#@\\s]+/[^#\\s]*$")) ||
+            created.request.keys != setOf("request") || !isSignedRequest((created.request["request"] as? JsonPrimitive)?.contentOrNull))
+            return Err(IdkError.INVALID_STATE(message = "IA verifier returned an invalid pinned request"))
         val now = Clock.System.now()
-        val expiresAt = now + KvIaeSessionStore.SESSION_TTL.seconds
-        val session =
-            IaeSession(
-                sessionId = sessionId,
-                authSession = authSession,
-                clientId = args.clientId,
-                redirectUri = args.redirectUri,
-                responseType = args.responseType,
-                scope = args.scope,
-                authorizationDetails = args.authorizationDetails,
-                codeChallenge = args.codeChallenge,
-                codeChallengeMethod = args.codeChallengeMethod,
-                interactionTypesSupported = args.interactionTypesSupported,
-                status = IaeSessionStatus.INTERACTION_REQUIRED,
-                currentInteractionType = requiredInteractionType,
-                vpNonce = vpNonce,
-                vpSessionId = vpRequestData?.vpSessionId,
-                createdAt = now.epochSeconds,
-                expiresAt = expiresAt.epochSeconds,
-            )
-
-        val storeResult = iaeSessionStore.create(session)
-        if (storeResult.isErr) {
-            return Err(storeResult.error)
-        }
-
-        // Step 8: Build wire response based on interaction type
-        val response =
-            when (requiredInteractionType) {
-                IaeInteractionTypes.OPENID4VP_PRESENTATION -> {
-                    IaeInteractionRequiredResponse(
-                        type = requiredInteractionType,
-                        authSession = authSession,
-                        openid4vpRequest = vpRequestData!!.openid4vpRequest,
-                    )
-                }
-
-                IaeInteractionTypes.REDIRECT_TO_WEB -> {
-                    val requestUri = "urn:ietf:params:oauth:request_uri:${generateToken("req")}"
-                    IaeInteractionRequiredResponse(
-                        type = requiredInteractionType,
-                        authSession = authSession,
-                        requestUri = requestUri,
-                        expiresIn = REDIRECT_URI_EXPIRES_IN_SECONDS,
-                    )
-                }
-
-                else -> {
-                    IaeInteractionRequiredResponse(
-                        type = requiredInteractionType,
-                        authSession = authSession,
-                    )
-                }
-            }
-
-        return Ok(IaeResult.InteractionRequired(response))
+        val session = IaeSession(
+            sessionId = sessionId, authSession = authSession, clientId = args.clientId,
+            redirectUri = args.redirectUri, responseType = args.responseType, scope = args.scope,
+            authorizationDetails = args.authorizationDetails, codeChallenge = args.codeChallenge,
+            codeChallengeMethod = args.codeChallengeMethod, interactionTypesSupported = args.interactionTypesSupported,
+            status = IaeSessionStatus.INTERACTION_REQUIRED, currentInteractionType = IaeInteractionTypes.OPENID4VP_PRESENTATION,
+            vpNonce = nonce, vpSessionId = created.verifierSessionId, createdAt = now.epochSeconds,
+            expiresAt = (now + 600.seconds).epochSeconds,
+            challengePin = IaeChallengePin(asId, configurationId, created.verifierId, queryId, created.queryVersion, created.challengeEndpoint),
+            dpopJkt = dpopJkt,
+            issuerState = args.issuerState?.takeIf(String::isNotBlank),
+        )
+        val stored = storage.create(session).getOrElse { return Err(it) }
+        if (!stored) return Err(IdkError.INVALID_STATE(message = "IA challenge already exists"))
+        return Ok(IaeResult.InteractionRequired(IaeInteractionRequiredResponse(
+            interactionTypeRequired = IaeInteractionTypes.OPENID4VP_PRESENTATION, authSession = authSession,
+            openid4vpRequest = created.request,
+        )))
     }
 
     /**
-     * Extracts the first `credential_configuration_id` from [args].authorizationDetails and
-     * uses [policyResolver] to determine the required IAE interaction type.
-     *
-     * Falls back to [IaeInteractionTypes.OPENID4VP_PRESENTATION] when:
-     * - [policyResolver] is not injected, or
-     * - no `credential_configuration_id` can be extracted from the authorization_details, or
-     * - IAE is not enabled in the resolved policy.
+     * OID4VCI 1.1 `auth_via_web`: the request, with its own client authentication, is pushed (RFC 9126) and the wallet
+     * continues the authorization in the browser with that `request_uri`; the ordinary authorization flow authenticates the
+     * End-User and redirects back with the code. No auth_session is returned. The redirect must be https and PKCE is
+     * required, as the draft asks.
      */
-    private suspend fun determineRequiredInteractionType(args: HandleIaeInitialRequestArgs): String {
-        if (policyResolver == null) {
-            return IaeInteractionTypes.OPENID4VP_PRESENTATION
+    private suspend fun continueViaWeb(args: HandleIaeInitialRequestArgs): IdkResult<IaeResult, IdkError> {
+        if (IaeInteractionTypes.AUTH_VIA_WEB !in args.interactionTypesSupported) {
+            return Ok(IaeResult.Error(IaeErrorResponse(error = IaeErrors.MISSING_INTERACTION_TYPE, errorDescription = "Wallet does not support the required interaction")))
         }
-
-        val configId = extractFirstCredentialConfigurationId(args) ?: return IaeInteractionTypes.OPENID4VP_PRESENTATION
-        val policy = policyResolver.resolve(configId)
-
-        return if (policy.iaeEnabled) {
-            policy.iaeInteractionType
-        } else {
-            IaeInteractionTypes.OPENID4VP_PRESENTATION
+        if (args.redirectUri?.startsWith("https://") != true) {
+            return Ok(IaeResult.Error(IaeErrorResponse(error = IaeErrors.INVALID_REQUEST, errorDescription = "auth_via_web requires an https redirect_uri")))
         }
+        val body = args.requestBody ?: return Err(IdkError.INVALID_STATE(message = "auth_via_web needs the request as received"))
+        val endpoint = args.challengeEndpoint?.takeIf { it.startsWith("https://") }
+            ?: return Err(IdkError.INVALID_STATE(message = "IA requires the https authorization challenge endpoint"))
+        val pushed =
+            pushAuthorizationRequest.execute(
+                HandlePushedAuthorizationRequestArgs(
+                    requestBody = body - "interaction_types_supported",
+                    requestHeaders = args.requestHeaders,
+                    baseUrlOverride = endpoint.removeSuffix("/iae"),
+                    parEndpointUrl = endpoint,
+                ),
+            ).getOrElse { return Err(it) }
+        return Ok(
+            IaeResult.InteractionRequired(
+                IaeInteractionRequiredResponse(
+                    interactionTypeRequired = IaeInteractionTypes.AUTH_VIA_WEB,
+                    requestUri = pushed.requestUri,
+                    expiresIn = pushed.expiresIn,
+                ),
+            ),
+        )
     }
 
     /**
-     * Resolves the DCQL query ID from per-credential policy for the first credential
-     * configuration ID found in [args].authorizationDetails. Returns `null` when no
-     * policy resolver is present or no ID is configured.
+     * The Interactive Authorization the credential issuers bound to this authorization server configured for
+     * [configurationId]: exactly one issuer, narrowed by [locations] when the request names issuers, must require it.
      */
-    private suspend fun resolveDcqlQueryId(args: HandleIaeInitialRequestArgs): String? {
-        if (policyResolver == null) {
-            return null
+    private suspend fun interactiveAuthorizationFor(
+        configurationId: String,
+        locations: Set<String>,
+    ): IdkResult<CredentialInteractiveAuthorization, IdkError> {
+        val configured =
+            credentialIssuers.boundCredentialIssuers()
+                .filter { locations.isEmpty() || it.audience.trimEnd('/') in locations }
+                .mapNotNull { it.interactiveAuthorizationByConfigurationId[configurationId] }
+                .distinct()
+        return when (configured.size) {
+            1 -> Ok(configured.single())
+            0 -> Err(IdkError.INVALID_STATE(message = "IA is not configured for this credential"))
+            else -> Err(IdkError.INVALID_STATE(message = "IA is configured differently by several issuers; name one in locations"))
         }
-        val configId = extractFirstCredentialConfigurationId(args) ?: return null
-        return policyResolver.resolve(configId).iaeDcqlQueryId
     }
 
-    /**
-     * Extracts the `credential_configuration_id` from the first element of
-     * [HandleIaeInitialRequestArgs.authorizationDetails] that is a JSON object containing that key.
-     */
-    private fun extractFirstCredentialConfigurationId(args: HandleIaeInitialRequestArgs): String? =
-        args.authorizationDetails
-            ?.asSequence()
-            ?.mapNotNull { element ->
-                runCatching { element.jsonObject["credential_configuration_id"]?.jsonPrimitive?.contentOrNull }
-                    .getOrNull()
-            }?.firstOrNull()
-
-    /**
-     * Builds the OpenID4VP authorization request to embed in the IAE interaction response.
-     *
-     * Delegates to
-     * [Oid4vpVerifierService.createAuthorizationRequest] so that the verifier creates a proper
-     * session with DCQL query and stores it for later validation.  The resulting
-     * [AuthorizationRequest] is serialized to a [JsonObject] so it can be sent to the wallet.
-     *
-     * @param nonce The `vpNonce` bound to this IAE session — MUST appear in the VP response.
-     * @param clientId The AS client_id, used as `client_id` in the VP request.
-     * @param responseUri The URI where the wallet should POST the VP response.
-     * @param dcqlQueryId Optional DCQL query ID resolved from per-credential policy.
-     *   When non-null and a [verifierService] is available, the query ID is used as the credential
-     *   query ID so the verifier can look up a named query definition.
-     *   When null, a minimal SD-JWT VC query is built inline.
-     * @return A pair of the serialized request [JsonObject] and the verifier session ID, or
-     *   `null` if the verifier service returns an error.
-     */
-    private suspend fun buildOpenid4vpRequest(
-        nonce: String,
-        clientId: String,
-        responseUri: String,
-        dcqlQueryId: String? = null,
-        instanceId: String,
-        verifierService: Oid4vpVerifierService,
-    ): Pair<JsonObject, String?>? {
-        // Build a DCQL query for the IAE round-trip.
-        // When a dcqlQueryId is configured in policy, prefer a named credential query so that
-        // the verifier can resolve a pre-configured query definition. Otherwise use the explicit
-        // generic IAE query identifier.
-        val dcqlQuery =
-            DcqlQuery(
-                credentials =
-                    listOf(
-                        DcqlCredentialQuery(
-                            id = dcqlQueryId ?: "iae_credential",
-                            format = "dc+sd-jwt",
-                            meta = JsonObject(
-                                mapOf(
-                                    "vct_values" to JsonArray(
-                                        listOf(JsonPrimitive(dcqlQueryId ?: "urn:sphereon:iae:credential")),
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-            )
-
-        val vpRequestResult =
-            verifierService.createAuthorizationRequest(
-                    CreateAuthorizationRequestArgs(
-                        instanceId = instanceId,
-                        dcqlQuery = dcqlQuery,
-                        clientId = clientId,
-                        responseUri = responseUri,
-                        responseMode = ResponseMode.IAE_POST,
-                        nonce = nonce,
-                    ),
-                )
-
-        if (vpRequestResult.isErr) {
-            return null
-        }
-
-        val created = vpRequestResult.value
-        val authRequest = created.request
-
-            // Serialize AuthorizationRequest to JsonObject for the wallet.
-        val jsonObject =
-            json.encodeToJsonElement(authRequest).let {
-                it as? JsonObject ?: JsonObject(emptyMap())
-            }
-
-        return Pair(jsonObject, created.sessionId)
+    // Shape guard only: the trusted verifier bridge owns signature and registered-key validation.
+    private fun isSignedRequest(value: String?): Boolean {
+        val parts = value?.split('.') ?: return false
+        if (parts.size != 3 || parts.any { it.isBlank() }) return false
+        return runCatching {
+            val header = json.parseToJsonElement(parts[0].decodeFromBase64Url().decodeToString()).jsonObject
+            val alg = header["alg"]?.jsonPrimitive?.contentOrNull
+            !alg.isNullOrBlank() && alg != "none"
+        }.getOrDefault(false)
     }
-
-    /**
-     * Generates a short opaque token using timestamp + random bytes encoded as base64url.
-     */
     private fun generateToken(prefix: String): String {
         val randomBytes = CryptographyRandom.nextBytes(TOKEN_RANDOM_BYTES)
         return "${prefix}_${randomBytes.encodeToBase64Url()}"
     }
 
     companion object {
-        private const val TOKEN_RANDOM_BYTES = 24
-        private const val REDIRECT_URI_EXPIRES_IN_SECONDS = 60
+        // draft-ietf-oauth-first-party-apps-04 Section 5.3.1: at least 256 bits of entropy.
+        private const val TOKEN_RANDOM_BYTES = 32
 
         private val json =
             kotlinx.serialization.json.Json {

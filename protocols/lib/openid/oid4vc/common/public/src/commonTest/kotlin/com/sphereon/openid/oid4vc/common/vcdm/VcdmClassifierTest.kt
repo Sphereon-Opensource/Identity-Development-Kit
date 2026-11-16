@@ -35,6 +35,29 @@ class VcdmClassifierTest {
     }
 
     @Test
+    fun embeddedProofFormatFollowsTheVcdmVersion() {
+        fun doc(version: VcdmVersion, kind: VcdmDocumentKind = VcdmDocumentKind.CREDENTIAL) =
+            VcdmDocument(version, kind, kotlinx.serialization.json.JsonObject(emptyMap()))
+
+        assertEquals(CredentialFormat.LDP_VC, VcdmClassifier.embeddedProofCredentialFormat(doc(VcdmVersion.V1_1)))
+        assertEquals(CredentialFormat.VC, VcdmClassifier.embeddedProofCredentialFormat(doc(VcdmVersion.V2_0)))
+        assertEquals(null, VcdmClassifier.embeddedProofCredentialFormat(doc(VcdmVersion("3.0"))))
+        assertEquals(null, VcdmClassifier.embeddedProofCredentialFormat(doc(VcdmVersion.V2_0, VcdmDocumentKind.PRESENTATION)))
+    }
+
+    @Test
+    fun formatVersionMismatchIsDetectable() {
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.LDP_VC, VcdmVersion.V1_1).isOk)
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.VC, VcdmVersion.V2_0).isOk)
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.SD_JWT_VC, VcdmVersion.V2_0).isOk)
+
+        assertTypedError<VcdmError.FormatVersionMismatch>(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.LDP_VC, VcdmVersion.V2_0))
+        assertTypedError<VcdmError.FormatVersionMismatch>(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.VC, VcdmVersion.V1_1))
+        assertTypedError<VcdmError.FormatVersionMismatch>(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.JWT_VC_JSON_LD, VcdmVersion.V2_0))
+        assertTypedError<VcdmError.FormatVersionMismatch>(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.VC_JWT, VcdmVersion.V1_1))
+    }
+
+    @Test
     fun classifiesBareVcdm11DataIntegrityCredential() {
         val document = Json.parseToJsonElement(
             """{"@context":["$V1_CONTEXT","https://example.com/contexts/claims"],"type":["VerifiableCredential","ExampleCredential"],"issuer":"https://issuer.example","credentialSubject":{"id":"urn:example:subject"}}""",
@@ -124,7 +147,7 @@ class VcdmClassifierTest {
         val classification = result.value
         assertEquals(VcdmVersion.V2_0, classification.document.version)
         assertEquals(VcdmDocumentKind.CREDENTIAL, classification.document.kind)
-        assertEquals(CredentialFormat.JWT_VC_JSON_LD, classification.credentialFormat)
+        assertEquals(CredentialFormat.VC_JWT, classification.credentialFormat)
         assertEquals(null, classification.presentationFormat)
         assertProtectedHeaderPreserved(classification)
         assertEquals(42, classification.document.json["credentialSubject"]?.jsonObject?.get("nested")?.jsonObject?.get("answer")?.toString()?.toInt())

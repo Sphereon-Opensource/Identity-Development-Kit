@@ -65,15 +65,15 @@ sealed class CredentialTarget {
 }
 
 /**
- * Typed IAE interaction types per OID4VCI 1.1 Section 6.
- * The string constants already exist in IaeInteractionTypes; this provides type safety.
+ * Typed OID4VCI 1.1 Interactive Authorization interaction types.
+ * The string constants also exist in IaeInteractionTypes; this provides type safety.
  */
 @JsExportCompat
 enum class IaeInteractionType(
     val urn: String,
 ) {
-    OPENID4VP_PRESENTATION("urn:openid:dcp:iae:openid4vp_presentation"),
-    REDIRECT_TO_WEB("urn:openid:dcp:iae:redirect_to_web"),
+    OPENID4VP_PRESENTATION("urn:openid:dcp:ia:openid4vp_presentation"),
+    AUTH_VIA_WEB("urn:openid:dcp:ia:auth_via_web"),
     ;
 
     companion object {

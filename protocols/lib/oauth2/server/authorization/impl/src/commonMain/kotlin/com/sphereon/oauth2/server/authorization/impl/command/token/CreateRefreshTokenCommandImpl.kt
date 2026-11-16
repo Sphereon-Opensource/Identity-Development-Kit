@@ -38,7 +38,10 @@ import com.sphereon.oauth2.server.authorization.command.token.GrantContext
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.model.RefreshTokenData
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
+import com.sphereon.core.api.time.nowAtMicroseconds
+import com.sphereon.oauth2.server.authorization.impl.time.OAUTH2_ARTIFACT_CLOCK
 import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Named
 import dev.zacsweers.metro.SingleIn
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
@@ -78,6 +81,8 @@ class CreateRefreshTokenCommandImpl(
     private val tokenStorage: TokenStorage,
     private val configProvider: OAuth2ServersConfigProvider,
     private val secureRandom: SecureRandom,
+    /** The clock the token stores also read; see [CreateAccessTokenCommandImpl]. */
+    @param:Named(OAUTH2_ARTIFACT_CLOCK) private val artifactClock: Clock = Clock.System,
 ) : TypedServiceCommandAdapter<CreateRefreshTokenArgs, StringResult, IdkError>(
         commandId = CreateRefreshTokenCommand.COMMAND_ID,
         execution = execution,
@@ -131,7 +136,7 @@ class CreateRefreshTokenCommandImpl(
     }
 
     private suspend fun executeInternal(args: CreateRefreshTokenArgs): IdkResult<String, AuthorizationServerError> {
-        val now = Clock.System.now()
+        val now = artifactClock.nowAtMicroseconds()
         val effectiveExpiresIn = args.expiresInSeconds ?: configProvider.serverConfig.refreshTokenLifetimeSeconds
         val expiresAt = now + effectiveExpiresIn.seconds
 

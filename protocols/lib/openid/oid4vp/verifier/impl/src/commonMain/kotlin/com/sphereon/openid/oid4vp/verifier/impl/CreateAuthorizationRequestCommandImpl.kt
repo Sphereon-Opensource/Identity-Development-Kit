@@ -27,6 +27,8 @@ import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.events.SessionEventService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vp.common.ClientIdScheme
+import com.sphereon.openid.oid4vp.common.ParseTransactionDataArgs
+import com.sphereon.openid.oid4vp.common.ParseTransactionDataCommand
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.common.buildOid4vpAuthorizationRequest
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
@@ -74,6 +76,7 @@ import dev.zacsweers.metro.ExposeImplBinding
 class CreateAuthorizationRequestCommandImpl(
     execution: SessionExecution,
     private val authorizationSessionStore: AuthorizationSessionStore,
+    private val parseTransactionDataCommand: ParseTransactionDataCommand,
     private val requestObjectSigningConfig: RequestObjectSigningConfig,
     private val eventService: SessionEventService? = null,
 ) : TypedServiceCommandAdapter<CreateAuthorizationRequestArgs, CreatedAuthorizationRequest, IdkError>(
@@ -176,6 +179,23 @@ class CreateAuthorizationRequestCommandImpl(
             return Err(validationError)
         }
 
+        // Validate transaction authorization against the same query that will be persisted.
+        // Keep the original encoded strings: signatures and presentation hashes bind those bytes.
+        processedArgs.transactionData?.let { encodedEntries ->
+            if (encodedEntries.isEmpty()) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transaction_data must be a non-empty array"))
+            }
+            val parsed = parseTransactionDataCommand.execute(ParseTransactionDataArgs(encodedEntries))
+                .getOrElse { return Err(it) }
+            for (id in parsed.entries.flatMap { it.transactionData.credentialIds }.distinct()) {
+                val query = processedArgs.dcqlQuery.credentials.find { it.id == id }
+                    ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transaction_data references unknown credential query '$id'"))
+                if (!query.require_cryptographic_holder_binding) {
+                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "transaction_data requires cryptographic holder binding for '$id'"))
+                }
+            }
+        }
+
         // Serialize DCQL query to JsonObject
         val dcqlQueryJson =
             serializeDcqlQuery(processedArgs.dcqlQuery)
@@ -192,7 +212,9 @@ class CreateAuthorizationRequestCommandImpl(
                 processedArgs.responseMode == ResponseMode.DIRECT_POST_JWT
         val isDigitalCredentials =
             processedArgs.responseMode == ResponseMode.DC_API ||
-                processedArgs.responseMode == ResponseMode.DC_API_JWT
+                processedArgs.responseMode == ResponseMode.DC_API_JWT ||
+                processedArgs.responseMode == ResponseMode.IAE_POST ||
+                processedArgs.responseMode == ResponseMode.IAE_POST_JWT
         val redirectUri =
             if (isDigitalCredentials || (isDirectPost && processedArgs.responseUri != null)) {
                 null // response_uri replaces redirect_uri for direct_post
@@ -276,15 +298,16 @@ class CreateAuthorizationRequestCommandImpl(
                 // wallet needs to read this before fetching the JAR, so it MUST appear there
                 // and not just inside the signed Request Object.
                 if (!isDigitalCredentials) processedArgs.requestUriMethod?.let { requestUriMethod(it) }
+                processedArgs.transactionData?.let { encodedEntries ->
+                    additionalParameter("transaction_data", JsonArray(encodedEntries.map(::JsonPrimitive)))
+                }
             }
 
         log.info(
             "Created authorization request with client_id: ${processedArgs.clientId}, " +
                 "response_mode: ${processedArgs.responseMode.value}",
         )
-        // Full request payload for diagnostics (debug-gated). Includes client_id,
-        // response_mode, response_uri, nonce, state, dcql_query, client_metadata, etc.
-        log.debug("Authorization request (full): $request")
+        log.debug("Authorization request created; transaction data entries: ${processedArgs.transactionData?.size ?: 0}")
 
         // Persist an authorization session keyed by effectiveState (the wallet-echoed correlation key).
         val now = Clock.System.now().toEpochMilliseconds()
@@ -307,6 +330,7 @@ class CreateAuthorizationRequestCommandImpl(
                 // the request the wallet fetches (redirect_uri and response_uri are mutually
                 // exclusive there), so the session is the only place it can survive to response time.
                 directPostResponseRedirectUri = processedArgs.directPostResponseRedirectUri,
+                iaeChallengeEndpoint = processedArgs.iaeChallengeEndpoint,
                 status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED,
                 error = null,
                 parsedResponse = null,

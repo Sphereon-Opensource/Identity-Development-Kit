@@ -37,7 +37,7 @@ import kotlin.test.*
 
 class Oid4vpListedJwtPresentationTest {
     @Test fun jwtAndJwtLdFreezeBytesBeforeApprovalAndRestartWithoutPreparingAgain() = runTest {
-        for (format in listOf(CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD)) {
+        for (format in listOf(CredentialFormat.JWT_VC_JSON, CredentialFormat.JWT_VC_JSON_LD, CredentialFormat.VC_JWT)) {
             val f = Fixture(format)
             val preparation = assertIs<Oid4vpPresentationPreparation.ApprovalRequired>(f.executor().preparePresentation(f.context, f.state))
             assertEquals(listOf(WalletApprovalOperation("credential-key", "test-digest")), preparation.operations)
@@ -565,7 +565,8 @@ class Oid4vpListedJwtPresentationTest {
         assertNull(sd.values["jwt_vp.intent"])
         val app = Fixture()
         app.context = app.context.copy(executionOwner = ProtocolExecutionOwner.WALLET_APP)
-        assertIs<Oid4vpPresentationPreparation.Ready>(app.executor(withSigner = false).preparePresentation(app.context, app.state))
+        val ready = assertIs<Oid4vpPresentationPreparation.Ready>(app.executor(withSigner = false).preparePresentation(app.context, app.state))
+        assertEquals("credential-key", ready.holderKeyRef, "non-staged authorization must use the exact selected credential key")
         assertIs<Oid4vpPresentationExecutionResult.Submitted>(app.executor(withSigner = false).submitPresentation(app.context, app.state))
         assertEquals(1, app.holder.ordinaryCreations)
         assertNull(app.values["jwt_vp.intent"])

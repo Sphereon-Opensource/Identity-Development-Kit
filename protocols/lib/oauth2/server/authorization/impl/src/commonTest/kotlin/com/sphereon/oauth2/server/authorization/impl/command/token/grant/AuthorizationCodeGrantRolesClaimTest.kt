@@ -208,7 +208,15 @@ class AuthorizationCodeGrantRolesClaimTest {
                 override val isEnabled = true
 
                 override suspend fun execute(args: CreateTokenResponseArgs): IdkResult<TokenResponse, IdkError> =
-                    Ok(TokenResponse(accessToken = args.accessToken, tokenType = args.tokenType, refreshToken = args.refreshToken, scope = args.scope))
+                    Ok(
+                        TokenResponse(
+                            accessToken = args.accessToken,
+                            tokenType = args.tokenType,
+                            refreshToken = args.refreshToken,
+                            scope = args.scope,
+                            authorizationDetails = args.authorizationDetails,
+                        ),
+                    )
             }
 
         override val createIdToken: CreateIdTokenCommand =
@@ -247,7 +255,11 @@ class AuthorizationCodeGrantRolesClaimTest {
         override val getJwks get(): com.sphereon.oauth2.server.authorization.command.GetJwksCommand = throw NotImplementedError()
     }
 
-    private fun newHandler(commands: AuthorizationServerService.Commands): AuthorizationCodeGrantHandlerImpl =
+    private fun newHandler(
+        commands: AuthorizationServerService.Commands,
+        credentialIssuerAudienceResolver: com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver =
+            NoCredentialIssuerAudienceResolver(),
+    ): AuthorizationCodeGrantHandlerImpl =
         AuthorizationCodeGrantHandlerImpl(
             authorizationCodeStorage = InMemoryAuthorizationCodeStorageImpl(InMemoryOAuth2BackingStorageImpl()),
             scopeClaimsMapper = null,
@@ -256,9 +268,74 @@ class AuthorizationCodeGrantRolesClaimTest {
             createRefreshToken = lazy { commands.createRefreshToken },
             createIdToken = lazy { commands.createIdToken },
             createTokenResponse = commands.createTokenResponse,
-            credentialIssuerAudienceResolver = NoCredentialIssuerAudienceResolver(),
+            credentialIssuerAudienceResolver = credentialIssuerAudienceResolver,
             log = RecordingSessionLogService(),
         )
+
+    private val degreeIssuer =
+        object : com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver {
+            override suspend fun boundCredentialIssuers() =
+                listOf(
+                    com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudience(
+                        audience = "https://issuer.example",
+                        credentialScopes = setOf("degree_scope"),
+                        credentialConfigurationIdsByScope = mapOf("degree_scope" to setOf("UniversityDegree")),
+                    ),
+                )
+        }
+
+    /** Mints through the real handler and returns the access-token args, the token response and the refresh-token args. */
+    private suspend fun mintIssuance(
+        scope: String,
+        additionalData: Map<String, Any>,
+    ): Triple<CreateAccessTokenArgs, TokenResponse, CreateRefreshTokenArgs?> {
+        val commands =
+            CapturingCommands(
+                verifyStub(
+                    VerifiedAuthorizationCodeGrant(
+                        codeData = codeData(),
+                        subject = "holder-1",
+                        clientId = "client-1",
+                        scope = scope,
+                        additionalData = additionalData,
+                    ),
+                ),
+            )
+        val context = grantContext()
+        val result = newHandler(commands, degreeIssuer).handle(context.tokenRequest.grantParameters, context)
+        assertTrue(result.isOk, "auth-code grant must succeed, got ${if (!result.isOk) result.error else "ok"}")
+        return Triple(assertNotNull(commands.capturedAccessTokenArgs), result.value, commands.capturedRefreshTokenArgs)
+    }
+
+    private fun assertOpenIdCredentialDetails(details: Any?) {
+        val entries = assertNotNull(details as? JsonArray, "issuance token must carry authorization_details")
+        val entry = entries.single() as JsonObject
+        assertEquals("openid_credential", entry["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("UniversityDegree", entry["credential_configuration_id"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun anAuthorizationDetailsRequestMintsOpenIdCredentialDetails() = runTest {
+        val (access, response, _) =
+            mintIssuance(scope = "openid", additionalData = mapOf("credential_configuration_ids" to listOf("UniversityDegree")))
+        assertOpenIdCredentialDetails(access.additionalClaims["authorization_details"])
+        assertOpenIdCredentialDetails(response.authorizationDetails)
+    }
+
+    @Test
+    fun aScopeRequestMintsTheSameOpenIdCredentialDetails() = runTest {
+        // OID4VCI 1.0 §5.1.2 scope -> credential_configuration_id; classification must not depend on the request style.
+        val (access, response, _) = mintIssuance(scope = "openid degree_scope", additionalData = emptyMap())
+        assertOpenIdCredentialDetails(access.additionalClaims["authorization_details"])
+        assertOpenIdCredentialDetails(response.authorizationDetails)
+    }
+
+    @Test
+    fun aScopeThatNamesNoCredentialConfigurationAddsNoDetails() = runTest {
+        val (access, response, _) = mintIssuance(scope = "openid profile", additionalData = emptyMap())
+        assertFalse(access.additionalClaims.containsKey("authorization_details"))
+        assertEquals(null, response.authorizationDetails)
+    }
 
     private fun walletInstanceAttestationEvidence(): WalletInstanceAttestationEvidence =
         WalletInstanceAttestationEvidence(

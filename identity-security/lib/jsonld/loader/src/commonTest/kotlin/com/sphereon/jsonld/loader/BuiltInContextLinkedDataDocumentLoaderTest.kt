@@ -89,7 +89,7 @@ class BuiltInContextLinkedDataDocumentLoaderTest {
         }
 
     @Test
-    fun defaultRegistryBundlesUntpCriticalPathContexts() {
+    fun defaultRegistryBundlesTheStandardContexts() {
         val default = DefaultBuiltInContextRegistry()
         val expected =
             setOf(
@@ -99,6 +99,8 @@ class BuiltInContextLinkedDataDocumentLoaderTest {
                 "https://w3id.org/security/data-integrity/v1",
                 "https://w3id.org/security/data-integrity/v2",
                 "https://vocabulary.uncefact.org/untp/",
+                "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json",
+                "http://data.europa.eu/snb/model/context/edc-ap",
             )
         assertEquals(expected, default.listIris())
     }

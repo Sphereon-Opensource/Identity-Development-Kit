@@ -80,14 +80,15 @@ class KvWalletInteractionSessionStoreTaskTest {
     @Test
     fun aTerminalStateClosesTheTask() =
         runTest {
-            val store = KvWalletInteractionSessionStore(kv(), clock = clock)
+            val kv = kv()
+            val store = recordingKvSessionStore(kv, clock = clock)
             store.save(session("done", "wallet-a", WalletInteractionStatus.DisclosureConsent, WalletInteractionFlowKind.CredentialPresent))
             store.save(
                 session("done", "wallet-a", WalletInteractionStatus.Completed, WalletInteractionFlowKind.CredentialPresent, revision = 2, terminal = true),
             )
 
             assertTrue(store.listTasks("wallet-a").isEmpty())
-            assertEquals(listOf("done"), store.listActivity("wallet-a").map { it.sessionId })
+            assertEquals(listOf("done"), kvActivity(kv, "wallet-a").map { it.sessionId })
         }
 
     @Test

@@ -16,6 +16,7 @@ import com.sphereon.wallet.interaction.WalletCounterpartyRole
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletApprovalOperations
 import com.sphereon.wallet.interaction.WalletSecurityGrant
+import com.sphereon.wallet.interaction.WalletNestedPresentationExecutionResult
 import com.sphereon.wallet.interaction.WalletAttendedAuthorizationRegistry
 import com.sphereon.wallet.interaction.WalletCounterpartyAssociationRequest
 import com.sphereon.wallet.interaction.WalletCounterpartySummary
@@ -53,6 +54,7 @@ import com.sphereon.wallet.interaction.WalletTrustPolicyAction
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.admitForIssuer
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
 import com.sphereon.wallet.interaction.WalletTxCodeSpec
 import com.sphereon.wallet.interaction.classifiedWalletInteractionError
 import kotlinx.serialization.json.JsonElement
@@ -314,7 +316,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     baseState.copy(
                         status = WalletInteractionStatus.Completed,
                         terminal = true,
-                        credentialPreview = result.credentialPreview.ifEmpty { baseState.credentialPreview },
+                        credentialPreview = result.credentialPreview.withoutReceipts().ifEmpty { baseState.credentialPreview },
                         receivedCredentialPreview = result.credentialPreview,
                         message = WalletDisplayMessage(titleKey = result.titleKey),
                         error = null,
@@ -365,6 +367,13 @@ class Oid4vciWalletInteractionProtocolAdapter(
     ): WalletInteractionState =
         when (action.type) {
             WalletInteractionActionType.DECLINE -> {
+                // Declining the presentation an Interactive Authorization asked for ends that authorization at the
+                // server too: the wallet answers with an access_denied Authorization Error Response.
+                if (sessionState.status == WalletInteractionStatus.CredentialSelection ||
+                    sessionState.status == WalletInteractionStatus.DisclosureConsent
+                ) {
+                    issuanceExecutor.declineInteractiveAuthorization(context, sessionState)
+                }
                 sessionState.next(WalletInteractionStatus.Cancelled, terminal = true)
             }
 
@@ -394,7 +403,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
             WalletInteractionActionType.SELECT_CREDENTIALS -> {
                 when (sessionState.status) {
                     WalletInteractionStatus.CredentialOfferReview -> context.acceptCredentialOffer(sessionState, action)
-                    WalletInteractionStatus.CredentialSelection -> context.authorizeHolderOperation(sessionState, action)
+                    WalletInteractionStatus.CredentialSelection -> context.approveInteractiveAuthorizationPresentation(sessionState, action)
                     else -> sessionState.rejectAction(WalletInteractionFailureCodes.OID4VCI_ACTION_SELECTION_NOT_ALLOWED)
                 }
             }
@@ -477,7 +486,12 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     if (grant == null || validation is WalletSecurityGrantValidation.Invalid) {
                         sessionState.rejectAction(WalletInteractionFailureCodes.OID4VCI_SECURITY_GRANT_REF_INVALID)
                     } else if (sessionState.securityChallenge?.operations.orEmpty().isNotEmpty()) {
-                        context.applyProofApproval(sessionState, grant, requireNotNull(sessionState.securityChallenge).operations, action)
+                        val operations = requireNotNull(sessionState.securityChallenge).operations
+                        if (context.privateValue(NESTED_PRESENTATION_APPROVAL_PRIVATE_KEY) == NESTED_PRESENTATION_APPROVAL_PENDING) {
+                            context.applyNestedPresentationApproval(sessionState, grant, operations, action)
+                        } else {
+                            context.applyProofApproval(sessionState, grant, operations, action)
+                        }
                     } else {
                         val operationBinding = grant.evidence["operation_binding"].orEmpty()
                         context.storePrivate(
@@ -620,11 +634,16 @@ class Oid4vciWalletInteractionProtocolAdapter(
     }
 
     /**
-     * Holder key provisioning runs after the token exchange has spent the grant. The failure leaves the
-     * interaction repeatable: the stored token is reused when the holder continues.
+     * Holder keys are provisioned before the grant is redeemed, so continuing after that failure
+     * provisions them again and then redeems the still-unspent grant. A provisioning failure after a
+     * redemption continues with the stored token instead; the spent grant is never exchanged again.
      */
     private fun WalletInteractionState.canRetryHolderKeyProvisioning(): Boolean =
-        !terminal && error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED
+        !terminal &&
+            (
+                error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED ||
+                    error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION
+            )
 
     /**
      * Continues a receive after the holder accepted the offer: the token exchange, the holder keys
@@ -735,6 +754,116 @@ class Oid4vciWalletInteractionProtocolAdapter(
                 ),
         )
 
+    /**
+     * The holder shared credentials for the presentation an Interactive Authorization asked for. As for a direct
+     * presentation, the holder-key signatures it needs are prepared first and the holder approves exactly those, once,
+     * before anything is signed. A composition whose signatures need no listed approval keeps the holder-operation gate.
+     */
+    private suspend fun WalletInteractionContext.approveInteractiveAuthorizationPresentation(
+        sessionState: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletInteractionState {
+        val operations =
+            when (val prepared = issuanceExecutor.prepareInteractiveAuthorizationPresentation(this, sessionState, action)) {
+                is WalletNestedPresentationExecutionResult.Success -> prepared.value
+                is WalletNestedPresentationExecutionResult.Failed ->
+                    return sessionState.next(
+                        status = WalletInteractionStatus.Failed,
+                        terminal = !prepared.retryable,
+                        error = classifiedWalletInteractionError(prepared.code, prepared.messageKey, prepared.arguments),
+                    )
+            }
+        if (operations.isEmpty()) return authorizeHolderOperation(sessionState, action)
+        val operationBinding =
+            privateValue(SECURITY_OPERATION_BINDING_PRIVATE_KEY)
+                ?: return sessionState.rejectAction(WalletInteractionFailureCodes.OID4VCI_SECURITY_GRANT_REF_INVALID)
+        // The prepared list is kept server-side; an approval is only accepted for exactly this list.
+        storePrivate(
+            mapOf(
+                NESTED_PRESENTATION_APPROVAL_PRIVATE_KEY to NESTED_PRESENTATION_APPROVAL_PENDING,
+                NESTED_PRESENTATION_OPERATIONS_PRIVATE_KEY to WalletApprovalOperations.encode(operations),
+            ),
+        )
+        val approval =
+            authorizeProtocolOperation(
+                WalletProtocolExecutionRequest(
+                    operationId = "${sessionState.sessionId.value}-interactive-authorization-presentation",
+                    sessionId = sessionState.sessionId,
+                    sessionWalletUnitId = sessionState.walletUnitId,
+                    protocol = WalletProtocol.OID4VCI,
+                    operation = WalletSecurityOperation.PRESENT_CREDENTIALS,
+                    audience = sessionState.counterparty?.identifier,
+                    walletUnitId = sessionState.walletUnitId,
+                    operationBinding = operationBinding,
+                    operations = operations,
+                ),
+            )
+        return when (approval) {
+            is WalletSecurityGateResult.Authorized -> applyNestedPresentationApproval(sessionState, approval.grant, operations, action)
+            is WalletSecurityGateResult.ChallengeRequired ->
+                sessionState.copy(
+                    status = WalletInteractionStatus.SecurityUnlockRequired,
+                    revision = sessionState.revision + 1,
+                    securityChallenge = approval.challenge.copy(operations = operations),
+                    error = null,
+                )
+            is WalletSecurityGateResult.Denied ->
+                sessionState.next(
+                    status = WalletInteractionStatus.Failed,
+                    terminal = true,
+                    error =
+                        classifiedWalletInteractionError(
+                            code = WalletInteractionFailureCodes.OID4VCI_SECURITY_DENIED,
+                            messageKey = approval.reasonKey,
+                            arguments = approval.arguments,
+                        ),
+                )
+        }
+    }
+
+    /**
+     * Records the holder's approval of exactly [operations], the signatures of the prepared Interactive Authorization
+     * presentation, and continues the authorization with it. The grant handed to the signer lists the approved
+     * operations from this server's own challenge, never from the client.
+     */
+    private suspend fun WalletInteractionContext.applyNestedPresentationApproval(
+        sessionState: WalletInteractionState,
+        grant: WalletSecurityGrant,
+        operations: List<WalletApprovalOperation>,
+        action: WalletInteractionAction?,
+    ): WalletInteractionState {
+        val operationBinding =
+            privateValue(SECURITY_OPERATION_BINDING_PRIVATE_KEY)
+                ?: return sessionState.rejectAction(WalletInteractionFailureCodes.OID4VCI_SECURITY_GRANT_REF_INVALID)
+        // Only the list this server prepared and challenged for can be approved, never one carried by the request.
+        val prepared = privateValue(NESTED_PRESENTATION_OPERATIONS_PRIVATE_KEY)
+        if (prepared == null || prepared != WalletApprovalOperations.encode(operations)) {
+            return sessionState.rejectAction(WalletInteractionFailureCodes.OID4VCI_SECURITY_GRANT_REF_INVALID)
+        }
+        storePrivate(
+            mapOf(
+                "security_grant_id" to grant.grantId,
+                NESTED_PRESENTATION_APPROVAL_PRIVATE_KEY to NESTED_PRESENTATION_APPROVAL_DONE,
+            ),
+        )
+        attendedAuthorizationRegistry.authorize(
+            sessionState.walletUnitId,
+            operationBinding,
+            grant.copy(
+                evidence =
+                    grant.evidence +
+                        mapOf(
+                            "operation_binding" to operationBinding,
+                            WalletApprovalOperations.EVIDENCE_KEY to WalletApprovalOperations.encode(operations),
+                        ),
+            ),
+        )
+        return applyIssuanceResult(sessionState.copy(revision = sessionState.revision + 1, securityChallenge = null), action)
+    }
+
+    private suspend fun WalletInteractionContext.privateValue(key: String): String? =
+        privateSessionStore.get(sessionId, capability.adapterId)?.values?.get(key)?.takeIf(String::isNotBlank)
+
     private suspend fun WalletInteractionContext.authorizeHolderOperation(
         sessionState: WalletInteractionState,
         action: WalletInteractionAction,
@@ -801,6 +930,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
         }
     }
 
+    /** Receipts describe stored bodies and belong only on [WalletInteractionState.receivedCredentialPreview]. */
+    private fun List<WalletCredentialPreview>.withoutReceipts(): List<WalletCredentialPreview> = map { it.copy(receipt = null) }
+
     private suspend fun WalletInteractionContext.applyIssuanceResult(
         sessionState: WalletInteractionState,
         action: WalletInteractionAction? = null,
@@ -809,7 +941,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
             is Oid4vciIssuanceExecutionResult.Received -> {
                 val received =
                     sessionState.copy(
-                        credentialPreview = result.credentialPreview.ifEmpty { sessionState.credentialPreview },
+                        credentialPreview = result.credentialPreview.withoutReceipts().ifEmpty { sessionState.credentialPreview },
                         receivedCredentialPreview = result.credentialPreview,
                         message = WalletDisplayMessage(titleKey = result.titleKey),
                         error = null,
@@ -1028,6 +1160,12 @@ class Oid4vciWalletInteractionProtocolAdapter(
         private const val CREDENTIAL_OFFER_SCHEME: String = "openid-credential-offer://"
         const val ADAPTER_ID: String = "oid4vci"
         const val SECURITY_OPERATION_BINDING_PRIVATE_KEY: String = "security_operation_binding"
+
+        /** Whether the listed approval being asked for is the Interactive Authorization presentation's. */
+        internal const val NESTED_PRESENTATION_APPROVAL_PRIVATE_KEY: String = "iae_presentation_approval"
+        internal const val NESTED_PRESENTATION_APPROVAL_PENDING: String = "pending"
+        internal const val NESTED_PRESENTATION_APPROVAL_DONE: String = "approved"
+        internal const val NESTED_PRESENTATION_OPERATIONS_PRIVATE_KEY: String = "iae_presentation_operations"
         const val DIGITAL_CREDENTIAL_PROTOCOL: String = "openid4vci-v1"
 
         /**
@@ -1061,7 +1199,13 @@ private suspend fun WalletInteractionContext.resolveIssuerAuthentication(
         trustAuthentication != null && admittedTrust == null -> null
         trustAuthentication != null && policyResult != null && policyAuthentication == null -> null
         admittedTrust != null && policyAuthentication != null ->
-            admittedTrust.takeIf { it.issuer == policyAuthentication.issuer && it.trustedJwks == policyAuthentication.trustedJwks }
+            admittedTrust.takeIf {
+                it.issuer == policyAuthentication.issuer &&
+                    it.credentialIssuer == policyAuthentication.credentialIssuer &&
+                    it.trustedJwks == policyAuthentication.trustedJwks &&
+                    it.credentialIssuerPublicKeys?.map { key -> generateJwkThumbprint(key.toPublicKey()) }?.toSet() ==
+                    policyAuthentication.credentialIssuerPublicKeys?.map { key -> generateJwkThumbprint(key.toPublicKey()) }?.toSet()
+            }
         admittedTrust != null -> admittedTrust
         else -> policyAuthentication
     }

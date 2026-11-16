@@ -83,6 +83,8 @@ enum class IdentifierMethodDefaults : IIdentifierMethod {
     ENTITY_ID,
     OIDC_DISCOVERY,
     JWKS_URL,
+    /** W3C Controller Integrity Document verification-method resolution. */
+    CID,
 
     /** RFC 7800 Confirmation (cnf) claim - contains kid, jwk, or jku for holder binding */
     CNF,

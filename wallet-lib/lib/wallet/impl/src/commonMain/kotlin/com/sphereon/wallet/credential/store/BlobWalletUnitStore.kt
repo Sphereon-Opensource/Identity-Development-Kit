@@ -22,6 +22,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.MetadataSearchQuery
 import com.sphereon.data.store.blob.PutOptions
 import com.sphereon.data.store.party.model.IdentifierType
@@ -71,7 +72,10 @@ private const val ROLE_STORAGE_PROFILE = "storage-profile"
 @ContributesBinding(SessionScope::class, binding = binding<WalletUnitStore>())
 class BlobWalletUnitStore(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : WalletUnitStore {
+    private fun walletStoreId(): String = storeIds.requireStoreId(WALLET_STORE_ID_KEY)
+
     private val holderVerificationMethodRegistrationMutex = Mutex()
 
     override suspend fun putWalletUnit(
@@ -101,7 +105,7 @@ class BlobWalletUnitStore(
     }
 
     override suspend fun getWalletUnit(walletUnitId: String): IdkResult<WalletUnitProfile?, IdkError> {
-        val result = blobService.getBlob(BlobInfo(path = walletUnitPath(walletUnitId)))
+        val result = blobService.getBlob(BlobInfo(storeId = walletStoreId(), path = walletUnitPath(walletUnitId)))
         return if (result.isOk) {
             val instance = walletUnitJson.decodeFromString<WalletUnitProfile>(result.value.data.decodeToString())
             Ok(instance.takeIf { it.id == walletUnitId })
@@ -121,7 +125,7 @@ class BlobWalletUnitStore(
 
         holderVerificationMethodRegistrationMutex.lock()
         try {
-            val capabilities = blobService.getCapabilities()
+            val capabilities = blobService.getCapabilities(walletStoreId())
             if (!capabilities.supportsConditionalWrites || (!capabilities.supportsEtag && !capabilities.supportsRevisions)) {
                 return Err(
                     IdkError.fromString(
@@ -134,7 +138,7 @@ class BlobWalletUnitStore(
             repeat(HOLDER_VERIFICATION_METHOD_REGISTRATION_MAX_ATTEMPTS) {
                 val resolved =
                     blobService
-                        .getBlob(BlobInfo(path = walletUnitPath(walletUnitId)))
+                        .getBlob(BlobInfo(storeId = walletStoreId(), path = walletUnitPath(walletUnitId)))
                         .getOrElse { return Err(it) }
                 val current = walletUnitJson.decodeFromString<WalletUnitProfile>(resolved.data.decodeToString())
                 if (current.id != walletUnitId) {
@@ -197,7 +201,7 @@ class BlobWalletUnitStore(
     }
 
     override suspend fun getStorageProfile(walletUnitId: String): IdkResult<StorageProfile?, IdkError> {
-        val result = blobService.getBlob(BlobInfo(path = walletStorageProfilePath(walletUnitId)))
+        val result = blobService.getBlob(BlobInfo(storeId = walletStoreId(), path = walletStorageProfilePath(walletUnitId)))
         return if (result.isOk) {
             val profile = walletUnitJson.decodeFromString<StorageProfile>(result.value.data.decodeToString())
             Ok(profile.takeIf { it.walletUnitId == walletUnitId })
@@ -209,7 +213,7 @@ class BlobWalletUnitStore(
     override suspend fun listWalletUnits(includeArchived: Boolean): IdkResult<List<WalletUnitProfile>, IdkError> {
         val findResult =
             blobService.findByMetadata(
-                info = BlobInfo(),
+                info = BlobInfo(storeId = walletStoreId()),
                 query =
                     MetadataSearchQuery(
                         pathPrefix = walletUnitRootPrefix(),
@@ -269,12 +273,13 @@ class BlobWalletUnitStore(
             id = "$walletUnitId:local",
             walletUnitId = walletUnitId,
             mode = WalletStorageMode.LOCAL,
-            localStoreRef = StoreRef(id = blobService.defaultStoreId(), type = "blob"),
+            localStoreRef = StoreRef(id = walletStoreId(), type = "blob"),
             encryptionPolicyId = "wallet-local-default",
         )
 
     private fun walletUnitBlobInfo(walletInstance: WalletUnitProfile): BlobInfo =
         BlobInfo(
+            storeId = walletStoreId(),
             path = walletUnitPath(walletInstance.id),
             contentType = WALLET_UNIT_CONTENT_TYPE,
             metadata =
@@ -287,6 +292,7 @@ class BlobWalletUnitStore(
 
     private fun storageProfileBlobInfo(storageProfile: StorageProfile): BlobInfo =
         BlobInfo(
+            storeId = walletStoreId(),
             path = walletStorageProfilePath(storageProfile.walletUnitId),
             contentType = STORAGE_PROFILE_CONTENT_TYPE,
             metadata =

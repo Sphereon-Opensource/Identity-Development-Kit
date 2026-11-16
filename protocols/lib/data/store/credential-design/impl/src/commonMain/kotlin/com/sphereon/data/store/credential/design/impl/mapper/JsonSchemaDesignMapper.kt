@@ -34,39 +34,54 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.uuid.Uuid
 
 class JsonSchemaDesignMapper {
+    private companion object {
+        const val MAX_HINT_DEPTH = 32
+        const val MAX_HINT_COUNT = 10_000
+    }
+
     fun deriveHints(schema: JsonObject): DerivedRenderHintsRecord {
         val hints = mutableListOf<FieldRenderHint>()
+        if (schema.containsKey("$" + "ref") || schema.containsKey("$" + "dynamicRef")) return emptyHints()
         val properties = schema["properties"]?.jsonObject ?: return emptyHints()
 
-        for ((name, propElement) in properties) {
-            val prop = propElement.jsonObject
-            val path: DesignClaimPath = listOf(ClaimPathSegment.Property(name))
+        // This is a bounded projection of explicitly present local schema nodes, not a
+        // schema validator or a resolver. References are left opaque and never fetched.
+        fun visit(prop: JsonObject, path: DesignClaimPath, depth: Int) {
+            require(depth <= MAX_HINT_DEPTH) { "JSON Schema hint nesting exceeds $MAX_HINT_DEPTH" }
+            require(hints.size < MAX_HINT_COUNT) { "JSON Schema hint count exceeds $MAX_HINT_COUNT" }
+            if (prop.containsKey("$" + "ref") || prop.containsKey("$" + "dynamicRef")) {
+                hints.add(FieldRenderHint(path = path, valueKind = ClaimValueKind.UNKNOWN))
+                return
+            }
             val type = prop["type"]?.jsonPrimitive?.contentOrNull
             val format = prop["format"]?.jsonPrimitive?.contentOrNull
             val contentMediaType = prop["contentMediaType"]?.jsonPrimitive?.contentOrNull
             val contentEncoding = prop["contentEncoding"]?.jsonPrimitive?.contentOrNull
             val minItems = prop["minItems"]?.jsonPrimitive?.intOrNull
             val maxItems = prop["maxItems"]?.jsonPrimitive?.intOrNull
-
             val valueKind = deriveValueKind(type, format, contentMediaType, contentEncoding)
-            val widgetHint = deriveWidgetHint(valueKind, prop)
-
-            hints.add(
-                FieldRenderHint(
-                    path = path,
-                    valueKind = valueKind,
-                    widgetHint = widgetHint,
-                    formatHint = format,
-                    contentMediaType = contentMediaType,
-                    contentEncoding = contentEncoding,
-                    cardinality =
-                        if (minItems != null || maxItems != null) {
-                            ClaimCardinality(min = minItems, max = maxItems)
-                        } else {
-                            null
-                        },
-                ),
-            )
+            hints.add(FieldRenderHint(
+                path = path,
+                valueKind = valueKind,
+                widgetHint = deriveWidgetHint(valueKind, prop),
+                formatHint = format,
+                contentMediaType = contentMediaType,
+                contentEncoding = contentEncoding,
+                cardinality = if (minItems != null || maxItems != null) ClaimCardinality(min = minItems, max = maxItems) else null,
+            ))
+            // Only recurse through explicit object properties and array item schemas; do
+            // not resolve refs, infer a missing type, or flatten indices into properties.
+            if (type == "object") {
+                (prop["properties"] as? JsonObject)?.forEach { (name, child) ->
+                    (child as? JsonObject)?.let { visit(it, path + ClaimPathSegment.Property(name), depth + 1) }
+                }
+            }
+            if (type == "array") {
+                (prop["items"] as? JsonObject)?.let { visit(it, path + ClaimPathSegment.AnyArrayElement, depth + 1) }
+            }
+        }
+        for ((name, propElement) in properties) {
+            visit(propElement.jsonObject, listOf(ClaimPathSegment.Property(name)), 1)
         }
 
         return DerivedRenderHintsRecord(
@@ -117,14 +132,13 @@ class JsonSchemaDesignMapper {
         contentMediaType: String?,
         contentEncoding: String?,
     ): ClaimValueKind {
-        if (contentEncoding == "base64") {
-            return ClaimValueKind.BINARY
-        }
-        if (contentMediaType?.startsWith("image/") == true) {
-            return ClaimValueKind.IMAGE
-        }
-        if (contentMediaType == "text/markdown") {
-            return ClaimValueKind.MARKDOWN
+        // Content annotations describe encoded string instances, not object/array shape.
+        // Keep image specificity when base64 is present so the existing IMAGE widget is
+        // selected; encoding is retained separately for the bounded media consumer.
+        if (type == "string") {
+            if (contentMediaType?.startsWith("image/") == true) return ClaimValueKind.IMAGE
+            if (contentEncoding == "base64") return ClaimValueKind.BINARY
+            if (contentMediaType == "text/markdown") return ClaimValueKind.MARKDOWN
         }
 
         return when (type) {

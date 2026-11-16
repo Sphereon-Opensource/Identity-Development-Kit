@@ -22,7 +22,6 @@ import com.sphereon.oauth2.server.authorization.model.IaeErrors
 import com.sphereon.oauth2.server.authorization.model.IaeInteractionRequiredResponse
 import com.sphereon.oauth2.server.authorization.model.IaeInteractionTypes
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -31,24 +30,24 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
-import kotlin.test.assertTrue
 
 /**
- * Verifies the wire format for all IAE response types.
+ * Verifies the wire format for all Interactive Authorization response types.
  *
- * OID4VCI 1.1 Section 6 defines the exact JSON field names. These tests guard against
- * accidental drift between Kotlin property names and the serialized wire names.
+ * OID4VCI 1.1 Interactive Authorization builds on OAuth 2.0 for First-Party Applications
+ * (draft-ietf-oauth-first-party-apps-04). These tests pin the exact JSON members so Kotlin
+ * property names cannot drift from the wire names.
  */
 class IaeModelSerializationTest {
+    // Same configuration as the IAE HTTP endpoint, so the tests pin what goes on the wire.
     private val json =
         Json {
+            prettyPrint = false
             ignoreUnknownKeys = true
-            // Default values (e.g. status fields) must be encoded for spec-compliant wire format
-            encodeDefaults = true
         }
 
     // -------------------------------------------------------------------------
-    // 1. IaeInteractionRequiredResponse — VP presentation variant
+    // 1. IaeInteractionRequiredResponse — OpenID4VP presentation variant
     // -------------------------------------------------------------------------
 
     @Test
@@ -57,68 +56,48 @@ class IaeModelSerializationTest {
             JsonObject(
                 mapOf(
                     "response_type" to JsonPrimitive("vp_token"),
-                    "response_mode" to JsonPrimitive("iae_post"),
+                    "response_mode" to JsonPrimitive("ia_post"),
                     "nonce" to JsonPrimitive("test-nonce-abc"),
                 ),
             )
         val response =
             IaeInteractionRequiredResponse(
-                type = IaeInteractionTypes.OPENID4VP_PRESENTATION,
+                interactionTypeRequired = IaeInteractionTypes.OPENID4VP_PRESENTATION,
                 authSession = "auth-session-token-xyz",
                 openid4vpRequest = vpRequest,
             )
 
         val encoded = json.encodeToString(IaeInteractionRequiredResponse.serializer(), response)
-        val decoded = json.parseToJsonElement(encoded).jsonObject
 
         assertEquals(
-            "require_interaction",
-            decoded["status"]?.jsonPrimitive?.content,
-            "status field must be 'require_interaction'",
+            json.parseToJsonElement(
+                """
+                {
+                  "error": "insufficient_authorization",
+                  "interaction_type_required": "urn:openid:dcp:ia:openid4vp_presentation",
+                  "auth_session": "auth-session-token-xyz",
+                  "openid4vp_request": {
+                    "response_type": "vp_token",
+                    "response_mode": "ia_post",
+                    "nonce": "test-nonce-abc"
+                  }
+                }
+                """.trimIndent(),
+            ),
+            json.parseToJsonElement(encoded),
+            "Interaction Required Response must carry exactly error, interaction_type_required, auth_session and openid4vp_request",
         )
-        assertEquals(
-            IaeInteractionTypes.OPENID4VP_PRESENTATION,
-            decoded["type"]?.jsonPrimitive?.content,
-            "type field must match OPENID4VP_PRESENTATION URN",
-        )
-        assertEquals(
-            "auth-session-token-xyz",
-            decoded["auth_session"]?.jsonPrimitive?.content,
-            "auth_session must use snake_case wire name",
-        )
-        val openid4vpRequestElem = decoded["openid4vp_request"]
-        assertTrue(
-            openid4vpRequestElem != null && openid4vpRequestElem != JsonNull,
-            "openid4vp_request must be present and non-null for VP presentation",
-        )
-        val requestUriElem = decoded["request_uri"]
-        assertTrue(
-            requestUriElem == null || requestUriElem == JsonNull,
-            "request_uri must be absent or null for VP presentation",
-        )
-        val expiresInElem = decoded["expires_in"]
-        assertTrue(
-            expiresInElem == null || expiresInElem == JsonNull,
-            "expires_in must be absent or null for VP presentation",
-        )
-
-        // Check nested VP request fields
-        val vpObj = decoded["openid4vp_request"]?.jsonObject
-        assertEquals("vp_token", vpObj?.get("response_type")?.jsonPrimitive?.content)
-        assertEquals("iae_post", vpObj?.get("response_mode")?.jsonPrimitive?.content)
-        assertEquals("test-nonce-abc", vpObj?.get("nonce")?.jsonPrimitive?.content)
     }
 
     // -------------------------------------------------------------------------
-    // 2. IaeInteractionRequiredResponse — redirect_to_web variant
+    // 2. IaeInteractionRequiredResponse — auth_via_web variant
     // -------------------------------------------------------------------------
 
     @Test
-    fun serializeInteractionRequiredRedirectToWeb() {
+    fun serializeInteractionRequiredAuthViaWeb() {
         val response =
             IaeInteractionRequiredResponse(
-                type = IaeInteractionTypes.REDIRECT_TO_WEB,
-                authSession = "auth-session-redirect-999",
+                interactionTypeRequired = IaeInteractionTypes.AUTH_VIA_WEB,
                 requestUri = "urn:ietf:params:oauth:request_uri:abc123",
                 expiresIn = 60,
             )
@@ -127,35 +106,34 @@ class IaeModelSerializationTest {
         val decoded = json.parseToJsonElement(encoded).jsonObject
 
         assertEquals(
-            "require_interaction",
-            decoded["status"]?.jsonPrimitive?.content,
-            "status must be 'require_interaction'",
+            json.parseToJsonElement(
+                """
+                {
+                  "error": "insufficient_authorization",
+                  "interaction_type_required": "urn:openid:dcp:ia:auth_via_web",
+                  "request_uri": "urn:ietf:params:oauth:request_uri:abc123",
+                  "expires_in": 60
+                }
+                """.trimIndent(),
+            ),
+            decoded,
+            "auth_via_web response must carry request_uri and expires_in",
         )
-        assertEquals(
-            IaeInteractionTypes.REDIRECT_TO_WEB,
-            decoded["type"]?.jsonPrimitive?.content,
-            "type must match REDIRECT_TO_WEB URN",
-        )
-        assertEquals(
-            "auth-session-redirect-999",
-            decoded["auth_session"]?.jsonPrimitive?.content,
-            "auth_session wire name must be snake_case",
-        )
-        assertEquals(
-            "urn:ietf:params:oauth:request_uri:abc123",
-            decoded["request_uri"]?.jsonPrimitive?.content,
-            "request_uri must be present for redirect_to_web",
-        )
-        assertEquals(
-            "60",
-            decoded["expires_in"]?.jsonPrimitive?.content,
-            "expires_in must be present and equal 60",
-        )
-        val openid4vpRequestElem2 = decoded["openid4vp_request"]
-        assertTrue(
-            openid4vpRequestElem2 == null || openid4vpRequestElem2 == JsonNull,
-            "openid4vp_request must be absent or null for redirect_to_web",
-        )
+        assertNull(decoded["auth_session"], "auth_via_web response must not carry an auth_session")
+        assertNull(decoded["openid4vp_request"], "auth_via_web response must not carry an openid4vp_request")
+    }
+
+    @Test
+    fun deserializeInteractionRequiredResponse() {
+        val decoded =
+            json.decodeFromString(
+                IaeInteractionRequiredResponse.serializer(),
+                """{"error":"insufficient_authorization","interaction_type_required":"urn:openid:dcp:ia:openid4vp_presentation","auth_session":"s-1","openid4vp_request":{"nonce":"n"}}""",
+            )
+        assertEquals(IaeErrors.INSUFFICIENT_AUTHORIZATION, decoded.error)
+        assertEquals(IaeInteractionTypes.OPENID4VP_PRESENTATION, decoded.interactionTypeRequired)
+        assertEquals("s-1", decoded.authSession)
+        assertNotNull(decoded.openid4vpRequest)
     }
 
     // -------------------------------------------------------------------------
@@ -164,20 +142,14 @@ class IaeModelSerializationTest {
 
     @Test
     fun serializeAuthorizationCodeResponse() {
-        val response = IaeAuthorizationCodeResponse(code = "SplxlOBeZQQYbYS6WxSbIA")
+        val response = IaeAuthorizationCodeResponse(authorizationCode = "SplxlOBeZQQYbYS6WxSbIA")
 
         val encoded = json.encodeToString(IaeAuthorizationCodeResponse.serializer(), response)
-        val decoded = json.parseToJsonElement(encoded).jsonObject
 
         assertEquals(
-            "ok",
-            decoded["status"]?.jsonPrimitive?.content,
-            "status must be 'ok'",
-        )
-        assertEquals(
-            "SplxlOBeZQQYbYS6WxSbIA",
-            decoded["code"]?.jsonPrimitive?.content,
-            "code field must be present",
+            json.parseToJsonElement("""{"authorization_code":"SplxlOBeZQQYbYS6WxSbIA"}"""),
+            json.parseToJsonElement(encoded),
+            "Authorization Code Response must carry exactly authorization_code",
         )
     }
 
@@ -214,7 +186,7 @@ class IaeModelSerializationTest {
 
     @Test
     fun roundTripAuthorizationCodeResponse() {
-        val original = IaeAuthorizationCodeResponse(code = "round-trip-code-42")
+        val original = IaeAuthorizationCodeResponse(authorizationCode = "round-trip-code-42")
         val encoded = json.encodeToString(IaeAuthorizationCodeResponse.serializer(), original)
         val decoded = json.decodeFromString(IaeAuthorizationCodeResponse.serializer(), encoded)
         assertEquals(original, decoded)

@@ -44,6 +44,7 @@ class AuthServerIntrospectTokenCommandImplTest {
         storage: TokenStorage,
         internalClients: Map<String, InternalClientConfig> = emptyMap(),
         opaqueInternalClientIds: Set<String> = emptySet(),
+        iaeGrantAuthorizer: com.sphereon.oauth2.server.authorization.command.IaeIntrospectionGrantAuthorizer? = null,
     ): AuthServerIntrospectTokenCommandImpl =
         AuthServerIntrospectTokenCommandImpl(
             execution = ctx.execution,
@@ -69,7 +70,43 @@ class AuthServerIntrospectTokenCommandImplTest {
                             opaqueInternalClientIds.contains(clientId),
                     )
                 },
+            iaeGrantAuthorizer = iaeGrantAuthorizer,
         )
+
+    @Test
+    fun introspect_onlyTheIssuerRoleReceivesTheInteractiveAuthorizationGrantFacts() =
+        runTest {
+            val token =
+                accessToken(clientId = "wallet").copy(
+                    additionalData =
+                        mapOf(
+                            com.sphereon.oauth2.server.authorization.command.IAE_GRANT_ID to "grant-0123456789abcdef",
+                            com.sphereon.oauth2.server.authorization.command.IAE_VERIFIED_CREDENTIAL_DIGEST to "digest",
+                            "authorization_details" to JsonPrimitive("details-marker"),
+                        ),
+                )
+            val clients =
+                mapOf(
+                    "issuer" to InternalClientConfig(clientId = "credential-issuer", clientSecret = "s1"),
+                    "resource" to InternalClientConfig(clientId = "other-resource-server", clientSecret = "s2"),
+                )
+            val authorizer = IssuerRoleIaeIntrospectionGrantAuthorizer { role -> clients[role]?.clientId }
+            val grantId = com.sphereon.oauth2.server.authorization.command.IAE_GRANT_ID
+
+            val issuer = command(FixedTokenStorage(token), clients, iaeGrantAuthorizer = authorizer)
+                .execute(IntrospectTokenArgs(token = "opaque-access", clientId = "credential-issuer")).value
+            assertEquals(JsonPrimitive("grant-0123456789abcdef"), issuer.additionalClaims[grantId])
+
+            val other = command(FixedTokenStorage(token), clients, iaeGrantAuthorizer = authorizer)
+                .execute(IntrospectTokenArgs(token = "opaque-access", clientId = "other-resource-server")).value
+            assertEquals(true, other.active)
+            assertEquals(null, other.additionalClaims[grantId], "another internal client never sees the grant")
+            assertEquals(JsonPrimitive("details-marker"), other.additionalClaims["authorization_details"])
+
+            val unbound = command(FixedTokenStorage(token), clients)
+                .execute(IntrospectTokenArgs(token = "opaque-access", clientId = "credential-issuer")).value
+            assertEquals(null, unbound.additionalClaims[grantId], "without an authorizer nobody sees the grant")
+        }
 
     private fun accessToken(clientId: String): AccessTokenData {
         val now = Clock.System.now()

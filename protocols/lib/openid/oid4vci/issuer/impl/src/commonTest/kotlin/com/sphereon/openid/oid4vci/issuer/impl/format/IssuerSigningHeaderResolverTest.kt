@@ -10,14 +10,74 @@ import com.sphereon.crypto.core.x509.certificateChainFromPem
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertNull
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class IssuerSigningHeaderResolverTest {
+    @Test
+    fun embeddedJwkUsesOnlyConfiguredKmsPublicKeyMaterial() = runTest {
+        val key = CERTIFICATE_JWK.copy(d = "private-d", p = "private-p", q = "private-q", k = "secret")
+        val result = resolveIssuerSigningHeader(
+            kms = TestKmsMock().also { it.putTestJwk("issuer-signing", key) },
+            issuerKeyIdResolver = NoDidResolver,
+            keyAlias = "issuer-signing",
+            mode = SigningKeyMode.fromConfig("jwk"),
+            signingVerificationMethodId = null,
+        )
+
+        assertTrue(result.isOk)
+        val header = result.getOrThrow()!!
+        val publicKey = header.getValue("jwk").jsonObject
+        assertEquals(setOf("jwk"), header.keys)
+        assertEquals(setOf("kty", "crv", "x", "y"), publicKey.keys)
+        assertEquals(key.x, publicKey.getValue("x").jsonPrimitive.content)
+        assertEquals(key.y, publicKey.getValue("y").jsonPrimitive.content)
+        for (privateMember in listOf("d", "p", "q", "dp", "dq", "qi", "oth", "k")) {
+            assertNull(publicKey[privateMember])
+        }
+    }
+
+    @Test
+    fun embeddedJwkMissingKmsKeyFailsClosed() = runTest {
+        val result = resolveIssuerSigningHeader(
+            TestKmsMock(), NoDidResolver, "missing", SigningKeyMode.fromConfig("jwk"), null,
+        )
+        assertTrue(result.isErr)
+        assertEquals("signing_key_material_unavailable", result.error.code)
+    }
+
+    @Test
+    fun embeddedJwkRejectsSymmetricAndMalformedPublicMaterial() = runTest {
+        for (key in listOf(
+            Jwk(kty = JwaKeyType.oct, k = "c2VjcmV0"),
+            Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256),
+            Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "AQ", y = "Ag"),
+            Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "!not-base64!", y = "!not-base64!"),
+        )) {
+            val result = resolveIssuerSigningHeader(
+                TestKmsMock().also { it.putTestJwk("issuer-signing", key) },
+                NoDidResolver, "issuer-signing", SigningKeyMode.fromConfig("jwk"), null,
+            )
+            assertTrue(result.isErr)
+            assertEquals("signing_key_material_unavailable", result.error.code)
+        }
+    }
+
+    @Test
+    fun embeddedJwkConfigIsCaseInsensitiveAndOtherModesRemainSelectable() {
+        assertEquals(SigningKeyMode.fromConfig("jwk"), SigningKeyMode.fromConfig("JWK"))
+        assertEquals(SigningKeyMode.Did("jwk"), SigningKeyMode.fromConfig("did:jwk"))
+        assertEquals(SigningKeyMode.X5c, SigningKeyMode.fromConfig("x5c"))
+        assertEquals(SigningKeyMode.JwkThumbprint, SigningKeyMode.fromConfig("jwk-thumbprint"))
+        assertEquals(SigningKeyMode.None, SigningKeyMode.fromConfig(null))
+    }
+
     @Test
     fun configuredX5cIsUsedWhenKmsHasNoChain() = runTest {
         val configured = certificateChainFromPem(CERTIFICATE_PEM).map { it.derToBase64() }.toTypedArray()

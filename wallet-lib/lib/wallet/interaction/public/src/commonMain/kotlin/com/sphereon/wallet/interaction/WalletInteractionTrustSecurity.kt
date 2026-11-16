@@ -11,9 +11,11 @@
 package com.sphereon.wallet.interaction
 
 import kotlinx.serialization.SerialName
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import com.sphereon.crypto.core.jose.Jwk
 
 interface WalletCounterpartyTrustResolver {
     suspend fun resolve(input: WalletCounterpartyTrustRequest): WalletCounterpartyTrustSummary
@@ -35,20 +37,38 @@ interface WalletCounterpartyTrustResolver {
 /**
  * The issuer-authentication material resolved for a concrete counterparty.  This is deliberately
  * separate from [WalletCounterpartyTrustSummary]: a trust decision is presentation/UI state,
- * while this immutable result is the cryptographic input used when an issued JWT VC is accepted.
- * Embedded `jwk`/`x5c` headers are never copied into this object by the wallet.
+ * while this immutable result is the cryptographic input used when an issued credential is accepted.
+ * [WalletIssuerAuthenticationResult.issuer] identifies the OID4VCI counterparty; the trusted
+ * source may explicitly bind its signed credential identity through [WalletIssuerAuthenticationResult.credentialIssuer].
+ * Embedded `jwk`/`x5c` headers and received claims never populate this object.
  */
 @Serializable
 data class WalletIssuerAuthenticationResult(
     val issuer: String,
     val trustedJwks: JsonObject,
     val provenance: List<WalletIssuerAuthenticationProvenance>,
+    /** Admitted public issuer keys for CID Data Integrity; JOSE continues to use only [trustedJwks]. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val credentialIssuerPublicKeys: List<Jwk>? = null,
+    /** Exact credential `iss` authorized by this source; [issuer] remains the OID4VCI counterparty. */
+    val credentialIssuer: String = issuer,
 ) {
     init {
         require(issuer.isNotBlank()) { "wallet_issuer_authentication_issuer_blank" }
         val keys = trustedJwks["keys"]
-        require(keys is JsonArray && keys.isNotEmpty() && keys.all { it is JsonObject }) {
+        val issuerPublicKeys = credentialIssuerPublicKeys
+        require(keys is JsonArray && (keys.isNotEmpty() || !issuerPublicKeys.isNullOrEmpty()) && keys.all { it is JsonObject }) {
             "wallet_issuer_authentication_trusted_jwks_empty_or_invalid"
+        }
+        issuerPublicKeys?.let { publicKeys ->
+            require(publicKeys.isNotEmpty()) { "wallet_issuer_authentication_di_public_keys_empty" }
+            publicKeys.forEach { key ->
+                require(
+                    key.d == null && key.p == null && key.q == null && key.dP == null && key.dQ == null &&
+                        key.qInv == null && key.k == null && key.x5c == null && key.x5t == null &&
+                        key.x5u == null && key.x5t_S256 == null,
+                ) { "wallet_issuer_authentication_di_key_must_be_public" }
+            }
         }
         require(provenance.isNotEmpty()) { "wallet_issuer_authentication_provenance_empty" }
     }
@@ -82,6 +102,13 @@ interface WalletIssuerAuthenticationResolver {
 data class WalletIssuerAuthenticationRequest(
     val counterparty: WalletCounterpartySummary,
     val protocol: WalletProtocol,
+    /**
+     * For a credential issued under a DID: the Entity Identifier the credential names as its Issuer's OpenID Federation
+     * entity (the SD-JWT VC `fed` claim, DIIP v5 Appendix B). It is unverified input that only selects where admitted keys
+     * may come from: a resolver may admit the DID with that entity's `vc_issuer` keys when its Trust Chain resolves to an
+     * admitted Trust Anchor and the DID has no admitted material of its own. Null when the credential names none.
+     */
+    val federationEntity: String? = null,
 )
 
 interface WalletTrustPolicy {
@@ -145,6 +172,12 @@ data class WalletCounterpartyTrustRequest(
     val hints: Map<String, String> = emptyMap(),
     /** The authenticated OID4VP client identifier of a verifier; null when the request carried no validated identity. */
     val clientAuthentication: WalletCounterpartyClientAuthentication? = null,
+    /**
+     * Certificate chain (base64 DER as in a JOSE `x5c` header, leaf first) of a seal the
+     * counterparty applied to a credential received out of band, such as a sealed credential file.
+     * Empty when the counterparty is not identified by a seal certificate.
+     */
+    val certificateChain: List<String> = emptyList(),
 )
 
 /**
@@ -202,11 +235,15 @@ data class WalletTrustChainHop(
 }
 
 @Serializable
+data class WalletVerifiedTrustMark(val type: String, val issuer: String, val subject: String, val logoUri: String? = null, val displayName: String? = null, val issuerDisplayName: String? = null)
+
+@Serializable
 data class WalletTrustChain(
     val hops: List<WalletTrustChainHop>,
     val links: WalletTrustChainLinks,
     /** Verified trust mark types the counterparty holds under the chain's anchor. */
     val trustMarks: List<String> = emptyList(),
+    val verifiedMarks: List<WalletVerifiedTrustMark> = emptyList(),
 ) {
     init {
         require(hops.isNotEmpty()) { "wallet_trust_chain_hops_empty" }
@@ -303,6 +340,8 @@ data class WalletCounterpartyTrustSummary(
     val organisation: WalletCounterpartyOrganisation? = null,
     /** Immutable key-binding result used by receive-time JWT VC verification. */
     val issuerAuthentication: WalletIssuerAuthenticationResult? = null,
+    /** The authenticated client identity the evaluation used, including a request object `x5c` chain. */
+    val clientAuthentication: WalletCounterpartyClientAuthentication? = null,
 )
 
 @Serializable
@@ -388,7 +427,16 @@ data class WalletSecurityGateRequest(
      * approval covers exactly these signatures and [keyRef] and [operationHash] are not used.
      */
     val operations: List<WalletApprovalOperation> = emptyList(),
+    /**
+     * The protocol operation the holder approves, such as [WalletSecurityOperation.PRESENT_CREDENTIALS]. A custody
+     * overlay replaces [operation] with the step that unlocks the key (remote key authorization, a local HSM unlock),
+     * so this keeps what the approval is for; a challenge states it as [WALLET_SECURITY_PURPOSE_ARGUMENT].
+     */
+    val purpose: WalletSecurityOperation? = null,
 )
+
+/** The challenge argument naming the protocol operation an approval is for, as a [WalletSecurityOperation] name. */
+const val WALLET_SECURITY_PURPOSE_ARGUMENT: String = "purpose"
 
 /**
  * What a security challenge is authorizing. Names what is presented, never the OID4VP flow.

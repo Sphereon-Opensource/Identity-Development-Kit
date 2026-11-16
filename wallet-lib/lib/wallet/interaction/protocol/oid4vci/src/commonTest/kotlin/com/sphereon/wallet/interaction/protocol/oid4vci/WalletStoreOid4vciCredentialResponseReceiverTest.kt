@@ -38,6 +38,10 @@ import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.cose.CoseKeyJson
 import com.sphereon.crypto.core.cose.CoseKeyTypeEnum
 import com.sphereon.crypto.core.cose.CoseSign1
+import com.sphereon.crypto.core.jose.JwaCurve
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.generateJwkThumbprint
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.JwsJsonGeneralWithIdentifiers
@@ -45,6 +49,7 @@ import com.sphereon.crypto.jose.jws.JwsValidationResult
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.data.store.blob.BlobStore
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.DefaultTempUrlPolicy
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.impl.BlobStoreService
@@ -87,6 +92,7 @@ import com.sphereon.openid.oid4vci.holder.ResolvedCredentialOffer
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerificationArgs
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerificationResult
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerifier
+import com.sphereon.openid.oid4vp.verifier.AuthenticatedDataIntegrityProof
 import com.sphereon.sdjwt.vc.command.VerifySdJwtVcCommand
 import com.sphereon.wallet.credential.BodyStorageKind
 import com.sphereon.wallet.credential.BodyStorageRef
@@ -113,6 +119,12 @@ import com.sphereon.wallet.WalletHolderVerificationMethodResolver
 import com.sphereon.wallet.credential.WalletHolderIdentifierKind
 import com.sphereon.wallet.credential.WalletHolderVerificationMethod
 import com.sphereon.wallet.credential.store.BlobWalletCredentialStore
+import com.sphereon.wallet.credential.CredentialReceiptChannel
+import com.sphereon.wallet.credential.ProfileValidationLevel
+import com.sphereon.wallet.credential.RecognisedCredentialProfile
+import com.sphereon.wallet.interaction.WalletCredentialPreview
+import com.sphereon.crypto.core.generic.DigestAlg
+import com.sphereon.crypto.core.generic.hash
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.credential.store.WalletCredentialBodyProtector
 import com.sphereon.wallet.credential.store.WalletCredentialProtectedDocumentRole
@@ -134,6 +146,8 @@ import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -143,6 +157,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -154,6 +169,17 @@ internal fun buildTestSdJwt(payloadJson: String): String {
     val header = """{"alg":"ES256","typ":"dc+sd-jwt"}""".encodeToByteArray().encodeToBase64Url()
     val payload = payloadJson.encodeToByteArray().encodeToBase64Url()
     return "$header.$payload.fakesig~"
+}
+
+/** A `vc+sd-jwt`: the VCDM 2.0 document as JWT payload with the subject claim `degree` behind an `_sd` digest. */
+internal fun buildTestVcSdJwt(issuer: String): String {
+    val disclosure = com.sphereon.sdjwt.Disclosure.objectProperty(com.sphereon.sdjwt.DeterministicSaltProvider("receiver"), "degree", JsonPrimitive("BSc"))
+    val digest = com.sphereon.sdjwt.DisclosureDigest.calculateDigest(disclosure.encoded)
+    val header = """{"alg":"ES256","typ":"vc+sd-jwt","cty":"vc"}""".encodeToByteArray().encodeToBase64Url()
+    val payload =
+        """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],"issuer":"$issuer","iss":"$issuer","validFrom":"2026-01-01T00:00:00Z","credentialSubject":{"id":"did:example:v2-holder","_sd":["$digest"]},"_sd_alg":"sha-256"}"""
+            .encodeToByteArray().encodeToBase64Url()
+    return "$header.$payload.fakesig~${disclosure.encoded}~"
 }
 
 internal fun buildTestCompactJwt(payloadJson: String): String {
@@ -221,6 +247,14 @@ internal fun buildTestMdocCredential(doctype: String): String {
  * [TestPassThroughWalletIdentityResolver], plus a caller-supplied verification command which
  * defaults to an always-accepting fake.
  */
+
+/** Explicit admitted issuer material for receipt unit tests whose crypto seam is controlled. */
+private fun receiverTestIssuerAuthentication() = WalletIssuerAuthenticationResult(
+    issuer = "https://issuer.example",
+    trustedJwks = Json.parseToJsonElement("""{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","kid":"issuer-key"}]}""").jsonObject,
+    provenance = listOf(WalletIssuerAuthenticationProvenance("pinned-jwks", "issuer-policy")),
+)
+
 private fun testAcceptance(
     verify: VerifySdJwtVcCommand = FakeVerifySdJwtVcCommand(accept = true),
     verifyJws: VerifyJwsCommand? = ReceiverVerifyJwsCommand,
@@ -232,6 +266,39 @@ private fun testAcceptance(
         subjectExtractor = CredentialSubjectExtractorImpl(),
         identityResolver = TestPassThroughWalletIdentityResolver,
         vcdmDataIntegrityVerifier = vcdmDataIntegrityVerifier,
+    )
+
+private fun receiverTestIssuerAuthentication(issuer: String): Pair<WalletIssuerAuthenticationResult, String> {
+    val publicJwk = Jwk(
+        kty = JwaKeyType.OKP,
+        crv = JwaCurve.Ed25519,
+        x = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+    )
+    val reference = "$issuer#key-${generateJwkThumbprint(publicJwk)}"
+    val authentication = WalletIssuerAuthenticationResult(
+        issuer = issuer,
+        trustedJwks = Json.parseToJsonElement(
+            """{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"$reference"}]}""",
+        ).jsonObject,
+        provenance = listOf(WalletIssuerAuthenticationProvenance("pinned-jwks", "receiver-test-issuer")),
+    )
+    return authentication to reference
+}
+
+private fun receiverTestAuthenticatedProof(method: String, controller: String) =
+    AuthenticatedDataIntegrityProof(
+        verificationMethod = method,
+        authenticatedController = controller,
+        proofPurpose = ProofPurpose.ASSERTION_METHOD,
+    )
+
+private fun receiverTestDidAuthentication(issuer: String): WalletIssuerAuthenticationResult =
+    WalletIssuerAuthenticationResult(
+        issuer = issuer,
+        trustedJwks = Json.parseToJsonElement(
+            """{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"$issuer#assertion"}]}""",
+        ).jsonObject,
+        provenance = listOf(WalletIssuerAuthenticationProvenance("did.assertionMethod", issuer)),
     )
 
 /** Controlled cryptographic seam for receiver unit tests; compact-JWS shape alone is not trusted. */
@@ -272,6 +339,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver =
                 WalletStoreOid4vciCredentialResponseReceiver(
@@ -424,14 +492,100 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 )
 
             assertEquals(1, previews.size)
-            assertEquals(CredentialFormat.JWT_VC_JSON_LD.value, previews.single().format)
+            assertEquals(CredentialFormat.VC_JWT.value, previews.single().format)
             val metadata = credentialStore.listMetadata(WALLET_UNIT_ID, CredentialMetadataFilter(credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID)).getOrThrow().single()
-            assertEquals(CredentialFormat.JWT_VC_JSON_LD, metadata.format)
-            assertTrue(metadata.credentialTypeRefs.any { it.value == "EmployeeCredential" && it.format == CredentialFormat.JWT_VC_JSON_LD })
+            assertEquals(CredentialFormat.VC_JWT, metadata.format)
+            assertTrue(metadata.credentialTypeRefs.any { it.value == "EmployeeCredential" && it.format == CredentialFormat.VC_JWT })
             val stored = credentialStore.getCredential(WALLET_UNIT_ID, metadata.credentialRecordId).getOrThrow()
             assertNotNull(stored)
             assertEquals(rawCredential, stored.instances.single().raw)
             assertEquals(listOf("did:example:v2-holder"), stored.subjectRefs.map { it.value })
+            val receipt = assertNotNull(stored.instances.single().receipt)
+            assertEquals(sha256Hex(rawCredential), receipt.sha256)
+            assertEquals(CredentialReceiptChannel.OID4VCI, receipt.channel)
+            assertEquals(CREDENTIAL_CONFIGURATION_ID, receipt.credentialConfigurationId)
+            assertNull(receipt.profile, "an EmployeeCredential claims no known public profile")
+        }
+
+    @Test
+    fun receiverStoresAVcPlusSdJwtUnderItsOwnFormatWithTheIssuedBytesAndRefusesVcPlusCose() =
+        runTest {
+            val credentialStore =
+                BlobWalletCredentialStore(
+                    blobService = createOid4vciReceiverTestBlobService(),
+                    credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
+                )
+            val resolver =
+                WalletHolderVerificationMethodResolver { _, _ ->
+                    WalletHolderVerificationMethod(
+                        value = "https://wallet.example/jwks#holder-vcsdjwt",
+                        controller = "https://wallet.example/holders/vcsdjwt",
+                        kind = WalletHolderIdentifierKind.JWKS_KID,
+                        signingAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                    )
+                }
+            val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance(), resolver)
+            val privateStore = ReceiverTestPrivateSessionStore()
+            val sessionId = WalletInteractionSessionId("oid4vci-receiver-vc-sd-jwt-test")
+            privateStore.put(
+                sessionId,
+                WalletInteractionPrivateSessionData(
+                    namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    values =
+                        oid4vciStateValues(
+                            Oid4vciPrivateSessionState(
+                                credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID,
+                                holderKeyAliases = listOf("wallet-holder-key-vcsdjwt"),
+                            ),
+                        ),
+                ),
+            )
+            val context =
+                WalletInteractionContext(
+                    sessionId = sessionId,
+                    walletUnitId = WALLET_UNIT_ID,
+                    executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                    privateSessionStore = privateStore,
+                )
+            val state =
+                WalletInteractionState(
+                    sessionId = sessionId,
+                    walletUnitId = WALLET_UNIT_ID,
+                    status = WalletInteractionStatus.Completed,
+                    flowKind = WalletInteractionFlowKind.CredentialReceive,
+                    protocol = WalletProtocol.OID4VCI,
+                    adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    issuerAuthentication =
+                        WalletIssuerAuthenticationResult(
+                            issuer = "https://issuer.example",
+                            trustedJwks = Json.parseToJsonElement("""{"keys":[{"kty":"EC","crv":"P-256","x":"x","y":"y","kid":"issuer-vcsdjwt"}]}""").jsonObject,
+                            provenance = listOf(WalletIssuerAuthenticationProvenance("test", "vcsdjwt")),
+                        ),
+                )
+            val offer = resolvedVcdm20Offer(CredentialFormat.W3C_VC_SD_JWT)
+            val raw = buildTestVcSdJwt("https://issuer.example")
+
+            val previews = receiver.receiveCredentialResponse(context, state, offer, CredentialResponse(credentials = listOf(CredentialResponseItem(credential = JsonPrimitive(raw)))))
+
+            assertEquals(CredentialFormat.W3C_VC_SD_JWT.value, previews.single().format)
+            val metadata = credentialStore.listMetadata(WALLET_UNIT_ID, CredentialMetadataFilter(credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID)).getOrThrow().single()
+            assertEquals(CredentialFormat.W3C_VC_SD_JWT, metadata.format)
+            assertTrue(metadata.credentialTypeRefs.any { it.value == "EmployeeCredential" && it.format == CredentialFormat.W3C_VC_SD_JWT })
+            val stored = assertNotNull(credentialStore.getCredential(WALLET_UNIT_ID, metadata.credentialRecordId).getOrThrow())
+            assertEquals(raw, stored.instances.single().raw, "the issued compact SD-JWT is stored byte for byte")
+            assertEquals(listOf("did:example:v2-holder"), stored.subjectRefs.map { it.value })
+            assertEquals(sha256Hex(raw), assertNotNull(stored.instances.single().receipt).sha256)
+
+            // vc+cose is received only after its COSE_Sign1 verifies against the admitted issuer keys. This receiver has
+            // no COSE verifier and the value is no COSE_Sign1, so nothing is stored (genuine receipt: NativeVcCoseReceiptVerificationTest).
+            val coseOffer = resolvedVcdm20Offer(CredentialFormat.VC_COSE)
+            assertFailsWith<IllegalStateException> {
+                receiver.receiveCredentialResponse(context, state, coseOffer, CredentialResponse(credentials = listOf(CredentialResponseItem(credential = JsonPrimitive("AAAA")))))
+            }
+            assertTrue(
+                credentialStore.listMetadata(WALLET_UNIT_ID, CredentialMetadataFilter(formats = setOf(CredentialFormat.VC_COSE))).getOrThrow().isEmpty(),
+            )
         }
 
     @Test
@@ -444,6 +598,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val methodResolver = WalletHolderVerificationMethodResolver { _, _ ->
                 WalletHolderVerificationMethod(
@@ -543,6 +698,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val verifier = ReceiverRecordingVcdmDataIntegrityVerifier()
             val receiver =
@@ -585,6 +741,9 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
                     privateSessionStore = privateStore,
                 )
+            val (ldpIssuerAuthentication, verificationMethod) = receiverTestIssuerAuthentication("https://issuer.example")
+            verifier.authenticatedProofs =
+                mapOf(verificationMethod to receiverTestAuthenticatedProof(verificationMethod, "https://issuer.example"))
             val state =
                 WalletInteractionState(
                     sessionId = sessionId,
@@ -593,11 +752,11 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    issuerAuthentication = ldpIssuerAuthentication,
                 )
-            val rawCredential: JsonObject =
-                Json.parseToJsonElement(
-                    """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],"issuer":"https://issuer.example","validFrom":"2026-01-01T00:00:00Z","credentialSubject":{"id":"https://holder.example/subject","degree":"BSc"},"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-jcs-2022","proofPurpose":"assertionMethod","verificationMethod":"https://issuer.example/keys#assertion","created":"2026-08-26T10:00:00Z","proofValue":"zvalid"}}""",
-                ).jsonObject
+            val rawCredentialText =
+                """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],"issuer":"https://issuer.example","validFrom":"2026-01-01T00:00:00Z","credentialSubject":{"id":"https://holder.example/subject","degree":"BSc"},"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-jcs-2022","proofPurpose":"assertionMethod","verificationMethod":"$verificationMethod","created":"2026-08-26T10:00:00Z","proofValue":"zvalid"}}"""
+            val rawCredential: JsonObject = Json.parseToJsonElement(rawCredentialText).jsonObject
 
             val previews =
                 receiver.receiveCredentialResponse(
@@ -608,10 +767,11 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                         CredentialResponse(
                             credentials = listOf(CredentialResponseItem(credential = rawCredential)),
                         ),
+                    credentialResponseText = """{"credentials":[{"credential":$rawCredentialText}]}""",
                 )
 
             assertEquals(1, previews.size)
-            assertEquals(CredentialFormat.LDP_VC.value, previews.single().format)
+            assertEquals(CredentialFormat.VC.value, previews.single().format)
             assertEquals(rawCredential, verifier.lastArgs?.document)
             assertEquals(ProofPurpose.ASSERTION_METHOD, verifier.lastArgs?.expectedProofPurpose)
             val metadata =
@@ -619,14 +779,116 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     .listMetadata(WALLET_UNIT_ID, CredentialMetadataFilter(credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID))
                     .getOrThrow()
                     .single()
-            assertEquals(CredentialFormat.LDP_VC, metadata.format)
-            assertTrue(metadata.credentialTypeRefs.any { it.value == "EmployeeCredential" && it.format == CredentialFormat.LDP_VC })
+            assertEquals(CredentialFormat.VC, metadata.format)
+            assertTrue(metadata.credentialTypeRefs.any { it.value == "EmployeeCredential" && it.format == CredentialFormat.VC })
             val stored = credentialStore.getCredential(WALLET_UNIT_ID, metadata.credentialRecordId).getOrThrow()
             val nonNullStored = assertNotNull(stored)
-            assertEquals(rawCredential, Json.parseToJsonElement(assertNotNull(nonNullStored.instances.single().raw)).jsonObject)
+            assertEquals(rawCredentialText, nonNullStored.instances.single().raw)
             assertEquals("https://wallet.example/jwks#holder-1", nonNullStored.instances.single().holderKeyRef?.kid)
             assertEquals(listOf("https://holder.example/subject"), nonNullStored.subjectRefs.map { it.value })
         }
+
+    @Test
+    fun receiverAdmitsDidLdpIssuerIndependentlyOfHttpsOid4vciOffer() = runTest {
+        val did = "did:web:issuer.example"
+        val credentialStore = BlobWalletCredentialStore(
+            blobService = createOid4vciReceiverTestBlobService(),
+            credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+            storeIds = BlobStoreIdResolver { "memory" },
+        )
+        val verifier = ReceiverRecordingVcdmDataIntegrityVerifier().also {
+            it.authenticatedProofs = mapOf("$did#assertion" to receiverTestAuthenticatedProof("$did#assertion", did))
+        }
+        val holderMethodResolver = WalletHolderVerificationMethodResolver { _, _ ->
+            WalletHolderVerificationMethod(
+                value = "https://wallet.example/jwks#holder-did-ldp",
+                controller = "https://wallet.example/holders/did-ldp",
+                kind = WalletHolderIdentifierKind.JWKS_KID,
+                signingAlgorithm = SignatureAlgorithm.ED25519,
+            )
+        }
+        val privateStore = ReceiverTestPrivateSessionStore()
+        val sessionId = WalletInteractionSessionId("oid4vci-receiver-did-ldp-issuer-test")
+        privateStore.put(
+            sessionId,
+            WalletInteractionPrivateSessionData(
+                namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                values = oid4vciStateValues(
+                    Oid4vciPrivateSessionState(
+                        credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID,
+                        holderKeyAliases = listOf("wallet-holder-key-did-ldp"),
+                    ),
+                ),
+            ),
+        )
+        val requestedIssuers = mutableListOf<String>()
+        val failures = mutableListOf<Map<String, String>>()
+        var didAuthentication: WalletIssuerAuthenticationResult? = null
+        val context = WalletInteractionContext(
+            sessionId = sessionId,
+            walletUnitId = WALLET_UNIT_ID,
+            executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+            privateSessionStore = privateStore,
+            sensitiveInputAuthority = Oid4vciTestSensitiveInputAuthority,
+            diagnostics = object : WalletInteractionDiagnostics {
+                override fun warn(event: String, sessionId: WalletInteractionSessionId?, details: Map<String, String>) {
+                    failures += details
+                }
+            },
+            issuerAuthenticationResolver = object : WalletIssuerAuthenticationResolver {
+                override suspend fun resolve(input: WalletIssuerAuthenticationRequest): WalletIssuerAuthenticationResult? {
+                    requestedIssuers += input.counterparty.identifier
+                    return didAuthentication
+                }
+            },
+        )
+        val state = WalletInteractionState(
+            sessionId = sessionId,
+            walletUnitId = WALLET_UNIT_ID,
+            status = WalletInteractionStatus.Completed,
+            flowKind = WalletInteractionFlowKind.CredentialReceive,
+            protocol = WalletProtocol.OID4VCI,
+            adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+            // OID4VCI starts at HTTPS; the VC's issuer is a separately admitted DID.
+            issuerAuthentication = WalletIssuerAuthenticationResult(
+                issuer = "https://issuer.example",
+                trustedJwks = Json.parseToJsonElement("""{"keys":[{"kty":"EC","crv":"P-256","x":"AQ","y":"Ag","kid":"https-issuer-key"}]}""").jsonObject,
+                provenance = listOf(WalletIssuerAuthenticationProvenance("pinned-jwks", "https-issuer")),
+            ),
+        )
+        val rawCredential = Json.parseToJsonElement(
+            """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],"issuer":"$did","validFrom":"2026-01-01T00:00:00Z","credentialSubject":{"id":"https://holder.example/did-ldp"},"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-jcs-2022","proofPurpose":"assertionMethod","verificationMethod":"$did#assertion","proofValue":"zvalid"}}""",
+        )
+        val response = CredentialResponse(credentials = listOf(CredentialResponseItem(credential = rawCredential)))
+        val responseText = """{"credentials":[{"credential":${Json.encodeToString(JsonElement.serializer(), rawCredential)}}]}"""
+        val receiver = WalletStoreOid4vciCredentialResponseReceiver(
+            credentialStore,
+            FakeWalletIssuanceSessionStore(),
+            testAcceptance(vcdmDataIntegrityVerifier = verifier),
+            holderMethodResolver,
+        )
+
+        val refusal = assertFailsWith<IllegalStateException> {
+            receiver.receiveCredentialResponse(context, state, resolvedLdpVcOffer(), response, responseText)
+        }
+        assertTrue(refusal.message.orEmpty().contains("issuer authentication admission failed"), refusal.message.orEmpty())
+        assertEquals("credential-signature-verification", failures.last()["stage"])
+        assertEquals("issuer_authentication_refused", failures.last()["reason"])
+        assertEquals(listOf(did), requestedIssuers, "the credential issuer, not the HTTPS offer URL, selects the DID admission")
+        assertTrue(credentialStore.listMetadata(WALLET_UNIT_ID).getOrThrow().isEmpty())
+
+        didAuthentication = WalletIssuerAuthenticationResult(
+            issuer = did,
+            trustedJwks = Json.parseToJsonElement("""{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"$did#assertion"}]}""").jsonObject,
+            provenance = listOf(WalletIssuerAuthenticationProvenance("did.assertionMethod", did)),
+        )
+        val previews = receiver.receiveCredentialResponse(context, state, resolvedLdpVcOffer(), response, responseText)
+
+        assertEquals(listOf(did, did), requestedIssuers)
+        assertEquals(1, previews.size)
+        assertEquals(did, verifier.lastArgs?.expectedController)
+        assertEquals(1, credentialStore.listMetadata(WALLET_UNIT_ID).getOrThrow().size)
+    }
 
     @Test
     fun receiverStoresCredentialResponseInWalletStoreWithoutPuttingBodyInMetadata() =
@@ -635,6 +897,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -666,6 +929,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-store-test","vct":"$EMPLOYEE_VCT"}""")
@@ -719,6 +983,11 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
             assertNotNull(stored)
             assertEquals(rawCredential, stored.instances.single().raw)
             assertEquals("Employee Credential", stored.display.credentialDisplay.single().name)
+            val receipt = assertNotNull(stored.instances.single().receipt)
+            assertEquals(sha256Hex(rawCredential), receipt.sha256)
+            assertEquals(CredentialReceiptChannel.OID4VCI, receipt.channel)
+            assertEquals(CREDENTIAL_CONFIGURATION_ID, receipt.credentialConfigurationId)
+            assertNull(receipt.profile)
             assertEquals("#003399", stored.display.credentialDisplay.single().backgroundColor)
             assertEquals("#FFFFFF", stored.display.credentialDisplay.single().textColor)
             assertEquals(
@@ -740,6 +1009,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -771,6 +1041,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawMdocCredential = buildTestMdocCredential(MDOC_DOCTYPE)
@@ -837,6 +1108,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore()
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
@@ -874,6 +1146,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
 
@@ -921,9 +1194,13 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore()
-            val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
+            val verified = FakeVerifySdJwtVcCommand(verifiedPayload = {
+                Json.parseToJsonElement("""{"vct":"$EMPLOYEE_VCT","vct#integrity":"sha256-test-pin"}""").jsonObject
+            })
+            val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance(verify = verified))
             val privateStore = ReceiverTestPrivateSessionStore()
             val sessionId = WalletInteractionSessionId("oid4vci-receiver-no-refresh-token-test")
             privateStore.put(
@@ -953,6 +1230,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
 
@@ -967,7 +1245,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                                 CredentialResponseItem(
                                     credential =
                                         JsonPrimitive(
-                                            buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-no-refresh","vct":"$EMPLOYEE_VCT"}"""),
+                                            buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-no-refresh","vct":"$EMPLOYEE_VCT","vct#integrity":"sha256-test-pin"}"""),
                                         ),
                                 ),
                             ),
@@ -988,6 +1266,13 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     .getOrThrow()
             assertNotNull(stored)
             assertEquals(null, stored.refreshState)
+            val instance = stored.instances.single()
+            val candidate = assertNotNull(instance.typeMetadataCandidate)
+            assertEquals(EMPLOYEE_VCT, candidate.vct)
+            assertEquals("sha256-test-pin", candidate.integrity)
+            val expectedHash = com.sphereon.crypto.core.generic.hash(instance.requireRaw().encodeToByteArray(), com.sphereon.crypto.core.generic.DigestAlg.SHA256)
+                .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+            assertEquals(expectedHash, candidate.bodySha256)
         }
 
     // -----------------------------------------------------------------------------------------
@@ -1004,6 +1289,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver =
                 WalletStoreOid4vciCredentialResponseReceiver(
@@ -1040,6 +1326,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-verify-fail","vct":"$EMPLOYEE_VCT"}""")
@@ -1069,6 +1356,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -1100,6 +1388,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-mismatch","vct":"$actualVct"}""")
@@ -1139,6 +1428,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -1170,6 +1460,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-missing-vct"}""")
@@ -1221,6 +1512,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -1252,6 +1544,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-noisy","vct":"$EMPLOYEE_VCT"}""")
@@ -1288,6 +1581,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -1319,6 +1613,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val rawCredential = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"$subjectDid","vct":"$EMPLOYEE_VCT"}""")
@@ -1355,6 +1650,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
             val privateStore = ReceiverTestPrivateSessionStore()
@@ -1386,6 +1682,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val firstRaw = buildTestSdJwt("""{"iss":"https://issuer.example","sub":"did:example:holder-append-1","vct":"$EMPLOYEE_VCT"}""")
@@ -1442,6 +1739,75 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
             assertEquals(emptyList(), stored.issuanceProvenance?.diagnostics)
         }
 
+    @Test
+    fun anAppendedIssuanceBringsTheIssuersCurrentNameToTheRecord() =
+        runTest {
+            val credentialStore =
+                BlobWalletCredentialStore(
+                    blobService = createOid4vciReceiverTestBlobService(),
+                    credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
+                )
+            val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
+            val privateStore = ReceiverTestPrivateSessionStore()
+            val sessionId = WalletInteractionSessionId("oid4vci-receiver-display-refresh-test")
+            val context =
+                WalletInteractionContext(
+                    sessionId = sessionId,
+                    walletUnitId = WALLET_UNIT_ID,
+                    executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                    privateSessionStore = privateStore,
+                )
+            val state =
+                WalletInteractionState(
+                    sessionId = sessionId,
+                    walletUnitId = WALLET_UNIT_ID,
+                    status = WalletInteractionStatus.Completed,
+                    flowKind = WalletInteractionFlowKind.CredentialReceive,
+                    protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
+                    adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                )
+            suspend fun receive(alias: String, holder: String, issuerName: String?) {
+                privateStore.put(
+                    sessionId,
+                    WalletInteractionPrivateSessionData(
+                        namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                        values = oid4vciStateValues(Oid4vciPrivateSessionState(credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID, holderKeyAliases = listOf(alias))),
+                    ),
+                )
+                val offer = resolvedOffer()
+                receiver.receiveCredentialResponse(
+                    context = context,
+                    state = state,
+                    resolvedOffer = offer.copy(issuerMetadata = offer.issuerMetadata.copy(display = issuerName?.let { listOf(DisplayProperties(name = it, locale = "nl-NL")) })),
+                    credentialResponse =
+                        CredentialResponse(
+                            credentials = listOf(CredentialResponseItem(credential = JsonPrimitive(buildTestSdJwt("""{"iss":"https://issuer.example","sub":"$holder","vct":"$EMPLOYEE_VCT"}""")))),
+                        ),
+                )
+            }
+            suspend fun storedIssuerNames() =
+                credentialStore
+                    .getCredential(
+                        WALLET_UNIT_ID,
+                        credentialStore.listMetadata(WALLET_UNIT_ID, CredentialMetadataFilter(credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID)).getOrThrow().single().credentialRecordId,
+                    ).getOrThrow()!!
+                    .display.issuerDisplay.map { it.name }
+
+            // First issuance: the issuer published no name yet.
+            receive("wallet-holder-key-display-1", "did:example:holder-display-1", issuerName = null)
+            assertEquals(emptyList(), storedIssuerNames())
+
+            // The issuer now publishes its name; the next issuance appends to the record and brings the name along.
+            receive("wallet-holder-key-display-2", "did:example:holder-display-2", issuerName = "IedereenZorgt")
+            assertEquals(listOf("IedereenZorgt"), storedIssuerNames())
+
+            // An issuance whose metadata has no issuer name keeps the name the record already has.
+            receive("wallet-holder-key-display-3", "did:example:holder-display-3", issuerName = null)
+            assertEquals(listOf("IedereenZorgt"), storedIssuerNames())
+        }
+
     // -----------------------------------------------------------------------------------------
     // Coverage: wallet-initiated refresh supersede semantics.
     // -----------------------------------------------------------------------------------------
@@ -1458,6 +1824,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore()
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
@@ -1542,6 +1909,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                     status = WalletInteractionStatus.Completed,
                     flowKind = WalletInteractionFlowKind.CredentialReceive,
                     protocol = WalletProtocol.OID4VCI,
+                    issuerAuthentication = receiverTestIssuerAuthentication(),
                     adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
                 )
             val refreshedRaw =
@@ -1586,6 +1954,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore()
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
@@ -1658,6 +2027,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore()
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
@@ -1713,6 +2083,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 BlobWalletCredentialStore(
                     blobService = createOid4vciReceiverTestBlobService(),
                     credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
                 )
             val issuanceSessionStore = FakeWalletIssuanceSessionStore(failRefreshTokenPersistence = true)
             val receiver = WalletStoreOid4vciCredentialResponseReceiver(credentialStore, issuanceSessionStore, testAcceptance())
@@ -1763,6 +2134,356 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
             assertEquals(emptyMap(), issuanceSessionStore.storedRefreshTokens)
         }
 
+    @Test
+    fun receiverStoresTheIssuersExactLdpVcTextAndDigestsIt() =
+        runTest {
+            val proofMethod = receiverTestIssuerAuthentication("https://issuer.example").second
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-ldp-exact-text-test",
+                authenticatedProofs = mapOf(proofMethod to receiverTestAuthenticatedProof(proofMethod, "https://issuer.example")),
+            )
+            // Unusual whitespace, key order, an escaped and a literal non-ASCII character, and a
+            // number spelling that a re-serialization would not reproduce.
+            val credentialText =
+                "{ \"type\" : [ \"VerifiableCredential\",\"EmployeeCredential\" ],\n" +
+                    "\t\"@context\":[\"https://www.w3.org/ns/credentials/v2\"] ,  \"issuer\":\"https://issuer.example\", \"validFrom\":\"2026-01-01T00:00:00Z\",\r\n" +
+                    "  \"credentialSubject\" : {\"degree\":\"Caf\\u00e9 \u00e9tudes\", \"level\": 1.50, \"id\":\"https://holder.example/subject\"},\n" +
+                    "  \"proof\":{\"type\":\"DataIntegrityProof\",\"cryptosuite\":\"eddsa-rdfc-2022\",\"proofPurpose\":\"assertionMethod\",\"verificationMethod\":\"$proofMethod\",\"proofValue\":\"zvalid\"}\n}"
+            val responseText = "{\n  \"notification_id\" : \"n-1\",\n  \"credentials\" : [ { \"credential\" :   $credentialText   } ]\n}\n"
+            val parsed = Json.decodeFromString(CredentialResponse.serializer(), responseText)
+
+            val previews = harness.receive(responseText, parsed)
+
+            assertEquals(sha256Hex(credentialText), previews.single().receipt?.sha256, "the received preview carries the stored instance receipt")
+            val stored = harness.storedInstances().single()
+            assertEquals(credentialText, stored.raw)
+            val receipt = assertNotNull(stored.receipt)
+            assertEquals(sha256Hex(credentialText), receipt.sha256)
+            assertEquals(CredentialReceiptChannel.OID4VCI, receipt.channel)
+            assertEquals(CREDENTIAL_CONFIGURATION_ID, receipt.credentialConfigurationId)
+            assertNull(receipt.profile)
+            assertEquals<JsonElement?>(Json.parseToJsonElement(credentialText), harness.lastVerifiedDocument, "Data Integrity is verified over the stored text")
+        }
+
+    @Test
+    fun receiverRefusesLdpVcWhoseResponseTextDoesNotMatchTheParsedCredential() =
+        runTest {
+            val proofMethod = receiverTestIssuerAuthentication("https://issuer.example").second
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-ldp-mismatch-test",
+                authenticatedProofs = mapOf(proofMethod to receiverTestAuthenticatedProof(proofMethod, "https://issuer.example")),
+            )
+            val credentialText = ldpEmployeeCredentialText(degree = "BSc")
+            val parsed = CredentialResponse(credentials = listOf(CredentialResponseItem(Json.parseToJsonElement(ldpEmployeeCredentialText(degree = "MSc")))))
+
+            assertFailsWith<IllegalStateException> {
+                harness.receive("""{"credentials":[{"credential":$credentialText}]}""", parsed)
+            }
+            assertEquals("credential-body-validation", harness.failures.last()["stage"])
+            assertEquals("ldp_response_text_mismatch", harness.failures.last()["reason"])
+
+            assertFailsWith<IllegalArgumentException> {
+                harness.receive("""{"credentials":[{"credential":$credentialText},]}""", parsed)
+            }
+            assertEquals("ldp_response_text_mismatch", harness.failures.last()["reason"])
+
+            assertFailsWith<IllegalStateException> {
+                harness.receive(null, parsed)
+            }
+            assertEquals("ldp_response_text_unavailable", harness.failures.last()["reason"])
+            assertTrue(harness.store.listMetadata(WALLET_UNIT_ID).getOrThrow().isEmpty(), "nothing is stored when the exact text cannot be established")
+            assertNull(harness.lastVerifiedDocument, "verification never runs over a body that is not the issuer's text")
+        }
+
+    @Test
+    fun receiverRecordsTheOpenBadgeProfileOnTheReceipt() =
+        runTest {
+            val method = receiverTestIssuerAuthentication("https://issuer.example").second
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-ob3-test",
+                authenticatedProofs = mapOf(method to receiverTestAuthenticatedProof(method, "https://issuer.example")),
+            )
+            val credentialText = ob3CredentialText(verificationMethod = method)
+            val parsed = CredentialResponse(credentials = listOf(CredentialResponseItem(Json.parseToJsonElement(credentialText))))
+
+            harness.receive("""{"credentials":[{"credential":$credentialText}]}""", parsed)
+
+            val receipt = assertNotNull(harness.storedInstances().single().receipt)
+            assertEquals(
+                RecognisedCredentialProfile(
+                    "ob3",
+                    "3.0.3",
+                    ProfileValidationLevel.STRUCTURAL,
+                    notes = listOf(
+                        "Open Badges 3.0.3 schema validation not applied",
+                        "Credential status validation not applied",
+                        "Credential validity-time validation not applied",
+                        "RefreshService validation not applied",
+                        "Endorsement validation not applied",
+                        "Data Integrity issuer-controller authentication verified",
+                    ),
+                ),
+                receipt.profile,
+            )
+            assertEquals(sha256Hex(credentialText), receipt.sha256)
+        }
+
+    @Test
+    fun receiverRecordsTheElmProfileForAnHttpsThumbprintIssuer() =
+        runTest {
+            val method = receiverTestIssuerAuthentication("https://issuer.example").second
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-elm-https-thumbprint-test",
+                format = CredentialFormat.LDP_VC,
+                authenticatedProofs = mapOf(method to receiverTestAuthenticatedProof(method, "https://issuer.example")),
+            )
+            val credentialText = elmEdcCredentialText(method)
+            val parsed = CredentialResponse(credentials = listOf(CredentialResponseItem(Json.parseToJsonElement(credentialText))))
+
+            harness.receive("""{"credentials":[{"credential":$credentialText}]}""", parsed)
+
+            val receipt = assertNotNull(harness.storedInstances().single().receipt)
+            assertEquals(
+                RecognisedCredentialProfile(
+                    "elm-edc",
+                    "3.3",
+                    ProfileValidationLevel.STRUCTURAL,
+                    notes = listOf("SHACL validation not applied: http://data.europa.eu/snb/model/ap/edc-generic-full"),
+                ),
+                receipt.profile,
+            )
+            assertEquals(sha256Hex(credentialText), receipt.sha256)
+        }
+
+    @Test
+    fun receiverRefusesOpenBadgeWhenProofResultDoesNotAuthenticateTheHttpsIssuer() =
+        runTest {
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-ob3-controller-refusal-test",
+                authenticatedProofs = mapOf(
+                    receiverTestIssuerAuthentication("https://issuer.example").second to
+                        receiverTestAuthenticatedProof(receiverTestIssuerAuthentication("https://issuer.example").second, "https://unrelated.example"),
+                ),
+            )
+            val method = receiverTestIssuerAuthentication("https://issuer.example").second
+            val credentialText = ob3CredentialText(verificationMethod = method)
+            val parsed = CredentialResponse(credentials = listOf(CredentialResponseItem(Json.parseToJsonElement(credentialText))))
+
+            assertFailsWith<IllegalStateException> {
+                harness.receive("""{"credentials":[{"credential":$credentialText}]}""", parsed)
+            }
+
+            assertEquals("credential-signature-verification", harness.failures.last()["stage"])
+            assertTrue(harness.store.listMetadata(WALLET_UNIT_ID).getOrThrow().isEmpty())
+        }
+
+    @Test
+    fun receiverRefusesAnOpenBadgeWhoseProofControllerIsNotAuthenticatedAsIssuer() =
+        runTest {
+            val harness = ldpReceiveHarness(
+                "oid4vci-receiver-ob3-wrong-controller-test",
+                authenticatedProofs = mapOf(
+                    "https://other.example#key-1" to receiverTestAuthenticatedProof("https://other.example#key-1", "https://other.example"),
+                ),
+            )
+            val credentialText = ob3CredentialText(verificationMethod = "https://other.example#key-1")
+            val parsed = CredentialResponse(credentials = listOf(CredentialResponseItem(Json.parseToJsonElement(credentialText))))
+
+            val failure = assertFailsWith<IllegalStateException> {
+                harness.receive("""{"credentials":[{"credential":$credentialText}]}""", parsed)
+            }
+
+            assertEquals("credential-signature-verification", harness.failures.last()["stage"])
+            assertEquals("data_integrity_verification_failed", harness.failures.last()["reason"])
+            assertTrue(harness.store.listMetadata(WALLET_UNIT_ID).getOrThrow().isEmpty())
+        }
+
+    @Test
+    fun receiverRefusesACredentialConfigurationInTheJadesFileFormat() =
+        runTest {
+            val credentialStore =
+                BlobWalletCredentialStore(
+                    blobService = createOid4vciReceiverTestBlobService(),
+                    credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                    storeIds = BlobStoreIdResolver { "memory" },
+                )
+            val receiver =
+                WalletStoreOid4vciCredentialResponseReceiver(credentialStore, FakeWalletIssuanceSessionStore(), testAcceptance())
+            val privateStore = ReceiverTestPrivateSessionStore()
+            val sessionId = WalletInteractionSessionId("oid4vci-receiver-jades-format-test")
+            privateStore.put(
+                sessionId,
+                WalletInteractionPrivateSessionData(
+                    namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    values =
+                        oid4vciStateValues(
+                            Oid4vciPrivateSessionState(
+                                credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID,
+                                holderKeyAliases = listOf("wallet-holder-key-jades"),
+                            ),
+                        ),
+                ),
+            )
+            val failures = mutableListOf<Map<String, String>>()
+            val context =
+                WalletInteractionContext(
+                    sessionId = sessionId,
+                    walletUnitId = WALLET_UNIT_ID,
+                    executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                    privateSessionStore = privateStore,
+                    diagnostics =
+                        object : WalletInteractionDiagnostics {
+                            override fun warn(event: String, sessionId: WalletInteractionSessionId?, details: Map<String, String>) {
+                                failures += details
+                            }
+                        },
+                )
+
+            val failure =
+                assertFailsWith<IllegalStateException> {
+                    receiver.receiveCredentialResponse(
+                        context = context,
+                        state = receiverTestState(sessionId),
+                        resolvedOffer = resolvedJadesOffer(),
+                        credentialResponse = CredentialResponse(credentials = listOf(CredentialResponseItem(credential = JsonPrimitive("{}")))),
+                    )
+                }
+
+            assertTrue(
+                failure.message.orEmpty().contains("'jades_vc_json', which is not an OID4VC wire format"),
+                "expected a refusal naming the non-wire format, got: ${failure.message}",
+            )
+            assertEquals("credential_format_not_oid4vci", failures.last()["reason"])
+            assertTrue(credentialStore.listMetadata(WALLET_UNIT_ID).getOrThrow().isEmpty(), "nothing is stored")
+        }
+
+    @Test
+    fun scannerReturnsEachCredentialValueVerbatimAndRefusesAmbiguousResponses() {
+        val first = """{"a" : [1, {"b":"x\"}y"}] }"""
+        val second = """{ "c":"\u007d" }"""
+        val texts =
+            CredentialResponseTextScanner.credentialValueTexts(
+                """{"other":{"credentials":[]},"credentials":[{"x":null,"credential":$first},{"cred\u0065ntial" : $second }],"interval":5}""",
+            )
+        assertEquals(listOf(first, second), texts)
+
+        assertFailsWith<IllegalArgumentException> {
+            CredentialResponseTextScanner.credentialValueTexts("""{"credentials":[],"credentials":[]}""")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CredentialResponseTextScanner.credentialValueTexts("""{"credentials":[{"credential":{},"credential":{}}]}""")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CredentialResponseTextScanner.credentialValueTexts("""{"credentials":[{"credential":{"a":1}""")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            CredentialResponseTextScanner.credentialValueTexts("""{"credentials":[]} trailing""")
+        }
+    }
+
+    private class LdpReceiveHarness(
+        val store: BlobWalletCredentialStore,
+        val failures: MutableList<Map<String, String>>,
+        private val lastVerified: () -> JsonObject?,
+        private val receiveWith: suspend (String?, CredentialResponse) -> List<WalletCredentialPreview>,
+    ) {
+        val lastVerifiedDocument: JsonObject? get() = lastVerified()
+
+        suspend fun receive(
+            credentialResponseText: String?,
+            credentialResponse: CredentialResponse,
+        ): List<WalletCredentialPreview> = receiveWith(credentialResponseText, credentialResponse)
+
+        suspend fun storedInstances(): List<com.sphereon.wallet.credential.CredentialInstance> {
+            val metadata = store.listMetadata(WALLET_UNIT_ID).getOrThrow().single()
+            return assertNotNull(store.getCredential(WALLET_UNIT_ID, metadata.credentialRecordId).getOrThrow()).instances
+        }
+    }
+
+    private suspend fun ldpReceiveHarness(
+        sessionName: String,
+        authenticatedProofs: Map<String, AuthenticatedDataIntegrityProof> = emptyMap(),
+        format: CredentialFormat = CredentialFormat.VC,
+    ): LdpReceiveHarness {
+        val credentialStore =
+            BlobWalletCredentialStore(
+                blobService = createOid4vciReceiverTestBlobService(),
+                credentialBodyProtector = ReceiverTestCredentialBodyProtector,
+                storeIds = BlobStoreIdResolver { "memory" },
+            )
+        val verifier = ReceiverRecordingVcdmDataIntegrityVerifier().also { it.authenticatedProofs = authenticatedProofs }
+        val receiver =
+            WalletStoreOid4vciCredentialResponseReceiver(
+                credentialStore,
+                FakeWalletIssuanceSessionStore(),
+                testAcceptance(vcdmDataIntegrityVerifier = verifier),
+                WalletHolderVerificationMethodResolver { _, _ ->
+                    WalletHolderVerificationMethod(
+                        value = "https://wallet.example/jwks#holder-ldp",
+                        controller = "https://wallet.example/holders/ldp",
+                        kind = WalletHolderIdentifierKind.JWKS_KID,
+                        signingAlgorithm = SignatureAlgorithm.ED25519,
+                    )
+                },
+            )
+        val privateStore = ReceiverTestPrivateSessionStore()
+        val sessionId = WalletInteractionSessionId(sessionName)
+        privateStore.put(
+            sessionId,
+            WalletInteractionPrivateSessionData(
+                namespace = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
+                values =
+                    oid4vciStateValues(
+                        Oid4vciPrivateSessionState(
+                            credentialConfigurationId = CREDENTIAL_CONFIGURATION_ID,
+                            holderKeyAliases = listOf("wallet-holder-key-ldp"),
+                        ),
+                    ),
+            ),
+        )
+        val failures = mutableListOf<Map<String, String>>()
+        val context =
+            WalletInteractionContext(
+                sessionId = sessionId,
+                walletUnitId = WALLET_UNIT_ID,
+                executionOwner = ProtocolExecutionOwner.WALLET_BACKEND,
+                privateSessionStore = privateStore,
+                sensitiveInputAuthority = Oid4vciTestSensitiveInputAuthority,
+                issuerAuthenticationResolver = object : WalletIssuerAuthenticationResolver {
+                    override suspend fun resolve(input: WalletIssuerAuthenticationRequest): WalletIssuerAuthenticationResult? =
+                        input.counterparty.identifier.takeIf { it.startsWith("did:") }?.let(::receiverTestDidAuthentication)
+                },
+                diagnostics =
+                    object : WalletInteractionDiagnostics {
+                        override fun warn(event: String, sessionId: WalletInteractionSessionId?, details: Map<String, String>) {
+                            failures += details
+                        }
+                    },
+            )
+        val state = receiverTestState(sessionId).copy(issuerAuthentication = receiverTestIssuerAuthentication("https://issuer.example").first)
+        return LdpReceiveHarness(credentialStore, failures, { verifier.lastArgs?.document }) { text, response ->
+            receiver.receiveCredentialResponse(context, state, resolvedLdpVcOffer(format), response, text)
+        }
+    }
+
+    private fun ldpEmployeeCredentialText(degree: String): String =
+        """{"@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential","EmployeeCredential"],"issuer":"https://issuer.example","validFrom":"2026-01-01T00:00:00Z","credentialSubject":{"id":"https://holder.example/subject","degree":"$degree"},"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-rdfc-2022","proofPurpose":"assertionMethod","verificationMethod":"${receiverTestIssuerAuthentication("https://issuer.example").second}","proofValue":"zvalid"}}"""
+
+    /** Unsigned synthetic Open Badges 3.0.3 credential; the recording verifier stands in for Data Integrity. */
+    private fun ob3CredentialText(verificationMethod: String, issuer: String = "https://issuer.example"): String =
+        """{"@context":["https://www.w3.org/ns/credentials/v2","https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"],""" +
+            """"id":"urn:uuid:0c7f3a52-8e7f-4c55-a3c4-6d7f2b9e1a01","type":["VerifiableCredential","OpenBadgeCredential"],""" +
+            """"issuer":{"id":"$issuer","type":["Profile"],"name":"Example University"},"validFrom":"2026-09-01T00:00:00Z","name":"Data Literacy",""" +
+            """"credentialSubject":{"id":"https://holder.example/subject","type":["AchievementSubject"],""" +
+            """"achievement":{"id":"https://issuer.example/achievements/data-literacy","type":["Achievement"],"name":"Data Literacy","criteria":{"narrative":"Pass the final assessment."}}},""" +
+            """"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-rdfc-2022","proofPurpose":"assertionMethod","verificationMethod":"$verificationMethod","proofValue":"zvalid"}}"""
+
+    private fun elmEdcCredentialText(verificationMethod: String): String =
+        """{"@context":["https://www.w3.org/2018/credentials/v1","http://data.europa.eu/snb/model/context/edc-ap"],"id":"urn:credential:education-test","type":["VerifiableCredential","EuropeanDigitalCredential"],"issuer":"https://issuer.example","issuanceDate":"2026-09-01T00:00:00Z","credentialSchema":{"id":"http://data.europa.eu/snb/model/ap/edc-generic-full","type":"ShaclValidator2017"},"credentialSubject":{"id":"https://holder.example/subject","type":"Person","fullName":{"en":"Alex Learner"}},"proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-rdfc-2022","proofPurpose":"assertionMethod","verificationMethod":"$verificationMethod","proofValue":"zvalid"}}"""
+
+    private fun sha256Hex(text: String): String =
+        hash(text.encodeToByteArray(), DigestAlg.SHA256).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+
     private fun refreshReceiverInstance(recordId: String, instanceId: String, alias: String, subject: String): CredentialInstance =
         CredentialInstance(
             id = instanceId,
@@ -1807,6 +2528,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
             status = WalletInteractionStatus.Completed,
             flowKind = WalletInteractionFlowKind.CredentialReceive,
             protocol = WalletProtocol.OID4VCI,
+            issuerAuthentication = receiverTestIssuerAuthentication(),
             adapterId = Oid4vciWalletInteractionProtocolAdapter.ADAPTER_ID,
         )
 
@@ -1853,7 +2575,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                 ),
         )
 
-    private fun resolvedVcdm20Offer(): ResolvedCredentialOffer {
+    private fun resolvedVcdm20Offer(format: CredentialFormat = CredentialFormat.VC_JWT): ResolvedCredentialOffer {
         val base = resolvedOffer()
         val baseConfiguration = base.issuerMetadata.credentialConfigurationsSupported.getValue(CREDENTIAL_CONFIGURATION_ID)
         return base.copy(
@@ -1863,7 +2585,7 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                         mapOf(
                             CREDENTIAL_CONFIGURATION_ID to
                                 baseConfiguration.copy(
-                                    format = CredentialFormat.JWT_VC_JSON_LD.value,
+                                    format = format.value,
                                     vct = null,
                                     credentialDefinition = CredentialDefinition(type = listOf("VerifiableCredential", "EmployeeCredential")),
                                 ),
@@ -1872,7 +2594,20 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
         )
     }
 
-    private fun resolvedLdpVcOffer(): ResolvedCredentialOffer {
+    private fun resolvedJadesOffer(): ResolvedCredentialOffer {
+        val base = resolvedOffer()
+        val baseConfiguration = base.issuerMetadata.credentialConfigurationsSupported.getValue(CREDENTIAL_CONFIGURATION_ID)
+        return base.copy(
+            issuerMetadata =
+                base.issuerMetadata.copy(
+                    credentialConfigurationsSupported =
+                        mapOf(CREDENTIAL_CONFIGURATION_ID to baseConfiguration.copy(format = CredentialFormat.JADES_VC_JSON.value, vct = null)),
+                ),
+        )
+    }
+
+    /** A Data Integrity offer: `vc` carries VCDM 2.0 documents, `ldp_vc` VCDM 1.1 documents. */
+    private fun resolvedLdpVcOffer(format: CredentialFormat = CredentialFormat.VC): ResolvedCredentialOffer {
         val base = resolvedOffer()
         val baseConfiguration = base.issuerMetadata.credentialConfigurationsSupported.getValue(CREDENTIAL_CONFIGURATION_ID)
         return base.copy(
@@ -1882,12 +2617,12 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
                         mapOf(
                             CREDENTIAL_CONFIGURATION_ID to
                                 baseConfiguration.copy(
-                                    format = CredentialFormat.LDP_VC.value,
+                                    format = format.value,
                                     vct = null,
                                     credentialDefinition =
                                         CredentialDefinition(
                                             type = listOf("VerifiableCredential", "EmployeeCredential"),
-                                            context = listOf(VcdmProfiles.V2_0_CONTEXT),
+                                            context = listOf(if (format == CredentialFormat.VC) VcdmProfiles.V2_0_CONTEXT else VcdmProfiles.V1_1_CONTEXT),
                                         ),
                                 ),
                         ),
@@ -1936,12 +2671,35 @@ class WalletStoreOid4vciCredentialResponseReceiverTest {
 
 private class ReceiverRecordingVcdmDataIntegrityVerifier : VcdmDataIntegrityVerifier {
     var lastArgs: VcdmDataIntegrityVerificationArgs? = null
+    var authenticatedProofs: Map<String, AuthenticatedDataIntegrityProof> = emptyMap()
 
     override suspend fun verify(
         args: VcdmDataIntegrityVerificationArgs,
     ): IdkResult<VcdmDataIntegrityVerificationResult, IdkError> {
         lastArgs = args
-        return Ok(VcdmDataIntegrityVerificationResult(verifiedDocument = JsonObject(args.document - "proof"), proofCount = 1))
+        val rawProofs = when (val proof = args.document["proof"]) {
+            is JsonObject -> listOf(proof)
+            is JsonArray -> proof.mapNotNull { it as? JsonObject }
+            else -> emptyList()
+        }
+        // Test evidence is configured by exact verification-method reference. The fake never
+        // derives controller authority from the URI or expectedController argument.
+        val verifiedProofs = rawProofs.mapNotNull { proof ->
+            val method = (proof["verificationMethod"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return@mapNotNull null
+            authenticatedProofs[method]?.takeIf { evidence ->
+                evidence.proofPurpose.value ==
+                    (proof["proofPurpose"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            }
+        }
+        return Ok(
+            VcdmDataIntegrityVerificationResult(
+                verifiedDocument = JsonObject(args.document - "proof"),
+                proofCount = rawProofs.size,
+                authenticatedControllers = verifiedProofs.mapTo(linkedSetOf()) { it.authenticatedController },
+                authenticatedProofs = verifiedProofs,
+            ),
+        )
     }
 }
 
@@ -1953,7 +2711,7 @@ private class ReceiverTestBlobStoreService(
 
     override fun getStoreConfig(storeId: String) = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String) = store
+    override suspend fun getStore(storeId: String) = store
 }
 
 private class ReceiverTestKvStoreService(

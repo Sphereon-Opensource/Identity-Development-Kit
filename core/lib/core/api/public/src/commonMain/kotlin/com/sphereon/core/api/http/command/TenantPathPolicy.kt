@@ -91,5 +91,18 @@ sealed class TenantPathPolicy {
     companion object {
         /** Hard cap matching the maximum tenant depth the registry allows. */
         const val MAX_DEPTH: Int = 10
+
+        private val PEELABLE_SLUG_RE = Regex("^[a-z][a-z0-9-]{0,62}$")
+
+        /**
+         * Shape gate for a path segment the dispatcher may peel as a routable slug. Catalog
+         * route selection and runtime adapter dispatch both apply it, so a route is never
+         * selected through a peel (for example of `.well-known`) that the adapter then refuses.
+         */
+        fun isPeelableSlugSegment(segment: String): Boolean =
+            PEELABLE_SLUG_RE.matches(segment) &&
+                !segment.contains("--") &&
+                !segment.endsWith("-") &&
+                !segment.startsWith("xn--")
     }
 }

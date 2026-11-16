@@ -424,6 +424,83 @@ paths:
         '500':
           $ref: '#/components/responses/Error'
 
+  /definitions/{formId}/credentials/bindings/derivations:
+    parameters:
+      - $ref: '#/components/parameters/FormId'
+    post:
+      tags: [Form Lifecycle]
+      summary: Derive a credential binding of a data-product-bound draft from a verifiable-credential channel
+      operationId: deriveFormCredentialBinding
+      description: |
+        Matches each claim mapping of the version-pinned verifiable-credential channel to the field whose
+        semantic binding selects the same role and path of the form's data product, and writes the result
+        as the binding `bindingId`, replacing an earlier binding with that id. The channel must be the
+        requested version and must be bound to the form's data product. An `OUTPUT` derivation maps every
+        claim of the channel and is refused when a claim has no field. Only a draft of a data-product-bound
+        form takes a derived binding: a form that is published, or that is not bound to a data product, is
+        refused with `409`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeriveFormCredentialBindingRequest'
+      responses:
+        '200':
+          description: The form draft, now carrying the derived binding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FormDefinition'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /definitions/{formId}/regenerations:
+    parameters:
+      - $ref: '#/components/parameters/FormId'
+    post:
+      tags: [Form Lifecycle]
+      summary: Render the channel a form came from into the form's next draft version
+      operationId: regenerateForm
+      description: |
+        Renders the current version of the form channel a published, data-product-bound form was rendered from into
+        the next draft version of that same form. Changes the author made that the new render still admits are
+        carried, credential bindings derived from a channel are derived again against the new fields, and every loss
+        is listed as a conflict. The published version is left as it was, so sessions pinned to it keep resolving it,
+        and nothing is published: the draft is for review. A draft opened after a published version is regenerated in
+        place instead of opening another version, so a call that stopped part way can be repeated. A draft that still
+        pins an older version than the channel is at, including one the author edited by hand, keeps its own content as
+        the base, and what the new render does not admit is listed as a conflict. A draft that already pins the current
+        version of the channel is rebuilt from the published version it was opened from, so edits made to it since are
+        not carried. Refused with `400` when the channel has not moved past the version the form pins, and
+        when the form was not rendered from a channel. Refused with `409` when the form is neither published nor a
+        draft opened after a published version.
+      responses:
+        '200':
+          description: The next draft version, its conflicts and its compatibility with the pinned data product.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FormRegenerationReport'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/Error'
+
   /definitions/{formId}/sessions:
     parameters:
       - $ref: '#/components/parameters/FormId'
@@ -432,11 +509,14 @@ paths:
       summary: Create a form session
       operationId: createFormSession
       description: |
-        Creates a new runtime session bound to the form version identified by `formId`. The
-        session inherits the resolved form tree for the supplied locale/principal/roles and
-        starts at `currentStepIndex = 0`.
+        Creates a runtime session from published content for `formId`. Optional
+        `formDefinitionVersion` selects that exact published version; omission selects the
+        current published content. Draft, missing or nonpositive selectors are refused.
+        The session pins the resolved schema, presentation and permissions for the admitted
+        actor and locale, and starts at `currentStepIndex = 0`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/FormDefinitionVersion'
       requestBody:
         required: true
         content:
@@ -701,6 +781,40 @@ paths:
         '500':
           $ref: '#/components/responses/Error'
 
+  /sessions/{sessionId}/fields/{fieldPath}/options:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+      - name: fieldPath
+        in: path
+        required: true
+        description: >-
+          Field path in the authorized session's resolved form, or `<field path>.<member name>` for a REFERENCE member
+          of an OBJECT field, which searches that member's pinned vocabulary.
+        schema: { type: string }
+    get:
+      tags: [Forms]
+      operationId: listFormSessionFieldOptions
+      summary: Search a session field's pinned vocabulary options
+      description: The server reads the tenant, vocabulary release, scheme and encoding from the authorized session; clients supply only search and pagination.
+      parameters:
+        - name: search
+          in: query
+          required: false
+          schema: { type: string }
+        - $ref: './common-components.yml#/components/parameters/Limit'
+        - $ref: './common-components.yml#/components/parameters/Offset'
+      responses:
+        '200':
+          description: A page of options for the session field.
+          content:
+            application/json:
+              schema:
+                $ref: './workflow-authoring-components.yml#/components/schemas/DynamicOptionPage'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Access to the session is forbidden. }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /sessions/{sessionId}/fields/validate:
     parameters:
       - $ref: '#/components/parameters/SessionId'
@@ -779,6 +893,71 @@ paths:
           $ref: '#/components/responses/Conflict'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /sessions/{sessionId}/submission:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      tags: [Forms]
+      summary: Read what became of an accepted submission
+      operationId: getFormSubmissionStatus
+      description: |
+        A separate resource from the submit response on purpose: `POST /sessions/{sessionId}/submit`
+        keeps returning the `FormSession` it always returned, and a caller that wants to know whether
+        the consumers have finished asks here.
+
+        References and outcomes only. The protected snapshot - who filled the form in, the audit
+        reference - never reaches this body.
+      responses:
+        '200':
+          description: The durable submission status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FormSubmissionStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: |
+            The session has no accepted submission. A typed absence, distinct from an infrastructure
+            failure: a caller polling for its own submission must be able to tell "not yet" from
+            "the store is down".
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          $ref: '#/components/responses/Error'
+
+  /sessions/{sessionId}/submission/recover:
+    parameters:
+      - $ref: '#/components/parameters/SessionId'
+    post:
+      tags: [Forms]
+      summary: Drive a submission's unfinished deliveries to a conclusion
+      operationId: recoverFormSubmission
+      description: |
+        A controlled operation, not a client retry. It asks each unsettled connector
+        authoritatively, and a delivery that may already have been applied is reconciled rather than
+        repeated. An ordinary caller reads the status above and re-sends its original request.
+
+        Safe to call repeatedly: a settled delivery is skipped and an uncertain one is asked again.
+        What it will never do is turn "we do not know" into a second effect.
+      responses:
+        '200':
+          description: The submission status after the recovery pass.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FormSubmissionStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/Error'
 
@@ -1218,10 +1397,10 @@ paths:
   /definitions/impact/data-products/{dataProductId}:
     get:
       tags: [Form Lifecycle]
-      summary: List published forms pinned behind an data product's current version
+      summary: List published forms pinned behind a data product's current version
       operationId: findImpactedForms
       description: |
-        The forms an author would have to deliberately remap to pick up a newer set.
+        The forms an author would have to deliberately remap to pick up a newer data product.
 
         A listed form is **impacted, not broken**: its resolved shape is frozen at publish, so it
         keeps rendering, validating and running exactly as pinned until someone remaps it. This is a
@@ -1275,7 +1454,7 @@ paths:
   /definitions/authoring/semantic-palette:
     get:
       tags: [Form Lifecycle]
-      summary: List the governed attributes an data product exposes for form authoring
+      summary: List the governed attributes a data product exposes for form authoring
       operationId: getSemanticPalette
       description: |
         Each entry is a flat projection of one data-product member: its value kind, widget, entry
@@ -1338,6 +1517,16 @@ components:
     bearer:
       $ref: './common-components.yml#/components/securitySchemes/bearer'
   parameters:
+    FormDefinitionVersion:
+      name: formDefinitionVersion
+      in: query
+      required: false
+      description: Exact published definition version; omission selects current published content.
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+
     ImpactDataProductId:
       name: dataProductId
       in: path
@@ -1631,6 +1820,10 @@ components:
       $ref: './forms-components.yml#/components/schemas/FormThemeRef'
     FormFieldShape:
       $ref: './forms-components.yml#/components/schemas/FormFieldShape'
+    FormFieldMemberShape:
+      $ref: './forms-components.yml#/components/schemas/FormFieldMemberShape'
+    ResolvedFormFieldMember:
+      $ref: './forms-components.yml#/components/schemas/ResolvedFormFieldMember'
     FormFieldSemanticBinding:
       $ref: './forms-components.yml#/components/schemas/FormFieldSemanticBinding'
     FormSourceBinding:
@@ -2100,6 +2293,18 @@ components:
           description: |
             Opaque caller-supplied correlation id, echoed on any [FormAuthoringViolation] targeting
             this field. Not persisted — element ids are minted server-side.
+        optionValueMode:
+          type: string
+          nullable: true
+          enum: [CODE, URI]
+          description: Encoding for a pinned vocabulary option source.
+        optionSourceKey:
+          type: string
+          nullable: true
+          minLength: 1
+          description: |
+            Registered dynamic option provider key; null means no form-level option source. The server
+            applies its nonblank validation and existing registered-key semantics.
 
     UpdateFormDefinitionRequest:
       type: object
@@ -2162,6 +2367,15 @@ components:
             existing tree unchanged.
           items:
             $ref: '#/components/schemas/CreateFormElement'
+        reauthorNumericSemantics:
+          type: boolean
+          default: false
+          description: |
+            Requests explicit exact-decimal reauthoring for a legacy v1 definition. When true,
+            exactly one complete replacement body (`content` or `steps`) is required and every
+            numeric default, range bound, and condition operand is revalidated. The service assigns
+            the semantic version; callers cannot choose it. Unchanged legacy definitions retain
+            v1 approximate numeric behavior.
         steps:
           type: array
           nullable: true
@@ -2316,6 +2530,14 @@ components:
       $ref: './forms-components.yml#/components/schemas/FieldValidationErrors'
     FormSession:
       $ref: './forms-components.yml#/components/schemas/FormSession'
+    FormSubmissionStatus:
+      $ref: './forms-components.yml#/components/schemas/FormSubmissionStatus'
+    FormSubmissionRef:
+      $ref: './forms-components.yml#/components/schemas/FormSubmissionRef'
+    FormSubmissionDeliveryStatus:
+      $ref: './forms-components.yml#/components/schemas/FormSubmissionDeliveryStatus'
+    FormSubmissionDeliveryOutcome:
+      $ref: './forms-components.yml#/components/schemas/FormSubmissionDeliveryOutcome'
     FormSessionPhaseState:
       $ref: './forms-components.yml#/components/schemas/FormSessionPhaseState'
     FormSessionProgress:
@@ -2436,6 +2658,18 @@ components:
       $ref: './forms-components.yml#/components/schemas/FormCredentialBindingInput'
     FormCredentialBindingOutput:
       $ref: './forms-components.yml#/components/schemas/FormCredentialBindingOutput'
+    VerifiableCredentialChannelRef:
+      $ref: './forms-components.yml#/components/schemas/VerifiableCredentialChannelRef'
+    FormCredentialBindingDirection:
+      $ref: './forms-components.yml#/components/schemas/FormCredentialBindingDirection'
+    DeriveFormCredentialBindingRequest:
+      $ref: './forms-components.yml#/components/schemas/DeriveFormCredentialBindingRequest'
+    FormRegenerationConflictKind:
+      $ref: './forms-components.yml#/components/schemas/FormRegenerationConflictKind'
+    FormRegenerationConflict:
+      $ref: './forms-components.yml#/components/schemas/FormRegenerationConflict'
+    FormRegenerationReport:
+      $ref: './forms-components.yml#/components/schemas/FormRegenerationReport'
     PresentedCredentialClaim:
       $ref: './forms-components.yml#/components/schemas/PresentedCredentialClaim'
     PresentedCredentialClaims:

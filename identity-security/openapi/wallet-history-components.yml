@@ -1,0 +1,610 @@
+openapi: 3.0.4
+info:
+  title: Wallet History Components
+  version: 0.1.0
+  description: Schemas of the Wallet History API.
+paths: {}
+components:
+  parameters:
+    WalletUnitId:
+      name: walletUnitId
+      in: path
+      required: true
+      description: Wallet unit whose history is read. The caller must operate this unit.
+      schema:
+        type: string
+        minLength: 1
+    RecordId:
+      name: recordId
+      in: path
+      required: true
+      description: Sealed interaction record identifier.
+      schema:
+        type: string
+        minLength: 1
+    ContactId:
+      name: contactId
+      in: path
+      required: true
+      description: >
+        Contact identifier: the tenant directory organisation party id for a managed organisation,
+        otherwise the party id of the counterparty the wallet met.
+      schema:
+        type: string
+        minLength: 1
+    CardId:
+      name: cardId
+      in: path
+      required: true
+      description: Stored credential identifier; the same id the wallet credential API uses.
+      schema:
+        type: string
+        minLength: 1
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from the previous page's nextCursor.
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items to return.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+
+  schemas:
+    WalletInteractionRecordKind:
+      type: string
+      description: >
+        What a record is about. RECEIVED, SHARED, DECLINED and FAILED end an interaction; STATUS_CHANGED,
+        EXPIRED, REFRESHED and DELETED are later facts about a card.
+      enum: [RECEIVED, SHARED, DECLINED, FAILED, STATUS_CHANGED, EXPIRED, REFRESHED, DELETED, ATTENDED_CHECK, SIGN_IN, APPROVAL, DOCUMENT_SIGNING]
+    WalletRecordOutcome:
+      type: string
+      enum: [STORED, DELIVERED, DECLINED, CANCELLED, FAILED, REVOKED, SUSPENDED, REINSTATED, EXPIRED, REPLACED, REMOVED, COMPLETED]
+    WalletRecordEntryKind:
+      type: string
+      description: How the request or offer reached the wallet, as the wallet observed it.
+      enum: [QR_CODE, LINK, NFC, BLE, WIFI_AWARE, APPLICATION, WALLET]
+    WalletCredentialStatusValue:
+      type: string
+      enum: [VALID, REVOKED, SUSPENDED, UNKNOWN]
+    WalletPartySourceKind:
+      type: string
+      description: >
+        Where a contact value came from. Federation entity metadata, federation-published issuer metadata,
+        another trust framework and the certificate are vouched for; client metadata and self-declared
+        issuer metadata are not. A vouched-for value always wins.
+      enum: [FEDERATION_ENTITY_METADATA, FEDERATION_CREDENTIAL_ISSUER_METADATA, TRUST_FRAMEWORK, X509_CERTIFICATE, CLIENT_METADATA, CREDENTIAL_ISSUER_METADATA]
+    WalletIdentityCheckKind:
+      type: string
+      enum: [CERTIFICATE_VIEW, CERTIFICATE_STATUS, FEDERATION_TRUST_CHAIN, DID_RESOLUTION]
+    WalletIdentityCheckVerdict:
+      type: string
+      enum: [PASSED, WARNING, FAILED, UNAVAILABLE]
+    WalletCardInstanceState:
+      type: string
+      enum: [AVAILABLE, USED, DISCARDED, DELETED]
+    HolderHistoryContactRole:
+      type: string
+      enum: [ISSUER, VERIFIER, HOLDER]
+    HolderHistoryFlow:
+      type: string
+      enum: [RECEIVE, PRESENT]
+    HolderHistoryCardStatus:
+      type: string
+      enum: [VALID, REVOKED, SUSPENDED, EXPIRED, REPLACED, DELETED, UNKNOWN]
+    HolderHistoryIntegrity:
+      type: string
+      description: VERIFIED when the unit's whole record chain verifies including its commitment, BROKEN when this record fails it, INCOMPLETE when the chain fails elsewhere (records removed from the end, commitment missing, another record broken).
+      enum: [VERIFIED, INCOMPLETE, BROKEN]
+    HolderHistoryTrustBasis:
+      type: string
+      enum: [FEDERATION, TRUST_ANCHOR, CERTIFICATE_ONLY, NONE]
+
+    HolderHistoryCardFace:
+      type: object
+      required: [displayName]
+      properties:
+        displayName: { type: string }
+        issuerName: { type: string }
+        description: { type: string }
+        backgroundColor: { type: string }
+        textColor: { type: string }
+        logoUri: { type: string }
+        logoSource:
+          type: string
+          description: CREDENTIAL_CONFIGURATION or ISSUER.
+        status: { $ref: '#/components/schemas/HolderHistoryCardStatus' }
+        expiresAt: { type: string, format: date-time }
+    HolderHistoryCardRef:
+      type: object
+      required: [cardId, face]
+      properties:
+        cardId: { type: string }
+        face: { $ref: '#/components/schemas/HolderHistoryCardFace' }
+    HolderHistoryContactRef:
+      type: object
+      required: [contactId, displayName]
+      properties:
+        contactId: { type: string }
+        displayName: { type: string }
+        logoUri: { type: string, description: The winning logo after source precedence; absent means draw an initial badge. }
+        roles:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryContactRole' }
+        identifier: { type: string }
+    HolderHistoryStatusChange:
+      type: object
+      required: [from, to]
+      properties:
+        from: { $ref: '#/components/schemas/WalletCredentialStatusValue' }
+        to: { $ref: '#/components/schemas/WalletCredentialStatusValue' }
+
+    HolderHistoryRecordSummary:
+      type: object
+      required: [recordId, kind, outcome, occurredAt]
+      properties:
+        recordId: { type: string }
+        kind: { $ref: '#/components/schemas/WalletInteractionRecordKind' }
+        outcome: { $ref: '#/components/schemas/WalletRecordOutcome' }
+        occurredAt: { type: string, format: date-time }
+        flow: { $ref: '#/components/schemas/HolderHistoryFlow' }
+        contact: { $ref: '#/components/schemas/HolderHistoryContactRef' }
+        cards:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCardRef' }
+        claimCount: { type: integer }
+        requestedClaimCount: { type: integer, description: For a declined request, how many claims it asked for. }
+        purpose: { type: string }
+        entry: { $ref: '#/components/schemas/WalletRecordEntryKind' }
+        changedClaimCount: { type: integer }
+        actor: { type: string, description: The approver's display name or principal. }
+        observation: { type: string, description: STATUS_LIST_CHECK for a status change the wallet saw in the status list. }
+        statusChange: { $ref: '#/components/schemas/HolderHistoryStatusChange' }
+    HolderHistoryRecordPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryRecordSummary' }
+        nextCursor: { type: string }
+    HolderHistoryInstanceRef:
+      type: object
+      required: [versionNumber]
+      properties:
+        versionNumber: { type: integer }
+        ordinal: { type: integer }
+        count: { type: integer }
+    HolderHistoryClaim:
+      type: object
+      required: [path, label]
+      properties:
+        path:
+          type: array
+          items: { type: string }
+        label: { type: string }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+          description: Labels by BCP 47 language tag, as the credential's display metadata gave them. The label property is the default.
+    HolderHistoryClaimValue:
+      type: object
+      required: [path, label, value]
+      properties:
+        path:
+          type: array
+          items: { type: string }
+        label: { type: string }
+        value: { type: string }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+          description: Labels by BCP 47 language tag, as the credential's display metadata gave them. The label property is the default.
+    HolderHistoryApproval:
+      type: object
+      required: [actor]
+      properties:
+        actor: { type: string }
+        assurance: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletSecurityAssurance' }
+    HolderHistoryTrust:
+      type: object
+      required: [status]
+      properties:
+        status: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletTrustStatus' }
+        chain: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletTrustChain' }
+        hopContacts:
+          type: object
+          description: The contact behind a hop of the chain, keyed by the hop identifier.
+          additionalProperties: { $ref: '#/components/schemas/HolderHistoryContactRef' }
+        admittingDomain: { type: string }
+    HolderHistoryTimelineStep:
+      type: object
+      required: [id, at, step]
+      properties:
+        id: { type: string }
+        at: { type: string, format: date-time }
+        step:
+          type: string
+          enum: [OPENED, APPROVED, DECLINED, ACCEPTED_BY_VERIFIER, STORED, REVOKED_SEEN, REPLACED, DELETED]
+    HolderHistoryRelatedRecord:
+      type: object
+      required: [recordId, kind, occurredAt]
+      properties:
+        recordId: { type: string }
+        kind: { $ref: '#/components/schemas/WalletInteractionRecordKind' }
+        occurredAt: { type: string, format: date-time }
+        contactName: { type: string }
+    HolderHistoryTechnicalRow:
+      type: object
+      required: [key, value]
+      properties:
+        key:
+          type: string
+          description: protocol, flow, client_id, client_id_scheme, query_ids, request_uri, response_uri, credential_issuer, credential_configuration_ids, session_id, error_code or entry_scheme.
+        value: { type: string }
+    HolderHistorySeal:
+      type: object
+      required: [recordId, sequence, chainHash, previousHash, sealedAt, integrity]
+      properties:
+        recordId: { type: string }
+        sequence: { type: integer, format: int64 }
+        chainHash: { type: string }
+        previousHash: { type: string }
+        sealedAt: { type: string, format: date-time }
+        integrity: { $ref: '#/components/schemas/HolderHistoryIntegrity' }
+    HolderHistoryRecordDetail:
+      type: object
+      required: [summary, seal]
+      properties:
+        summary: { $ref: '#/components/schemas/HolderHistoryRecordSummary' }
+        card: { $ref: '#/components/schemas/HolderHistoryCardRef' }
+        instance: { $ref: '#/components/schemas/HolderHistoryInstanceRef' }
+        claims:
+          type: array
+          description: The claims that moved, by path and label. Values only come from a reveal.
+          items: { $ref: '#/components/schemas/HolderHistoryClaim' }
+        claimValuesSealed: { type: boolean, description: True when the record sealed the claim values, so a reveal can return them. }
+        approval: { $ref: '#/components/schemas/HolderHistoryApproval' }
+        trust: { $ref: '#/components/schemas/HolderHistoryTrust' }
+        timeline:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryTimelineStep' }
+        related:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryRelatedRecord' }
+        technical:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryTechnicalRow' }
+        seal: { $ref: '#/components/schemas/HolderHistorySeal' }
+    HolderHistoryRevealedClaims:
+      type: object
+      required: [recordId, claims]
+      properties:
+        recordId: { type: string }
+        claims:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryClaimValue' }
+
+    HolderHistoryContactTrust:
+      type: object
+      required: [basis]
+      properties:
+        basis: { $ref: '#/components/schemas/HolderHistoryTrustBasis' }
+        via: { type: string }
+    HolderHistoryContactSummary:
+      type: object
+      required: [contact, trust]
+      properties:
+        contact: { $ref: '#/components/schemas/HolderHistoryContactRef' }
+        managedOrganization:
+          type: boolean
+          description: >
+            True when the contact is an organisation of the tenant directory; contact.contactId is then its
+            party id and the organisation is managed through the party API. Otherwise the contact is one the
+            wallet learned, which can only be renamed.
+        trust: { $ref: '#/components/schemas/HolderHistoryContactTrust' }
+        lastInteractionAt: { type: string, format: date-time }
+    HolderHistoryContactPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryContactSummary' }
+        nextCursor: { type: string }
+    HolderHistorySourcedAlternative:
+      type: object
+      required: [value, attribution, source]
+      properties:
+        value: { type: string }
+        attribution: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletAttributeSourceKind' }
+        source: { $ref: '#/components/schemas/WalletPartySourceKind' }
+    HolderHistorySourcedValue:
+      type: object
+      required: [value, attribution, source, parameter, vouched]
+      properties:
+        value: { type: string }
+        attribution: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletAttributeSourceKind' }
+        source: { $ref: '#/components/schemas/WalletPartySourceKind' }
+        parameter: { type: string, description: The protocol's own field name. }
+        vouched: { type: boolean }
+        differs:
+          type: array
+          description: What other sources said for the same field, when they disagree.
+          items: { $ref: '#/components/schemas/HolderHistorySourcedAlternative' }
+    HolderHistoryTrustMark:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        grantedBy: { type: string }
+    HolderHistoryContactProfile:
+      type: object
+      required: [updatedAt]
+      properties:
+        legalName: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        website: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        privacyPolicy: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        terms: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        information: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        contacts:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        locations:
+          type: array
+          description: Every location a source gave, vouched-for sources first.
+          items: { $ref: '#/components/schemas/HolderHistorySourcedValue' }
+        trustMarks:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryTrustMark' }
+        updatedAt: { type: string, format: date-time }
+    HolderHistorySourceEntry:
+      type: object
+      required: [field, parameter, value]
+      properties:
+        field: { type: string }
+        parameter: { type: string }
+        value: { type: string }
+        link: { type: boolean }
+    HolderHistoryContactSource:
+      type: object
+      required: [key, source, attribution, vouched, subjectIdentifier, readAt]
+      properties:
+        key: { type: string }
+        source: { $ref: '#/components/schemas/WalletPartySourceKind' }
+        attribution: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletAttributeSourceKind' }
+        vouched: { type: boolean }
+        vouchedBy: { type: string }
+        subjectIdentifier: { type: string }
+        readAt: { type: string, format: date-time }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistorySourceEntry' }
+    HolderHistoryLogoSource:
+      type: object
+      required: [source, state]
+      properties:
+        source:
+          type: string
+          enum: [FEDERATION, ISSUER_METADATA, CLIENT_METADATA, INITIALS]
+        state:
+          type: string
+          enum: [USED, AVAILABLE, ABSENT]
+        uri: { type: string }
+    HolderHistoryCheckRow:
+      type: object
+      required: [label, value]
+      properties:
+        label: { type: string }
+        value: { type: string }
+    HolderHistoryCheckSection:
+      type: object
+      required: [title, rows]
+      properties:
+        title: { type: string }
+        rows:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCheckRow' }
+    HolderHistoryCheckPathElement:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        detail: { type: string }
+    HolderHistoryCheckResult:
+      type: object
+      required: [kind, checkedAt, verdict, summary]
+      properties:
+        kind: { $ref: '#/components/schemas/WalletIdentityCheckKind' }
+        checkedAt: { type: string, format: date-time }
+        verdict: { $ref: '#/components/schemas/WalletIdentityCheckVerdict' }
+        summary: { type: string, description: Stable key the client localises. }
+        path:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCheckPathElement' }
+        sections:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCheckSection' }
+        errorCode: { type: string }
+    HolderHistoryCheckSlot:
+      type: object
+      required: [checkKey, action]
+      properties:
+        checkKey: { type: string, description: The check kind to send to the identity check endpoint. }
+        action:
+          type: string
+          enum: [VERIFY_TRUST_CHAIN, VIEW_CERTIFICATE, CHECK_STATUS, RESOLVE_DID]
+        last: { $ref: '#/components/schemas/HolderHistoryCheckResult' }
+        due:
+          type: boolean
+          description: True when the check has no result yet or its last result is older than the refresh interval. The identity view queues one identity check request per due check.
+    HolderHistoryIdentifier:
+      type: object
+      required: [identifierKey, type, value, firstSeenAt, lastSeenAt]
+      properties:
+        identifierKey: { type: string }
+        type: { type: string, description: oidc_federation_entity, verifier, oid4vci_issuer, x509, did or url. }
+        value: { type: string }
+        primary: { type: boolean }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time }
+        checks:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCheckSlot' }
+    HolderHistoryFigures:
+      type: object
+      required: [issued, shared, declined]
+      properties:
+        issued: { type: integer }
+        shared: { type: integer }
+        declined: { type: integer }
+    HolderHistoryCardListEntry:
+      type: object
+      required: [card, status, instancesAvailable, instancesTotal]
+      properties:
+        card: { $ref: '#/components/schemas/HolderHistoryCardRef' }
+        currentVersion: { type: integer }
+        status: { $ref: '#/components/schemas/HolderHistoryCardStatus' }
+        instancesAvailable: { type: integer }
+        instancesTotal: { type: integer }
+    HolderHistorySharedCardEntry:
+      type: object
+      required: [card, versionNumber, instanceOrdinal, lastSharedAt, recordId]
+      properties:
+        card: { $ref: '#/components/schemas/HolderHistoryCardRef' }
+        versionNumber: { type: integer }
+        instanceOrdinal: { type: integer }
+        lastSharedAt: { type: string, format: date-time }
+        recordId: { type: string }
+    HolderHistoryContactDetail:
+      type: object
+      required: [summary, knownSince, profile, figures]
+      properties:
+        summary: { $ref: '#/components/schemas/HolderHistoryContactSummary' }
+        knownSince: { type: string, format: date-time }
+        profile: { $ref: '#/components/schemas/HolderHistoryContactProfile' }
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryContactSource' }
+        logoSources:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryLogoSource' }
+        identifiers:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryIdentifier' }
+        figures: { $ref: '#/components/schemas/HolderHistoryFigures' }
+        issuedCards:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCardListEntry' }
+        sharedCards:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistorySharedCardEntry' }
+        canDelete:
+          type: boolean
+          description: Whether the session's user may delete the cards held from this contact (see HolderHistoryCardDetail.canDelete).
+    RenameHolderHistoryContactRequest:
+      type: object
+      required: [displayName]
+      properties:
+        displayName:
+          type: string
+          maxLength: 200
+          description: The name to show from now on; blank returns to the name the sources give.
+    RenameHolderHistoryContactResult:
+      type: object
+      required: [contactId, displayName]
+      properties:
+        contactId: { type: string }
+        displayName: { type: string }
+    RunHolderHistoryIdentityCheckRequest:
+      type: object
+      required: [identifierKey, checkKey]
+      properties:
+        identifierKey: { type: string }
+        checkKey: { type: string }
+
+    HolderHistoryPresentation:
+      type: object
+      required: [contact, at, recordId]
+      properties:
+        contact: { $ref: '#/components/schemas/HolderHistoryContactRef' }
+        at: { type: string, format: date-time }
+        recordId: { type: string }
+    HolderHistoryCardInstance:
+      type: object
+      required: [instanceId, ordinal, state]
+      properties:
+        instanceId: { type: string }
+        ordinal: { type: integer }
+        state: { $ref: '#/components/schemas/WalletCardInstanceState' }
+        presentations:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryPresentation' }
+    HolderHistoryCardVersion:
+      type: object
+      required: [versionId, number, current, issuedAt, status, issuedRecordId]
+      properties:
+        versionId: { type: string }
+        number: { type: integer }
+        current: { type: boolean }
+        issuedAt: { type: string, format: date-time }
+        validUntil: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/HolderHistoryCardStatus' }
+        issuedRecordId: { type: string }
+        replacedByVersionId: { type: string }
+        instances:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCardInstance' }
+    HolderHistoryCardDeletion:
+      type: object
+      required: [at, recordId]
+      properties:
+        at: { type: string, format: date-time }
+        recordId: { type: string }
+        actor: { type: string }
+        assurance: { $ref: './wallet-interaction-components.yml#/components/schemas/WalletSecurityAssurance' }
+    HolderHistoryCardDetail:
+      type: object
+      required: [card]
+      properties:
+        card: { $ref: '#/components/schemas/HolderHistoryCardRef' }
+        issuer: { $ref: '#/components/schemas/HolderHistoryContactRef' }
+        format: { type: string }
+        deleted: { $ref: '#/components/schemas/HolderHistoryCardDeletion' }
+        claims:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryClaim' }
+        claimValuesRecordId: { type: string, description: 'The receipt or refresh record whose sealed values are this card''s own: the one that delivered the current version, else the newest. Never a shared record. Reveal it to show them.' }
+        versions:
+          type: array
+          items: { $ref: '#/components/schemas/HolderHistoryCardVersion' }
+        recordIds:
+          type: array
+          items: { type: string }
+        canDelete:
+          type: boolean
+          description: Whether the session's user may delete this card. Always true on a person's own wallet; on a business wallet only with the `credential.delete` permission or as administrator. False once the card is deleted. A delete without it fails with PERMISSION_DENIED.
+    GetHolderHistoryWorkspaceCardsRequest:
+      type: object
+      required: [itemIds]
+      properties:
+        itemIds:
+          type: array
+          maxItems: 200
+          items: { type: string }
+    HolderHistoryWorkspaceCards:
+      type: object
+      required: [cards]
+      properties:
+        cards:
+          type: object
+          description: The card of each Workspace item, keyed by item id. Items that concern no card are absent.
+          additionalProperties: { $ref: '#/components/schemas/HolderHistoryCardRef' }

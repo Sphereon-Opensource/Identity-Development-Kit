@@ -11,6 +11,7 @@
 package com.sphereon.wallet.provider.local
 
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.wallet.provider.WalletProviderGraph
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.ContributesTo
@@ -77,7 +78,7 @@ class DefaultLocalWalletProviderConfig : LocalWalletProviderConfig {
  * `providerId` - this avoids introducing a second, ambiguity-prone raw-`String` binding into the graph.
  */
 @ContributesTo(SessionScope::class)
-interface LocalWalletProviderIdentityGraph {
+interface LocalWalletProviderIdentityGraph : WalletProviderGraph {
     val localWalletProviderConfig: LocalWalletProviderConfig
 
     val walletProviderId: String get() = localWalletProviderConfig.providerId

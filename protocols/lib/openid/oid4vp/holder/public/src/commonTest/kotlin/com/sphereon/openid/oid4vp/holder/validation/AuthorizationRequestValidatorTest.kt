@@ -25,6 +25,15 @@ class AuthorizationRequestValidatorTest {
     }
 
     @Test
+    fun interactiveAuthorizationModesNeedNoResponseOrRedirectUri() {
+        // OID4VCI 1.1: an Interactive Authorization presentation is answered in the follow-up to the IA endpoint.
+        for (mode in listOf("ia_post", "ia_post.jwt")) {
+            assertTrue(validateOid4vpAuthorizationRequest(request(mode).copy(additionalParameters = emptyMap())) is Valid)
+        }
+        assertTrue(validateOid4vpAuthorizationRequest(request("ia_get").copy(additionalParameters = emptyMap())) is Invalid)
+    }
+
+    @Test
     fun nonceIsRequiredAndUrlSafeWithoutAnInventedMinimumLength() {
         for (nonce in listOf(null, "", "with space", "non_ascii_é", "base64+slash/")) {
             assertTrue(validateOid4vpAuthorizationRequest(request().copy(nonce = nonce)) is Invalid)

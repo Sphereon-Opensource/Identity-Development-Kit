@@ -16,7 +16,17 @@
 
 package com.sphereon.openid.oid4vp.holder.impl
 
+import com.sphereon.cbor.CborByteString
+import com.sphereon.cbor.toCborByteString
+import com.sphereon.cbor.toCborString
+import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.Err
+import com.sphereon.core.api.encodeToBase64
+import com.sphereon.crypto.core.cose.CoseAlgorithm
+import com.sphereon.crypto.core.cose.CoseHeaderCbor
+import com.sphereon.crypto.core.cose.CoseSign1
+import com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl
+import com.sphereon.openid.oid4vc.common.vcdm.VcCose
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.TypeToken
@@ -121,6 +131,8 @@ class CreateAuthorizationResponseCommandImplTest {
                 vpFormatsSupported = mapOf(
                     "jwt_vc_json" to VpFormatInfo(algValuesSupported = listOf("ES256")),
                     "jwt_vc_json-ld" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+                    "vc+jwt" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+                    "vc+cose" to VpFormatInfo(algValuesSupported = listOf("ES256")),
                 ),
             ),
             verifierInfo =
@@ -522,7 +534,7 @@ class CreateAuthorizationResponseCommandImplTest {
     @Test
     fun `test create response with mixed non-mdoc credential formats`() =
         runTest {
-            // Two SD-JWT credential profiles (no holder key -> pass-through). The mso_mdoc format is
+            // Two dc+sd-jwt credentials (no holder key -> pass-through). The mso_mdoc format is
             // exercised separately in the jvmTest sibling because it now produces a real
             // DeviceResponse (it can no longer be represented by an opaque stub string here).
             val command = createCommand()
@@ -541,7 +553,7 @@ class CreateAuthorizationResponseCommandImplTest {
                         credentialQueryId = "jwt_query",
                         credentialId = "jwt-1",
                         presentation = JsonPrimitive("eyJhbG...signature"),
-                        credentialFormat = CredentialFormat.W3C_VC_SD_JWT,
+                        credentialFormat = CredentialFormat.SD_JWT_VC,
                     ),
                 )
 
@@ -558,6 +570,221 @@ class CreateAuthorizationResponseCommandImplTest {
             assertEquals(2, vpToken.presentationCount)
             assertEquals("eyJ...~WyJz...~eyJ...kb", vpToken.getSinglePresentation("sdjwt_query"))
             assertEquals("eyJhbG...signature", vpToken.getSinglePresentation("jwt_query"))
+        }
+
+    @Test
+    fun vcdm20SdJwtCredentialsAreRefusedByName() =
+        runTest {
+            val command = createCommand()
+            for (format in listOf(CredentialFormat.W3C_VC_SD_JWT)) {
+                val result =
+                    command.execute(
+                        CreateAuthorizationResponseArgs(
+                            createResolvedRequest(),
+                            listOf(
+                                SelectedCredential(
+                                    credentialQueryId = "vcdm20",
+                                    credentialId = "vcdm20-1",
+                                    presentation = JsonPrimitive("eyJhbG...signature"),
+                                    credentialFormat = format,
+                                ),
+                            ),
+                        ),
+                    )
+
+                assertIs<Err<*>>(result)
+                assertTrue(result.error.message.defaultMessage.contains(format.value), result.error.message.defaultMessage)
+                assertTrue(result.error.message.defaultMessage.contains("cannot be presented"))
+            }
+        }
+
+    @Test
+    fun vcCoseCredentialIsEnvelopedInAHolderSignedVcdm20VpJwt() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val stored = vcCoseCredential()
+            val result = command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(vcCoseSelection(stored))))
+
+            assertIs<Ok<*>>(result, result.toString())
+            assertEquals(1, signer.calls.size)
+            val payload = signer.calls.single().payload
+            assertEquals("https://www.w3.org/ns/credentials/v2", payload["@context"]!!.jsonArray.first().jsonPrimitive.content)
+            assertEquals("VerifiablePresentation", payload["type"]!!.jsonArray.first().jsonPrimitive.content)
+            assertEquals("did:example:holder", payload["holder"]!!.jsonPrimitive.content)
+            assertEquals("did:example:holder", payload["iss"]!!.jsonPrimitive.content)
+            assertEquals("test-client", payload["aud"]!!.jsonPrimitive.content)
+            assertEquals("test-nonce", payload["nonce"]!!.jsonPrimitive.content)
+            val child = payload["verifiableCredential"]!!.jsonArray.single().jsonObject
+            assertEquals("https://www.w3.org/ns/credentials/v2", child["@context"]!!.jsonPrimitive.content)
+            assertEquals("EnvelopedVerifiableCredential", child["type"]!!.jsonPrimitive.content)
+            val id = child["id"]!!.jsonPrimitive.content
+            assertTrue(id.startsWith("data:application/vc+cose;base64,"), id)
+            assertTrue(
+                VcCose.bytesFromEnvelopedCredentialId(id)!!.contentEquals(VcCose.bytesFromWireValue(stored)!!),
+                "the enveloped bytes must be the stored COSE_Sign1 bytes",
+            )
+            assertEquals(id.removePrefix("data:application/vc+cose;base64,"), VcCose.bytesFromWireValue(stored)!!.encodeToBase64())
+            val header = signer.calls.single().protectedHeader
+            assertEquals("vp+jwt", header["typ"]!!.jsonPrimitive.content)
+            assertEquals("vp", header["cty"]!!.jsonPrimitive.content)
+            assertNotNull(result.value.vpToken!!.getSinglePresentation("cose"))
+        }
+
+    @Test
+    fun vcCoseCredentialIsPreparedAndFinalizedThroughTheStagedJwtVpPath() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val selection = vcCoseSelection(vcCoseCredential())
+            val prepared = command.prepareJwtVpResponse(createResolvedRequest(), listOf(selection))
+            assertIs<Ok<*>>(prepared, prepared.toString())
+            assertTrue(signer.calls.isEmpty())
+            val signing = prepared.value.presentations.single().signingRequest
+            assertEquals("vp+jwt", signing.protectedHeader["typ"]!!.jsonPrimitive.content)
+            val id = signing.payload["verifiableCredential"]!!.jsonArray.single().jsonObject["id"]!!.jsonPrimitive.content
+            assertTrue(id.startsWith(VcCose.ENVELOPED_CREDENTIAL_DATA_URI_PREFIX))
+            val signatures = prepared.value.presentations.map { JwtServiceHolderJwtVpSigningProvider(signer).sign(it.signingRequest).value }
+            val response = command.finalizeJwtVpResponse(prepared.value, signatures)
+            assertIs<Ok<*>>(response, response.toString())
+            assertEquals(signatures.single().compactJws, response.value.vpToken!!.getSinglePresentation("cose"))
+        }
+
+    @Test
+    fun vcCoseCredentialRequiresVerifierMetadataUnderVcCose() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val base = createResolvedRequest()
+            val request =
+                base.copy(
+                    clientMetadata =
+                        ClientMetadata(vpFormatsSupported = mapOf("vc+jwt" to VpFormatInfo(algValuesSupported = listOf("ES256")))),
+                )
+            val result = command.execute(CreateAuthorizationResponseArgs(request, listOf(vcCoseSelection(vcCoseCredential()))))
+            assertIs<Err<*>>(result)
+            assertTrue(result.error.message.defaultMessage.contains("vc+cose"), result.error.message.defaultMessage)
+            assertTrue(signer.calls.isEmpty())
+        }
+
+    @Test
+    fun malformedVcCoseCredentialsAreRefusedBeforeSigning() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val vcdm11Document =
+                buildJsonObject {
+                    putJsonArray("@context") { add("https://www.w3.org/2018/credentials/v1") }
+                    putJsonArray("type") { add("VerifiableCredential") }
+                    put("issuer", "https://issuer.example")
+                    put("issuanceDate", "2026-01-01T00:00:00Z")
+                    putJsonObject("credentialSubject") { put("id", "did:example:holder") }
+                }
+            val refused =
+                listOf(
+                    "not-a-cose-credential",
+                    vcdm20Credential(),
+                    vcCoseCredential(unprotectedKid = true),
+                    vcCoseCredential(document = vcdm11Document),
+                    vcCoseCredential(document = JsonObject(vcdm20Document() + ("proof" to buildJsonObject { put("type", "DataIntegrityProof") }))),
+                )
+            for (stored in refused) {
+                val result = command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(vcCoseSelection(stored))))
+                assertIs<Err<*>>(result, stored)
+            }
+            assertTrue(signer.calls.isEmpty(), "a malformed vc+cose credential must never reach the holder signer")
+        }
+
+    private fun vcCoseSelection(stored: String) =
+        SelectedCredential(
+            credentialQueryId = "cose",
+            credentialId = "credential-cose",
+            presentation = JsonPrimitive(stored),
+            credentialFormat = CredentialFormat.VC_COSE,
+            holderKeyRef = "holder-key",
+            holderId = "did:example:holder",
+            holderVerificationMethod = "did:example:holder#key-1",
+            holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.DidVerificationMethod("did:example:holder#key-1"),
+            holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+        )
+
+    private fun vcdm20Document(): JsonObject =
+        buildJsonObject {
+            putJsonArray("@context") { add("https://www.w3.org/ns/credentials/v2") }
+            putJsonArray("type") { add("VerifiableCredential") }
+            put("issuer", "did:example:issuer")
+            putJsonObject("credentialSubject") { put("id", "did:example:holder") }
+        }
+
+    /** A `vc+cose` wire value; the holder checks only its structure, so the signature bytes are a placeholder. */
+    private fun vcCoseCredential(
+        document: JsonObject = vcdm20Document(),
+        unprotectedKid: Boolean = false,
+    ): String {
+        val kid = "did:example:issuer#key-1".toCborByteString(Encoding.UTF8)
+        val cose =
+            CoseSign1<Any>(
+                protectedHeader =
+                    CoseHeaderCbor(
+                        alg = CoseAlgorithm.ES256,
+                        contentType = VcCose.CONTENT_TYPE.toCborString(),
+                        kid = if (unprotectedKid) null else kid,
+                        typ = VcCose.MEDIA_TYPE.toCborString(),
+                    ),
+                unprotectedHeader = if (unprotectedKid) CoseHeaderCbor(kid = kid) else null,
+                payload = CborByteString(document.toString().encodeToByteArray()),
+                signature = CborByteString(ByteArray(64) { 7 }),
+            )
+        return VcCose.wireValue(CoseSign1CborCodecImpl().encode(cose).value)
+    }
+
+    @Test
+    fun vcdm20JwtCredentialDeclaredAsJwtVcJsonLdIsRefused() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val credential =
+                SelectedCredential(
+                    credentialQueryId = "mismatch",
+                    credentialId = "credential-mismatch",
+                    presentation = JsonPrimitive(vcdm20Credential()),
+                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    holderKeyRef = "holder-key",
+                    holderId = "did:example:holder",
+                    holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("holder-key"),
+                    holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                )
+
+            val result = command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(credential)))
+
+            assertIs<Err<*>>(result)
+            assertTrue(result.error.message.defaultMessage.contains("declared", ignoreCase = true))
+            assertTrue(signer.calls.isEmpty(), "a VCDM 2.0 credential must not be presented under a VCDM 1.1 identifier")
+        }
+
+    @Test
+    fun vcdm11JwtCredentialIsPresentedUnderJwtVcJsonLdWithTheVersion11Wrapper() =
+        runTest {
+            val signer = RecordingJwtService()
+            val command = createCommand(signer)
+            val credential =
+                SelectedCredential(
+                    credentialQueryId = "v11-ld",
+                    credentialId = "credential-v11-ld",
+                    presentation = JsonPrimitive(vcdm11Credential()),
+                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    holderKeyRef = "holder-key",
+                    holderId = "did:example:holder",
+                    holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("holder-key"),
+                    holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                )
+
+            val result = command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(credential)))
+
+            assertTrue(result.isOk, "VCDM 1.1 jwt_vc_json-ld VP failed: ${if (result.isErr) result.error.message.defaultMessage else ""}")
+            val payload = signer.calls.single().payload
+            assertEquals("https://www.w3.org/2018/credentials/v1", payload["vp"]!!.jsonObject["@context"]!!.jsonArray.first().jsonPrimitive.content)
+            assertEquals("JWT", signer.calls.single().protectedHeader["typ"]!!.jsonPrimitive.content)
         }
 
     @Test
@@ -586,7 +813,7 @@ class CreateAuthorizationResponseCommandImplTest {
                         credentialQueryId = "v2",
                         credentialId = "credential-v2",
                         presentation = JsonPrimitive(v2Credential),
-                        credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                        credentialFormat = CredentialFormat.VC_JWT,
                         holderKeyRef = "same-holder-key",
                         holderId = "did:example:holder",
                         holderVerificationMethod = "https://wallet.example/jwks#holder-1",
@@ -692,7 +919,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "v2-x509",
                     credentialId = "credential-v2-x509",
                     presentation = JsonPrimitive(vcdm20Credential()),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                     holderKeyRef = "opaque-holder-key",
                     holderId = "https://wallet.example/holders/123",
                     holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.X509("holder-certificate", chain),
@@ -717,7 +944,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "v2-algorithm-mismatch",
                     credentialId = "credential-v2-algorithm-mismatch",
                     presentation = JsonPrimitive(vcdm20Credential()),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                     holderKeyRef = "holder-key",
                     holderId = "did:example:holder",
                     holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("holder-key"),
@@ -744,7 +971,7 @@ class CreateAuthorizationResponseCommandImplTest {
                                 listOf(
                                     DcqlCredentialQuery(
                                         id = "vcdm-query",
-                                        format = CredentialFormat.JWT_VC_JSON_LD.value,
+                                        format = CredentialFormat.VC_JWT.value,
                                         meta = buildJsonObject {
                                             putJsonArray("type_values") { add(JsonArray(listOf(JsonPrimitive("VerifiableCredential")))) }
                                         },
@@ -781,7 +1008,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "first",
                     credentialId = "credential-first",
                     presentation = JsonPrimitive(vcdm20Credential()),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                 )
             val second = first.copy(credentialQueryId = "second", credentialId = "credential-second")
             val prepared =
@@ -845,7 +1072,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "mismatch",
                     credentialId = "credential-mismatch",
                     presentation = JsonPrimitive(vcdm11Credential()),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                     holderKeyRef = "holder-key",
                     holderId = "did:example:holder",
                     holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("holder-key"),
@@ -882,7 +1109,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "invalid-profile",
                     credentialId = "credential-invalid-profile",
                     presentation = JsonPrimitive(missingIssuer),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                     holderKeyRef = "holder-key",
                     holderId = "did:example:holder",
                     holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("holder-key"),
@@ -904,7 +1131,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "v2",
                     credentialId = "credential-v2",
                     presentation = JsonPrimitive(vcdm20Credential()),
-                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                    credentialFormat = CredentialFormat.VC_JWT,
                     holderKeyRef = "holder-key",
                     holderId = "did:example:holder",
                     holderVerificationMethod = "https://wallet.example/jwks#holder-1",
@@ -944,7 +1171,7 @@ class CreateAuthorizationResponseCommandImplTest {
         }
 
     @Test
-    fun `ldp_vc produces one holder bound Data Integrity presentation without assuming DID`() =
+    fun `vc produces one holder bound Data Integrity presentation without assuming DID`() =
         runTest {
             val proofCommand = RecordingAddProofCommand()
             val command = createCommand(addProofServiceCommand = proofCommand)
@@ -975,7 +1202,7 @@ class CreateAuthorizationResponseCommandImplTest {
                     credentialQueryId = "employee",
                     credentialId = "credential-di",
                     presentation = securedVp,
-                    credentialFormat = CredentialFormat.LDP_VC,
+                    credentialFormat = CredentialFormat.VC,
                     holderKeyRef = "wallet-kms-alias",
                     holderId = "https://wallet.example/holders/123",
                     holderVerificationMethod = "https://wallet.example/jwks/123#key-1",
@@ -996,13 +1223,54 @@ class CreateAuthorizationResponseCommandImplTest {
         }
 
     @Test
+    fun dataIntegrityPresentationIsRefusedWhenItsVcdmVersionContradictsTheFormat() =
+        runTest {
+            val proofCommand = RecordingAddProofCommand()
+            val command = createCommand(addProofServiceCommand = proofCommand)
+            fun securedVp(context: String) =
+                buildJsonObject {
+                    putJsonArray("@context") { add(JsonPrimitive(context)) }
+                    putJsonArray("type") { add(JsonPrimitive("VerifiablePresentation")) }
+                    put("holder", "https://wallet.example/holders/123")
+                    putJsonObject("proof") {
+                        put("type", "DataIntegrityProof")
+                        put("proofPurpose", "authentication")
+                        put("verificationMethod", "https://wallet.example/jwks/123#key-1")
+                        put("proofValue", "zholder-proof")
+                    }
+                }
+            fun selected(vp: JsonObject, format: CredentialFormat) =
+                SelectedCredential(
+                    credentialQueryId = "employee",
+                    credentialId = "credential-di",
+                    presentation = vp,
+                    credentialFormat = format,
+                    holderKeyRef = "wallet-kms-alias",
+                    holderId = "https://wallet.example/holders/123",
+                    holderVerificationMethod = "https://wallet.example/jwks/123#key-1",
+                    dataIntegrityCryptosuite = "eddsa-jcs-2022",
+                    dataIntegrityProofApplied = true,
+                )
+
+            val v20UnderLdpVc =
+                command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(selected(securedVp("https://www.w3.org/ns/credentials/v2"), CredentialFormat.LDP_VC))))
+            assertIs<Err<*>>(v20UnderLdpVc)
+            val v11UnderVc =
+                command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(selected(securedVp("https://www.w3.org/2018/credentials/v1"), CredentialFormat.VC))))
+            assertIs<Err<*>>(v11UnderVc)
+            val v11UnderLdpVc =
+                command.execute(CreateAuthorizationResponseArgs(createResolvedRequest(), listOf(selected(securedVp("https://www.w3.org/2018/credentials/v1"), CredentialFormat.LDP_VC))))
+            assertIs<Ok<*>>(v11UnderLdpVc)
+        }
+
+    @Test
     fun `prepared aggregate VP is emitted once for credentials sharing a DCQL query`() = runTest {
         val command = createCommand()
         val first = SelectedCredential(
             credentialQueryId = "employee",
             credentialId = "credential-a",
             presentation = buildJsonObject { put("credentialSubject", buildJsonObject { put("id", "urn:subject:a") }) },
-            credentialFormat = CredentialFormat.LDP_VC,
+            credentialFormat = CredentialFormat.VC,
         )
         val second = first.copy(
             credentialId = "credential-b",
@@ -1066,7 +1334,7 @@ class CreateAuthorizationResponseCommandImplTest {
                 holderKeyRef = "credential-key-1", holderId = "did:example:holder",
                 holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("key-1"),
                 holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256),
-            SelectedCredential("v2", "credential-v2", JsonPrimitive(vcdm20Credential()), CredentialFormat.JWT_VC_JSON_LD,
+            SelectedCredential("v2", "credential-v2", JsonPrimitive(vcdm20Credential()), CredentialFormat.VC_JWT,
                 holderKeyRef = "credential-key-2", holderId = "did:example:holder",
                 holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("key-2"),
                 holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256),
@@ -1100,7 +1368,7 @@ class CreateAuthorizationResponseCommandImplTest {
             holderJwtVpSigningIdentifier = HolderJwtVpSigningIdentifier.ManagedKid("key-1"),
             holderSigningAlgorithm = SignatureAlgorithm.ECDSA_SHA256)
         val jwtLd = jwt.copy(credentialQueryId = "v2", credentialId = "credential-v2", presentation = JsonPrimitive(vcdm20Credential()),
-            credentialFormat = CredentialFormat.JWT_VC_JSON_LD, holderKeyRef = "credential-key-2")
+            credentialFormat = CredentialFormat.VC_JWT, holderKeyRef = "credential-key-2")
         val sd = SelectedCredential("sd", "sd-credential",
             JsonPrimitive("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJmaXJzdCJ9.signature~kb-first"), CredentialFormat.SD_JWT_VC,
             sdJwtKeyBindingApplied = true)
@@ -1153,6 +1421,7 @@ class CreateAuthorizationResponseCommandImplTest {
             issuerSignedCborCodec = IssuerSignedCborCodecImpl(),
             deviceResponseCborCodec = DeviceResponseCborCodecImpl(),
             mobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl(),
+            coseSign1CborCodec = CoseSign1CborCodecImpl(),
         )
     }
 

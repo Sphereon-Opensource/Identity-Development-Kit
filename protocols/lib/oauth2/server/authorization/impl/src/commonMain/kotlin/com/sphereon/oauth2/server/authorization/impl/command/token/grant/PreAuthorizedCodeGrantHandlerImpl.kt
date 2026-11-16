@@ -20,12 +20,15 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.di.session.SessionScope
+import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.command.CreateTokenResponseArgs
 import com.sphereon.oauth2.server.authorization.command.CreateTokenResponseCommand
 import com.sphereon.oauth2.server.authorization.command.GrantParameters
+import com.sphereon.oauth2.server.authorization.command.VerifiedPreAuthCodeGrant
 import com.sphereon.oauth2.server.authorization.command.VerifyPreAuthCodeArgs
 import com.sphereon.oauth2.server.authorization.command.VerifyPreAuthorizedCodeGrantCommand
 import com.sphereon.oauth2.server.authorization.command.token.GrantContext
@@ -106,13 +109,14 @@ class PreAuthorizedCodeGrantHandlerImpl(
                 // is consumed through issuer-authenticated introspection.
                 put(INTERNAL_OID4VCI_ISSUER_STATE_CLAIM, verified.sessionId)
                 authorizationDetails?.let { put("authorization_details", it) }
+                claimedAnonymousClientId(context)?.let { put(PreAuthorizedAnonymousAccess.CLAIMED_CLIENT_ID_CLAIM, it) }
             }
         val accessToken =
             createAccessToken
                 .execute(
                     CreateAccessTokenArgs(
-                        subject = verified.subject ?: tokenRequest.clientId,
-                        clientId = tokenRequest.clientId,
+                        subject = preAuthorizedSubject(verified),
+                        clientId = preAuthorizedClientId(context),
                         audience = listOfNotNull(
                             credentialIssuerAudienceResolver.preAuthorizedCodeAccessTokenAudience(verified.issuerIdentifier),
                         ),
@@ -132,7 +136,47 @@ class PreAuthorizedCodeGrantHandlerImpl(
         )
     }
 
-    private companion object {
+    internal companion object {
         const val INTERNAL_OID4VCI_ISSUER_STATE_CLAIM = "oid4vci.internal.issuer_state"
+
+        /**
+         * The `client_id` of a pre-authorized access token whose request carried no client authentication. RFC 9068 §2.2
+         * makes `client_id` REQUIRED; OID4VCI 1.0 §6.1 lets an anonymous wallet redeem the code without identifying
+         * itself, so the authorization server names the anonymous client with this fixed identifier. It is never a value
+         * the request supplied: an unauthenticated `client_id` is not an identity the token may assert (RFC 9068 §5).
+         */
+        const val ANONYMOUS_PRE_AUTHORIZED_CLIENT_ID = PreAuthorizedAnonymousAccess.CLIENT_ID
+
+        /** Prefix of the subject of a pre-authorized token whose offer binds no subject: `pre-authorized:<issuance session>`. */
+        const val PRE_AUTHORIZED_SUBJECT_PREFIX = PreAuthorizedAnonymousAccess.SUBJECT_PREFIX
+
+        /**
+         * RFC 9068 §2.2 `sub` (REQUIRED). The offer's bound subject when there is one: the person the issuer prepared the
+         * credential for. Otherwise the issuance itself, `pre-authorized:<session id>`: nobody was authenticated at the token
+         * endpoint, and an issuance-scoped value cannot correlate one holder across issuances (RFC 9068 §6). It is never the
+         * client id: a token whose `sub` equals its `client_id` is a client's own (client credentials) token.
+         */
+        fun preAuthorizedSubject(verified: VerifiedPreAuthCodeGrant): String =
+            verified.subject?.takeIf { it.isNotBlank() } ?: "$PRE_AUTHORIZED_SUBJECT_PREFIX${verified.sessionId}"
+
+        /**
+         * RFC 9068 §2.2 `client_id` (REQUIRED). The client the token endpoint authenticated, for example the subject of a
+         * verified wallet attestation; [ANONYMOUS_PRE_AUTHORIZED_CLIENT_ID] when the request was anonymous, whatever
+         * `client_id` it claimed.
+         */
+        fun preAuthorizedClientId(context: GrantContext): String =
+            context.resolvedClientId?.takeIf { isAuthenticated(context) && it.isNotBlank() } ?: ANONYMOUS_PRE_AUTHORIZED_CLIENT_ID
+
+        /**
+         * The `client_id` an anonymous request carried without authenticating it, kept apart from the token's `client_id`
+         * in [PreAuthorizedAnonymousAccess.CLAIMED_CLIENT_ID_CLAIM] so the issuer can still match a proof `iss` that names
+         * it (OID4VCI 1.0 appendix F.1). `null` for an authenticated request, whose client is the token's `client_id`.
+         */
+        fun claimedAnonymousClientId(context: GrantContext): String? =
+            context.tokenRequest.clientId
+                ?.takeIf { !isAuthenticated(context) && it.isNotBlank() && it != ANONYMOUS_PRE_AUTHORIZED_CLIENT_ID }
+
+        private fun isAuthenticated(context: GrantContext): Boolean =
+            context.clientAuthenticationMethod != null && context.clientAuthenticationMethod != ClientAuthenticationMethod.NONE
     }
 }

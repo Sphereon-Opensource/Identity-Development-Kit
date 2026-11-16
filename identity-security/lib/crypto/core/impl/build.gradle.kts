@@ -119,7 +119,7 @@ kotlin {
                 // prove IDK-emitted JWEs decrypt under a third-party stack and vice versa.
                 // RFC 7516 wire-format compatibility is the contract every JOSE library must
                 // honour; the test guards against IDK drifting into a non-interop emission path.
-                implementation("com.nimbusds:nimbus-jose-jwt:9.40")
+                implementation(sphereonlib.com.nimbusds.nimbus.jose.jwt)
             }
         }
         // Route native main through nonWasmMain for the libsodium AEAD actual. js and native tests

@@ -29,6 +29,7 @@ import com.sphereon.jsonld.processor.JsonLdProcessor
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import java.security.KeyFactory
@@ -38,6 +39,7 @@ import java.security.spec.X509EncodedKeySpec
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** Verifies the signed W3C VC-DI-EDDSA Appendix B.1 vector with production RDFC code. */
@@ -69,6 +71,43 @@ class OfficialEddsaRdfc2022VectorTest {
 
         assertTrue(result.value.verified, "official Appendix B.1 proof must verify: ${result.value.errors}")
         assertEquals(document, result.value.verifiedDocument)
+    }
+
+    @Test
+    fun externalPublicKeyIsVerifiedInProcessAndATamperedDocumentIsRefusedWithoutTheSignatureService() = runTest {
+        val vector = loadVector()
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val signatureService = CountingSignatureService(delegate = null)
+        val verifier = EddsaRdfc2022Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"]!!.toString().trim('"')), external = true),
+            signatureService = signatureService,
+            linkedDataDocumentLoader = offlineContextLoader,
+        )
+
+        val verified = verifier.verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+        assertTrue(verified.verified, "a real signature verifies against external public material: ${verified.errors}")
+        val tampered = JsonObject(document + ("description" to JsonPrimitive("tampered")))
+        val refused = verifier.verifyProof(tampered, proof, VerificationMethodResolutionPolicy.empty()).value
+        assertFalse(refused.verified, "a tampered document is refused")
+        assertEquals(listOf("signature mismatch"), refused.errors)
+        assertEquals(0, signatureService.calls, "external material never reaches the managed-key signature command")
+    }
+
+    @Test
+    fun managedKeyIsVerifiedThroughTheSignatureService() = runTest {
+        val vector = loadVector()
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val signatureService = CountingSignatureService(delegate = JcaEd25519SignatureService)
+        val result = EddsaRdfc2022Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"]!!.toString().trim('"')), external = false),
+            signatureService = signatureService,
+            linkedDataDocumentLoader = offlineContextLoader,
+        ).verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+
+        assertTrue(result.verified, "a managed key verifies through the signature service: ${result.errors}")
+        assertEquals(1, signatureService.calls, "a managed key is not verified through the public path")
     }
 
     private fun loadVector(): JsonObject =
@@ -133,6 +172,7 @@ class OfficialEddsaRdfc2022VectorTest {
 private class StaticResolver(
     private val reference: String,
     private val key: Jwk,
+    private val external: Boolean = false,
 ) : VerificationMethodResolver {
     override suspend fun resolve(reference: String): IdkResult<VerificationMethodResolution, IdkErrorType> {
         check(reference == this.reference)
@@ -142,8 +182,24 @@ private class StaticResolver(
                 key = key,
                 controller = "did:key:controller",
                 authorizedProofPurposes = setOf(ProofPurpose.ASSERTION_METHOD),
+                externalPublicMaterial = external,
             ),
         ).asResult()
+    }
+}
+
+/** Counts calls; without a [delegate] any call fails, so a test can prove the service was never used. */
+private class CountingSignatureService(
+    private val delegate: SimpleSignatureService?,
+) : SimpleSignatureService {
+    var calls = 0
+
+    override suspend fun createRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, requireX5Chain: Boolean): ByteArray =
+        error("verification test does not sign")
+
+    override suspend fun isValidRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, signature: ByteArray): Boolean {
+        calls++
+        return delegate?.isValidRawSignature(keyInfo, input, signature) ?: error("the managed-key signature service must not be called")
     }
 }
 

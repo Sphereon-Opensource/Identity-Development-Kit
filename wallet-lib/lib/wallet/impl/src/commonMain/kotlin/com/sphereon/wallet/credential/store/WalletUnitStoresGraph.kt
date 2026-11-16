@@ -27,6 +27,6 @@ import dev.zacsweers.metro.ContributesTo
  * same pattern).
  */
 @ContributesTo(SessionScope::class)
-interface WalletUnitStoresGraph {
+interface WalletUnitStoresGraph : WalletUnitStoreGraph {
     val walletUnitStores: WalletUnitStores
 }

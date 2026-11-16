@@ -24,6 +24,7 @@ import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolver
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import java.security.KeyFactory
@@ -33,6 +34,7 @@ import java.security.spec.X509EncodedKeySpec
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** Verifies the signed W3C VC-DI-EDDSA Appendix B.3 vector with the production verifier. */
@@ -62,6 +64,57 @@ class OfficialEddsaJcs2022VectorTest {
 
         assertTrue(result.value.verified, "official Appendix B.3 proof must verify: ${result.value.errors}")
         assertEquals(document, result.value.verifiedDocument)
+    }
+
+    @Test
+    fun externalPublicKeyIsVerifiedInProcessAndATamperedDocumentIsRefusedWithoutTheSignatureService() = runTest {
+        val vector = loadVector()
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val signatureService = CountingSignatureService(delegate = null)
+        val verifier = EddsaJcs2022Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"]!!.toString().trim('"')), external = true),
+            signatureService = signatureService,
+        )
+
+        val verified = verifier.verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+        assertTrue(verified.verified, "a real signature verifies against external public material: ${verified.errors}")
+        val tampered = JsonObject(document + ("description" to JsonPrimitive("tampered")))
+        val refused = verifier.verifyProof(tampered, proof, VerificationMethodResolutionPolicy.empty()).value
+        assertFalse(refused.verified, "a tampered document is refused")
+        assertEquals(listOf("signature mismatch"), refused.errors)
+        assertEquals(0, signatureService.calls, "external material never reaches the managed-key signature command")
+    }
+
+    @Test
+    fun managedKeyIsVerifiedThroughTheSignatureService() = runTest {
+        val vector = loadVector()
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val signatureService = CountingSignatureService(delegate = JcaEd25519SignatureService)
+        val result = EddsaJcs2022Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"]!!.toString().trim('"')), external = false),
+            signatureService = signatureService,
+        ).verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+
+        assertTrue(result.verified, "a managed key verifies through the signature service: ${result.errors}")
+        assertEquals(1, signatureService.calls, "a managed key is not verified through the public path")
+    }
+
+    @Test
+    fun aRefusedManagedKeyCommandFailsTheProofClosed() = runTest {
+        val vector = loadVector()
+        val document = vector["unsecuredDocument"]!!.jsonObject
+        val proof = json.decodeFromJsonElement<DataIntegrityProof>(vector["proof"]!!)
+        val refusing = RefusingSignatureService()
+        val result = EddsaJcs2022Verifier(
+            verificationMethodResolver = StaticResolver(proof.verificationMethod, publicJwk(vector["publicKeyMultibase"]!!.toString().trim('"')), external = false),
+            signatureService = refusing,
+        ).verifyProof(document, proof, VerificationMethodResolutionPolicy.empty()).value
+
+        assertFalse(result.verified, "a refused KMS signature command never verifies the proof")
+        assertEquals(listOf("signature verification raised an unexpected exception"), result.errors)
+        assertEquals(1, refusing.calls, "the managed key went to the KMS signature command")
     }
 
     private fun loadVector(): JsonObject =
@@ -106,6 +159,7 @@ class OfficialEddsaJcs2022VectorTest {
 private class StaticResolver(
     private val reference: String,
     private val key: Jwk,
+    private val external: Boolean = false,
 ) : VerificationMethodResolver {
     override suspend fun resolve(reference: String): com.sphereon.core.api.IdkResult<VerificationMethodResolution, IdkErrorType> {
         check(reference == this.reference)
@@ -115,8 +169,37 @@ private class StaticResolver(
                 key = key,
                 controller = "did:key:controller",
                 authorizedProofPurposes = setOf(com.sphereon.crypto.dataintegrity.model.ProofPurpose.ASSERTION_METHOD),
+                externalPublicMaterial = external,
             ),
         ).asResult()
+    }
+}
+
+/** A KMS signature command refused by authorization, which surfaces as a provider exception, not an argument error. */
+private class RefusingSignatureService : SimpleSignatureService {
+    var calls = 0
+
+    override suspend fun createRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, requireX5Chain: Boolean): ByteArray =
+        error("verification test does not sign")
+
+    override suspend fun isValidRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, signature: ByteArray): Boolean {
+        calls++
+        throw UnsupportedOperationException("Not authorized to execute 'kms.signature.verify'")
+    }
+}
+
+/** Counts calls; without a [delegate] any call fails, so a test can prove the service was never used. */
+private class CountingSignatureService(
+    private val delegate: SimpleSignatureService?,
+) : SimpleSignatureService {
+    var calls = 0
+
+    override suspend fun createRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, requireX5Chain: Boolean): ByteArray =
+        error("verification test does not sign")
+
+    override suspend fun isValidRawSignature(keyInfo: KeyInfoType<*>, input: ByteArray, signature: ByteArray): Boolean {
+        calls++
+        return delegate?.isValidRawSignature(keyInfo, input, signature) ?: error("the managed-key signature service must not be called")
     }
 }
 

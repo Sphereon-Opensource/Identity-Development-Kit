@@ -30,6 +30,8 @@ import kotlin.native.ObjCName
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("RetentionPolicyService", exact = true)
 interface RetentionPolicyService {
+    /** True only when batch puts require no additional policy state or post-commit mutation. */
+    val supportsAtomicBlobBatch: Boolean get() = false
     /**
      * Check if a blob may be deleted according to retention policies.
      */

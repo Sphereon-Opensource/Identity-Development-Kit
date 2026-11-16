@@ -20,6 +20,7 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.security.ConstantTime
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
@@ -65,6 +66,9 @@ class InMemoryClientRegistryImpl(
         }
 
     override suspend fun registerClient(registration: ClientRegistration): IdkResult<ClientRegistration, AuthorizationServerError.StorageError> {
+        if (PreAuthorizedAnonymousAccess.isReservedClientId(registration.clientId)) {
+            return Err(reservedClientIdRefusal("registerClient"))
+        }
         return try {
             if (partition.clients.containsKey(registration.clientId)) {
                 return Err(

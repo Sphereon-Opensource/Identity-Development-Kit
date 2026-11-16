@@ -355,6 +355,22 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
             }
             ?.toSet()
 
+    override fun credentialOfferGrantPolicy(credentialConfigurationId: String): com.sphereon.openid.oid4vci.issuer.config.CredentialOfferGrantPolicy {
+        fun flag(relativeKey: String): Boolean? =
+            credentialOrDefaultProperty(credentialConfigurationId, relativeKey)?.trim()?.lowercase()?.let {
+                when (it) {
+                    "true" -> true
+                    "false" -> false
+                    else -> error("Credential configuration '$credentialConfigurationId' has a non-boolean $relativeKey")
+                }
+            }
+        return com.sphereon.openid.oid4vci.issuer.config.CredentialOfferGrantPolicy(
+            preAuthorizedCodeEnabled = flag("grants.preAuthorizedCode.enabled"),
+            txCodeRequired = flag("grants.preAuthorizedCode.txCode.enabled"),
+            authorizationCodeEnabled = flag("grants.authorizationCode.enabled"),
+        )
+    }
+
     private fun credentialAuthorizationServerOverride(credentialConfigurationId: String): JsonObject? =
         credentialProperty(credentialConfigurationId, "authorizationServerOverride")
             ?.takeIf(String::isNotBlank)
@@ -500,6 +516,11 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
         val credentialDefinitionTypes =
             credentialProperty(configId, "credentialDefinition.types")
                 ?.splitComma()
+        // Ordered JSON-LD contexts of the credential definition (`credential_definition.@context`), required by the
+        // JSON-LD formats. Order is significant and kept as configured.
+        val credentialDefinitionContexts =
+            credentialProperty(configId, "credentialDefinition.context")
+                ?.splitComma()
 
         // Read claim names from config
         val claimNames = discoverClaimNames(configId)
@@ -563,9 +584,10 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
                 )
             }
 
-            if (!credentialDefinitionTypes.isNullOrEmpty()) {
+            if (!credentialDefinitionTypes.isNullOrEmpty() || !credentialDefinitionContexts.isNullOrEmpty()) {
                 credentialDefinition {
-                    type(*credentialDefinitionTypes.toTypedArray())
+                    if (!credentialDefinitionContexts.isNullOrEmpty()) context(*credentialDefinitionContexts.toTypedArray())
+                    if (!credentialDefinitionTypes.isNullOrEmpty()) type(*credentialDefinitionTypes.toTypedArray())
                 }
             }
 

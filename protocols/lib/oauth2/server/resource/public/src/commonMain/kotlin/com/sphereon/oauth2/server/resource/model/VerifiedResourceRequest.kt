@@ -155,7 +155,12 @@ sealed interface TokenPayload {
     data class Introspection(
         val response: TokenIntrospectionResponse,
     ) : TokenPayload {
-        override val sub: String get() = response.sub ?: ""
+        init {
+            // The resource server admits only introspected tokens that name their subject; there is no "absent" subject.
+            require(!response.sub.isNullOrBlank()) { "An introspected access token must name its subject (RFC 9068 section 2.2)" }
+        }
+
+        override val sub: String get() = response.sub!!
         override val iss: String get() = response.iss ?: ""
         override val aud: List<String>? get() = response.aud
         override val exp: Instant get() = response.exp?.let { Instant.fromEpochSeconds(it) } ?: Instant.DISTANT_FUTURE

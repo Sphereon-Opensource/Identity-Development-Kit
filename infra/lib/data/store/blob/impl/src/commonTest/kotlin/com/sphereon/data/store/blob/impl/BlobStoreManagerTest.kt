@@ -25,6 +25,7 @@ import com.sphereon.data.store.blob.BlobStoreScopeBinding
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.memory.InMemoryBlobBackingStorageImpl
 import com.sphereon.data.store.blob.memory.InMemoryBlobStoreFactoryImpl
+import kotlinx.coroutines.test.runTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -58,46 +59,68 @@ class BlobStoreManagerTest {
     }
 
     @Test
-    fun createFromTypedConfig() {
+    fun managerResolvesOnlyAfterFactoryPreparation() = runTest {
+        var prepared = false
+        val factory = object : BlobStoreFactory {
+            override val backendId = BlobStoreBackends.MEMORY
+            override fun create(config: BlobStoreConfigBase, execution: com.sphereon.core.api.context.SessionExecution?) =
+                error("synchronous creation must not be called by the manager")
+            override suspend fun prepare(config: BlobStoreConfigBase, execution: com.sphereon.core.api.context.SessionExecution?): com.sphereon.data.store.blob.BlobStore {
+                prepared = true
+                return memoryFactory.create(config, execution)
+            }
+        }
+        val binder = object : BlobStoreConfigBinder {
+            override fun getBlobStoreIds(configService: com.sphereon.core.api.conf.ConfigService): Array<String> = emptyArray()
+            override fun getBlobStoreConfig(configService: com.sphereon.core.api.conf.ConfigService, storeId: String): BlobStoreConfigBase = error("unused")
+            override fun getBlobStoreConfigs(configService: com.sphereon.core.api.conf.ConfigService): Array<BlobStoreConfigBase> = emptyArray()
+        }
+        val ready = BlobStoreManagerImpl(setOf(factory), binder).prepareStore(InMemoryBlobStoreConfig(id = "prepared"))
+        assertTrue(prepared)
+        assertEquals(BlobStoreSchemes.MEMORY, ready.schemeId)
+    }
+
+    @Test
+    fun createFromTypedConfig() = runTest {
         val config = InMemoryBlobStoreConfig(id = "test-mem", scopeBinding = BlobStoreScopeBinding.APP)
-        val store = manager.createFromBlobStoreConfig(config)
+        val store = manager.prepareStore(config)
         assertNotNull(store)
         assertEquals(BlobStoreSchemes.MEMORY, store.schemeId)
     }
 
     @Test
-    fun createFromGenericConfig() {
+    fun createFromGenericConfig() = runTest {
         val config =
             BlobStoreConfig(
                 id = "test-generic",
                 scopeBinding = BlobStoreScopeBinding.APP,
                 backendId = BlobStoreBackends.MEMORY,
             )
-        val store = manager.createFromBlobStoreConfig(config)
+        val store = manager.prepareStore(config)
         assertNotNull(store)
     }
 
     @Test
-    fun createFromConfigCaseInsensitiveBackendId() {
+    fun createFromConfigCaseInsensitiveBackendId() = runTest {
         val config =
             BlobStoreConfig(
                 id = "test-upper",
                 scopeBinding = BlobStoreScopeBinding.APP,
                 backendId = "MEMORY",
             )
-        val store = manager.createFromBlobStoreConfig(config)
+        val store = manager.prepareStore(config)
         assertNotNull(store)
     }
 
     @Test
-    fun createFromConfigUnknownBackendThrows() {
+    fun createFromConfigUnknownBackendThrows() = runTest {
         val config =
             BlobStoreConfig(
                 id = "test-unknown",
                 backendId = "nonexistent-backend",
             )
         assertFailsWith<IllegalArgumentException> {
-            manager.createFromBlobStoreConfig(config)
+            manager.prepareStore(config)
         }
     }
 
@@ -109,7 +132,7 @@ class BlobStoreManagerTest {
     }
 
     @Test
-    fun resolveFromRegistryInterface() {
+    fun resolveFromRegistryInterface() = runTest {
         val config = InMemoryBlobStoreConfig(id = "resolve-test", scopeBinding = BlobStoreScopeBinding.APP)
         val store = manager.resolve(config)
         assertNotNull(store)
@@ -117,14 +140,14 @@ class BlobStoreManagerTest {
     }
 
     @Test
-    fun typedConfigWithMaxEntries() {
+    fun typedConfigWithMaxEntries() = runTest {
         val config =
             InMemoryBlobStoreConfig(
                 id = "with-max",
                 scopeBinding = BlobStoreScopeBinding.APP,
                 maxEntries = 5000,
             )
-        val store = manager.createFromBlobStoreConfig(config)
+        val store = manager.prepareStore(config)
         assertNotNull(store)
     }
 }

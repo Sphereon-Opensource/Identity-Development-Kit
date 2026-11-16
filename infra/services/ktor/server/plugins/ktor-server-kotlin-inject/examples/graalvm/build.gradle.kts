@@ -50,7 +50,7 @@ dependencies {
     implementation(project(":ktor-server-kotlin-inject"))
 
     // Logging
-    implementation("ch.qos.logback:logback-classic:1.4.11")
+    implementation("ch.qos.logback:logback-classic:1.5.16")
 }
 
 application {

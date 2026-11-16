@@ -14,7 +14,6 @@ import com.sphereon.wallet.interaction.WalletEntryPoint
 import com.sphereon.wallet.interaction.WalletFailureDisposition
 import com.sphereon.wallet.interaction.WalletInteractionAction
 import com.sphereon.wallet.interaction.WalletInteractionActionType
-import com.sphereon.wallet.interaction.WalletInteractionActivityProjection
 import com.sphereon.wallet.interaction.WalletInteractionTaskProjection
 import com.sphereon.wallet.interaction.WalletInteractionClient
 import com.sphereon.wallet.interaction.WalletInteractionContext
@@ -72,13 +71,6 @@ class DefaultWalletInteractionEngine(
         registry.register(adapter)
         return this
     }
-
-    suspend fun listActivity(
-        walletUnitId: String,
-        afterSequence: Long? = null,
-        limit: Int = 100,
-    ): List<WalletInteractionActivityProjection> =
-        sessionStore.listActivity(walletUnitId, afterSequence, limit)
 
     suspend fun listTasks(
         walletUnitId: String,

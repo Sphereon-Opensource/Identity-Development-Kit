@@ -43,15 +43,33 @@ object VerifierFederationMetadata {
 
     /**
      * OpenID4VP 1.0 §11.1 `vp_formats_supported` of the verifier: the federation metadata, and requests whose query
-     * names no format. Keys are limited to the Credential Format Identifiers OpenID4VP 1.0 Appendix B defines
-     * (`jwt_vc_json`, `ldp_vc`, `mso_mdoc`, `dc+sd-jwt`); wallets validate this object strictly, so an identifier such as
-     * the OID4VCI-only `jwt_vc_json-ld` makes them reject the whole request.
+     * names no format. Only formats this verifier actually verifies are listed, under their Credential Format
+     * Identifiers: `jwt_vc_json` and `ldp_vc` (VCDM 1.1, OpenID4VP 1.0 Appendix B), `vc`, `vc+jwt` and `vc+cose` (VCDM 2.0,
+     * the media-type identifiers), `mso_mdoc` and `dc+sd-jwt`. `vc+sd-jwt` (VCDM 2.0) is not verified and is not
+     * listed. `jwt_vc_json-ld` is not listed either: a VCDM 1.1 JWT is verified as `jwt_vc_json`. Wallets
+     * validate this object strictly, so an identifier the verifier cannot honour makes a strict wallet refuse the
+     * whole request.
      */
     val VP_FORMATS_SUPPORTED: Map<String, VpFormatInfo> = mapOf(
         "dc+sd-jwt" to VpFormatInfo(sdJwtAlgValuesSupported = listOf("ES256"), kbJwtAlgValuesSupported = listOf("ES256")),
         // -7 = ES256 in IANA COSE Algorithms (RFC 8152).
         "mso_mdoc" to VpFormatInfo(issuerAuthAlgValuesSupported = listOf(-7), deviceAuthAlgValuesSupported = listOf(-7)),
         "jwt_vc_json" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+        // VCDM 2.0 VC-JOSE-COSE JWS: the document is the JWS payload, verified with the same JWS algorithms.
+        "vc+jwt" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+        // VCDM 2.0 VC-JOSE-COSE COSE_Sign1 credentials, presented as EnvelopedVerifiableCredential children of a
+        // `vp+jwt` presentation: alg_values are the JWS algorithms of that holder presentation.
+        "vc+cose" to VpFormatInfo(algValuesSupported = listOf("ES256")),
+        // W3C Data Integrity presentations (OpenID4VP 1.0 Appendix B.1.3.2): the proof type and the cryptosuites the
+        // verifier's Data Integrity verifier implements. `ldp_vc` carries VCDM 1.1 and `vc` carries VCDM 2.0. Without
+        // the entry a wallet answering such a query finds no format in the request's metadata and must refuse it.
+        "ldp_vc" to dataIntegrityFormatInfo(),
+        "vc" to dataIntegrityFormatInfo(),
+    )
+
+    private fun dataIntegrityFormatInfo() = VpFormatInfo(
+        proofTypeValues = listOf("DataIntegrityProof"),
+        cryptosuiteValues = listOf("eddsa-rdfc-2022", "eddsa-jcs-2022", "ecdsa-rdfc-2019"),
     )
 
     /**

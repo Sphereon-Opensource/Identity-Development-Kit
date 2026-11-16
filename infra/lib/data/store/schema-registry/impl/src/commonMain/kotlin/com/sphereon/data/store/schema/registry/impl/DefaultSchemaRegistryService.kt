@@ -26,6 +26,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.digest.DigestAlg
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.PutOptions
 import com.sphereon.data.store.schema.registry.CreateSchemaInput
 import com.sphereon.data.store.schema.registry.ImportExternalInput
@@ -52,6 +53,8 @@ import kotlin.uuid.Uuid
  *
  * Coordinates [SchemaRecordRepository] (metadata) and [BlobService] (content storage).
  * No versioning — each schema has one content blob. EDK replaces this with a versioned implementation.
+ *
+ * Schema content lives in the blob store named by [SCHEMA_REGISTRY_STORE_ID_KEY]; there is no default store.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -60,7 +63,10 @@ class DefaultSchemaRegistryService(
     private val repository: SchemaRecordRepository,
     private val blobService: BlobService,
     private val externalFetcher: SchemaExternalFetcher,
+    private val storeIds: BlobStoreIdResolver,
 ) : SchemaRegistryService {
+    private fun schemaStoreId(): String = storeIds.requireStoreId(SCHEMA_REGISTRY_STORE_ID_KEY)
+
     private val putOptionsWithHash = PutOptions(digestAlgorithm = DigestAlg.SHA256)
 
     override suspend fun createSchema(
@@ -83,7 +89,7 @@ class DefaultSchemaRegistryService(
         val blobPath = contentBlobPath(input.namespace, input.name, input.schemaType.fileExtension)
         val storeResult =
             blobService.storeBlob(
-                target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = contentType),
+                target = BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId, contentType = contentType),
                 data = contentBytes,
                 options = putOptionsWithHash,
             )
@@ -161,7 +167,7 @@ class DefaultSchemaRegistryService(
             val blobPath = contentBlobPath(existing.namespace, existing.name, existing.schemaType.fileExtension)
             val storeResult =
                 blobService.storeBlob(
-                    target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = existing.contentType),
+                    target = BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId, contentType = existing.contentType),
                     data = contentBytes,
                     options = putOptionsWithHash,
                 )
@@ -190,7 +196,7 @@ class DefaultSchemaRegistryService(
                 ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Schema not found: $schemaId"))
 
         val blobPath = contentBlobPath(existing.namespace, existing.name, existing.schemaType.fileExtension)
-        blobService.deleteBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        blobService.deleteBlob(BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId))
         repository.delete(tenantId, schemaId)
         return Ok(true)
     }
@@ -238,7 +244,7 @@ class DefaultSchemaRegistryService(
         val blobPath = contentBlobPath(input.namespace, input.name, input.schemaType.fileExtension)
         val storeResult =
             blobService.storeBlob(
-                target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = contentType),
+                target = BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId, contentType = contentType),
                 data = fetched.data,
                 options = putOptionsWithHash,
             )
@@ -304,7 +310,7 @@ class DefaultSchemaRegistryService(
         val blobPath = contentBlobPath(existing.namespace, existing.name, existing.schemaType.fileExtension)
         val storeResult =
             blobService.storeBlob(
-                target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = existing.contentType),
+                target = BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId, contentType = existing.contentType),
                 data = fetched.data,
                 options = putOptionsWithHash,
             )
@@ -330,7 +336,7 @@ class DefaultSchemaRegistryService(
         record: SchemaRecord,
     ): IdkResult<ResolvedSchemaContent, IdkError> {
         val blobPath = contentBlobPath(record.namespace, record.name, record.schemaType.fileExtension)
-        val blobResult = blobService.getBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        val blobResult = blobService.getBlob(BlobInfo(storeId = schemaStoreId(), path = blobPath, tenantId = tenantId))
         if (blobResult.isErr) {
             return Err(blobResult.error)
         }
@@ -359,4 +365,9 @@ class DefaultSchemaRegistryService(
             contentText != null -> contentText.encodeToByteArray()
             else -> null
         }
+
+    companion object {
+        /** Configuration key naming the blob store that holds schema registry content and records. */
+        const val SCHEMA_REGISTRY_STORE_ID_KEY: String = "schema-registry.store-id"
+    }
 }

@@ -53,6 +53,7 @@ import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderConfig
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderFactoryImpl
 import com.sphereon.data.store.blob.BlobService
 import com.sphereon.data.store.blob.BlobStore
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.BlobStoreConfigBase
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.impl.BlobStoreService
@@ -351,7 +352,7 @@ private class ProductBlobStoreService(
 
     override fun getStoreConfig(storeId: String): BlobStoreConfigBase = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String): BlobStore = store
+    override suspend fun getStore(storeId: String): BlobStore = store
 }
 
 private object UnusedAddProofCommand : AddProofServiceCommand {
@@ -1513,6 +1514,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
                 issuerSignedCborCodec = issuerSignedCodec,
                 deviceResponseCborCodec = DeviceResponseCborCodecImpl(),
                 mobileSecurityObjectCborCodec = msoCodec,
+                coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
             )
 
         fun oid4vpVerifierService(): Oid4vpVerifierService = (session.graph as Oid4VpVerifierServiceImpl.Graph).oid4vpVerifierService
@@ -1884,7 +1886,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
             return StatusListHostingHttpAdapter(execution, registry, statusListHostingConfig)
         }
 
-        fun walletStore() = BlobWalletCredentialStore(createTestBlobService(), TestCredentialBodyProtector)
+        fun walletStore() = BlobWalletCredentialStore(createTestBlobService(), TestCredentialBodyProtector, BlobStoreIdResolver { "memory" })
 
         suspend fun assertPersistedStatusCredentialBoundary(
             store: BlobWalletCredentialStore,

@@ -22,9 +22,8 @@ import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.generic.DigestAlg
 import com.sphereon.crypto.jose.jws.JwsCompact
+import com.sphereon.crypto.jose.jws.JwsUtils
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -170,15 +169,14 @@ data class Disclosure(
             claimValue: JsonElement,
         ): Disclosure {
             val salt = saltProvider.generateSalt()
-            val disclosureArray =
-                buildJsonArray {
-                    add(salt)
-                    add(claimName)
-                    add(claimValue)
-                }
+            val disclosureArray = buildJsonArray {
+                add(salt)
+                add(claimName)
+                add(claimValue)
+            }
             val encoded =
-                Json
-                    .encodeToString(JsonArray.serializer(), disclosureArray)
+                JwsUtils
+                    .encodeJsonElementPreservingNumberTokens(disclosureArray)
                     .encodeToByteArray()
                     .encodeToBase64Url()
             return Disclosure(
@@ -199,14 +197,13 @@ data class Disclosure(
             elementValue: JsonElement,
         ): Disclosure {
             val salt = saltProvider.generateSalt()
-            val disclosureArray =
-                buildJsonArray {
-                    add(salt)
-                    add(elementValue)
-                }
+            val disclosureArray = buildJsonArray {
+                add(salt)
+                add(elementValue)
+            }
             val encoded =
-                Json
-                    .encodeToString(JsonArray.serializer(), disclosureArray)
+                JwsUtils
+                    .encodeJsonElementPreservingNumberTokens(disclosureArray)
                     .encodeToByteArray()
                     .encodeToBase64Url()
             return Disclosure(

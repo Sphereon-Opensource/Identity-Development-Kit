@@ -35,6 +35,7 @@ internal object PresentedCredentialIssuers {
     const val MAX_ISSUERS = 16
     private const val MAX_DEPTH = 3
     private const val VC_JWT_DATA_PREFIX = "data:application/vc+jwt,"
+    private const val VC_COSE_DATA_PREFIX = "data:application/vc+cose;base64,"
     private val json = Json { ignoreUnknownKeys = true }
 
     fun collect(presentations: Collection<JsonElement>): List<String> = collected(presentations).issuers.toList()
@@ -42,14 +43,81 @@ internal object PresentedCredentialIssuers {
     /** Federation entities named by credentials issued under a DID, each with the DIDs that name it. */
     fun collectFederationEntities(presentations: Collection<JsonElement>): Map<String, Set<String>> = collected(presentations).entities
 
-    private fun collected(presentations: Collection<JsonElement>): Collected {
-        val collected = Collected()
+    private fun collected(
+        presentations: Collection<JsonElement>,
+        envelopedDocument: ((String) -> JsonObject?)? = null,
+    ): Collected {
+        val collected = Collected(envelopedDocument)
         presentations.forEach { element ->
-            val compact = (element as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return@forEach
-            collectCompact(compact, collected, 0)
+            collectElement(element, collected, 0)
         }
         return collected
     }
+
+    private fun collectElement(element: JsonElement, collected: Collected, depth: Int) {
+        if (depth > MAX_DEPTH || collected.full) return
+        when (element) {
+            is JsonObject -> {
+                // An EnvelopedVerifiableCredential that is not a JWT (a `vc+cose` COSE_Sign1) is read
+                // through the caller's decoder; its unverified document only names the issuer.
+                val envelopedId = (element["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (envelopedId != null && envelopedId.startsWith(VC_COSE_DATA_PREFIX)) {
+                    collected.envelopedDocument?.invoke(envelopedId)?.let { collectElement(it, collected, depth) }
+                    return
+                }
+                val types = stringValues(element["type"])
+                if ("VerifiableCredential" in types) {
+                    httpsIssuer(element["issuer"])?.let { issuer ->
+                        if (collected.issuers.size < MAX_ISSUERS) collected.issuers += issuer
+                    }
+                    val issuerDid = FederatedCredentialIssuer.didIssuer(identifier(element["issuer"]))
+                    val entity = issuerDid?.let { FederatedCredentialIssuer.entityIdentifier(element) }
+                    if (issuerDid != null && entity != null && (entity in collected.entities || collected.entities.size < MAX_ISSUERS)) {
+                        collected.entities.getOrPut(entity) { linkedSetOf() } += issuerDid
+                    }
+                }
+                val children = when (val credentials = element["verifiableCredential"]) {
+                    is JsonArray -> credentials
+                    null -> emptyList()
+                    else -> listOf(credentials)
+                }
+                children.forEach { child ->
+                    when (child) {
+                        is JsonObject -> collectElement(child, collected, depth + 1)
+                        is JsonPrimitive -> {
+                            if (child.isString) collectStringCredential(child.content, collected, depth + 1)
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+            is JsonPrimitive -> {
+                if (element.isString) collectStringCredential(element.content, collected, depth)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun collectStringCredential(value: String, collected: Collected, depth: Int) {
+        val compact = when {
+            value.startsWith(VC_JWT_DATA_PREFIX) -> value.removePrefix(VC_JWT_DATA_PREFIX)
+            value.substringBefore('~').split('.').let { parts -> parts.size == 3 && parts.all(String::isNotEmpty) } -> value
+            else -> null
+        }
+        if (compact != null) {
+            collectCompact(compact, collected, depth)
+            return
+        }
+        val document = runCatching { json.parseToJsonElement(value) }.getOrNull()
+        if (document != null) collectElement(document, collected, depth)
+    }
+
+    private fun stringValues(element: JsonElement?): List<String> =
+        when (element) {
+            is JsonPrimitive -> element.takeIf { it.isString }?.content?.let(::listOf).orEmpty()
+            is JsonArray -> element.mapNotNull { value -> (value as? JsonPrimitive)?.takeIf { it.isString }?.content }
+            else -> emptyList()
+        }
 
     /**
      * Resolves admitted material for every presented https issuer that [existing] does not already
@@ -61,11 +129,12 @@ internal object PresentedCredentialIssuers {
         presentations: Collection<JsonElement>,
         existing: List<TrustedAuthenticationResolution>,
         lookup: CredentialIssuerAuthenticationLookup,
+        envelopedDocument: ((String) -> JsonObject?)? = null,
     ): List<TrustedAuthenticationResolution> {
         val configured = existing.filter {
             it.purpose == TrustedAuthenticationPurpose.CREDENTIAL_ISSUER && it.controllerClaim == CredentialIssuerControllerClaim.ISSUER
         }.map { it.controller }.toSet()
-        val collected = collected(presentations)
+        val collected = collected(presentations, envelopedDocument)
         val resolved = mutableListOf<TrustedAuthenticationResolution>()
         for (issuer in collected.issuers) {
             if (issuer in configured) continue
@@ -83,7 +152,7 @@ internal object PresentedCredentialIssuers {
             // Only an admitted public JWK Set is accepted on demand. Identifier material (X.509 chains in
             // particular) would also act response-wide, for example as mdoc status roots for every
             // presented credential, so it must come from the verifier's configured trust instead.
-            if (admitted.trustedJwks == null) continue
+            if (admitted.trustedJwks == null && admitted.credentialIssuerPublicKeys.isNullOrEmpty()) continue
             resolved += admitted
         }
         val configuredEntities = existing.filter {
@@ -109,7 +178,7 @@ internal object PresentedCredentialIssuers {
         return resolved
     }
 
-    private class Collected {
+    private class Collected(val envelopedDocument: ((String) -> JsonObject?)? = null) {
         val issuers = linkedSetOf<String>()
         val entities = linkedMapOf<String, MutableSet<String>>()
         val full: Boolean get() = issuers.size >= MAX_ISSUERS && entities.size >= MAX_ISSUERS
@@ -142,6 +211,7 @@ internal object PresentedCredentialIssuers {
                 else -> null
             }
             nested?.let { collectCompact(it, collected, depth + 1) }
+            if (child is JsonObject && nested == null) collectElement(child, collected, depth + 1)
         }
     }
 

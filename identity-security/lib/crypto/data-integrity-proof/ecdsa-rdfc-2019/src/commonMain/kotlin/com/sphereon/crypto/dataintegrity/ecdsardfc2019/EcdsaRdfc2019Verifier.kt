@@ -8,9 +8,9 @@ package com.sphereon.crypto.dataintegrity.ecdsardfc2019
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
-import com.sphereon.crypto.core.KeyInfo
-import com.sphereon.crypto.core.KeyType
+import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.dataintegrity.resolution.isValidSignature
 import com.sphereon.crypto.core.sign.SimpleSignatureService
 import com.sphereon.crypto.dataintegrity.cryptosuite.CryptosuiteVerification
 import com.sphereon.crypto.dataintegrity.cryptosuite.DataIntegrityCryptosuiteVerifier
@@ -71,7 +71,9 @@ class EcdsaRdfc2019Verifier(
             return Ok(failed("$ID: JSON-LD/RDFC transformation failed: ${expected.message}"))
         }
         val valid = try {
-            signatureService.isValidRawSignature(KeyInfo<KeyType>(key = key, kid = proof.verificationMethod), hashData, signature)
+            // External public material is verified in process; a managed key keeps the KMS signature command.
+            val joseAlgorithm = if (curve == JwaCurve.P_384) "ES384" else "ES256"
+            resolution.isValidSignature(signatureService, proof.verificationMethod, joseAlgorithm, hashData, signature)
         } catch (_: Exception) {
             return Ok(failed("$ID: signature verification raised an unexpected exception"))
         }

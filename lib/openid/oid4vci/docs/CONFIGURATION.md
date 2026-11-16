@@ -77,7 +77,7 @@ sphereon.oid4vci.issuer.credentials.<credentialConfigurationId>.*
 
 | Property key (relative) | Type | Default | Description |
 |---|---|---|---|
-| `format` | String | `dc+sd-jwt` | OID4VCI credential format: `dc+sd-jwt`, `vc+sd-jwt`, `jwt_vc_json`, `mso_mdoc` |
+| `format` | String | `dc+sd-jwt` | OID4VCI credential format. Not VCDM: `dc+sd-jwt` (IETF SD-JWT VC), `mso_mdoc`. VCDM 1.1: `jwt_vc_json`, `jwt_vc_json-ld` (JWT with JSON-LD) and `ldp_vc` (Data Integrity). VCDM 2.0 (W3C media types): `vc` (Data Integrity, `application/vc`), `vc+jwt` and `vc+sd-jwt` (VC-JOSE-COSE section 3.2.1, see below). The format must agree with the base `@context` of the credential definition: `https://www.w3.org/2018/credentials/v1` for the 1.1 formats, `https://www.w3.org/ns/credentials/v2` for the 2.0 formats; a contradiction is refused. `vc+cose` (VCDM 2.0) is not issuable yet |
 | `scope` | String | _(none)_ | OAuth2 scope string for this credential configuration |
 | `vct` | String | _(none)_ | Verifiable Credential Type URI for the IETF `dc+sd-jwt` format |
 | `doctype` | String | _(none)_ | Document type (mso_mdoc format) |
@@ -87,6 +87,20 @@ sphereon.oid4vci.issuer.credentials.<credentialConfigurationId>.*
 | `credentialDefinition.types` | String (comma-separated) | _(none)_ | W3C VC type array (jwt_vc_json format), e.g. `VerifiableCredential,UniversityDegreeCredential` |
 | `display.name` | String | _(none)_ | Human-readable credential name shown in wallet UIs |
 | `display.locale` | String | _(none)_ | BCP47 locale for the credential display name |
+
+### VCDM 2.0 credentials secured with SD-JWT (`vc+sd-jwt`)
+
+`vc+sd-jwt` issues a VCDM 2.0 credential as an SD-JWT (RFC 9901), as defined by W3C Securing Verifiable Credentials using JOSE and COSE, section 3.2.1. The credential document is the JWT claims set; the response value is the compact `<jwt>~<disclosure>~...~` serialization. The JWT header carries `typ: vc+sd-jwt` and `cty: vc`. Declare it like `vc+jwt`: a `credentialDefinition` with the credential types and, when needed, additional `@context` entries after the VCDM 2.0 base. It is not `dc+sd-jwt`: there is no `vct`, and the two identifiers are never aliases.
+
+Which claims are selectively disclosable follows the credential design, the same policy source as `dc+sd-jwt`, applied to the claims of `credentialSubject`:
+
+- A design claim path is relative to `credentialSubject` (`name`, `address.street`). A top-level subject claim without a policy is selectively disclosable, except the subject `id` and `type`.
+- A nested claim is selectively disclosable only when its policy says so and its parent stays in the clear.
+- Arrays are disclosed or hidden as a whole. A policy that omits a claim removes it from the credential, as for `dc+sd-jwt`.
+- Nothing outside `credentialSubject` is selectively disclosable: `@context`, `type`, `issuer`, `id`, `validFrom`, `validUntil`, `credentialStatus`, and the registered claims `iss`, `jti`, `iat`, `exp` and `cnf` stay in the signed payload.
+- Subject claim names must not contain a `.`, because disclosure paths are dotted.
+
+Holder binding is a `cnf` claim holding the key from the verified proof (`jwk`, or `kid` for a DID verification method). Status uses the document's Bitstring Status List `credentialStatus`, as for `vc+jwt`. A governed profile transform runs on the VCDM document before it is secured, and cannot change the protected fields. A VCDM 1.1 base context is refused. Verifier presentation of `vc+sd-jwt` is not supported yet.
 
 ### Configuration examples
 
@@ -421,25 +435,21 @@ sphereon.oid4vci.issuer.credentials.<credentialConfigurationId>.*
 
 Each credential configuration ID can have its own policy. When no policy is configured, safe defaults apply (IAE disabled, all grants allowed).
 
-### Interactive Authorization (IAE)
+### Interactive Authorization
 
-Controls whether the wallet must perform additional interaction (VP presentation, web-based auth) before credential issuance.
-
-| Property | Type | Default | Description |
-|---|---|---|---|
-| `iae.enabled` | Boolean | `false` | Whether IAE is required for this credential. When `false`, standard auth code / pre-auth flows are used. |
-| `iae.interaction-type` | String | `urn:openid:dcp:iae:openid4vp_presentation` | The interaction type the AS requests. Options: `urn:openid:dcp:iae:openid4vp_presentation` (present a credential), `urn:openid:dcp:iae:redirect_to_web` (browser-based authentication). |
-| `iae.dcql-query-id` | String | _(none)_ | ID of the DCQL query configuration to use for VP presentation. References a `DcqlQueryConfiguration` by its `queryId`. When not set, a minimal query is used. |
+OID4VCI 1.1 Interactive Authorization is configured on the credential configuration itself (its `interactiveAuthorization` settings in the platform-config API and the admin console): the verifier instance and the DCQL query bound to it that the wallet must answer before issuance. The authorization server serving the credential reads it from the issuers bound to it, needs the `iae` feature and a configured issuer, and asks that verifier for the presentation request at `<issuer>/iae`. Every credential query in that DCQL query must require cryptographic holder binding.
 
 ### Grant Types
 
-Controls which OAuth 2.0 grant types are allowed in credential offers.
+The credential-offer grants are part of the issuer's credential configuration (the platform-config credential settings and the admin console's Grants tab). They are read from the issuer's own namespace, `credentials.[<id>].grants.*`, falling back to its `credentialDefaults.grants.*`.
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `grants.pre-authorized-code.allowed` | Boolean | `true` | Whether the `urn:ietf:params:oauth:grant-type:pre-authorized_code` grant is permitted. |
-| `grants.pre-authorized-code.tx-code-required` | Boolean | `false` | Whether a transaction code (PIN) is required for the pre-authorized code grant. The issuer generates the code and communicates it out-of-band (e.g., email). |
-| `grants.authorization-code.allowed` | Boolean | `true` | Whether the `authorization_code` grant is permitted. |
+| `grants.preAuthorizedCode.enabled` | Boolean | `true` | Whether the `urn:ietf:params:oauth:grant-type:pre-authorized_code` grant is permitted. |
+| `grants.preAuthorizedCode.txCode.enabled` | Boolean | `false` | Whether a transaction code (PIN) is required for the pre-authorized code grant. The issuer generates the code and communicates it out of band. |
+| `grants.authorizationCode.enabled` | Boolean | `true` | Whether the `authorization_code` grant is permitted. |
+
+The retired keys `grants.pre-authorized-code.allowed`, `grants.pre-authorized-code.tx-code-required` and `grants.authorization-code.allowed` under `oid4vci.issuer.credentials.[<id>]` are refused: a credential that still sets them fails instead of being judged against the defaults.
 
 ### Nonce
 
@@ -472,7 +482,7 @@ sphereon:
         UniversityDegreeCredential:
           iae:
             enabled: true
-            interaction-type: urn:openid:dcp:iae:openid4vp_presentation
+            interaction-type: urn:openid:dcp:ia:openid4vp_presentation
             dcql-query-id: national-id-presentation
           grants:
             pre-authorized-code:
@@ -499,7 +509,7 @@ sphereon:
         GovernmentPID:
           iae:
             enabled: true
-            interaction-type: urn:openid:dcp:iae:redirect_to_web
+            interaction-type: urn:openid:dcp:ia:auth_via_web
           grants:
             pre-authorized-code:
               allowed: false
@@ -514,7 +524,7 @@ sphereon:
 ```bash
 # University degree with IAE
 SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_IAE_ENABLED=true
-SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_IAE_INTERACTION_TYPE=urn:openid:dcp:iae:openid4vp_presentation
+SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_IAE_INTERACTION_TYPE=urn:openid:dcp:ia:openid4vp_presentation
 SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_IAE_DCQL_QUERY_ID=national-id-presentation
 SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_GRANTS_PRE_AUTHORIZED_CODE_ALLOWED=true
 SPHEREON_OID4VCI_ISSUER_CREDENTIALS_UNIVERSITYDEGREE_GRANTS_PRE_AUTHORIZED_CODE_TX_CODE_REQUIRED=true

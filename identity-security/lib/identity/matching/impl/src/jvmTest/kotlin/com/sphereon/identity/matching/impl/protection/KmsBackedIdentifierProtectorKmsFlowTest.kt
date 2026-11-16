@@ -270,6 +270,59 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
     }
 
     @Test
+    fun refusedKeyLookupCannotProvisionKeysOrInvokeMac() = runTest {
+        val kms = InMemoryAesGcmKms()
+        val denied = IdkError.FORBIDDEN_ERROR(message = "Identifier lookup refused")
+        val access = object : IdentifierProtectionKeyAccess {
+            override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
+                assertEquals(tenant, tenantId)
+                assertEquals("idfr:bi:$tenant", args.alias)
+                return Err(denied)
+            }
+            override suspend fun generateMac(tenantId: String, args: GenerateMacArgs): IdkResult<GenerateMacResult, IdkError> =
+                error("A refused lookup must not reach MAC generation")
+        }
+
+        val result = newProtector(kms, keyAccess = access).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+
+        assertTrue(result.isErr)
+        assertEquals(denied, result.errorOrNull())
+        assertEquals(0, kms.generateCount)
+    }
+
+    @Test
+    fun refusedMacRemainsAuthoritativeAfterSuccessfulKeyLookup() = runTest {
+        val kms = InMemoryAesGcmKms()
+        provision(kms)
+        val generatedAfterProvisioning = kms.generateCount
+        val denied = IdkError.FORBIDDEN_ERROR(message = "Identifier MAC refused")
+        val lookup = MapBackedListKeysCommand(kms)
+        var macCalls = 0
+        val access = object : IdentifierProtectionKeyAccess {
+            override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
+                assertEquals(tenant, tenantId)
+                return lookup.execute(args)
+            }
+            override suspend fun generateMac(tenantId: String, args: GenerateMacArgs): IdkResult<GenerateMacResult, IdkError> {
+                assertEquals(tenant, tenantId)
+                assertEquals("idfr:bi:$tenant", args.keyId)
+                assertEquals("software", args.providerId)
+                macCalls += 1
+                return Err(denied)
+            }
+        }
+
+        val protector = newProtector(kms, keyAccess = access)
+        repeat(2) {
+            val result = protector.blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+            assertTrue(result.isErr)
+            assertEquals(denied, result.errorOrNull())
+        }
+        assertEquals(2, macCalls, "Cached key metadata must still use the access boundary for every MAC")
+        assertEquals(generatedAfterProvisioning, kms.generateCount, "a refused MAC must never create a key")
+    }
+
+    @Test
     fun providerSelectionSeparatesApplicationAndCustomerTenants() {
         assertEquals(
             "software",

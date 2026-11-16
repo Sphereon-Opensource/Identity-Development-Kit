@@ -6,6 +6,12 @@
 
 package com.sphereon.wallet.interaction.client.rest
 
+import com.sphereon.core.api.binary.typeToken
+import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.wallet.interaction.*
+import kotlinx.coroutines.CancellationException
+import kotlin.test.assertSame
+import kotlin.test.assertFailsWith
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
@@ -34,7 +40,6 @@ import com.sphereon.di.context.NoOpSessionContext
 import com.sphereon.di.session.SessionContext
 import com.sphereon.di.session.SessionContextManager
 import com.sphereon.wallet.interaction.DispatchWalletInteractionActionBody
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityResult
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletCounterpartyAssociationDecision
 import com.sphereon.wallet.interaction.WalletCounterpartyRole
@@ -74,7 +79,6 @@ import com.sphereon.wallet.interaction.WalletTrustSource
 import com.sphereon.wallet.interaction.WalletTrustSourceType
 import com.sphereon.wallet.interaction.WalletTrustStatus
 import com.sphereon.wallet.interaction.actionsPath
-import com.sphereon.wallet.interaction.activityPath
 import com.sphereon.wallet.interaction.eventsPath
 import com.sphereon.wallet.interaction.framePath
 import com.sphereon.wallet.interaction.impl.CancelWalletInteractionCommandImpl
@@ -86,7 +90,6 @@ import com.sphereon.wallet.interaction.impl.GetWalletInteractionEventsCommandImp
 import com.sphereon.wallet.interaction.impl.GetWalletInteractionStateCommandImpl
 import com.sphereon.wallet.interaction.impl.InMemoryWalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.impl.InMemoryWalletInteractionSessionStore
-import com.sphereon.wallet.interaction.impl.ListWalletInteractionActivityCommandImpl
 import com.sphereon.wallet.interaction.impl.RegisterWalletInteractionSensitiveInputCommandImpl
 import com.sphereon.wallet.interaction.impl.StoreBackedWalletInteractionSensitiveInputAuthority
 import com.sphereon.wallet.interaction.impl.ResumeWalletInteractionCommandImpl
@@ -107,6 +110,134 @@ import kotlin.test.assertTrue
 import com.sphereon.wallet.interaction.WalletInteractionDiagnostics
 
 class WalletInteractionHttpAdapterTest {
+
+    @Test
+    fun controllerDescriptorsRetainNativeAuthorizationIdentities() {
+        val description = WalletInteractionHttpAdapterDescriptorProvider().describe()
+        val endpoints = listOf(
+            Triple(WalletInteractionApiConstants.EndpointCommands.GET_CONTROLLER, WalletInteractionApiConstants.Commands.GET_CONTROLLER, "getWalletInteractionController"),
+            Triple(WalletInteractionApiConstants.EndpointCommands.ACQUIRE_CONTROLLER, WalletInteractionApiConstants.Commands.ACQUIRE_CONTROLLER, "acquireWalletInteractionController"),
+            Triple(WalletInteractionApiConstants.EndpointCommands.RENEW_CONTROLLER, WalletInteractionApiConstants.Commands.RENEW_CONTROLLER, "renewWalletInteractionController"),
+        )
+        endpoints.forEach { (handlerId, nativeId, operationId) ->
+            val endpoint = description.endpoints.single { it.handlerCommandId == handlerId }
+            assertEquals(nativeId, endpoint.commandId)
+            assertEquals(operationId, endpoint.operationId)
+            assertTrue(endpoint.pathPattern.startsWith(WalletInteractionApiConstants.BASE_PATH))
+        }
+    }
+
+    @Test
+    fun controllerEndpointsForwardPathBindingsAndNativeLeaseResults() = runTest {
+        val lease = WalletInteractionControllerLease("lease", "path-wallet", WalletInteractionSessionId("path-session"), "app", 10, 100, 7, 2)
+        val acquired = WalletInteractionControllerLeaseResult(WalletInteractionControllerTransition.ACQUIRED, lease)
+        var getInput: GetWalletInteractionControllerArgs? = null
+        var acquireInput: AcquireWalletInteractionControllerArgs? = null
+        var renewInput: RenewWalletInteractionControllerArgs? = null
+        val get = RecordingGetController { getInput = it; Ok(GetWalletInteractionControllerResult(lease)) }
+        val acquire = RecordingAcquireController { acquireInput = it; Ok(acquired) }
+        val renew = RecordingRenewController { renewInput = it; Ok(acquired.copy(transition = WalletInteractionControllerTransition.RENEWED)) }
+        val got = GetWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, get).execute(controllerRequest("", WalletInteractionApiConstants.Paths.CONTROLLER, "GET"))
+        assertTrue(got is Ok)
+        assertEquals(GetWalletInteractionControllerArgs("path-wallet", WalletInteractionSessionId("path-session")), getInput)
+        assertEquals(lease, defaultWalletInteractionJson.decodeFromString(GetWalletInteractionControllerResult.serializer(), requireBody(got.value.body)).lease)
+        val acquiredResponse = AcquireWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, acquire).execute(controllerRequest("""{"appRegistrationId":"app","expectedProcessRevision":7,"idempotencyKey":"acquire"}"""))
+        assertTrue(acquiredResponse is Ok)
+        assertEquals(AcquireWalletInteractionControllerArgs("path-wallet", WalletInteractionSessionId("path-session"), "app", 7, "acquire"), acquireInput)
+        assertEquals(acquired, defaultWalletInteractionJson.decodeFromString(WalletInteractionControllerLeaseResult.serializer(), requireBody(acquiredResponse.value.body)))
+        val renewed = RenewWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, renew).execute(controllerRequest("""{"appRegistrationId":"app","controllerLeaseId":"lease","expectedLeaseRevision":2,"idempotencyKey":"renew"}""", WalletInteractionApiConstants.Paths.RENEW_CONTROLLER))
+        assertTrue(renewed is Ok)
+        assertEquals(RenewWalletInteractionControllerArgs("path-wallet", WalletInteractionSessionId("path-session"), "app", "lease", 2, "renew"), renewInput)
+    }
+
+    @Test
+    fun controllerEndpointsPreserveNativeAuthorityRefusalsAndCancellation() = runTest {
+        val refusal = IdkError.ILLEGAL_ARGUMENT_ERROR(message = "native_controller_owner_refused")
+        val acquire = AcquireWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, RecordingAcquireController { Err(refusal) })
+        val body = """{"appRegistrationId":"app","expectedProcessRevision":7,"idempotencyKey":"acquire"}"""
+        val result = acquire.execute(controllerRequest(body))
+        assertTrue(result is Err)
+        assertSame(refusal, result.error)
+        val cancelled = CancellationException("cancelled")
+        val renew = RenewWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, RecordingRenewController { throw cancelled })
+        val propagated = assertFailsWith<CancellationException> {
+            renew.execute(controllerRequest("""{"appRegistrationId":"app","controllerLeaseId":"lease","expectedLeaseRevision":2,"idempotencyKey":"renew"}""", WalletInteractionApiConstants.Paths.RENEW_CONTROLLER))
+        }
+        assertEquals(cancelled.message, propagated.message)
+        assertTrue(generateSequence<Throwable>(propagated) { it.cause }.any { it === cancelled })
+    }
+
+    @Test
+    fun controllerInvalidInputsDoNotReachNativeAuthority() = runTest {
+        var calls = 0
+        val acquire = AcquireWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, RecordingAcquireController { calls++; error("must not dispatch") })
+        for (body in listOf(
+            """{"appRegistrationId":" ","expectedProcessRevision":0,"idempotencyKey":"x"}""",
+            """{"appRegistrationId":"app","expectedProcessRevision":-1,"idempotencyKey":"x"}""",
+            """{"appRegistrationId":"app","expectedProcessRevision":0,"idempotencyKey":" "}""",
+        )) {
+            val request = controllerRequest(body)
+            assertTrue(acquire.supports(request))
+            assertTrue(acquire.execute(request) is Err)
+        }
+        val renew = RenewWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution, RecordingRenewController { calls++; error("must not dispatch") })
+        for (body in listOf(
+            """{"appRegistrationId":"app","controllerLeaseId":" ","expectedLeaseRevision":1,"idempotencyKey":"x"}""",
+            """{"appRegistrationId":"app","controllerLeaseId":"lease","expectedLeaseRevision":0,"idempotencyKey":"x"}""",
+        )) {
+            val request = controllerRequest(body, WalletInteractionApiConstants.Paths.RENEW_CONTROLLER)
+            assertTrue(renew.supports(request))
+            assertTrue(renew.execute(request) is Err)
+        }
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun dispatchForwardsControllerAuthorityWithoutSynthesizingBindings() = runTest {
+        var captured: SubmitWalletInteractionActionArgs? = null
+        val state = WalletInteractionState.resolving(WalletInteractionSessionId("path-session"), WalletInteractionInput("path-wallet", WalletEntryPoint.rawQr("qr")))
+        val command = object : TypedServiceCommandAdapter<SubmitWalletInteractionActionArgs, WalletInteractionState, IdkError>(
+            commandId = SubmitWalletInteractionActionCommand.COMMAND_ID, execution = TestSessionExecution,
+            inputTypeToken = typeToken<SubmitWalletInteractionActionArgs>(), outputTypeToken = typeToken<WalletInteractionState>(),
+        ), SubmitWalletInteractionActionCommand {
+            override val commandId: String get() = SubmitWalletInteractionActionCommand.COMMAND_ID
+            override suspend fun doExecute(args: SubmitWalletInteractionActionArgs, applyDuring: (SubmitWalletInteractionActionArgs) -> SubmitWalletInteractionActionArgs): IdkResult<WalletInteractionState, IdkError> {
+                captured = applyDuring(args)
+                return Ok(state)
+            }
+        }
+        val endpoint = DispatchWalletInteractionActionHttpEndpointCommandImpl(TestSessionExecution, command, GetWalletInteractionStateCommandImpl(TestSessionExecution, testEngine()))
+        for ((app, lease) in listOf("app" to "lease", null to null)) {
+            val body = DispatchWalletInteractionActionBody(WalletInteractionAction.continueFlow(), idempotencyKey = "attempt", appRegistrationId = app, controllerLeaseId = lease)
+            assertTrue(endpoint.execute(controllerRequest(defaultWalletInteractionJson.encodeToString(DispatchWalletInteractionActionBody.serializer(), body), WalletInteractionApiConstants.Paths.ACTIONS)) is Ok)
+            assertEquals(app, captured?.appRegistrationId)
+            assertEquals(lease, captured?.controllerLeaseId)
+            assertEquals("path-wallet", captured?.walletUnitId)
+            assertEquals(WalletInteractionSessionId("path-session"), captured?.sessionId)
+        }
+    }
+
+    @Test
+    fun controllerReadWithoutLeaseRoundTripsNativeEmptyObject() = runTest {
+        val endpoint = GetWalletInteractionControllerHttpEndpointCommandImpl(TestSessionExecution,
+            RecordingGetController { Ok(GetWalletInteractionControllerResult(null)) })
+        val result = endpoint.execute(controllerRequest("", WalletInteractionApiConstants.Paths.CONTROLLER, "GET"))
+        assertTrue(result is Ok)
+        assertEquals(200, result.value.statusCode)
+        assertEquals("{}", result.value.body)
+        assertNull(defaultWalletInteractionJson.decodeFromString(GetWalletInteractionControllerResult.serializer(), requireBody(result.value.body)).lease)
+    }
+
+    private fun controllerRequest(
+        body: String,
+        path: String = WalletInteractionApiConstants.Paths.ACQUIRE_CONTROLLER,
+        method: String = "POST",
+    ): GenericHttpRequest = GenericHttpRequest.withTextBody(
+        method = method,
+        path = path.replace("{walletUnitId}", "path-wallet").replace("{sessionId}", "path-session"),
+        pathParameters = mapOf("walletUnitId" to "path-wallet", "sessionId" to "path-session"), body = body,
+    )
+
     @Test
     fun descriptorProviderPublishesFullPathsAndMatchingAdapterId() {
         val description = WalletInteractionHttpAdapterDescriptorProvider().describe()
@@ -127,11 +258,8 @@ class WalletInteractionHttpAdapterTest {
                 it.pathPattern == "${WalletInteractionApiConstants.BASE_PATH}${WalletInteractionApiConstants.Paths.SENSITIVE_INPUTS}"
             },
         )
-        assertTrue(
-            description.endpoints.any {
-                it.pathPattern == "${WalletInteractionApiConstants.BASE_PATH}${WalletInteractionApiConstants.Paths.ACTIVITY}"
-            },
-        )
+        // Interaction history is served by the wallet history API, not by an activity endpoint here.
+        assertTrue(description.endpoints.none { it.pathPattern.endsWith("/activity") })
         val completionEndpoint = description.endpoints.single {
             it.handlerCommandId == WalletInteractionApiConstants.EndpointCommands.CONSUME_COMPLETION_HANDOFF
         }
@@ -147,9 +275,6 @@ class WalletInteractionHttpAdapterTest {
         val sensitiveInputEndpoint =
             description.endpoints.single { it.handlerCommandId == WalletInteractionApiConstants.EndpointCommands.REGISTER_SENSITIVE_INPUT }
         assertEquals("wallet.interaction.register-sensitive-input", sensitiveInputEndpoint.commandId)
-        val activityEndpoint =
-            description.endpoints.single { it.handlerCommandId == WalletInteractionApiConstants.EndpointCommands.LIST_ACTIVITY }
-        assertEquals("wallet.interaction.list-activity", activityEndpoint.commandId)
         val consumeHandoffEndpoint =
             description.endpoints.single { it.handlerCommandId == WalletInteractionApiConstants.EndpointCommands.CONSUME_AUTHORIZATION_HANDOFF }
         assertEquals("wallet.interaction.consume-authorization-handoff", consumeHandoffEndpoint.commandId)
@@ -742,92 +867,6 @@ class WalletInteractionHttpAdapterTest {
         }
 
     @Test
-    fun activityEndpointListsTerminalInteractionsWithNextCursor() =
-        runTest {
-            val adapter = testAdapter(testEngine())
-            val session = start(adapter)
-
-            adapter.handle(
-                GenericHttpRequest.withTextBody(
-                    method = "POST",
-                    path = WalletInteractionApiConstants.actionsPath("wallet", session.sessionId),
-                    body =
-                        defaultWalletInteractionJson.encodeToString(
-                            DispatchWalletInteractionActionBody.serializer(),
-                            DispatchWalletInteractionActionBody(WalletInteractionAction.continueFlow()),
-                        ),
-                ),
-            )
-
-            val response =
-                adapter.handle(
-                    GenericHttpRequest(
-                        method = "GET",
-                        path = WalletInteractionApiConstants.activityPath("wallet"),
-                    ),
-                )
-
-            assertEquals(200, response.statusCode)
-            val page =
-                defaultWalletInteractionJson.decodeFromString(
-                    ListWalletInteractionActivityResult.serializer(),
-                    requireBody(response.body),
-                )
-            assertEquals(1, page.entries.size)
-            assertEquals(session.sessionId.value, page.entries.single().sessionId)
-            assertEquals(WalletInteractionStatus.Completed, page.entries.single().status)
-            assertEquals(page.entries.single().sequence, page.nextSequence)
-
-            val nextPageResponse =
-                adapter.handle(
-                    GenericHttpRequest(
-                        method = "GET",
-                        path = WalletInteractionApiConstants.activityPath("wallet"),
-                        queryParameters =
-                            mapOf(
-                                "afterSequence" to page.nextSequence.toString(),
-                                "limit" to "10",
-                            ),
-                    ),
-                )
-            val nextPage =
-                defaultWalletInteractionJson.decodeFromString(
-                    ListWalletInteractionActivityResult.serializer(),
-                    requireBody(nextPageResponse.body),
-                )
-
-            assertEquals(200, nextPageResponse.statusCode)
-            assertTrue(nextPage.entries.isEmpty())
-            assertNull(nextPage.nextSequence)
-        }
-
-    @Test
-    fun activityEndpointRejectsInvalidQueryParameters() =
-        runTest {
-            val adapter = testAdapter(testEngine())
-
-            val invalidSequence =
-                adapter.handle(
-                    GenericHttpRequest(
-                        method = "GET",
-                        path = WalletInteractionApiConstants.activityPath("wallet"),
-                        queryParameters = mapOf("afterSequence" to "not-a-number"),
-                    ),
-                )
-            val invalidLimit =
-                adapter.handle(
-                    GenericHttpRequest(
-                        method = "GET",
-                        path = WalletInteractionApiConstants.activityPath("wallet"),
-                        queryParameters = mapOf("limit" to "0"),
-                    ),
-                )
-
-            assertEquals(400, invalidSequence.statusCode)
-            assertEquals(400, invalidLimit.statusCode)
-        }
-
-    @Test
     fun counterpartyAssociationDecisionUsesContractDiscriminators() {
         val keepSeparate: WalletCounterpartyAssociationDecision =
             WalletCounterpartyAssociationDecision.KeepSeparate("Acme Issuer")
@@ -998,7 +1037,6 @@ class WalletInteractionHttpAdapterTest {
                 engine,
                 sensitiveInputAuthority,
             )
-        val listActivityCommand = ListWalletInteractionActivityCommandImpl(execution, engine)
         val endpoints =
             listOf(
                 StartWalletInteractionHttpEndpointCommandImpl(execution, startCommand),
@@ -1016,7 +1054,6 @@ class WalletInteractionHttpAdapterTest {
                 ),
                 RegisterWalletInteractionSensitiveInputHttpEndpointCommandImpl(execution, registerSensitiveInputCommand),
                 ConsumeWalletInteractionAuthorizationHandoffHttpEndpointCommandImpl(execution, consumeAuthorizationHandoffCommand),
-                ListWalletInteractionActivityHttpEndpointCommandImpl(execution, listActivityCommand),
             )
         val registry = TestWalletEndpointCommandRegistry(endpoints)
         return TestWalletInteractionHttpAdapter(
@@ -1112,4 +1149,34 @@ private class NoOpContextConfig : ContextConfig {
         get() = throw NotImplementedError("test")
 
     override fun conf(level: ConfigLevel): ConfigService = throw NotImplementedError("test")
+}
+
+private class RecordingGetController(private val response: suspend (GetWalletInteractionControllerArgs) -> IdkResult<GetWalletInteractionControllerResult, IdkError>) :
+    TypedServiceCommandAdapter<GetWalletInteractionControllerArgs, GetWalletInteractionControllerResult, IdkError>(
+        commandId = GetWalletInteractionControllerCommand.COMMAND_ID,
+        execution = TestSessionExecution,
+        inputTypeToken = typeToken<GetWalletInteractionControllerArgs>(), outputTypeToken = typeToken<GetWalletInteractionControllerResult>(),
+    ), GetWalletInteractionControllerCommand {
+    override val commandId: String get() = GetWalletInteractionControllerCommand.COMMAND_ID
+    override suspend fun doExecute(args: GetWalletInteractionControllerArgs, applyDuring: (GetWalletInteractionControllerArgs) -> GetWalletInteractionControllerArgs): IdkResult<GetWalletInteractionControllerResult, IdkError> = response(applyDuring(args))
+}
+
+private class RecordingAcquireController(private val response: suspend (AcquireWalletInteractionControllerArgs) -> IdkResult<WalletInteractionControllerLeaseResult, IdkError>) :
+    TypedServiceCommandAdapter<AcquireWalletInteractionControllerArgs, WalletInteractionControllerLeaseResult, IdkError>(
+        commandId = AcquireWalletInteractionControllerCommand.COMMAND_ID,
+        execution = TestSessionExecution,
+        inputTypeToken = typeToken<AcquireWalletInteractionControllerArgs>(), outputTypeToken = typeToken<WalletInteractionControllerLeaseResult>(),
+    ), AcquireWalletInteractionControllerCommand {
+    override val commandId: String get() = AcquireWalletInteractionControllerCommand.COMMAND_ID
+    override suspend fun doExecute(args: AcquireWalletInteractionControllerArgs, applyDuring: (AcquireWalletInteractionControllerArgs) -> AcquireWalletInteractionControllerArgs): IdkResult<WalletInteractionControllerLeaseResult, IdkError> = response(applyDuring(args))
+}
+
+private class RecordingRenewController(private val response: suspend (RenewWalletInteractionControllerArgs) -> IdkResult<WalletInteractionControllerLeaseResult, IdkError>) :
+    TypedServiceCommandAdapter<RenewWalletInteractionControllerArgs, WalletInteractionControllerLeaseResult, IdkError>(
+        commandId = RenewWalletInteractionControllerCommand.COMMAND_ID,
+        execution = TestSessionExecution,
+        inputTypeToken = typeToken<RenewWalletInteractionControllerArgs>(), outputTypeToken = typeToken<WalletInteractionControllerLeaseResult>(),
+    ), RenewWalletInteractionControllerCommand {
+    override val commandId: String get() = RenewWalletInteractionControllerCommand.COMMAND_ID
+    override suspend fun doExecute(args: RenewWalletInteractionControllerArgs, applyDuring: (RenewWalletInteractionControllerArgs) -> RenewWalletInteractionControllerArgs): IdkResult<WalletInteractionControllerLeaseResult, IdkError> = response(applyDuring(args))
 }

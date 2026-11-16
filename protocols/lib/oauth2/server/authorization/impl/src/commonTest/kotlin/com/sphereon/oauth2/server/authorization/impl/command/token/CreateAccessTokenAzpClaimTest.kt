@@ -78,6 +78,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
 
 /**
  * Pins the RFC 9068 `azp` stamping in [CreateAccessTokenCommandImpl] that the EDK enterprise
@@ -116,18 +118,48 @@ class CreateAccessTokenAzpClaimTest {
                     alias = "as-signing-key", kid = "as-signing-key", signatureAlgorithm = SignatureAlgorithm.RSA_SHA256,
                 )),
             ),
+        tokenStorage: InMemoryTokenStorageImpl = InMemoryTokenStorageImpl(InMemoryOAuth2BackingStorageImpl()),
+        artifactClock: Clock = Clock.System,
     ): CreateAccessTokenCommandImpl =
         CreateAccessTokenCommandImpl(
             execution = ctx.execution,
             jwtService = jwtService,
-            tokenStorage = InMemoryTokenStorageImpl(InMemoryOAuth2BackingStorageImpl()),
+            tokenStorage = tokenStorage,
             secureRandom = defaultSecureRandom(),
             configProvider = serverConfigProvider,
             asInstanceIdProvider = fixedAsInstanceIdProvider(),
             // Non-null signing identifier forces the JWT (not opaque) path so a payload is built.
             signingIdentifierResolver = signingIdentifierResolver,
             eventService = null,
+            artifactClock = artifactClock,
         )
+
+    @Test
+    fun issuedAtComesFromTheArtifactClockAtMicrosecondPrecision() =
+        runTest {
+            // The durable token store compares issuedAt with its artifact clock; both must be the same source,
+            // and the stored instant must not carry digits PostgreSQL would round up.
+            val tick = Instant.parse("2026-11-05T05:46:00.123456789Z")
+            val storage = InMemoryTokenStorageImpl(InMemoryOAuth2BackingStorageImpl())
+            val command = newCommand(
+                RecordingJwtService(), tokenStorage = storage,
+                artifactClock = object : Clock { override fun now(): Instant = tick },
+            )
+
+            val result = command.execute(
+                CreateAccessTokenArgs(
+                    subject = SERVICE_CLIENT_ID,
+                    clientId = SERVICE_CLIENT_ID,
+                    scope = "service",
+                    audience = listOf("https://api.example.com"),
+                ),
+            )
+
+            assertTrue(result.isOk, "service token mint must succeed: ${if (result.isErr) result.error else ""}")
+            val stored = storage.findAccessTokensBySubject(SERVICE_CLIENT_ID).value.single()
+            assertEquals(Instant.parse("2026-11-05T05:46:00.123456Z"), stored.issuedAt)
+            assertEquals(tick.epochSeconds, decodePayload(result.value.value)["iat"]?.jsonPrimitive?.contentOrNull?.toLong())
+        }
 
     @Test
     fun unavailableSigningKeyReturnsTemporarilyUnavailableInsteadOfThrowing() =
@@ -360,6 +392,19 @@ class CreateAccessTokenAzpClaimTest {
                 payload.containsKey("azp"),
                 "human user token (sub != client_id) MUST NOT carry azp, or it would be mistaken for a workload token",
             )
+        }
+
+    @Test
+    fun aBlankSubjectOrClientIdIsRefusedInsteadOfMintedAsAnEmptyClaim() =
+        runTest {
+            // RFC 9068 section 2.2: sub and client_id are REQUIRED. Empty strings once produced sub == client_id == azp == "".
+            val command = newCommand(RecordingJwtService())
+            for ((subject, clientId) in listOf("" to "", "user-123" to "", "" to "web-app-client", " " to "web-app-client")) {
+                val result = command.execute(
+                    CreateAccessTokenArgs(subject = subject, clientId = clientId, audience = listOf("https://api.example.com")),
+                )
+                assertTrue(result.isErr, "sub='$subject' client_id='$clientId' must be refused")
+            }
         }
 
     @Test

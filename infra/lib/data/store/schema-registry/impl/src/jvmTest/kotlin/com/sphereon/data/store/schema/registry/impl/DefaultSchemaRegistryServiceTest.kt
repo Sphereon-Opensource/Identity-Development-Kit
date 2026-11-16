@@ -39,6 +39,7 @@ import com.sphereon.core.events.impl.DefaultEventBuilder
 import com.sphereon.core.events.impl.EventHubImpl
 import com.sphereon.data.store.blob.BlobStore
 import com.sphereon.data.store.blob.BlobStoreConfigBase
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.DefaultTempUrlPolicy
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.impl.BlobStoreService
@@ -97,10 +98,12 @@ class DefaultSchemaRegistryServiceTest {
         )
     }
 
+    private val testStoreIds = BlobStoreIdResolver { "memory" }
+
     private fun createService(): DefaultSchemaRegistryService {
         val blobService = createTestBlobService()
-        val repository = BlobStoreSchemaRecordRepository(blobService)
-        return DefaultSchemaRegistryService(repository, blobService, NoOpSchemaExternalFetcher())
+        val repository = BlobStoreSchemaRecordRepository(blobService, testStoreIds)
+        return DefaultSchemaRegistryService(repository, blobService, NoOpSchemaExternalFetcher(), testStoreIds)
     }
 
     /** No-op fetcher for unit tests — external import tested separately. */
@@ -332,8 +335,8 @@ class DefaultSchemaRegistryServiceTest {
                         )
                 }
             val blobService = createTestBlobService()
-            val repository = BlobStoreSchemaRecordRepository(blobService)
-            val service = DefaultSchemaRegistryService(repository, blobService, stubFetcher)
+            val repository = BlobStoreSchemaRecordRepository(blobService, testStoreIds)
+            val service = DefaultSchemaRegistryService(repository, blobService, stubFetcher, testStoreIds)
 
             val result =
                 service.importExternal(
@@ -363,7 +366,7 @@ class DefaultSchemaRegistryServiceTest {
 
         override fun getStoreConfig(storeId: String): BlobStoreConfigBase = InMemoryBlobStoreConfig(id = storeId)
 
-        override fun getStore(storeId: String): BlobStore = store
+        override suspend fun getStore(storeId: String): BlobStore = store
     }
 
     private class TestKvStoreService(

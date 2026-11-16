@@ -9,6 +9,7 @@ package com.sphereon.wallet.interaction.presenter.contracts
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlin.time.Instant
 
 /** Safe projection with no protocol payloads, authorization URLs, tokens or hidden values. */
 @Serializable
@@ -205,7 +206,40 @@ data class WalletCredentialReviewPresentation(
     val credentialId: String,
     val face: WalletCredentialFacePresentation,
     val info: List<WalletInfoDescriptorPresentation>,
+    /** What the wallet stored for a received credential; absent on offers and before storage. */
+    val receipt: WalletCredentialReceiptPresentation? = null,
 )
+
+/**
+ * The wallet's record of a stored credential: the SHA-256 of the exact stored bytes, how it arrived,
+ * and the profile it was recognised as. STRUCTURAL means the profile's shape was checked but its full
+ * validation was not applied; [profileNotes] say what was not applied.
+ */
+@Serializable
+data class WalletCredentialReceiptPresentation(
+    val sha256: String,
+    val receivedThroughFileImport: Boolean,
+    val credentialConfigurationId: String? = null,
+    val profileId: String? = null,
+    val profileVersion: String? = null,
+    val profileFullyValidated: Boolean? = null,
+    val profileNotes: List<String> = emptyList(),
+    val receivedAt: Instant,
+    /**
+     * Seal check of a sealed credential file, all null when the credential carries no seal.
+     * [sealSignatureValid] is the signature alone; [sealChainTrust] says separately whether a
+     * trust source admitted the signing certificate chain. [sealLevel] is the level the wallet's
+     * checks achieved (for example `B-B`).
+     */
+    val sealSignatureValid: Boolean? = null,
+    val sealChainTrust: WalletSealChainTrustPresentation? = null,
+    val sealTrustSource: String? = null,
+    val sealSigningTime: Instant? = null,
+    val sealLevel: String? = null,
+)
+
+@Serializable
+enum class WalletSealChainTrustPresentation { TRUSTED, UNTRUSTED, NOT_EVALUATED }
 
 @Serializable
 data class WalletInfoDescriptorPresentation(

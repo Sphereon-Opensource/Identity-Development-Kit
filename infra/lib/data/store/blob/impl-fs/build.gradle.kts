@@ -67,6 +67,11 @@ kotlin {
                 implementation(sphereonlib.software.amazon.app.platform.metro.impl)
             }
         }
+        val jvmMain by getting {
+            dependencies {
+                implementation(sphereonlib.org.xerial.sqlite.jdbc)
+            }
+        }
         val jvmTest by getting {
             dependencies {
                 implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-default:$version" else project(":lib-core-api-default"))

@@ -18,9 +18,9 @@
 
 package com.sphereon.data.store.credential.design.impl.persistence
 
-import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
-import com.sphereon.data.store.blob.ListOptions
+import com.sphereon.data.store.blob.BlobStoreIdResolver
+import com.sphereon.data.store.credential.design.impl.DefaultCredentialDesignService.Companion.CREDENTIAL_DESIGN_STORE_ID_KEY
 import com.sphereon.data.store.credential.design.model.CredentialDesignRecord
 import com.sphereon.data.store.credential.design.model.DesignBinding
 import com.sphereon.data.store.credential.design.model.DesignBindingKey
@@ -31,7 +31,6 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
-import kotlinx.serialization.encodeToString
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -40,28 +39,65 @@ import kotlin.uuid.Uuid
  *
  * Stores credential design metadata as JSON documents in the blob store under a `_meta/` prefix.
  * EDK's SQL persistence modules replace this via `@ContributesBinding(replaces=[...])`.
+ * Records live in the blob store named by [CREDENTIAL_DESIGN_STORE_ID_KEY].
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<CredentialDesignRepository>())
 class BlobStoreCredentialDesignRepository(
     private val blobService: BlobService,
-) : CredentialDesignRepository {
-    private val json = BlobStoreJson
+    private val storeIds: BlobStoreIdResolver,
+) : CredentialDesignRepository, com.sphereon.data.store.credential.design.persistence.CredentialDesignLocalProtectionReader,
+    com.sphereon.data.store.credential.design.persistence.ConditionalCredentialDesignRepository,
+    com.sphereon.data.store.credential.design.persistence.CredentialDesignSeparateVersionBoundary,
+    com.sphereon.data.store.credential.design.persistence.RawVersionedCredentialDesignOwner,
+    com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOriginReader,
+    com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerReadiness {
+    private val owner = BlobCredentialDesignOwner(blobService, storeIds)
 
-    private fun metaPath(id: Uuid): String = "vc-designs/_meta/credentials/$id/record.json"
+    private fun designStoreId(): String = storeIds.requireStoreId(CREDENTIAL_DESIGN_STORE_ID_KEY)
 
-    private fun metaPathById(id: Uuid): String = "vc-designs/_meta/credentials/_by-id/$id/record.json"
+    override suspend fun checkOwnerReadiness(): com.sphereon.core.api.IdkResult<Unit, com.sphereon.core.api.error.IdkError> = try {
+        val capabilities = blobService.getCapabilities(designStoreId())
+        if (!capabilities.supportsProtectedOwnerAccess || !capabilities.supportsAtomicBatch || !capabilities.supportsConditionalWrites || !capabilities.supportsListing ||
+            !(capabilities.supportsEtag || capabilities.supportsRevisions))
+            com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design owner requires protected in-process access, conditional writes, revision tokens, listing and atomic blob batches"))
+        else com.sphereon.core.api.Ok(Unit)
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design owner storage is unavailable"))
+    }
+
+    override suspend fun readOrigin(tenantId: String, designId: Uuid, version: Int): com.sphereon.core.api.IdkResult<com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin, com.sphereon.core.api.error.IdkError> = try {
+        require(version > 0) { "Credential design version must be positive" }
+        val snapshot = owner.snapshot(tenantId, designId)
+        if (snapshot == null || snapshot.versions.none { it.version == version }) {
+            com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.NOT_FOUND_ERROR(message = "Credential design version is unavailable"))
+        } else com.sphereon.core.api.Ok(com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.Raw)
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (protected: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+        com.sphereon.core.api.Ok(com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.ReviewRequired)
+    } catch (failure: Exception) {
+        com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design origin is unavailable"))
+    }
+
+    override suspend fun createRaw(record: CredentialDesignRecord): com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot = owner.createSnapshot(record)
+    override suspend fun snapshotRaw(tenantId: String, id: Uuid) = owner.snapshot(tenantId, id)
+    override suspend fun updateRaw(expected: com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot, candidate: CredentialDesignRecord): com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot = owner.updateSnapshot(expected.current, candidate, expected)
+    override suspend fun deleteRaw(expected: com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot) = owner.delete(expected.current, expected)
+    override suspend fun publishRaw(expected: com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot, version: Int) = owner.transition(expected, version, "publish")
+    override suspend fun retireRaw(expected: com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot, version: Int) = owner.transition(expected, version, "retire")
+    override suspend fun restoreRaw(expected: com.sphereon.data.store.credential.design.persistence.RawDesignSnapshot, targetVersion: Int) = owner.transition(expected, targetVersion, "restore")
+
+    override suspend fun protectionKind(tenantId: String, designId: Uuid) = owner.protection(tenantId, designId)
 
     override suspend fun findById(
         tenantId: String,
         id: Uuid,
     ): CredentialDesignRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
-        if (result.isErr) {
-            return null
-        }
-        return json.decodeFromString<CredentialDesignRecord>(result.value.data.decodeToString())
+        return owner.read(tenantId, id)
     }
 
     override suspend fun findByBinding(
@@ -87,55 +123,26 @@ class BlobStoreCredentialDesignRepository(
     ): List<CredentialDesignRecord> = findAllRecords(tenantId).filter { matchesFilter(it, filter) }
 
     override suspend fun create(record: CredentialDesignRecord): CredentialDesignRecord {
-        val data = json.encodeToString(record).encodeToByteArray()
-        blobService.storeBlob(
-            target = BlobInfo(path = metaPath(record.id), tenantId = record.tenantId),
-            data = data,
-        )
-        blobService.storeBlob(
-            target = BlobInfo(path = metaPathById(record.id), tenantId = record.tenantId),
-            data = data,
-        )
-        return record
+        return owner.create(record)
     }
 
     override suspend fun update(record: CredentialDesignRecord): CredentialDesignRecord {
-        return create(record) // overwrite
+        throw com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException("Blob updates require the previously read record")
     }
+
+    override suspend fun updateIfUnchanged(expected: CredentialDesignRecord, candidate: CredentialDesignRecord) = owner.update(expected, candidate)
 
     override suspend fun delete(
         tenantId: String,
         id: Uuid,
     ): Boolean {
-        val existing = findById(tenantId, id) ?: return false
-        blobService.deleteBlob(BlobInfo(path = metaPath(existing.id), tenantId = tenantId))
-        blobService.deleteBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
-        return true
+        throw com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException("Blob deletion requires the previously read record")
     }
 
-    private suspend fun findAllRecords(tenantId: String): List<CredentialDesignRecord> {
-        val listResult =
-            blobService.listBlobs(
-                BlobInfo(path = "vc-designs/_meta/credentials/", tenantId = tenantId),
-                ListOptions(prefix = "vc-designs/_meta/credentials/", recursive = true, maxResults = 1000),
-            )
-        if (listResult.isErr) {
-            return emptyList()
-        }
+    override suspend fun deleteIfUnchanged(expected: CredentialDesignRecord) = owner.delete(expected)
 
-        val records = mutableListOf<CredentialDesignRecord>()
-        for (descriptor in listResult.value.descriptors) {
-            val path = descriptor.path
-            if (!path.endsWith("/record.json") || path.contains("/_by-id/")) {
-                continue
-            }
-            val blob = blobService.getBlob(BlobInfo(path = path, tenantId = tenantId))
-            if (blob.isErr) {
-                continue
-            }
-            records.add(json.decodeFromString<CredentialDesignRecord>(blob.value.data.decodeToString()))
-        }
-        return records
+    private suspend fun findAllRecords(tenantId: String): List<CredentialDesignRecord> {
+        return owner.list(tenantId)
     }
 
     private fun matchesFilter(

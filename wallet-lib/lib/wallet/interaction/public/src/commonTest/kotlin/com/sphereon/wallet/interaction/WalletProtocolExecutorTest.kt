@@ -77,6 +77,8 @@ class WalletProtocolExecutorTest {
             )
 
             assertEquals(WalletSecurityOperation.LOCAL_HSM_UNLOCK, gate.lastRequest.operation)
+            // The custody step replaces the operation; what the holder approves stays known.
+            assertEquals(WalletSecurityOperation.PRESENT_CREDENTIALS, gate.lastRequest.purpose)
             assertEquals("verifier-overridden", gate.lastRequest.audience)
             assertEquals("key-1", gate.lastRequest.keyRef)
             assertEquals("unit-1", gate.lastRequest.walletUnitId)

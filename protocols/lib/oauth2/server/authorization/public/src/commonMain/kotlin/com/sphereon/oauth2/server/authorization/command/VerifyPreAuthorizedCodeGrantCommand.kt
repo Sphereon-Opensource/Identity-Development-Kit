@@ -29,7 +29,8 @@ import com.sphereon.core.api.service.ServiceCommand
 data class VerifyPreAuthCodeArgs(
     val preAuthorizedCode: String,
     val txCode: String?,
-    val clientId: String,
+    /** The request's `client_id`; `null` for an anonymous OID4VCI 1.0 §6.1 request that identifies no client. */
+    val clientId: String?,
 )
 
 /**

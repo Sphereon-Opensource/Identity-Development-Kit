@@ -14,15 +14,26 @@
  * limitations under the License.
  */
 
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
 package com.sphereon.data.store.credential.design.impl.mapper
 
 import com.sphereon.data.store.credential.design.impl.resolution.Oid4vciCredentialConfigDesignProvider
+import com.sphereon.core.api.Err
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
+import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
+import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.data.store.credential.design.model.ClaimPresentation
 import com.sphereon.data.store.credential.design.model.DesignBinding
 import com.sphereon.data.store.credential.design.model.EntityLocaleDesign
 import com.sphereon.data.store.credential.design.model.LocalizedCredentialDisplay
 import com.sphereon.data.store.credential.design.model.RenderVariantRecord
+import com.sphereon.data.store.credential.design.model.RenderVariantKind
+import com.sphereon.data.store.asset.model.AssetReference
 import com.sphereon.data.store.credential.design.model.ResolvedCredentialDesign
 import com.sphereon.data.store.credential.design.resolution.CredentialDesignLayerResult
 import com.sphereon.openid.oid4vc.common.CredentialFormat
@@ -34,6 +45,7 @@ import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
 import com.sphereon.openid.oid4vci.common.model.CredentialDefinition
 import com.sphereon.openid.oid4vci.common.model.CredentialMetadata
 import com.sphereon.openid.oid4vci.common.model.CredentialMetadataClaim
+import kotlin.uuid.Uuid
 
 /**
  * Bidirectional mapper between the canonical [ResolvedCredentialDesign] and
@@ -44,6 +56,49 @@ import com.sphereon.openid.oid4vci.common.model.CredentialMetadataClaim
  */
 object Oid4vciDesignMapper {
     private val PROVIDER = Oid4vciCredentialConfigDesignProvider()
+
+    /**
+     * The W3C VCDM formats whose configuration carries a `credential_definition`: the VCDM 1.1 identifiers
+     * (`jwt_vc_json`, `jwt_vc_json-ld`, `ldp_vc`) and the VCDM 2.0 identifiers (`vc`, `vc+jwt`, `vc+cose`).
+     */
+    private val W3C_CREDENTIAL_DEFINITION_FORMATS: Set<String> =
+        setOf(
+            CredentialFormat.JWT_VC_JSON.value,
+            CredentialFormat.JWT_VC_JSON_LD.value,
+            CredentialFormat.LDP_VC.value,
+            CredentialFormat.VC.value,
+            CredentialFormat.VC_JWT.value,
+            CredentialFormat.VC_COSE.value,
+        )
+
+    fun fromIssuerMetadata(
+        metadata: CredentialIssuerMetadata,
+        configId: String,
+        type: CredentialTypeDescriptor,
+    ): IdkResult<CredentialDesignLayerResult, IdkError> {
+        val config = metadata.credentialConfigurationsSupported[configId]
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Source credential configuration not found: $configId"))
+        val matches = when (type.format) {
+            CredentialTypeFormat.SD_JWT_VC ->
+                config.format in setOf("dc+sd-jwt", "vc+sd-jwt") && !type.vct.isNullOrBlank() &&
+                    config.vct == type.vct && type.docType == null && type.type == null && type.context == null
+            CredentialTypeFormat.MSO_MDOC ->
+                config.format == "mso_mdoc" && !type.docType.isNullOrBlank() &&
+                    config.doctype == type.docType && type.vct == null && type.type == null && type.context == null
+            CredentialTypeFormat.W3C_VC -> {
+                val definition = config.credentialDefinition
+                val primary = type.type
+                val context = type.context
+                config.format in W3C_CREDENTIAL_DEFINITION_FORMATS &&
+                    !primary.isNullOrBlank() && definition?.type?.contains(primary) == true &&
+                    (context == null || definition?.context?.contains(context) == true) &&
+                    type.vct == null && type.docType == null
+            }
+        }
+        if (!matches) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Source credential configuration identity does not match: $configId"))
+        return Ok(fromCredentialConfiguration(configId, config))
+    }
+
 
     // -------------------------------------------------------------------------
     // Direction 1: Design â†’ OID4VCI  (outbound, for metadata generation)
@@ -90,36 +145,38 @@ object Oid4vciDesignMapper {
                 null
             }
 
-        // Resolve format-specific fields from the first matching binding
+        // The design's typed credentialType is the canonical wire identity. A binding supplies the envelope (the ordered
+        // JSON-LD context list) and may restate the identity, but never decides it; only a legacy record without a
+        // descriptor falls back to its first binding.
+        val descriptor = record.credentialType
         val binding = record.bindings.firstOrNull()
 
         val vct: String? =
             when (format) {
-                CredentialFormat.SD_JWT_VC.value -> binding?.vct
+                CredentialFormat.SD_JWT_VC.value -> descriptor?.vct ?: binding?.vct
                 else -> null
             }
 
         val doctype: String? =
             when (format) {
-                CredentialFormat.MSO_MDOC.value -> binding?.docType
+                CredentialFormat.MSO_MDOC.value -> descriptor?.docType ?: binding?.docType
                 else -> null
             }
 
         val credentialDefinition: CredentialDefinition? =
             when (format) {
                 CredentialFormat.W3C_VC_SD_JWT.value,
-                CredentialFormat.JWT_VC_JSON.value,
-                "ldp_vc",
-                "jwt_vc_json-ld",
+                in W3C_CREDENTIAL_DEFINITION_FORMATS,
                 -> {
                     val types =
                         buildList {
                             add("VerifiableCredential")
-                            binding?.type?.let { add(it) }
+                            (descriptor?.type ?: binding?.type)?.let { add(it) }
                         }
                     CredentialDefinition(
                         type = types,
-                        context = binding?.context?.let(::listOf),
+                        // The binding's ordered context list is the envelope; a descriptor context alone is a one-entry list.
+                        context = binding?.context ?: descriptor?.context?.let { listOf(it) },
                     )
                 }
 
@@ -161,6 +218,29 @@ object Oid4vciDesignMapper {
             PROVIDER.resolveFrom11CredentialMetadata(config)
         } else {
             PROVIDER.resolveFrom10TopLevel(config)
+        }
+    }
+
+    /** Map source appearance without fetching external assets; their URLs stay pinned to the source snapshot. */
+    fun renderVariantsFromConfiguration(
+        tenantId: String,
+        snapshotId: Uuid,
+        config: CredentialConfigurationSupported,
+    ): List<RenderVariantRecord> {
+        val displays = config.credentialMetadata?.display ?: config.display.orEmpty()
+        return displays.mapNotNull { display ->
+            val sourceLogo = display.logo
+            val logo = sourceLogo?.uri?.let { AssetReference(uri = it, altText = sourceLogo.altText) }
+            val background = display.backgroundImage?.uri?.let { AssetReference(uri = it) }
+            if (logo == null && background == null && display.backgroundColor == null && display.textColor == null) {
+                null
+            } else {
+                RenderVariantRecord(
+                    id = Uuid.random(), tenantId = tenantId, kind = RenderVariantKind.SIMPLE_CARD,
+                    localeApplicability = listOfNotNull(display.locale), sourceSnapshotId = snapshotId,
+                    logo = logo, backgroundImage = background, backgroundColor = display.backgroundColor, textColor = display.textColor,
+                )
+            }
         }
     }
 

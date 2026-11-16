@@ -43,7 +43,7 @@ import dev.zacsweers.metro.binding
  *           UniversityDegree_SD-JWT:
  *             iae:
  *               enabled: true
- *               interaction-type: urn:openid:dcp:iae:openid4vp_presentation
+ *               interaction-type: urn:openid:dcp:ia:openid4vp_presentation
  *               dcql-query-id: university-degree-query
  *             grants:
  *               pre-authorized-code:
@@ -71,6 +71,7 @@ import dev.zacsweers.metro.binding
 @ContributesBinding(SessionScope::class, binding = binding<CredentialIssuancePolicyResolver?>())
 class DefaultCredentialIssuancePolicyResolver(
     private val execution: SessionExecution,
+    private val issuerConfig: com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider,
 ) : CredentialIssuancePolicyResolver {
     private val configService: PrincipalConfigService
         get() = execution.conf.conf(ConfigLevel.PRINCIPAL) as PrincipalConfigService
@@ -79,42 +80,21 @@ class DefaultCredentialIssuancePolicyResolver(
         val prefix = "${CredentialIssuancePolicyConfig.CONFIG_NAMESPACE}.[$credentialConfigurationId]"
 
         val defaults = CredentialIssuancePolicyConfig()
+        val grants = issuerConfig.credentialOfferGrantPolicy(credentialConfigurationId)
+        // The grants moved to the issuer's credential configuration settings. A grant still set under the retired keys
+        // would be ignored, which could allow a grant the operator meant to forbid, so it fails instead.
+        val retired = RETIRED_GRANT_KEYS.filter { configService.getPropertyAsString("$prefix.$it", null) != null }
+        check(retired.isEmpty()) {
+            "Credential configuration '$credentialConfigurationId' sets retired grant keys ${retired.joinToString()}; " +
+                "set its grants in the issuer's credential configuration instead"
+        }
 
         return CredentialIssuancePolicyConfig(
-            iaeEnabled =
-                configService.getProperty(
-                    "$prefix.iae.enabled",
-                    Boolean::class,
-                    defaults.iaeEnabled,
-                ) ?: defaults.iaeEnabled,
-            iaeInteractionType =
-                configService.getPropertyAsString(
-                    "$prefix.iae.interaction-type",
-                    defaults.iaeInteractionType,
-                ) ?: defaults.iaeInteractionType,
-            iaeDcqlQueryId =
-                configService.getPropertyAsString(
-                    "$prefix.iae.dcql-query-id",
-                    null,
-                ),
-            preAuthorizedCodeAllowed =
-                configService.getProperty(
-                    "$prefix.grants.pre-authorized-code.allowed",
-                    Boolean::class,
-                    defaults.preAuthorizedCodeAllowed,
-                ) ?: defaults.preAuthorizedCodeAllowed,
-            txCodeRequired =
-                configService.getProperty(
-                    "$prefix.grants.pre-authorized-code.tx-code-required",
-                    Boolean::class,
-                    defaults.txCodeRequired,
-                ) ?: defaults.txCodeRequired,
-            authorizationCodeAllowed =
-                configService.getProperty(
-                    "$prefix.grants.authorization-code.allowed",
-                    Boolean::class,
-                    defaults.authorizationCodeAllowed,
-                ) ?: defaults.authorizationCodeAllowed,
+            // The grants are the issuer's credential configuration settings (what the console edits), falling back to the
+            // issuer's credential defaults; an unset grant stays allowed and asks no transaction code.
+            preAuthorizedCodeAllowed = grants.preAuthorizedCodeEnabled ?: defaults.preAuthorizedCodeAllowed,
+            txCodeRequired = grants.txCodeRequired ?: defaults.txCodeRequired,
+            authorizationCodeAllowed = grants.authorizationCodeEnabled ?: defaults.authorizationCodeAllowed,
             nonceTtlSeconds =
                 configService.getProperty(
                     "$prefix.nonce.ttl-seconds",
@@ -134,5 +114,14 @@ class DefaultCredentialIssuancePolicyResolver(
                     defaults.encryptionResponseRequired,
                 ) ?: defaults.encryptionResponseRequired,
         )
+    }
+
+    private companion object {
+        val RETIRED_GRANT_KEYS =
+            listOf(
+                "grants.pre-authorized-code.allowed",
+                "grants.pre-authorized-code.tx-code-required",
+                "grants.authorization-code.allowed",
+            )
     }
 }

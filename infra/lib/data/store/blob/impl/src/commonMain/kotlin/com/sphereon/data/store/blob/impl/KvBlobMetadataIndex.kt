@@ -70,7 +70,7 @@ class KvBlobMetadataIndex(
         )
 
     private fun infoToKey(info: BlobInfo): String {
-        val storeId = info.storeId ?: "default"
+        val storeId = info.storeId
         val path = info.path ?: ""
         return "$storeId://$path"
     }

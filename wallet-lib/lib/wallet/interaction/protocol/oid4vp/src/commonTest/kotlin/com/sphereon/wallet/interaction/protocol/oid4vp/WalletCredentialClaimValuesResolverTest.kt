@@ -39,7 +39,7 @@ class WalletCredentialClaimValuesResolverTest {
         val resolver = WalletCredentialClaimValuesResolver(mapping)
         val rawMdoc = mdocCredential("2020-01-20T12:00:00Z", "2099-12-31T23:59:59Z")
         val record = record(CredentialFormat.MSO_MDOC, rawMdoc)
-        val values = mapOf("org.iso.18013.5.1.family_name" to JsonPrimitive("Lindgren"))
+        val values = listOf(com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim(listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("org.iso.18013.5.1"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("family_name")), JsonPrimitive("Lindgren")))
         mapping.result = values
 
         val result = resolver.resolve(record)
@@ -71,7 +71,7 @@ class WalletCredentialClaimValuesResolverTest {
         val freshRaw = mdocCredential("2026-01-20T12:00:00Z", "2099-12-31T23:59:59Z")
         val fresh = instance("instance-fresh", freshRaw, CredentialLifecycleState.ACTIVE, CredentialFormat.MSO_MDOC)
         val record = record(CredentialFormat.MSO_MDOC, old.requireRaw()).copy(instances = listOf(old, fresh))
-        mapping.result = emptyMap()
+        mapping.result = emptyList()
 
         val result = resolver.resolve(record)
 
@@ -92,7 +92,7 @@ class WalletCredentialClaimValuesResolverTest {
                         instance("instance-current", "active-body", CredentialLifecycleState.ACTIVE, CredentialFormat.SD_JWT_VC),
                     ),
             )
-        val values = mapOf("age_over_18" to JsonPrimitive(true), "address.postal_code" to JsonPrimitive("1234 AB"))
+        val values = listOf(com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim(listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("age_over_18")), JsonPrimitive(true)), com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim(listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("address"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("postal_code")), JsonPrimitive("1234 AB")))
         mapping.result = values
 
         val result = resolver.resolve(record, "instance-current")
@@ -156,14 +156,14 @@ class WalletCredentialClaimValuesResolverTest {
 
     private class RecordingClaimsMappingService : ClaimsMappingService {
         var credential: CredentialWithId? = null
-        var result: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap()
+        var result: List<com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim> = emptyList()
 
         override suspend fun mapClaimsWithConfig(
             credentials: List<CredentialWithId>,
             config: ClaimMappingConfiguration,
         ): IdkResult<MappedClaimsResult, IdkError> = error("not used")
 
-        override suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<Map<String, kotlinx.serialization.json.JsonElement>, IdkError> {
+        override suspend fun extractAllClaims(credential: CredentialWithId): IdkResult<List<com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim>, IdkError> {
             this.credential = credential
             return Ok(result).asResult()
         }

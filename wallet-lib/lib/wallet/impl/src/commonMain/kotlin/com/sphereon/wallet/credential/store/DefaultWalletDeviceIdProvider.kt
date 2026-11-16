@@ -23,6 +23,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.Uuid
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.di.session.SessionScope
 import com.sphereon.wallet.credential.WalletDeviceIdProvider
 import dev.zacsweers.metro.ContributesBinding
@@ -40,13 +41,16 @@ private const val DEVICE_ID_CONTENT_TYPE = "text/plain"
 @ContributesBinding(SessionScope::class, binding = binding<WalletDeviceIdProvider>())
 class BlobWalletDeviceIdProvider(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : WalletDeviceIdProvider {
+    private fun walletStoreId(): String = storeIds.requireStoreId(WALLET_STORE_ID_KEY)
+
     private var cachedDeviceId: String? = null
 
     override suspend fun deviceId(): IdkResult<String, IdkError> {
         cachedDeviceId?.let { return Ok(it) }
 
-        val existing = blobService.getBlob(BlobInfo(path = walletDeviceIdPath()))
+        val existing = blobService.getBlob(BlobInfo(storeId = walletStoreId(), path = walletDeviceIdPath()))
         if (existing.isOk) {
             val stored =
                 existing.value.data
@@ -65,6 +69,7 @@ class BlobWalletDeviceIdProvider(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = walletStoreId(),
                         path = walletDeviceIdPath(),
                         contentType = DEVICE_ID_CONTENT_TYPE,
                         metadata = mapOf("walletDeviceId" to generated),

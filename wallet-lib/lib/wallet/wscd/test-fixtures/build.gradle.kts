@@ -96,6 +96,10 @@ kotlin {
                 // Metro merges its contributed CertificateReferenceStoreFactoryMultibindings into the public
                 // WalletAppGraph, so every consumer compiling against the graph needs that supertype.
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-certificate-persistence-api:$version" else project(":lib-crypto-certificate-persistence-api"))
+                // Metro also merges the JSON-LD loader's ContributedJsonLdContextMultibindDeclarations
+                // into the public WalletAppGraph (the Data Integrity proof contributions bring it in),
+                // so consumers compiling against the graph need that supertype too.
+                api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-jsonld-loader:$version" else project(":lib-jsonld-loader"))
             }
         }
     }

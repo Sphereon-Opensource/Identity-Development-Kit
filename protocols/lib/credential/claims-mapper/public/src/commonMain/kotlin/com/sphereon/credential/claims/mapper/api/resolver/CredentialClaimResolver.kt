@@ -18,6 +18,7 @@
 package com.sphereon.credential.claims.mapper.api.resolver
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.data.store.credential.design.model.DesignClaimPath
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
@@ -45,47 +46,22 @@ interface CredentialClaimResolver {
     @JsExportIgnoreCompat
     val supportedFormats: Set<CredentialFormat>
 
-    /**
-     * Extract all claims from a credential.
-     *
-     * This method extracts all available claims from the credential
-     * and returns them as a map. The keys are claim paths represented
-     * as strings (e.g., "given_name", "address.street").
-     *
-     * @param credential The raw credential payload
-     * @param format The credential format
-     * @param disclosedClaims Optional pre-decoded claims (for SD-JWT, these are
-     *   the claims after disclosure reconstruction)
-     * @return Map of claim paths to values, or error
-     */
+    /** Extract claims with canonical typed paths. */
     @JsExportIgnoreCompat
     suspend fun extractAllClaims(
         credential: String,
         format: CredentialFormat,
         disclosedClaims: JsonObject? = null,
-    ): IdkResult<Map<String, JsonElement>, IdkError>
+    ): IdkResult<List<TypedCredentialClaim>, IdkError>
 
-    /**
-     * Extract specific claims from a credential.
-     *
-     * This method extracts only the claims at the specified paths.
-     * This is more efficient than extractAllClaims when only specific
-     * claims are needed.
-     *
-     * @param credential The raw credential payload
-     * @param format The credential format
-     * @param claimPaths List of claim paths to extract. Each path is a list
-     *   of property names to navigate into the credential structure.
-     * @param disclosedClaims Optional pre-decoded claims
-     * @return Map of claim paths to values, or error
-     */
+    /** Extract exact requested typed paths; wildcard semantics are format-specific. */
     @JsExportIgnoreCompat
     suspend fun extractClaims(
         credential: String,
         format: CredentialFormat,
-        claimPaths: List<List<String>>,
+        claimPaths: List<DesignClaimPath>,
         disclosedClaims: JsonObject? = null,
-    ): IdkResult<Map<String, JsonElement>, IdkError>
+    ): IdkResult<List<TypedCredentialClaim>, IdkError>
 
     /**
      * Extract a single claim from a credential.
@@ -111,17 +87,6 @@ interface CredentialClaimResolver {
 
 /** A claim value paired with its unambiguous, format-native path components. */
 data class TypedCredentialClaim(
-    val path: List<String>,
+    val path: DesignClaimPath,
     val value: JsonElement,
 )
-
-/** Optional resolver capability for consumers that need format-native paths rather than the legacy flattened keys. */
-@JsExportCompat
-interface TypedCredentialClaimResolver : CredentialClaimResolver {
-    @JsExportIgnoreCompat
-    suspend fun extractAllClaimsWithPaths(
-        credential: String,
-        format: CredentialFormat,
-        disclosedClaims: JsonObject? = null,
-    ): IdkResult<List<TypedCredentialClaim>, IdkError>
-}

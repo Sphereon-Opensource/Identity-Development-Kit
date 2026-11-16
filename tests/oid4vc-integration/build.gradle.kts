@@ -97,6 +97,10 @@ kotlin {
                 implementation("com.sphereon.idk:lib-sdjwt-public:$idkArtifactVersion")
                 implementation("com.sphereon.idk:lib-sdjwt-impl:$idkArtifactVersion")
 
+                // Credential claim resolvers (holder-side DCQL claim matching, as the wallet product wires it)
+                implementation("com.sphereon.idk:lib-credential-claims-mapper-public:$idkArtifactVersion")
+                implementation("com.sphereon.idk:lib-credential-claims-mapper-impl:$idkArtifactVersion")
+
                 // OID4VP verifier
                 implementation("com.sphereon.idk:lib-openid-oid4vp-common-public:$idkArtifactVersion")
                 implementation("com.sphereon.idk:lib-openid-oid4vp-common-impl:$idkArtifactVersion")

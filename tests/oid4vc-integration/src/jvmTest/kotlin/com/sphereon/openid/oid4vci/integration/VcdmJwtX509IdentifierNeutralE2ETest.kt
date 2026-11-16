@@ -84,7 +84,7 @@ interface VcdmJwtX509TestGraph {
     val jwtVcJsonFormatHandler: CredentialFormatHandler
         get() = credentialFormatHandlers.single { it.supportedFormat == CredentialFormat.JWT_VC_JSON.value }
     val vcLdJsonJwtFormatHandler: CredentialFormatHandler
-        get() = credentialFormatHandlers.single { it.supportedFormat == CredentialFormat.JWT_VC_JSON_LD.value }
+        get() = credentialFormatHandlers.single { it.supportedFormat == CredentialFormat.VC_JWT.value }
     val oid4vpHolder: Oid4vpHolder
     val oid4vpVerifierService: Oid4vpVerifierService
     val identifierService: IdentifierService
@@ -562,7 +562,7 @@ class VcdmJwtX509IdentifierNeutralE2ETest {
         DcqlCredentialQuery(
             id = QUERY_ID,
             format = version.format.value,
-            meta = w3cVcMeta(listOf("VerifiableCredential", version.credentialType)),
+            meta = w3cVcMeta(expandedTestTypeValues(version.credentialType)),
         )
 
     private fun jwtHeader(jwt: String) = json.parseToJsonElement(jwt.substringBefore('.').decodeFromBase64Url().decodeToString()).jsonObject
@@ -648,7 +648,7 @@ class VcdmJwtX509IdentifierNeutralE2ETest {
         val credentialTyp: String,
     ) {
         V11(CredentialFormat.JWT_VC_JSON, "VCDM 1.1", "X509Vcdm11Credential", "https://www.w3.org/2018/credentials/v1", "JWT"),
-        V20(CredentialFormat.JWT_VC_JSON_LD, "VCDM 2.0", "X509Vcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
+        V20(CredentialFormat.VC_JWT, "VCDM 2.0", "X509Vcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
     }
 
     private companion object {

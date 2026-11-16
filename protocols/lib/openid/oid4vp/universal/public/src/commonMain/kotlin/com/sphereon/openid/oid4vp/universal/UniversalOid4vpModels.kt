@@ -148,7 +148,9 @@ data class CreateAuthorizationRequestInput(
     @SerialName("expected_origins")
     val expectedOrigins: List<String>? = null,
     /**
-     * Base64url-encoded JSON objects with transaction details.
+     * Non-empty array of base64url-encoded transaction authorization JSON objects.
+     * Each credential_ids member references a holder-bound credential in the resolved DCQL query.
+     * Original encoded strings are persisted and signed unchanged; hashes cover those strings.
      */
     @SerialName("transaction_data")
     val transactionData: List<String>? = null,

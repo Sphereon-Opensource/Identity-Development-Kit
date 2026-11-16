@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.token.grant
 
+import com.sphereon.oauth2.server.authorization.command.IAE_GRANT_ID
+import com.sphereon.oauth2.server.authorization.command.IAE_VERIFIED_CREDENTIAL_DIGEST
 import com.sphereon.oauth2.server.authorization.impl.command.token.logTokenRefusal
 
 import com.sphereon.core.api.Err
@@ -107,18 +109,18 @@ class AuthorizationCodeGrantHandlerImpl(
         clientAuthorization: VerifiedClientAuthorization?,
     ): IdkResult<TokenResponse, IdkError> {
         val authParams = params as GrantParameters.AuthorizationCode
-        val tokenRequest = context.tokenRequest
+        val clientId = context.requireClientId().getOrElse { error -> return Err(error) }
         val applied = context.applied
         val proofJkt = context.proofJkt
         val certThumbprint = context.certThumbprintS256
 
-        val verified =
+        val verifiedCode =
             verifyAuthorizationCodeGrant
                 .executeWithTrustedClientAuthorization(
                     VerifyAuthorizationCodeGrantArgs(
                         code = authParams.code,
                         redirectUri = authParams.redirectUri,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         codeVerifier = authParams.codeVerifier,
                         requestedResource = authParams.resource,
                     ),
@@ -128,6 +130,9 @@ class AuthorizationCodeGrantHandlerImpl(
                     logTokenRefusal(log, "Authorization code grant refused stage=code-verification code=$code")
                     return Err(error)
                 }
+        // OID4VCI 1.0 §5.1.2 / §6.2: a scope-requested issuance carries the same openid_credential details as a
+        // detail-requested one, and the refresh token inherits them.
+        val verified = verifiedCode.withScopeCredentialConfigurations(credentialIssuerAudienceResolver)
 
         // RFC 9449 §10.1 / FAPI2-SP §5.3.2.1 holder-of-key requirement: when the auth request
         // committed a `dpop_jkt` (either explicitly or via a DPoP proof at PAR), the auth code
@@ -216,13 +221,16 @@ class AuthorizationCodeGrantHandlerImpl(
                 // authorization requests. Stored token metadata retains this value for
                 // introspection while the access-token JWT excludes the internal namespace.
                 issuerState?.let { put(INTERNAL_OID4VCI_ISSUER_STATE_CLAIM, it) }
+                // Interactive Authorization grant facts: stored token metadata for the Credential Issuer only.
+                (verified.additionalData[IAE_GRANT_ID] as? String)?.let { put(IAE_GRANT_ID, it) }
+                (verified.additionalData[IAE_VERIFIED_CREDENTIAL_DIGEST] as? String)?.let { put(IAE_VERIFIED_CREDENTIAL_DIGEST, it) }
             }
         val accessToken =
             createAccessToken
                 .execute(
                     CreateAccessTokenArgs(
                         subject = verified.subject,
-                        clientId = tokenRequest.clientId,
+                        clientId = clientId,
                         scope = verified.scope,
                         audience =
                             verified.codeData.admittedAudiences
@@ -300,7 +308,7 @@ class AuthorizationCodeGrantHandlerImpl(
                     .execute(
                         CreateIdTokenArgs(
                             subject = verified.subject,
-                            clientId = tokenRequest.clientId,
+                            clientId = clientId,
                             nonce = verified.codeData.nonce,
                             authTime = verified.codeData.authTime,
                             acr = verified.codeData.acr,

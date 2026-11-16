@@ -12,6 +12,13 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.cbor.tDateToEpochSeconds
+import com.sphereon.crypto.core.CoseCryptoService
+import com.sphereon.crypto.core.cose.CoseSign1CborCodec
+import com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
+import com.sphereon.crypto.dataintegrity.model.ProofPurpose
+import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
 import com.sphereon.crypto.jose.jws.JwsUtils
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
@@ -23,6 +30,7 @@ import com.sphereon.mdoc.data.device.IssuerSignedCborCodecImpl
 import com.sphereon.mdoc.data.mso.MobileSecurityObject
 import com.sphereon.mdoc.data.mso.MobileSecurityObjectCborCodec
 import com.sphereon.mdoc.data.mso.MobileSecurityObjectCborCodecImpl
+import com.sphereon.openid.oid4vc.common.vcdm.VcCose
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmClassifier
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmDocumentKind
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmClassification
@@ -30,6 +38,8 @@ import com.sphereon.openid.oid4vc.common.vcdm.VcdmProfiles
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmVersion
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerificationArgs
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerifier
+import com.sphereon.openid.oid4vp.verifier.AuthenticatedDataIntegrityProof
+import com.sphereon.sdjwt.SdJwt
 import com.sphereon.sdjwt.SdJwtCodec
 import com.sphereon.sdjwt.vc.IssuerMetadataResolutionError
 import com.sphereon.sdjwt.vc.IssuerMetadataResolutionResult
@@ -55,12 +65,46 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.time.Instant
 
 private val acceptanceIssuerSignedCborCodec: IssuerSignedCborCodec = IssuerSignedCborCodecImpl()
 private val acceptanceMobileSecurityObjectCborCodec: MobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl()
+private val acceptanceCoseSign1CborCodec: CoseSign1CborCodec = CoseSign1CborCodecImpl()
+
+private fun admittedIssuerVerificationMethodPolicy(
+    authentication: WalletIssuerAuthenticationResult,
+    expectedIssuer: String,
+): VerificationMethodResolutionPolicy? {
+    val rawKeys = authentication.trustedJwks["keys"] as? JsonArray ?: return null
+    val explicitIssuerPublicKeys = authentication.credentialIssuerPublicKeys
+    if (rawKeys.isEmpty() && explicitIssuerPublicKeys.isNullOrEmpty()) return null
+    val rawJwks = rawKeys.map { it as? JsonObject ?: return null }
+    // Validate the original JSON before `admitForIssuer` normalizes it, so unknown private JWK
+    // members such as `oth` cannot be silently discarded by typed JWK parsing.
+    if (rawJwks.any { !hasWellFormedPublicJwkMaterial(it) }) return null
+    val admitted = authentication.admitForIssuer(expectedIssuer) ?: return null
+
+    if (expectedIssuer.startsWith("did:", ignoreCase = true)) {
+        // DID resolution carries authoritative controller and assertionMethod relationships.
+        // This admission does not rewrite that DID document or turn a DID method into an HTTPS one.
+        return VerificationMethodResolutionPolicy.empty()
+    }
+
+    val admittedKeys = admitted.credentialIssuerPublicKeys ?: (admitted.trustedJwks["keys"] as? JsonArray)?.map { value ->
+        val jwkObject = value as? JsonObject ?: return null
+        runCatching { Jwk.fromJsonObject(jwkObject) }.getOrNull() ?: return null
+    } ?: return null
+    if (admittedKeys.isEmpty()) return null
+    return runCatching {
+        VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(
+            controllerUrl = expectedIssuer,
+            admittedPublicKeys = admittedKeys,
+        )
+    }.getOrNull()
+}
 
 /**
  * Receive-time verification must stay hermetic with respect to the issuer: signature,
@@ -95,6 +139,20 @@ private object ReceiveTimeNoFetchIssuerMetadataResolver : IssuerMetadataResolver
  *  3. SUBJECTS: credential-subject extraction + identity resolution for newly created records
  *     ([resolveSubjects]).
  */
+/** Metadata identity read only from a successfully verified SD-JWT instance. */
+data class VerifiedSdJwtMetadataIdentity(val instanceId: String, val vct: String, val integrity: String?)
+/** Per-instance Data Integrity evidence; never unioned across credentials in the same response. */
+data class VerifiedLdpVcDataIntegrityIdentity(
+    val instanceId: String,
+    val credentialIssuer: String,
+    val authenticatedProofs: List<AuthenticatedDataIntegrityProof>,
+)
+
+data class IssuedCredentialAcceptanceResult(
+    val verifiedSdJwtMetadata: List<VerifiedSdJwtMetadataIdentity> = emptyList(),
+    val verifiedLdpVcDataIntegrity: List<VerifiedLdpVcDataIntegrityIdentity> = emptyList(),
+)
+
 class Oid4vciIssuedCredentialAcceptance(
     private val verifySdJwtVcCommand: VerifySdJwtVcCommand,
     private val verifyJwsCommand: VerifyJwsCommand? = null,
@@ -102,6 +160,10 @@ class Oid4vciIssuedCredentialAcceptance(
     private val identityResolvers: Set<WalletIdentityResolver>,
     /** Peer-aware DI verification seam; absent means ldp_vc receipt fails closed. */
     private val vcdmDataIntegrityVerifier: VcdmDataIntegrityVerifier? = null,
+    /** Verifies the issuer COSE_Sign1 of a `vc+cose` credential; absent means vc+cose receipt fails closed. */
+    private val coseCryptoService: CoseCryptoService? = null,
+    /** Decodes a `vc+cose` credential (base64url COSE_Sign1 bytes). */
+    private val coseSign1CborCodec: CoseSign1CborCodec = acceptanceCoseSign1CborCodec,
 ) {
     constructor(
         verifySdJwtVcCommand: VerifySdJwtVcCommand,
@@ -109,12 +171,16 @@ class Oid4vciIssuedCredentialAcceptance(
         subjectExtractor: CredentialSubjectExtractor,
         identityResolver: WalletIdentityResolver,
         vcdmDataIntegrityVerifier: VcdmDataIntegrityVerifier? = null,
+        coseCryptoService: CoseCryptoService? = null,
+        coseSign1CborCodec: CoseSign1CborCodec = acceptanceCoseSign1CborCodec,
     ) : this(
         verifySdJwtVcCommand = verifySdJwtVcCommand,
         verifyJwsCommand = verifyJwsCommand,
         subjectExtractor = subjectExtractor,
         identityResolvers = setOf(identityResolver),
         vcdmDataIntegrityVerifier = vcdmDataIntegrityVerifier,
+        coseCryptoService = coseCryptoService,
+        coseSign1CborCodec = coseSign1CborCodec,
     )
     /**
      * VERIFY: for SD-JWT VC formats, runs [VerifySdJwtVcCommand] per instance; a failed
@@ -126,15 +192,24 @@ class Oid4vciIssuedCredentialAcceptance(
         instances: List<CredentialInstance>,
         issuerAuthentication: WalletIssuerAuthenticationResult? = null,
         expectedIssuer: String? = null,
-    ): IdkResult<Unit, IdkError> {
-        if (credentialFormat == CredentialFormat.LDP_VC) {
-            return verifyLdpVc(
+    ): IdkResult<IssuedCredentialAcceptanceResult, IdkError> {
+        if (credentialFormat == CredentialFormat.VC_COSE) {
+            return verifyVcCose(credentialConfigurationId, instances, issuerAuthentication, expectedIssuer)
+        }
+        if (credentialFormat == CredentialFormat.W3C_VC_SD_JWT) {
+            return verifyVcSdJwt(credentialConfigurationId, instances, issuerAuthentication, expectedIssuer)
+        }
+        if (credentialFormat.isDataIntegrity) {
+            val ldp = verifyLdpVc(
                 credentialConfigurationId = credentialConfigurationId,
+                credentialFormat = credentialFormat,
                 instances = instances,
+                issuerAuthentication = issuerAuthentication,
                 expectedIssuer = expectedIssuer,
             )
+            return if (ldp.isErr) Err(ldp.error) else Ok(IssuedCredentialAcceptanceResult(verifiedLdpVcDataIntegrity = ldp.value))
         }
-        if (credentialFormat.isJwtVc()) {
+        if (credentialFormat.isCompactVcdmJwt()) {
             val suppliedAuthentication = issuerAuthentication ?: return verificationFailure(
                 credentialConfigurationId,
                 IssuedCredentialVerificationReason.ISSUER_KEYS_MISSING, "issuer authentication keys are unavailable",
@@ -154,7 +229,9 @@ class Oid4vciIssuedCredentialAcceptance(
             for (instance in instances) {
                 val raw = instance.requireRaw()
                 val classification = acceptedVcdmCredential(credentialFormat, raw)
-                    ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_MISMATCH, "credential does not match its VCDM profile")
+                    ?: return jwtFormatVersionMismatch(credentialFormat, raw)?.let { mismatch ->
+                        verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.FORMAT_VERSION_MISMATCH, mismatch)
+                    } ?: verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_MISMATCH, "credential does not match its VCDM profile")
                 val verifyResult = verifier.execute(
                     VerifyJwsArgs(
                         jws = JwsCompact(raw),
@@ -183,15 +260,29 @@ class Oid4vciIssuedCredentialAcceptance(
                 }
                 val credentialIssuer = verifiedDocument?.get("issuer")?.issuerIdentifier()
                 val jwtIssuer = verifiedPayload["iss"]?.stringValue()
-                if (credentialIssuer == null || credentialIssuer != authentication.issuer ||
-                    (jwtIssuer != null && jwtIssuer != authentication.issuer)
+                if (credentialIssuer == null || credentialIssuer != authentication.credentialIssuer ||
+                    (jwtIssuer != null && jwtIssuer != authentication.credentialIssuer)
                 ) {
                     return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.CREDENTIAL_ISSUER_MISMATCH, "credential issuer does not match resolved issuer authentication")
                 }
             }
-            return Ok(Unit)
+            return Ok(IssuedCredentialAcceptanceResult())
         }
-        if (!credentialFormat.isSdJwt) return Ok(Unit)
+        if (!credentialFormat.isSdJwt) return Ok(IssuedCredentialAcceptanceResult())
+        val verifiedMetadata = mutableListOf<VerifiedSdJwtMetadataIdentity>()
+        // The issuer signature verifies only against the admitted issuer keys and credential issuer.
+        val suppliedAuthentication = issuerAuthentication ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.ISSUER_KEYS_MISSING, "issuer authentication keys are unavailable",
+        )
+        val authentication = suppliedAuthentication.admitForIssuer(suppliedAuthentication.issuer)
+            ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_REFUSED, "issuer authentication admission failed")
+        if (expectedIssuer != null && authentication.issuer != expectedIssuer) {
+            return verificationFailure(
+                credentialConfigurationId,
+                IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_MISMATCH, "resolved issuer authentication is not bound to the credential issuer",
+            )
+        }
         for (instance in instances) {
             val verifyResult =
                 verifySdJwtVcCommand.execute(
@@ -202,6 +293,8 @@ class Oid4vciIssuedCredentialAcceptance(
                                 validateTypeMetadata = false,
                                 validateStatus = false,
                                 issuerMetadataResolver = ReceiveTimeNoFetchIssuerMetadataResolver,
+                                trustedJwks = authentication.trustedJwks,
+                                expectedIssuer = authentication.credentialIssuer,
                             ),
                     ),
                 )
@@ -215,51 +308,242 @@ class Oid4vciIssuedCredentialAcceptance(
                     ),
                 )
             }
+            val verified = verifyResult.value
+            val signedPayload = verified.sdJwt.payload.undisclosedPayload
+            val signedVct = SdJwtVcClaims.vct(signedPayload)
+            if (signedVct != null && signedVct == verified.vct) {
+                // A missing or malformed pin is deliberately represented as unavailable.
+                val pin = SdJwtVcClaims.vctIntegrity(signedPayload).getOrNull()
+                verifiedMetadata += VerifiedSdJwtMetadataIdentity(instance.id, signedVct, pin)
+            }
         }
-        return Ok(Unit)
+        return Ok(IssuedCredentialAcceptanceResult(verifiedMetadata))
+    }
+
+    /**
+     * `vc+sd-jwt` (W3C VC-JOSE-COSE section 3.2.1): the issuer-signed JWT is verified against the admitted issuer keys exactly
+     * as for `vc+jwt`, every presented disclosure must match a digest of the signed payload, and the reconstructed document
+     * must be a VCDM 2.0 credential issued by the admitted issuer. This is not IETF SD-JWT VC, so no `vct`, type metadata or
+     * issuer-metadata lookup is involved.
+     */
+    private suspend fun verifyVcSdJwt(
+        credentialConfigurationId: String,
+        instances: List<CredentialInstance>,
+        issuerAuthentication: WalletIssuerAuthenticationResult?,
+        expectedIssuer: String?,
+    ): IdkResult<IssuedCredentialAcceptanceResult, IdkError> {
+        val suppliedAuthentication = issuerAuthentication ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.ISSUER_KEYS_MISSING, "issuer authentication keys are unavailable",
+        )
+        val authentication = suppliedAuthentication.admitForIssuer(suppliedAuthentication.issuer)
+            ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_REFUSED, "issuer authentication admission failed")
+        if (expectedIssuer != null && authentication.issuer != expectedIssuer) {
+            return verificationFailure(
+                credentialConfigurationId,
+                IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_MISMATCH, "resolved issuer authentication is not bound to the credential issuer",
+            )
+        }
+        val verifier = verifyJwsCommand ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.JWS_COMMAND_MISSING, "JWS verification command is unavailable",
+        )
+        for (instance in instances) {
+            val parsed =
+                when (val parse = parseVcSdJwt(instance.requireRaw())) {
+                    is VcSdJwtParse.Refused -> return verificationFailure(credentialConfigurationId, parse.reason, parse.description)
+                    is VcSdJwtParse.Parsed -> parse
+                }
+            val verifyResult = verifier.execute(
+                VerifyJwsArgs(
+                    jws = JwsCompact(parsed.jwt),
+                    trustedJwks = authentication.trustedJwks,
+                ),
+            )
+            if (verifyResult.isErr) {
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.JWS_COMMAND_FAILED,
+                    "issuer JWS verification failed", verifyResult.error)
+            }
+            val verified = verifyResult.value
+            val refusal = when {
+                !verified.isValid -> IssuedCredentialVerificationReason.JWS_INVALID
+                !verified.trustEstablished -> IssuedCredentialVerificationReason.JWS_UNTRUSTED
+                verified.cryptoVerified != true -> IssuedCredentialVerificationReason.JWS_CRYPTO_UNVERIFIED
+                else -> null
+            }
+            if (refusal != null) {
+                return verificationFailure(credentialConfigurationId, refusal, "issuer JWS verification failed")
+            }
+            val credentialIssuer = parsed.document["issuer"]?.issuerIdentifier()
+            val jwtIssuer = verified.parsedPayload["iss"]?.stringValue()
+            if (credentialIssuer == null || credentialIssuer != authentication.issuer ||
+                (jwtIssuer != null && jwtIssuer != authentication.issuer)
+            ) {
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.CREDENTIAL_ISSUER_MISMATCH, "credential issuer does not match resolved issuer authentication")
+            }
+        }
+        return Ok(IssuedCredentialAcceptanceResult())
+    }
+
+    /**
+     * `vc+cose` (W3C VC-JOSE-COSE section 3.3): the COSE_Sign1 is verified against the admitted issuer keys exactly as a
+     * `vc+jwt` JWS is. The key is the single admitted key the protected `kid` names (or, for an `x5chain`-only
+     * credential, the admitted key that is the leaf certificate's public key); the certificate chain itself is never a
+     * trust source. The payload must be a VCDM 2.0 credential issued by the authenticated credential issuer.
+     */
+    private suspend fun verifyVcCose(
+        credentialConfigurationId: String,
+        instances: List<CredentialInstance>,
+        issuerAuthentication: WalletIssuerAuthenticationResult?,
+        expectedIssuer: String?,
+    ): IdkResult<IssuedCredentialAcceptanceResult, IdkError> {
+        val suppliedAuthentication = issuerAuthentication ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.ISSUER_KEYS_MISSING, "issuer authentication keys are unavailable",
+        )
+        val authentication = suppliedAuthentication.admitForIssuer(suppliedAuthentication.issuer)
+            ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_REFUSED, "issuer authentication admission failed")
+        if (expectedIssuer != null && authentication.issuer != expectedIssuer) {
+            return verificationFailure(
+                credentialConfigurationId,
+                IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_MISMATCH, "resolved issuer authentication is not bound to the credential issuer",
+            )
+        }
+        val verifier = coseCryptoService ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.COSE_VERIFIER_MISSING, "COSE verification service is unavailable",
+        )
+        val admittedKeys = admittedVcCoseIssuerKeys(authentication)?.takeIf { it.isNotEmpty() } ?: return verificationFailure(
+            credentialConfigurationId,
+            IssuedCredentialVerificationReason.ISSUER_KEYS_MISSING, "issuer authentication carries no admitted issuer keys",
+        )
+        for (instance in instances) {
+            val decoded = VcCose.decodeWireValue(instance.requireRaw(), coseSign1CborCodec)
+            if (decoded.isErr) {
+                return verificationFailure(
+                    credentialConfigurationId,
+                    IssuedCredentialVerificationReason.COSE_CREDENTIAL_MALFORMED, "vc+cose credential is not accepted", decoded.error,
+                )
+            }
+            val credential = decoded.value
+            val issuerKey = selectVcCoseIssuerKey(credential, admittedKeys) ?: return verificationFailure(
+                credentialConfigurationId,
+                IssuedCredentialVerificationReason.COSE_ISSUER_KEY_UNTRUSTED, "no admitted issuer key matches the vc+cose key identifier and algorithm",
+            )
+            val verified = VcCose.verifySignature(credential, issuerKey, verifier)
+            if (verified.isErr) {
+                return verificationFailure(
+                    credentialConfigurationId,
+                    IssuedCredentialVerificationReason.COSE_SIGNATURE_INVALID, "issuer COSE signature verification failed", verified.error,
+                )
+            }
+            val credentialIssuer = VcCose.issuerOf(credential)
+            if (credentialIssuer == null || credentialIssuer != authentication.credentialIssuer) {
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.CREDENTIAL_ISSUER_MISMATCH, "credential issuer does not match resolved issuer authentication")
+            }
+        }
+        return Ok(IssuedCredentialAcceptanceResult())
     }
 
     private suspend fun verifyLdpVc(
         credentialConfigurationId: String,
+        credentialFormat: CredentialFormat,
         instances: List<CredentialInstance>,
+        issuerAuthentication: WalletIssuerAuthenticationResult?,
         expectedIssuer: String?,
-    ): IdkResult<Unit, IdkError> {
+    ): IdkResult<List<VerifiedLdpVcDataIntegrityIdentity>, IdkError> {
         val verifier = vcdmDataIntegrityVerifier
             ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.DATA_INTEGRITY_VERIFIER_MISSING, "Data Integrity verifier is unavailable")
+        val verifiedInstances = mutableListOf<VerifiedLdpVcDataIntegrityIdentity>()
         for (instance in instances) {
             val document = parseBareVcdm(instance.requireRaw())
-                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_DOCUMENT_MALFORMED, "ldp_vc credential is not a JSON object")
+                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_DOCUMENT_MALFORMED, "${credentialFormat.value} credential is not a JSON object")
             val classification = VcdmClassifier.classifyDocument(document).getOrNull()
-                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_PROFILE_UNSUPPORTED, "ldp_vc credential is not a supported VCDM JSON document")
+                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_PROFILE_UNSUPPORTED, "${credentialFormat.value} credential is not a supported VCDM JSON document")
+            VcdmClassifier.requireFormatMatchesVersion(credentialFormat, classification.version).let { match ->
+                if (match.isErr) {
+                    return verificationFailure(
+                        credentialConfigurationId,
+                        IssuedCredentialVerificationReason.FORMAT_VERSION_MISMATCH,
+                        "${credentialFormat.value} credential is VCDM ${classification.version.value}, which the format does not carry",
+                        match.error,
+                    )
+                }
+            }
             if (classification.kind != VcdmDocumentKind.CREDENTIAL) {
-                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_NOT_CREDENTIAL, "ldp_vc credential is not a VerifiableCredential")
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_NOT_CREDENTIAL, "${credentialFormat.value} credential is not a VerifiableCredential")
             }
             val issuer = document["issuer"]?.issuerIdentifier()
-                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_ISSUER_MISSING, "ldp_vc credential issuer is missing")
+                ?: return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_ISSUER_MISSING, "${credentialFormat.value} credential issuer is missing")
             if (expectedIssuer != null && issuer != expectedIssuer) {
-                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_ISSUER_MISMATCH, "ldp_vc credential issuer does not match the resolved issuer")
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.LDP_ISSUER_MISMATCH, "${credentialFormat.value} credential issuer does not match the resolved issuer")
             }
+            val resolutionPolicy = issuerAuthentication?.let { admittedIssuerVerificationMethodPolicy(it, issuer) }
+                ?: return verificationFailure(
+                    credentialConfigurationId,
+                    IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_REFUSED,
+                    "issuer authentication admission failed for the ${credentialFormat.value} credential issuer",
+                )
             val verified = verifier.verify(
                 VcdmDataIntegrityVerificationArgs(
                     document = document,
-                    expectedProofPurpose = com.sphereon.crypto.dataintegrity.model.ProofPurpose.ASSERTION_METHOD,
+                    expectedProofPurpose = ProofPurpose.ASSERTION_METHOD,
                     expectedController = issuer,
+                    verificationMethodResolutionPolicy = resolutionPolicy,
                 ),
             )
+            val actualProofs = dataIntegrityProofReferences(document)
             val unsecuredDocument = JsonObject(document - "proof")
-            if (verified.isErr || verified.value.proofCount < 1 || verified.value.verifiedDocument != unsecuredDocument) {
-                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.DATA_INTEGRITY_VERIFICATION_FAILED, "ldp_vc Data Integrity verification failed", if (verified.isErr) verified.error else null)
+            if (
+                verified.isErr ||
+                verified.value.proofCount < 1 ||
+                verified.value.verifiedDocument != unsecuredDocument ||
+                issuer !in verified.value.authenticatedControllers ||
+                actualProofs == null ||
+                actualProofs.size != verified.value.proofCount ||
+                verified.value.authenticatedProofs.size != verified.value.proofCount ||
+                verified.value.authenticatedProofs.size != actualProofs.size ||
+                verified.value.authenticatedProofs.zip(actualProofs).any { (verifiedProof, actualProof) ->
+                    verifiedProof.verificationMethod != actualProof.first ||
+                        verifiedProof.proofPurpose != actualProof.second ||
+                        verifiedProof.authenticatedController != issuer ||
+                        verifiedProof.proofPurpose != ProofPurpose.ASSERTION_METHOD
+                }
+            ) {
+                return verificationFailure(credentialConfigurationId, IssuedCredentialVerificationReason.DATA_INTEGRITY_VERIFICATION_FAILED, "${credentialFormat.value} Data Integrity verification failed", if (verified.isErr) verified.error else null)
             }
+            verifiedInstances += VerifiedLdpVcDataIntegrityIdentity(
+                instanceId = instance.id,
+                credentialIssuer = issuer,
+                authenticatedProofs = verified.value.authenticatedProofs.toList(),
+            )
         }
-        return Ok(Unit)
+        return Ok(verifiedInstances)
     }
 
-    private fun verificationFailure(
+    /** Exact proof method/purpose order in this one credential, used to bind verifier metadata to its bytes. */
+    private fun dataIntegrityProofReferences(document: JsonObject): List<Pair<String, ProofPurpose>>? {
+        val elements = when (val proof = document["proof"]) {
+            is JsonObject -> listOf(proof)
+            is JsonArray -> proof.map { it as? JsonObject ?: return null }
+            else -> return null
+        }
+        if (elements.isEmpty()) return null
+        val references = mutableListOf<Pair<String, ProofPurpose>>()
+        for (proof in elements) {
+            val method = proof["verificationMethod"]?.stringValue() ?: return null
+            val purpose = proof["proofPurpose"]?.stringValue()?.let { ProofPurpose.fromValue(it) } ?: return null
+            references += method to purpose
+        }
+        return references
+    }
+
+    private fun <T> verificationFailure(
         credentialConfigurationId: String,
         reason: IssuedCredentialVerificationReason,
         description: String,
         providerError: IdkError? = null,
-    ): IdkResult<Unit, IdkError> =
+    ): IdkResult<T, IdkError> =
         Err(IssuedCredentialVerificationError(reason, credentialConfigurationId, description, providerError))
 
     /**
@@ -321,7 +605,7 @@ class Oid4vciIssuedCredentialAcceptance(
         credentialFormat: CredentialFormat,
         raw: String,
     ): IdkResult<List<IdentifierRef>, IdkError> {
-        if (credentialFormat.isJwtVc() && acceptedVcdmCredential(credentialFormat, raw) == null) {
+        if (credentialFormat.isCompactVcdmJwt() && acceptedVcdmCredential(credentialFormat, raw) == null) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
                     message = "Issued compact-JWS credential does not match its VCDM profile",
@@ -329,15 +613,28 @@ class Oid4vciIssuedCredentialAcceptance(
             )
         }
         val extracted =
-            if (credentialFormat == CredentialFormat.LDP_VC) {
+            if (credentialFormat == CredentialFormat.VC_COSE) {
+                val document = VcCose.decodeWireValue(raw, coseSign1CborCodec).getOrElse {
+                    return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued vc+cose credential is not accepted: ${it.message.defaultMessage}"))
+                }.document
+                bareCredentialSubjects(document)
+            } else if (credentialFormat == CredentialFormat.W3C_VC_SD_JWT) {
+                when (val parse = parseVcSdJwt(raw)) {
+                    is VcSdJwtParse.Refused -> return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued vc+sd-jwt credential is not accepted: ${parse.description}"))
+                    is VcSdJwtParse.Parsed -> bareCredentialSubjects(parse.document)
+                }
+            } else if (credentialFormat.isDataIntegrity) {
                 val document = parseBareVcdm(raw) ?: return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ldp_vc credential is not a JSON object"),
+                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ${credentialFormat.value} credential is not a JSON object"),
                 )
                 val classification = VcdmClassifier.classifyDocument(document).getOrNull() ?: return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ldp_vc credential does not match a supported VCDM profile"),
+                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ${credentialFormat.value} credential does not match a supported VCDM profile"),
                 )
+                VcdmClassifier.requireFormatMatchesVersion(credentialFormat, classification.version).let { match ->
+                    if (match.isErr) return Err(match.error)
+                }
                 if (classification.kind != VcdmDocumentKind.CREDENTIAL) return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ldp_vc credential is not a VerifiableCredential"),
+                    IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issued ${credentialFormat.value} credential is not a VerifiableCredential"),
                 )
                 bareCredentialSubjects(document)
             } else {
@@ -365,10 +662,16 @@ class Oid4vciIssuedCredentialAcceptance(
         raw: String,
     ): Set<CredentialTypeRef> =
         when {
+            format == CredentialFormat.VC_COSE ->
+                vcCoseDocument(raw)?.let { w3cTypeRefsFromPayload(format, jsonStringList(it["type"])) }.orEmpty()
+            format == CredentialFormat.W3C_VC_SD_JWT ->
+                (parseVcSdJwt(raw) as? VcSdJwtParse.Parsed)
+                    ?.let { w3cTypeRefsFromPayload(format, jsonStringList(it.document["type"])) }
+                    .orEmpty()
             format.isSdJwt -> sdJwtVct(raw, format)
             format.isMdoc -> mdocDoctype(raw, format)
-            format == CredentialFormat.LDP_VC -> w3cTypeRefsFromBareJson(raw, format)
-            format.isJwt || format == CredentialFormat.JWT_VC_JSON_LD -> w3cTypeRefsFromPayload(format, w3cTypesFromJwt(format, raw))
+            format.isDataIntegrity -> w3cTypeRefsFromBareJson(raw, format)
+            format.isCompactVcdmJwt() -> w3cTypeRefsFromPayload(format, w3cTypesFromJwt(format, raw))
             else -> emptySet()
         }
 
@@ -443,7 +746,7 @@ class Oid4vciIssuedCredentialAcceptance(
         // payload root. Use the shared classifier as the acceptance boundary so a
         // structurally plausible but wrong-version shape (including alg:none) cannot
         // be stored merely because it contains a `type` claim.
-        if (format == CredentialFormat.JWT_VC_JSON || format == CredentialFormat.JWT_VC_JSON_LD) {
+        if (format.isCompactVcdmJwt()) {
             val classification = acceptedVcdmCredential(format, raw) ?: return emptyList()
             return jsonStringList(classification.document.json["type"])
         }
@@ -488,8 +791,12 @@ class Oid4vciIssuedCredentialAcceptance(
         val document = parseBareVcdm(raw) ?: return emptySet()
         val classification = VcdmClassifier.classifyDocument(document).getOrNull() ?: return emptySet()
         if (classification.kind != VcdmDocumentKind.CREDENTIAL) return emptySet()
+        if (!format.isCompatibleWithVcdmVersion(classification.version.value)) return emptySet()
         return w3cTypeRefsFromPayload(format, jsonStringList(classification.json["type"]))
     }
+
+    /** The VCDM 2.0 document of a `vc+cose` credential whose structure and profile [VcCose] accepts, without its signature. */
+    private fun vcCoseDocument(raw: String): JsonObject? = VcCose.documentOf(raw, coseSign1CborCodec)
 
     private fun parseBareVcdm(raw: String): JsonObject? =
         runCatching { kotlinx.serialization.json.Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
@@ -517,20 +824,40 @@ class Oid4vciIssuedCredentialAcceptance(
             else -> emptyList()
         }
 
-    private fun CredentialFormat.isJwtVc(): Boolean =
-        this == CredentialFormat.JWT_VC_JSON || this == CredentialFormat.JWT_VC_JSON_LD
+    /**
+     * The compact-JWS VCDM credential formats this wallet accepts: `jwt_vc_json` and `jwt_vc_json-ld`
+     * (VCDM 1.1, `vc` claim) and `vc+jwt` (VCDM 2.0, document at the payload root).
+     */
+    private fun CredentialFormat.isCompactVcdmJwt(): Boolean =
+        this == CredentialFormat.JWT_VC_JSON || this == CredentialFormat.JWT_VC_JSON_LD || this == CredentialFormat.VC_JWT
+
+    /**
+     * A reason when a compact-JWS credential classifies to a VCDM version its declared [format]
+     * does not carry (for example VCDM 2.0 under `jwt_vc_json`); null when the version fits or the
+     * body is not classifiable at all.
+     */
+    private fun jwtFormatVersionMismatch(
+        format: CredentialFormat,
+        raw: String,
+    ): String? {
+        val classification = VcdmClassifier.classifyCompactJws(raw).getOrNull() ?: return null
+        val version = classification.document.version.value
+        if (format.isCompatibleWithVcdmVersion(version)) return null
+        return "${format.value} credential is VCDM $version, which the format does not carry"
+    }
 
     /**
      * The single issuer identifier claimed by newly issued VCDM JWT instances, before verification.
-     * It only selects where issuer keys are resolved (OID4VCI 1.0 §14.4: a DID-signed credential
-     * names its DID, not the Credential Issuer URL); [verify] still binds the verified claim to the
-     * resolved authentication. Null for other formats, malformed payloads, or differing issuers.
+     * It selects the direct issuer-authentication lookup for the identifier in the credential;
+     * [verify] still binds the verified claim to that resolved authentication. This follows the
+     * configured issuer policy for the selected format and is not a VCDM-wide DID/HTTPS rule.
+     * Null for other formats, malformed payloads, or differing issuers.
      */
     fun claimedJwtVcIssuer(
         credentialFormat: CredentialFormat,
         instances: List<CredentialInstance>,
     ): String? {
-        if (!credentialFormat.isJwtVc() || instances.isEmpty()) return null
+        if (!credentialFormat.isCompactVcdmJwt() || instances.isEmpty()) return null
         return instances.map { instance ->
             acceptedVcdmCredential(credentialFormat, instance.requireRaw())
                 ?.document?.json?.get("issuer")?.issuerIdentifier()
@@ -538,13 +865,107 @@ class Oid4vciIssuedCredentialAcceptance(
         }.distinct().singleOrNull()
     }
 
+    /**
+     * The single issuer identifier claimed by newly issued VCDM or SD-JWT VC credentials before verification.
+     * This is used only to select the issuer-authentication source; [verify] still requires exact
+     * issuer admission and a valid credential proof before storage. A credential delivered through
+     * an HTTPS OID4VCI offer may name its own DID issuer, which is resolved and admitted separately.
+     */
+    fun claimedVcdmIssuer(
+        credentialFormat: CredentialFormat,
+        instances: List<CredentialInstance>,
+    ): String? =
+        when {
+            credentialFormat.isDataIntegrity && instances.isNotEmpty() ->
+                instances.map { instance ->
+                    parseBareVcdm(instance.requireRaw())?.get("issuer")?.issuerIdentifier() ?: return null
+                }.distinct().singleOrNull()
+
+            credentialFormat.isCompactVcdmJwt() -> claimedJwtVcIssuer(credentialFormat, instances)
+
+            credentialFormat == CredentialFormat.W3C_VC_SD_JWT && instances.isNotEmpty() ->
+                instances.map { instance ->
+                    (parseVcSdJwt(instance.requireRaw()) as? VcSdJwtParse.Parsed)?.document?.get("issuer")?.issuerIdentifier() ?: return null
+                }.distinct().singleOrNull()
+
+            credentialFormat == CredentialFormat.VC_COSE && instances.isNotEmpty() ->
+                instances.map { instance ->
+                    vcCoseDocument(instance.requireRaw())?.get("issuer")?.issuerIdentifier() ?: return null
+                }.distinct().singleOrNull()
+
+            // IETF SD-JWT VC: the `iss` of the issuer-signed JWT, which may be a DID while the offer names an HTTPS
+            // credential issuer. [verify] checks the signature against that DID's admitted keys and binds `iss` to it.
+            credentialFormat == CredentialFormat.SD_JWT_VC && instances.isNotEmpty() ->
+                instances.map { instance -> sdJwtVcIssuer(instance.requireRaw()) ?: return null }.distinct().singleOrNull()
+
+            else -> null
+        }
+
+    /**
+     * The single OpenID Federation Entity Identifier newly issued SD-JWT VC instances name as their Issuer's entity in
+     * the `fed` claim (DIIP v5 Appendix B), read before verification. It only tells the issuer-authentication resolver
+     * where admitted keys for a DID issuer may come from. Null for other formats, absent or malformed claims, or
+     * instances naming different entities.
+     */
+    fun claimedFederationEntity(
+        credentialFormat: CredentialFormat,
+        instances: List<CredentialInstance>,
+    ): String? {
+        if (credentialFormat != CredentialFormat.SD_JWT_VC || instances.isEmpty()) return null
+        return instances.map { instance ->
+            sdJwtVcStringClaim(instance.requireRaw(), "fed")
+                ?.takeIf { it.startsWith("https://") && it.length > "https://".length && '#' !in it && it.none(Char::isWhitespace) }
+                ?: return null
+        }.distinct().singleOrNull()
+    }
+
+    /** The `iss` claim of an SD-JWT's issuer-signed JWT, read before verification; null when it is absent or malformed. */
+    private fun sdJwtVcIssuer(raw: String): String? = sdJwtVcStringClaim(raw, "iss")
+
+    private fun sdJwtVcStringClaim(raw: String, name: String): String? {
+        val parts = raw.substringBefore('~').split(".")
+        if (parts.size != 3) return null
+        return try {
+            (JwsUtils.decodeBase64UrlToJson(parts[1])[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * The W3C credential document a credential profile recogniser inspects: the stored `ldp_vc`
+     * text parsed as JSON, the `vc` claim of a VCDM 1.1 JWT, or the payload of a VCDM 2.0 JWT.
+     * Null for formats that do not carry a W3C credential document (SD-JWT VC, mdoc) and for
+     * bodies that are not an accepted VCDM credential.
+     */
+    fun profileDocument(
+        credentialFormat: CredentialFormat,
+        raw: String,
+    ): JsonObject? =
+        when {
+            credentialFormat.isDataIntegrity -> parseBareVcdm(raw)
+            credentialFormat == CredentialFormat.VC_COSE -> vcCoseDocument(raw)
+            credentialFormat.isCompactVcdmJwt() ->
+                acceptedVcdmCredential(credentialFormat, raw)?.let { classification ->
+                    if (classification.document.version == VcdmVersion.V1_1) {
+                        classification.rawPayload["vc"] as? JsonObject
+                    } else {
+                        classification.rawPayload
+                    }
+                }
+            else -> null
+        }
+
     private fun acceptedVcdmCredential(
         format: CredentialFormat,
         raw: String,
     ): VcdmClassification? {
-        if (!format.isJwtVc()) return null
+        if (!format.isCompactVcdmJwt()) return null
         val classification = VcdmClassifier.classifyCompactJws(raw).getOrNull() ?: return null
-        if (classification.document.kind != VcdmDocumentKind.CREDENTIAL || classification.credentialFormat != format) return null
+        if (classification.document.kind != VcdmDocumentKind.CREDENTIAL) return null
+        // The declared format must carry the classified VCDM version: jwt_vc_json and
+        // jwt_vc_json-ld are VCDM 1.1, vc+jwt is VCDM 2.0. A mismatch is refused, not remapped.
+        if (!format.isCompatibleWithVcdmVersion(classification.document.version.value)) return null
         val profileValidation =
             when (classification.document.version) {
                 VcdmVersion.V1_1 -> VcdmProfiles.v1_1.validateCredential(classification.document.json)
@@ -556,6 +977,115 @@ class Oid4vciIssuedCredentialAcceptance(
     }
 
     private fun Set<CredentialTypeRef>.referenceKeys(): Set<Triple<CredentialFormat, CredentialTypeRefKind, String>> = map { Triple(it.format, it.kind, it.value) }.toSet()
+}
+
+/** The outcome of reading a `vc+sd-jwt` before its issuer signature is verified. */
+private sealed interface VcSdJwtParse {
+    /**
+     * [jwt] is the issuer-signed JWT (the part before the first `~`). [document] is the VCDM 2.0 credential the JWT and the
+     * presented disclosures reconstruct to: every claim of the claims set, with the `_sd`/`_sd_alg` machinery resolved.
+     */
+    class Parsed(val jwt: String, val document: JsonObject) : VcSdJwtParse
+
+    class Refused(val reason: IssuedCredentialVerificationReason, val description: String) : VcSdJwtParse
+}
+
+private val VC_SD_JWT_TYP_VALUES = setOf("vc+sd-jwt", "application/vc+sd-jwt")
+private val VC_SD_JWT_CTY_VALUES = setOf("vc", "application/vc")
+
+/** Claims that identify the credential, its issuer, validity, status and holder binding; they are never selectively disclosable. */
+private val VC_SD_JWT_UNDISCLOSABLE_CLAIMS = setOf(
+    "@context", "type", "issuer", "id", "validFrom", "validUntil", "credentialStatus", "credentialSubject", "credentialSchema",
+    "proof", "iss", "sub", "jti", "iat", "nbf", "exp", "cnf", "_sd_alg",
+)
+
+/**
+ * Reads a `vc+sd-jwt` (W3C VC-JOSE-COSE section 3.2.1 with RFC 9901) and checks everything that does not need the issuer key:
+ * the `typ`/`cty` headers, the digest algorithm, that every presented disclosure is referenced by a digest of the signed payload
+ * and appears once, that no document-level claim is hidden behind a digest, and that the reconstructed document is a VCDM 2.0
+ * credential. An issued credential carries no key binding JWT.
+ */
+private fun parseVcSdJwt(raw: String): VcSdJwtParse {
+    fun refuse(description: String) = VcSdJwtParse.Refused(IssuedCredentialVerificationReason.SD_JWT_VERIFICATION_FAILED, description)
+    val parsed = SdJwtCodec.parse(raw).getOrNull() ?: return refuse("credential is not a valid SD-JWT")
+    if (parsed.keyBindingJwt != null) return refuse("an issued vc+sd-jwt must not carry a key binding JWT")
+
+    val typ = parsed.header["typ"]
+    if (typ != null && (typ !is JsonPrimitive || !typ.isString || typ.content !in VC_SD_JWT_TYP_VALUES)) {
+        return refuse("JWT header typ is not vc+sd-jwt")
+    }
+    val cty = parsed.header["cty"]
+    if (cty != null && (cty !is JsonPrimitive || !cty.isString || cty.content !in VC_SD_JWT_CTY_VALUES)) {
+        return refuse("JWT header cty is not vc")
+    }
+    val signed = parsed.payload.undisclosedPayload
+    val digestAlgorithm = signed["_sd_alg"]
+    if (digestAlgorithm != null && (digestAlgorithm !is JsonPrimitive || !digestAlgorithm.isString || !digestAlgorithm.content.equals("sha-256", ignoreCase = true))) {
+        return refuse("only the sha-256 disclosure digest algorithm is supported")
+    }
+
+    val disclosures = parsed.disclosures
+    val digests = disclosures.map { it.digest ?: return refuse("a disclosure has no digest") }
+    if (digests.toSet().size != digests.size) return refuse("a disclosure is presented more than once")
+    if (disclosures.any { it.key == SdJwt.SD_CLAIM || it.key == SdJwt.SD_ARRAY_ELEMENT_CLAIM || it.key == SdJwt.SD_ALG_CLAIM }) {
+        return refuse("a disclosure uses a reserved claim name")
+    }
+    // Every presented disclosure must be reachable from a digest of the signed payload; a disclosure whose bytes were
+    // changed hashes to a digest the issuer never signed and is therefore unreferenced.
+    val byDigest = disclosures.associateBy { it.digest }
+    val reached = mutableSetOf<String>()
+    val pending = ArrayDeque<JsonElement>()
+    pending.add(signed)
+    while (pending.isNotEmpty()) {
+        for (digest in referencedDigests(pending.removeFirst())) {
+            val disclosure = byDigest[digest]
+            if (disclosure != null && reached.add(digest)) pending.add(disclosure.value)
+        }
+    }
+    if (reached.size != digests.size) return refuse("a disclosure does not match any digest of the signed credential")
+    for (digest in (signed[SdJwt.SD_CLAIM] as? JsonArray).orEmpty()) {
+        val key = byDigest[(digest as? JsonPrimitive)?.contentOrNull]?.key
+        if (key != null && key in VC_SD_JWT_UNDISCLOSABLE_CLAIMS) return refuse("the document claim '$key' must not be selectively disclosable")
+    }
+
+    val reconstructed = JsonObject(parsed.payload.fullPayload - SdJwt.SD_ALG_CLAIM)
+    val document = VcdmClassifier.classifyDocument(reconstructed).getOrNull()
+        ?: return VcSdJwtParse.Refused(IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_MISMATCH, "credential is not a supported VCDM document")
+    if (document.kind != VcdmDocumentKind.CREDENTIAL) {
+        return VcSdJwtParse.Refused(IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_MISMATCH, "credential is not a VerifiableCredential")
+    }
+    if (VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.W3C_VC_SD_JWT, document.version).isErr || document.version != VcdmVersion.V2_0) {
+        return VcSdJwtParse.Refused(
+            IssuedCredentialVerificationReason.FORMAT_VERSION_MISMATCH,
+            "vc+sd-jwt credential is VCDM ${document.version.value}, which the format does not carry",
+        )
+    }
+    if (!VcdmProfiles.v2_0.validateCredential(document.json).valid) {
+        return VcSdJwtParse.Refused(IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_MISMATCH, "credential does not match its VCDM profile")
+    }
+    return VcSdJwtParse.Parsed(jwt = parsed.jwt.value, document = document.json)
+}
+
+/** The digests an element refers to: `_sd` entries of any object and `{"...": digest}` array-element markers. */
+private fun referencedDigests(element: JsonElement): Set<String> {
+    val found = mutableSetOf<String>()
+    fun scan(value: JsonElement) {
+        when (value) {
+            is JsonObject -> {
+                (value[SdJwt.SD_CLAIM] as? JsonArray)?.forEach { entry ->
+                    (entry as? JsonPrimitive)?.takeIf { it.isString }?.let { found += it.content }
+                }
+                if (value.size == 1) {
+                    (value[SdJwt.SD_ARRAY_ELEMENT_CLAIM] as? JsonPrimitive)?.takeIf { it.isString }?.let { found += it.content }
+                }
+                value.forEach { (name, child) -> if (name != SdJwt.SD_CLAIM) scan(child) }
+            }
+            is JsonArray -> value.forEach { scan(it) }
+            else -> Unit
+        }
+    }
+    scan(element)
+    return found
 }
 
 private fun JsonElement.stringValue(): String? =

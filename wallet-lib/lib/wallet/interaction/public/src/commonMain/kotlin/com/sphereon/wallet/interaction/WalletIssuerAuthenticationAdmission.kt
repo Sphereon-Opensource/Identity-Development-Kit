@@ -6,6 +6,8 @@ import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwaKeyType
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JoseKeyOperations
+import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierCidOpts
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -20,9 +22,12 @@ import kotlinx.serialization.json.put
  * It binds the key set to the expected issuer and emits only public asymmetric signing keys.
  */
 fun WalletIssuerAuthenticationResult.admitForIssuer(expectedIssuer: String): WalletIssuerAuthenticationResult? {
-    if (issuer != expectedIssuer || provenance.isEmpty()) return null
+    if (issuer != expectedIssuer || !issuer.isCanonicalIssuerIdentifier() ||
+        !credentialIssuer.isCanonicalIssuerIdentifier() || provenance.isEmpty()) return null
     if (provenance.any { it.source.isBlank() || it.reference.isBlank() || it.source.lowercase() in FORBIDDEN_SOURCES }) return null
     val values = trustedJwks["keys"] as? JsonArray ?: return null
+    val explicitIssuerPublicKeys = credentialIssuerPublicKeys
+    if (values.isEmpty() && explicitIssuerPublicKeys.isNullOrEmpty()) return null
     val keys = values.map { value ->
         val json = value as? JsonObject ?: return null
         val kid = json["kid"]?.jsonPrimitive?.content?.takeUnless { it.isBlank() } ?: return null
@@ -31,9 +36,39 @@ fun WalletIssuerAuthenticationResult.admitForIssuer(expectedIssuer: String): Wal
         if (parsed.kid != kid) return null
         normalizeAdmissionKey(parsed, kid) ?: return null
     }
-    if (keys.isEmpty() || keys.map { it["kid"]!!.jsonPrimitive.content }.distinct().size != keys.size) return null
-    return copy(trustedJwks = JsonObject(mapOf("keys" to JsonArray(keys))))
+    if (keys.map { it["kid"]!!.jsonPrimitive.content }.distinct().size != keys.size) return null
+
+    val issuerPublicKeys = if (explicitIssuerPublicKeys != null) {
+        if (expectedIssuer.startsWith("did:", ignoreCase = true)) return null
+        cidPublicKeyProjection(expectedIssuer, explicitIssuerPublicKeys) ?: return null
+    } else {
+        // Legacy policy providers already admitted these exact public JOSE keys. Derive the
+        // optional DI projection locally only; this creates no issuer admission or network lookup.
+        if (expectedIssuer.startsWith("https://", ignoreCase = true)) {
+            val legacyJwksKeys = keys.map { value -> runCatching { Jwk.fromJsonObject(value) }.getOrNull() ?: return null }
+            cidPublicKeyProjection(expectedIssuer, legacyJwksKeys)
+        } else {
+            null
+        }
+    }
+    return copy(
+        trustedJwks = JsonObject(mapOf("keys" to JsonArray(keys))),
+        credentialIssuerPublicKeys = issuerPublicKeys,
+    )
 }
+
+private fun cidPublicKeyProjection(issuer: String, keys: List<Jwk>): List<Jwk>? =
+    runCatching {
+        VerificationMethodResolutionPolicy.fromAdmittedIssuerCidDocument(issuer, keys)
+            .entriesForController(issuer)
+            .mapNotNull { entry ->
+                (entry.identifierOpts as? ExternalIdentifierCidOpts)?.admittedPublicKey?.let { Jwk.from(it) }
+            }
+            .takeIf { admittedKeys -> admittedKeys.isNotEmpty() }
+    }.getOrNull()
+
+private fun String.isCanonicalIssuerIdentifier(): Boolean =
+    isNotBlank() && this == trim() && none { it.isWhitespace() || it.code < 0x20 || it.code in 0x7f..0x9f }
 
 private fun normalizeAdmissionKey(key: Jwk, kid: String): JsonObject? {
     if (key.d != null || key.p != null || key.q != null || key.dP != null || key.dQ != null || key.qInv != null || key.k != null) return null

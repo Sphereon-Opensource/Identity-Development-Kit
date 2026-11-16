@@ -16,6 +16,8 @@
 
 package com.sphereon.openid.oid4vp.verifier.requesturi
 
+import com.sphereon.core.api.service.StringResult
+import com.sphereon.oauth2.client.command.CreateSignedJarArgs
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
@@ -50,6 +52,10 @@ interface RequestUriHandler {
  */
 
 interface RequestObjectSigningConfig {
+    /** Null means no deployment signer is bound. A bound refusal is always returned as Err. */
+    suspend fun signRequestObject(args: CreateSignedJarArgs):
+        IdkResult<StringResult, IdkError>? = null
+
     suspend fun resolveSigningKey(): KeyInfoType<*>
 
     val audience: String

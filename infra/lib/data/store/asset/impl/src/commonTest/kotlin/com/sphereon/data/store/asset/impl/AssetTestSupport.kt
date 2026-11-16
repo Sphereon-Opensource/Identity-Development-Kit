@@ -77,7 +77,7 @@ class TestBlobStoreService(
 
     override fun getStoreConfig(storeId: String): BlobStoreConfigBase = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String): BlobStore = store
+    override suspend fun getStore(storeId: String): BlobStore = store
 }
 
 /**

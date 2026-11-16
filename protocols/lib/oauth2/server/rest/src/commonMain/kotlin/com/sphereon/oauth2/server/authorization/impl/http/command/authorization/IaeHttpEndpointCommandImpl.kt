@@ -63,6 +63,8 @@ class IaeHttpEndpointCommandImpl(
     execution: SessionExecution,
     private val handleIaeInitialRequestCommand: HandleIaeInitialRequestCommand,
     private val handleIaeFollowUpCommand: HandleIaeFollowUpCommand,
+    private val configProvider: com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider,
+    private val baseUrlResolver: com.sphereon.oauth2.server.authorization.impl.http.OAuth2ServerBaseUrlResolver,
 ) : HttpEndpointCommandAdapter(
         id = IaeHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -85,18 +87,24 @@ class IaeHttpEndpointCommandImpl(
                 ?: return Ok(oauth2ErrorResponse(400, "invalid_request", "Missing or invalid request body", json))
 
         val params = requestBody.mapValues { (_, values) -> values.first() }
+        // The endpoint as the wallet reached it, derived like discovery's base URL: the presentation is bound to it and it
+        // is the DPoP htu. The DPoP header binds the auth_session to the wallet's key (OID4VCI 1.1, RFC 9449).
+        val challengeEndpoint = baseUrlResolver.resolveBaseUrl(request, configProvider).trimEnd('/') + "/iae"
+        val dpopProof = request.headers.entries.firstOrNull { it.key.equals("DPoP", ignoreCase = true) }?.value
 
         val authSession = params["auth_session"]
         return if (authSession != null) {
-            handleFollowUp(authSession, params)
+            handleFollowUp(authSession, params, challengeEndpoint, dpopProof)
         } else {
-            handleInitial(params)
+            handleInitial(params, challengeEndpoint, dpopProof, requestBody, request.headers)
         }
     }
 
     private suspend fun handleFollowUp(
         authSession: String,
         params: Map<String, String>,
+        challengeEndpoint: String?,
+        dpopProof: String?,
     ): IdkResult<GenericHttpResponse, IdkError> {
         val openid4vpResponseStr = params["openid4vp_response"]
         val openid4vpResponse: JsonObject? =
@@ -116,6 +124,8 @@ class IaeHttpEndpointCommandImpl(
                     authSession = authSession,
                     openid4vpResponse = openid4vpResponse,
                     codeVerifier = params["code_verifier"],
+                    challengeEndpoint = challengeEndpoint,
+                    dpopProof = dpopProof,
                 ),
             )
 
@@ -126,13 +136,18 @@ class IaeHttpEndpointCommandImpl(
         }
     }
 
-    private suspend fun handleInitial(params: Map<String, String>): IdkResult<GenericHttpResponse, IdkError> {
+    private suspend fun handleInitial(
+        params: Map<String, String>,
+        challengeEndpoint: String?,
+        dpopProof: String?,
+        requestBody: Map<String, List<String>>,
+        requestHeaders: Map<String, String>,
+    ): IdkResult<GenericHttpResponse, IdkError> {
         val clientId =
             params["client_id"]
                 ?: return Ok(oauth2ErrorResponse(400, "invalid_request", "Missing required parameter: client_id", json))
-        val redirectUri =
-            params["redirect_uri"]
-                ?: return Ok(oauth2ErrorResponse(400, "invalid_request", "Missing required parameter: redirect_uri", json))
+        // draft-ietf-oauth-first-party-apps-04 Section 6: an Authorization Challenge Request may omit redirect_uri.
+        val redirectUri = params["redirect_uri"]?.takeIf { it.isNotBlank() }
 
         val interactionTypesStr = params["interaction_types_supported"] ?: ""
         val interactionTypes =
@@ -166,7 +181,12 @@ class IaeHttpEndpointCommandImpl(
                     scope = params["scope"],
                     codeChallenge = params["code_challenge"],
                     codeChallengeMethod = params["code_challenge_method"],
+                    issuerState = params["issuer_state"],
                     request = params["request"],
+                    challengeEndpoint = challengeEndpoint,
+                    dpopProof = dpopProof,
+                    requestBody = requestBody,
+                    requestHeaders = requestHeaders,
                 ),
             )
 
@@ -179,9 +199,11 @@ class IaeHttpEndpointCommandImpl(
 
     private fun iaeResultToResponse(result: IaeResult): GenericHttpResponse =
         when (result) {
+            // OID4VCI 1.1 "Interaction Required Response": insufficient_authorization is sent with HTTP 403
+            // (draft-ietf-oauth-first-party-apps-04 Section 5.2.2.1).
             is IaeResult.InteractionRequired -> {
                 GenericHttpResponse(
-                    statusCode = 200,
+                    statusCode = 403,
                     headers = mapOf("Content-Type" to "application/json", "Cache-Control" to "no-store"),
                     body = json.encodeToString(IaeInteractionRequiredResponse.serializer(), result.response),
                 )

@@ -10,6 +10,7 @@ import com.sphereon.wallet.interaction.WalletInteractionCompletionTransport
 import com.sphereon.oauth2.common.model.AuthorizationRequest
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.common.responseUri
+import com.sphereon.openid.oid4vp.dcql.DcqlTrustedAuthority
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import com.sphereon.openid.oid4vp.holder.DigitalCredentialsAuthorizationRequest
 import com.sphereon.openid.oid4vp.holder.Oid4vpHolderService
@@ -283,7 +284,8 @@ class Oid4vpWalletInteractionProtocolAdapter(
                 WalletCounterpartySummary(
                     role = WalletCounterpartyRole.VERIFIER,
                     identifier = it.clientId,
-                    displayName = it.displayName ?: it.clientId,
+                    // Only a name the verifier states; the client_id stays the identifier and is never stored as a name.
+                    displayName = it.displayName,
                     displayNameSource = selfAssertedDisplayNameSource(it.displayName),
                     logoUri = it.logoUri,
                     detail = counterpartyDetailFromDcrMetadata(resolved.request.additionalParameters["client_metadata"]),
@@ -372,7 +374,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                         clientAuthentication = clientAuthentication,
                     ),
                 ).let { trust -> trust.copy(policyAction = context.trustPolicy.evaluate(trust).action) }
-                .copy(counterparty = verifier)
+                .copy(counterparty = verifier, clientAuthentication = clientAuthentication)
         if (requestError != null) {
             val authenticatedRequest = requireNotNull(resolved)
             // A captured request is user interaction. Return only its protocol error after the
@@ -629,7 +631,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                         clientAuthentication = clientAuthentication,
                     ),
                 ).let { resolved -> resolved.copy(policyAction = trustPolicy.evaluate(resolved).action) }
-                .copy(counterparty = counterparty)
+                .copy(counterparty = counterparty, clientAuthentication = clientAuthentication)
         val activity = sessionState.activity?.copy(counterparty = counterparty)
         val disclosure = sessionState.disclosure?.copy(verifier = counterparty)
         if (trust.policyAction == WalletTrustPolicyAction.BLOCK) {
@@ -689,9 +691,13 @@ class Oid4vpWalletInteractionProtocolAdapter(
         val operationBinding = securityContext.operationBinding ?: "operation:$operationId"
         storePrivate(mapOf(SECURITY_OPERATION_BINDING_PRIVATE_KEY to operationBinding))
         var preparedWalletAccountId: String? = null
+        var preparedHolderKeyRef: String? = null
         val operations =
             when (val preparation = presentationExecutor.preparePresentation(this, sessionState)) {
-                Oid4vpPresentationPreparation.Ready -> emptyList()
+                is Oid4vpPresentationPreparation.Ready -> {
+                    preparedHolderKeyRef = preparation.holderKeyRef
+                    emptyList()
+                }
                 is Oid4vpPresentationPreparation.ApprovalRequired -> {
                     preparedWalletAccountId = preparation.walletAccountId
                     preparation.operations
@@ -750,7 +756,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     protocol = WalletProtocol.OID4VP,
                     operation = WalletSecurityOperation.PRESENT_CREDENTIALS,
                     audience = sessionState.counterparty?.identifier,
-                    keyRef = securityContext.keyRef,
+                    keyRef = preparedHolderKeyRef ?: securityContext.keyRef,
                     walletUnitId = securityContext.walletUnitId,
                     walletAccountId = securityContext.walletAccountId,
                     activationDecisionId = securityContext.activationDecisionId,
@@ -1054,6 +1060,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
             preparedJwtSigningProvider: Oid4vpPreparedJwtSigningProvider? = null,
             mdocHolderSigningProvider: Oid4vpMdocHolderSigningProvider? = null,
             credentialClaimValuesResolver: WalletCredentialClaimValuesResolver? = null,
+            authorityMatcher: Oid4vpCredentialAuthorityMatcher? = null,
         ): Oid4vpWalletInteractionProtocolAdapter {
             val resolver =
                 WalletStoreOid4vpCredentialResolver(
@@ -1061,6 +1068,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     holderIdentityResolver = holderIdentityResolver,
                     holderVerificationMethodResolver = holderVerificationMethodResolver,
                     credentialClaimValuesResolver = credentialClaimValuesResolver,
+                    authorityMatcher = authorityMatcher,
                 )
             return Oid4vpWalletInteractionProtocolAdapter(
                 holder = holder,
@@ -1129,6 +1137,9 @@ fun DcqlQuery.toCredentialSelectionRequest(candidateCredentialIds: Map<String, L
                 multipleAllowed = credential.multiple,
                 requiredClaimPaths = credential.claims.orEmpty().map { it.path.components },
                 candidateCredentialIds = candidateCredentialIds[credential.id].orEmpty(),
+                requiresFederationAuthority = credential.normalizedTrustedAuthorities?.let { authorities ->
+                    authorities.isNotEmpty() && authorities.all { it.type == DcqlTrustedAuthority.TYPE_OPENID_FEDERATION }
+                } == true,
                 // candidateDisclosures stay empty: listing yields ids, not each candidate's claim tree.
             )
         }

@@ -174,6 +174,7 @@ class RequestDeferredCredentialCommandImpl(
                             )
                         }
                     log.debug("Deferred credential response received (status: ${response.status.value})")
+                    applied.responseBodySink?.accept(plaintextBody)
                     Ok(credentialResponse)
                 }
 

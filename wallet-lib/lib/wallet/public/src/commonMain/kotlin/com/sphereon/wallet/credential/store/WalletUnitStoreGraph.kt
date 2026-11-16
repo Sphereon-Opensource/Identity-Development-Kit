@@ -6,15 +6,14 @@
 
 package com.sphereon.wallet.credential.store
 
-import com.sphereon.di.session.SessionScope
 import com.sphereon.wallet.credential.WalletUnitStore
-import dev.zacsweers.metro.ContributesTo
 
 /**
  * Public session-graph accessor for the wallet-unit store. The graph implementation remains a
  * final-app choice; consumers only depend on this contract and never on wallet-app-impl.
+ * Wallet implementations contribute this accessor; importing the public model alone must not
+ * require an in-process store.
  */
-@ContributesTo(SessionScope::class)
 interface WalletUnitStoreGraph {
     val walletUnitStore: WalletUnitStore
 }

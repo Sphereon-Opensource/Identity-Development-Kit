@@ -18,6 +18,9 @@
 package com.sphereon.credential.claims.mapper.impl.resolver
 
 import com.sphereon.core.api.Err
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
+import com.sphereon.data.store.credential.design.model.DesignClaimPath
+import com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
@@ -34,6 +37,7 @@ import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -59,60 +63,40 @@ class SdJwtClaimResolver : CredentialClaimResolver {
         credential: String,
         format: CredentialFormat,
         disclosedClaims: JsonObject?,
-    ): IdkResult<Map<String, JsonElement>, IdkError> {
-        // Use pre-decoded claims if provided, otherwise parse the SD-JWT
-        val payload =
-            disclosedClaims ?: run {
-                val parseResult = parsePayload(credential)
-                if (parseResult.isErr) {
-                    return Err(parseResult.error).asResult()
-                }
-                parseResult.value
-            }
-
-        // Extract all claim paths from the payload
-        val claimPaths = ClaimPathUtils.extractPaths(payload, includeArrayIndices = false)
-
-        // Build the claims map
-        val claims = mutableMapOf<String, JsonElement>()
-        for (path in claimPaths) {
-            val result = ClaimPathUtils.lookup(payload, path)
-            if (result is ClaimPathLookupResult.Found) {
-                val pathString = claimPathToString(path)
-                claims[pathString] = result.value
+    ): IdkResult<List<TypedCredentialClaim>, IdkError> {
+        if (!supports(format)) return Err(ClaimMappingErrors.claimExtractionFailed(credentialId = "unknown", reason = "Unsupported credential format"))
+        val parsed = disclosedClaims ?: parsePayload(credential).getOrElse { return Err(it) }
+        val output = mutableListOf<TypedCredentialClaim>()
+        fun visit(value: JsonElement, path: DesignClaimPath) {
+            when (value) {
+                is JsonObject -> if (value.isEmpty() && path.isNotEmpty()) output += TypedCredentialClaim(path, value) else value.forEach { (key, child) -> visit(child, path + ClaimPathSegment.Property(key)) }
+                is JsonArray -> if (value.isEmpty() && path.isNotEmpty()) output += TypedCredentialClaim(path, value) else value.forEachIndexed { index, child -> visit(child, path + ClaimPathSegment.Index(index)) }
+                else -> if (path.isNotEmpty()) output += TypedCredentialClaim(path, value)
             }
         }
-
-        return Ok(claims).asResult()
+        visit(parsed, emptyList())
+        return Ok(output)
     }
 
     override suspend fun extractClaims(
         credential: String,
         format: CredentialFormat,
-        claimPaths: List<List<String>>,
+        claimPaths: List<DesignClaimPath>,
         disclosedClaims: JsonObject?,
-    ): IdkResult<Map<String, JsonElement>, IdkError> {
-        // Use pre-decoded claims if provided, otherwise parse the SD-JWT
-        val payload =
-            disclosedClaims ?: run {
-                val parseResult = parsePayload(credential)
-                if (parseResult.isErr) {
-                    return Err(parseResult.error).asResult()
-                }
-                parseResult.value
-            }
-
-        val claims = mutableMapOf<String, JsonElement>()
-        for (pathSegments in claimPaths) {
-            val path = ClaimPath(pathSegments)
-            val result = ClaimPathUtils.lookup(payload, path)
-            if (result is ClaimPathLookupResult.Found) {
-                val pathString = pathSegments.joinToString(".")
-                claims[pathString] = result.value
+    ): IdkResult<List<TypedCredentialClaim>, IdkError> {
+        if (!supports(format)) return Err(ClaimMappingErrors.claimExtractionFailed(credentialId = "unknown", reason = "Unsupported credential format"))
+        val payload = disclosedClaims ?: parsePayload(credential).getOrElse { return Err(it) }
+        val output = mutableListOf<TypedCredentialClaim>()
+        fun visit(value: JsonElement, remaining: DesignClaimPath, actual: DesignClaimPath) {
+            if (remaining.isEmpty()) { output += TypedCredentialClaim(actual, value); return }
+            when (val head = remaining.first()) {
+                is ClaimPathSegment.Property -> (value as? JsonObject)?.get(head.name)?.let { visit(it, remaining.drop(1), actual + head) }
+                is ClaimPathSegment.Index -> (value as? JsonArray)?.getOrNull(head.index)?.let { visit(it, remaining.drop(1), actual + head) }
+                ClaimPathSegment.AnyArrayElement -> (value as? JsonArray)?.forEachIndexed { index, child -> visit(child, remaining.drop(1), actual + ClaimPathSegment.Index(index)) }
             }
         }
-
-        return Ok(claims).asResult()
+        claimPaths.filter { it.isNotEmpty() }.forEach { visit(payload, it, emptyList()) }
+        return Ok(output.distinctBy { it.path })
     }
 
     override suspend fun extractClaim(
@@ -180,7 +164,6 @@ class SdJwtClaimResolver : CredentialClaimResolver {
      * - ["given_name"] -> "given_name"
      * - ["address", "street"] -> "address.street"
      */
-    private fun claimPathToString(path: ClaimPath): String = path.segments.filterNotNull().joinToString(".")
 
     companion object {
         /**

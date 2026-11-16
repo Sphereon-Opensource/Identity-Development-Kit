@@ -56,6 +56,8 @@ import com.sphereon.oauth2.server.authorization.signing.CapturedAsServerConfig
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Named
+import com.sphereon.core.api.time.nowAtMicroseconds
+import com.sphereon.oauth2.server.authorization.impl.time.OAUTH2_ARTIFACT_CLOCK
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -111,6 +113,11 @@ class CreateAccessTokenCommandImpl(
     private val eventService: SessionEventService? = null,
     private val asServerJwsSigner: AsServerJwsSigner =
         AsServerJwsSigner { _, args -> jwtService.createJwsCompact(args) },
+    /**
+     * The clock the token stores also read, so an issued token's `issuedAt` never lies after the
+     * store's `now()`. Mixing it with the wall clock let a coarse wall-clock tick run ahead of it.
+     */
+    @param:Named(OAUTH2_ARTIFACT_CLOCK) private val artifactClock: Clock = Clock.System,
 ) : TypedServiceCommandAdapter<CreateAccessTokenArgs, StringResult, IdkError>(
         commandId = CreateAccessTokenCommand.COMMAND_ID,
         execution = execution,
@@ -261,7 +268,8 @@ class CreateAccessTokenCommandImpl(
                     if (captured.server?.tokenFormat == TokenFormat.OPAQUE) null
                     else signingIdentifierResolver.selectSigning(captured, AsSigningRequirement.REQUIRED).identifier
                 }
-            val now = Clock.System.now()
+            // Microsecond precision matches the durable stores (PostgreSQL), so the stored instant equals this one.
+            val now = artifactClock.nowAtMicroseconds()
             val expiresAt = now + expiresInSeconds.seconds
             val tokenMetadataClaims =
                 buildMap<String, Any> {
@@ -270,6 +278,16 @@ class CreateAccessTokenCommandImpl(
                     acr?.let { put("acr", it) }
                     amr?.takeIf { it.isNotEmpty() }?.let { put("amr", it) }
                 }
+
+            // RFC 9068 §2.2: `sub` and `client_id` are REQUIRED. A grant that has neither value is a grant defect; it must name
+            // the subject and the client, never mint them as empty strings.
+            if (subject.isBlank() || clientId.isBlank()) {
+                return Err(
+                    AuthorizationServerError.ServerError(
+                        details = "An access token requires a non-blank sub and client_id (RFC 9068 section 2.2)",
+                    ),
+                )
+            }
 
             // Opaque token format is an explicit configured mode, never a missing-key fallback.
             if (captured.server?.tokenFormat != TokenFormat.OPAQUE && serverIdentifier == null) {

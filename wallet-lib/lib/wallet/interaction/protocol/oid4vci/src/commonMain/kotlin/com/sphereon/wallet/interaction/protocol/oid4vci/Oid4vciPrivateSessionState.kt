@@ -29,6 +29,9 @@ data class Oid4vciPrivateSessionState(
     val entryPointRaw: String? = null,
     val credentialConfigurationId: String? = null,
     val holderKeyAliases: List<String> = emptyList(),
+    // Holder keys provisioned before the grant was redeemed. Every later pass of this receive signs
+    // its proofs with these keys, so a retry never provisions a second set.
+    val preRedemptionHolderKeyAliases: List<String> = emptyList(),
     val txCode: String? = null,
     // Consecutive tx codes the token endpoint answered with invalid_grant; reset when one is accepted.
     val txCodeRejections: Int = 0,
@@ -99,6 +102,9 @@ data class Oid4vciPrivateSessionState(
         // Null received-at identifies private state written before token lifetime tracking was added.
         val accessTokenReceivedAtEpochSeconds: Long? = null,
         val accessTokenExpiresInSeconds: Int? = null,
+        // True when a pre-authorized code was redeemed without client authentication: its proofs then omit `iss`
+        // (OID4VCI 1.0 appendix F.1).
+        val anonymousPreAuthorizedAccess: Boolean = false,
     )
 
     @Serializable

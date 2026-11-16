@@ -28,6 +28,7 @@ import kotlinx.serialization.json.put
 internal fun mergeVcdmIssuanceProperties(
     context: IssuanceContext,
     version: VcdmVersion,
+    jsonLdTerms: Boolean = false,
 ): IdkResult<JsonObject, IdkError> {
     val properties = context.vcdmProperties
     val protected = properties.keys intersect SERVER_CONTROLLED_VCDM_KEYS
@@ -55,7 +56,7 @@ internal fun mergeVcdmIssuanceProperties(
 
     val termsOfUse =
         context.federationEntityIdentifier?.let { entityIdentifier ->
-            federationTermsOfUse(properties[TERMS_OF_USE], entityIdentifier).getOrElse { return Err(it) }
+            federationTermsOfUse(properties[TERMS_OF_USE], entityIdentifier, jsonLdTerms).getOrElse { return Err(it) }
         }
 
     return Ok(
@@ -76,12 +77,24 @@ internal fun mergeVcdmIssuanceProperties(
  * into an array. A caller-supplied `OpenIDFederation` entry is refused: only the issuer may state
  * which federation entity it is.
  */
-private fun federationTermsOfUse(
+internal fun federationTermsOfUse(
     supplied: JsonElement?,
     entityIdentifier: String,
+    jsonLd: Boolean,
 ): IdkResult<JsonElement, IdkError> {
     val federationEntry =
         buildJsonObject {
+            // DIIP defines the JSON names. A local context gives them stable IRIs
+            // for RDF canonicalization without affecting the surrounding credential.
+            if (jsonLd) {
+                put("@context", buildJsonObject {
+                    put(OPENID_FEDERATION_TERMS_OF_USE_TYPE, "urn:sphereon:diip:v1:OpenIDFederation")
+                    put("policyId", buildJsonObject {
+                        put("@id", "urn:sphereon:diip:v1:policyId")
+                        put("@type", "@id")
+                    })
+                })
+            }
             put("type", OPENID_FEDERATION_TERMS_OF_USE_TYPE)
             put("policyId", entityIdentifier)
         }
@@ -108,7 +121,7 @@ private fun JsonObject.declaresType(type: String): Boolean =
         else -> false
     }
 
-private const val TERMS_OF_USE: String = "termsOfUse"
+internal const val TERMS_OF_USE: String = "termsOfUse"
 
 /** `termsOfUse.type` naming an OpenID Federation entity as the issuer (DIIP v5 Appendix B). */
 internal const val OPENID_FEDERATION_TERMS_OF_USE_TYPE: String = "OpenIDFederation"

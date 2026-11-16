@@ -18,6 +18,7 @@ package com.sphereon.data.store.asset.model
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.data.store.blob.BlobInfo
+import com.sphereon.data.store.blob.StoredBlobReferenceSerializer
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmOverloads
 import kotlin.time.Instant
@@ -36,6 +37,7 @@ data class AssetReference
         val integrity: String? = null,
         val altText: String? = null,
         val contentType: String? = null,
+        @Serializable(with = StoredBlobReferenceSerializer::class)
         val localBlob: BlobInfo? = null,
     )
 

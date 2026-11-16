@@ -13,6 +13,11 @@ data class WalletNestedPresentationRequest(
     val interactionType: String? = null,
     val requestObject: JsonObject? = null,
     val requestUri: String? = null,
+    /**
+     * The OID4VCI 1.1 Interactive Authorization endpoint the wallet posted to. The presentation is bound to it and
+     * returned as the `openid4vp_response` of the follow-up request.
+     */
+    val interactiveAuthorizationEndpoint: String? = null,
 ) {
     init {
         require(requestObject != null || !requestUri.isNullOrBlank()) {
@@ -51,6 +56,18 @@ interface WalletNestedPresentationExecutor {
         state: WalletInteractionState,
         action: WalletInteractionAction,
     ): WalletNestedPresentationExecutionResult<WalletNestedPresentationResponse>
+
+    /**
+     * The holder-key signatures [createPresentationResponse] makes for the selection in [action], prepared without making
+     * them, so the holder approves exactly those first, as for a direct presentation. The selection and the prepared
+     * signing inputs are kept for [createPresentationResponse], which then signs exactly what was approved. Empty when
+     * nothing is signed with a holder key that needs approval.
+     */
+    suspend fun preparePresentationApproval(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletNestedPresentationExecutionResult<List<WalletApprovalOperation>> = WalletNestedPresentationExecutionResult.Success(emptyList())
 
     companion object {
         val notConfigured: WalletNestedPresentationExecutor =

@@ -44,6 +44,7 @@ import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferCommand
 import com.sphereon.openid.oid4vci.issuer.command.CreatedCredentialOffer
 import com.sphereon.openid.oid4vci.issuer.command.OfferUriLifecycle
 import com.sphereon.openid.oid4vci.issuer.command.markNothingWritten
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reservedFieldRefusal
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerProtocolConfig
 import com.sphereon.openid.oid4vci.issuer.config.requireCanonicalOid4vciIssuerInstanceId
@@ -86,6 +87,9 @@ class CreateCredentialOfferCommandImpl(
      */
     private val lifecycleInitializer: OfferLifecycleInitializer,
     private val clock: Clock = Clock.System,
+    private val issuanceDesignVersionSelector: com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector? = null,
+    private val credentialDesignService: com.sphereon.data.store.credential.design.CredentialDesignService? = null,
+    private val governedContentValidatorFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatorFactory? = null,
 ) : TypedServiceCommandAdapter<CreateCredentialOfferArgs, CreatedCredentialOffer, IdkError>(
         commandId = CreateCredentialOfferCommand.COMMAND_ID,
         execution = execution,
@@ -145,6 +149,15 @@ class CreateCredentialOfferCommandImpl(
         validateRequestShape(args).getOrElse { return Err(it.markNothingWritten()) }
         validateCredentialConfigurationIds(args).getOrElse { return Err(it.markNothingWritten()) }
 
+        val designSelections = mutableMapOf<String, com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection>()
+        for (configId in args.credentialConfigurationIds.distinct()) {
+            designSelections[configId] = selectIssuanceDesign(credentialDesignService, issuanceDesignVersionSelector, execution.tenantId, configId,
+                issuerConfigProvider.credentialConfigurations[configId]?.format, governedContentValidatorFactory)
+                .getOrElse { return Err(it.markNothingWritten()) }
+        }
+        if (args.expectedDesignSelections.any { (configId, expected) -> designSelections[configId] != expected }) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(message = "Published credential design changed; reload the operator form").markNothingWritten())
+        }
         val now = clock.now()
         if (now.epochSeconds > Long.MAX_VALUE - args.offerTtlSeconds) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "offer_ttl_seconds overflows the expiry boundary").markNothingWritten())
@@ -163,7 +176,7 @@ class CreateCredentialOfferCommandImpl(
         val lifecycleCorrelationId =
             lifecycleInitializer.initializeLifecycle(args, sessionId).getOrElse { return Err(it) }
 
-        val session = buildSession(args, sessionId, lifecycleCorrelationId, now.epochSeconds, expiresAtEpochSeconds)
+        val session = buildSession(args, sessionId, lifecycleCorrelationId, now.epochSeconds, expiresAtEpochSeconds, designSelections)
         sessionStore.create(session).getOrElse { return Err(it) }
 
         val grantsAndTxCode = buildGrants(args, sessionId, session).getOrElse { return Err(it) }
@@ -203,6 +216,7 @@ class CreateCredentialOfferCommandImpl(
         if (args.credentialConfigurationIds.isEmpty()) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "At least one credential_configuration_id is required"))
         }
+        reservedFieldRefusal(args.preSeededAttributes, args.initialLifecycleFields)?.let { return Err(it) }
         if (args.offerTtlSeconds <= 0L) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "offer_ttl_seconds must be positive"))
         }
@@ -255,6 +269,7 @@ class CreateCredentialOfferCommandImpl(
         lifecycleCorrelationId: String?,
         nowEpochSeconds: Long,
         expiresAtEpochSeconds: Long,
+        designSelections: Map<String, com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection>,
     ): IssuanceSession =
         IssuanceSession(
             sessionId = sessionId,
@@ -278,6 +293,7 @@ class CreateCredentialOfferCommandImpl(
             authorizationPolicySnapshot = args.authorizationPolicySnapshot,
             createdAt = nowEpochSeconds,
             expiresAt = expiresAtEpochSeconds,
+            designSelections = designSelections,
         )
 
     /**

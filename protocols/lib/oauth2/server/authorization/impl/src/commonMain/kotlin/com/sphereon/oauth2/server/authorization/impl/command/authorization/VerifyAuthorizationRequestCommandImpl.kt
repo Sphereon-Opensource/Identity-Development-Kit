@@ -388,7 +388,7 @@ class VerifyAuthorizationRequestCommandImpl(
                 }
 
                 is AuthorizeExtensionResult.Deny -> {
-                    return Err(toAuthorizationServerError(outcome, extension::class.simpleName))
+                    return Err(toAuthorizationServerError(outcome, extension::class.simpleName, request.clientId))
                 }
             }
         }
@@ -421,10 +421,11 @@ class VerifyAuthorizationRequestCommandImpl(
     private fun toAuthorizationServerError(
         deny: AuthorizeExtensionResult.Deny,
         extensionName: String?,
+        clientId: String,
     ): AuthorizationServerError {
         val annotated = "${deny.description} (extension=${extensionName ?: "?"})"
         return when (deny.errorCode) {
-            "unauthorized_client" -> AuthorizationServerError.UnauthorizedClient(clientId = "")
+            "unauthorized_client" -> AuthorizationServerError.UnauthorizedClient(clientId = clientId)
             "access_denied" -> AuthorizationServerError.AccessDenied(reason = annotated)
             else -> AuthorizationServerError.InvalidRequest(details = annotated)
         }

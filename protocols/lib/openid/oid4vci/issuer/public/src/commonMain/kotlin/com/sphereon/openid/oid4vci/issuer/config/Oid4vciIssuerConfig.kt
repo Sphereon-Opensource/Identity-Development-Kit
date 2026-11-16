@@ -103,6 +103,13 @@ interface Oid4vciIssuerConfigProvider {
     fun credentialAuthorizationServerAllowedGrants(credentialConfigurationId: String): Set<com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationGrant>? = null
 
     /**
+     * The credential-offer grant policy of one credential configuration: its own `grants` settings, else the issuer's
+     * credential defaults. Unset fields are null.
+     */
+    @JsExportIgnoreCompat
+    fun credentialOfferGrantPolicy(credentialConfigurationId: String): CredentialOfferGrantPolicy = CredentialOfferGrantPolicy()
+
+    /**
      * Claim definitions of one credential configuration that name a [CredentialClaimSource], keyed
      * by credential claim name. A configured source value that is not a known reference is an
      * error, so issuance fails instead of silently dropping the claim.
@@ -389,7 +396,7 @@ enum class SdJwtVcSpecProfile(
  * @property signingX5c Optional resolved X.509 certificate chain in RFC 7517 x5c encoding. The
  *   strings are standard-base64 DER certificates, as required by JOSE/COSE; PEM and DER parsing
  *   is performed by the common certificate utilities before this boundary.
- * @property dataIntegrityCryptosuite Explicit cryptosuite used for `ldp_vc` Data Integrity issuance.
+ * @property dataIntegrityCryptosuite Explicit cryptosuite used for `ldp_vc` and `vc` Data Integrity issuance.
  */
 @JsExportCompat
 data class CredentialSigningConfig(

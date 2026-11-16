@@ -22,6 +22,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.MetadataSearchQuery
 import com.sphereon.di.session.SessionScope
 import com.sphereon.wallet.credential.WalletOperation
@@ -51,7 +52,10 @@ private const val META_OPERATION_TYPE = "operationType"
 @ContributesBinding(SessionScope::class, binding = binding<WalletOperationQueue>())
 class BlobWalletOperationQueue(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : WalletOperationQueue {
+    private fun walletStoreId(): String = storeIds.requireStoreId(WALLET_STORE_ID_KEY)
+
     override suspend fun enqueue(
         walletUnitId: String,
         operation: WalletOperation,
@@ -64,6 +68,7 @@ class BlobWalletOperationQueue(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = walletStoreId(),
                         path = operationPath(walletUnitId, operation.id),
                         contentType = OPERATION_CONTENT_TYPE,
                         metadata = operationIndex(operation),
@@ -76,7 +81,7 @@ class BlobWalletOperationQueue(
     override suspend fun listPending(walletUnitId: String): IdkResult<List<WalletOperation>, IdkError> {
         val findResult =
             blobService.findByMetadata(
-                info = BlobInfo(),
+                info = BlobInfo(storeId = walletStoreId()),
                 query =
                     MetadataSearchQuery(
                         pathPrefix = operationPrefix(walletUnitId),
@@ -101,7 +106,7 @@ class BlobWalletOperationQueue(
         walletUnitId: String,
         operationId: String,
     ): IdkResult<Boolean, IdkError> {
-        val result = blobService.deleteBlob(BlobInfo(path = operationPath(walletUnitId, operationId)))
+        val result = blobService.deleteBlob(BlobInfo(storeId = walletStoreId(), path = operationPath(walletUnitId, operationId)))
         return if (result.isOk) Ok(result.value) else Err(result.error)
     }
 

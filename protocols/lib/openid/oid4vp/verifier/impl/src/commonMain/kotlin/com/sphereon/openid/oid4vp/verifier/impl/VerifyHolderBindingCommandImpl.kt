@@ -24,6 +24,15 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.crypto.core.ResolvedKeyInfo
+import com.sphereon.crypto.core.generic.KeyOperations
+import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.crypto.core.jose.JwaAlgorithm
+import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
+import com.sphereon.crypto.core.sign.keyCompatibilityFailure
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.tryGenerateJwkThumbprint
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
@@ -172,7 +181,30 @@ class VerifyHolderBindingCommandImpl(
         }
 
         return when {
-            credentialFormat?.isSdJwt == true -> {
+            // A vc+cose credential is bound to its holder only through the vp+jwt presentation that carries
+            // it as an EnvelopedVerifiableCredential; that presentation takes the JWT VP path above. A bare
+            // COSE_Sign1 credential proves nothing about its holder.
+            credentialFormat == CredentialFormat.VC_COSE -> {
+                Err(
+                    IdkError.ILLEGAL_ARGUMENT_ERROR(
+                        message =
+                            "Holder binding for a vc+cose credential requires a vp+jwt VerifiablePresentation carrying it " +
+                                "as an EnvelopedVerifiableCredential; a bare vc+cose credential has no holder proof",
+                    ),
+                )
+            }
+
+            // vc+sd-jwt (VCDM 2.0) has no holder binding verifier here. It is refused by name and never
+            // verified as dc+sd-jwt (IETF SD-JWT VC), which is a different data model.
+            credentialFormat == CredentialFormat.W3C_VC_SD_JWT -> {
+                Err(
+                    IdkError.ILLEGAL_ARGUMENT_ERROR(
+                        message = "Holder binding verification is not supported for credential format ${credentialFormat?.value}",
+                    ),
+                )
+            }
+
+            credentialFormat == CredentialFormat.SD_JWT_VC -> {
                 verifySdJwtHolderBinding(
                     presentation = presentation,
                     expectedNonce = expectedNonce,
@@ -230,6 +262,37 @@ class VerifyHolderBindingCommandImpl(
      * - Validates sd_hash matches hash of SD-JWT without KB-JWT
      * - Validates iat claim is present
      */
+    /** Header keys can confirm an admitted JWK, never supply an issuer trust source. */
+    private fun embeddedIssuerJwkRefusal(
+        element: kotlinx.serialization.json.JsonElement?,
+        configuredSource: TrustedAuthenticationResolution?,
+        headerAlgorithm: String?,
+    ): String? {
+        val admitted = (configuredSource?.identifier as? ExternalIdentifierJwkOpts)?.identifier
+            ?: return "embedded_jwk_admitted_source_required"
+        val public = element as? JsonObject ?: return "embedded_jwk_malformed"
+        if (listOf("d", "p", "q", "dp", "dq", "qi", "oth", "k").any(public::containsKey)) {
+            return "embedded_jwk_private_or_symmetric"
+        }
+        if (!hasWellFormedPublicJwkMaterial(public)) return "embedded_jwk_malformed"
+        val candidate = runCatching { Jwk.fromJsonObject(public) }.getOrNull()
+            ?: return "embedded_jwk_malformed"
+        val keyInfo = ResolvedKeyInfo(key = candidate)
+        val algorithm = runCatching { headerAlgorithm?.let(JwaAlgorithm::fromValue) }.getOrNull()
+        val requested = SignatureAlgorithm.tryFromJoseForKey(algorithm, keyInfo).getOrNull()
+            ?: return "embedded_jwk_algorithm_incompatible"
+        if (keyInfo.keyCompatibilityFailure(requested, KeyOperations.VERIFY) != null) {
+            return "embedded_jwk_algorithm_incompatible"
+        }
+        if (candidate.kty.value !in setOf("EC", "RSA", "OKP")) return "embedded_jwk_private_or_symmetric"
+        if (admitted.kty.value !in setOf("EC", "RSA", "OKP") ||
+            listOf(admitted.d, admitted.p, admitted.q, admitted.dP, admitted.dQ, admitted.qInv, admitted.k).any { it != null }
+        ) return "embedded_jwk_admitted_source_invalid"
+        val candidatePrint = tryGenerateJwkThumbprint(candidate).getOrNull() ?: return "embedded_jwk_malformed"
+        val admittedPrint = tryGenerateJwkThumbprint(admitted).getOrNull() ?: return "embedded_jwk_admitted_source_invalid"
+        return if (candidatePrint == admittedPrint) null else "embedded_jwk_key_mismatch"
+    }
+
     private suspend fun verifySdJwtHolderBinding(
         presentation: String,
         expectedNonce: String,
@@ -277,10 +340,14 @@ class VerifyHolderBindingCommandImpl(
                 return holderBindingFailure("SD-JWT issuer JWT protected-header iss must agree with the issuer claim")
             }
         }
-        val forbiddenIssuerKeyClaim = listOf("jwk", "jku", "x5u").firstOrNull(issuerHeader::containsKey)
+        val forbiddenIssuerKeyClaim = listOf("jku", "x5u").firstOrNull(issuerHeader::containsKey)
         if (forbiddenIssuerKeyClaim != null) {
-            val keyDescription = if (forbiddenIssuerKeyClaim == "jwk") "embedded jwk" else "'$forbiddenIssuerKeyClaim'"
-            return holderBindingFailure("SD-JWT issuer JWT header $keyDescription cannot be used as a trust anchor")
+            return holderBindingFailure("SD-JWT issuer JWT header '$forbiddenIssuerKeyClaim' cannot be used as a trust anchor")
+        }
+        if (issuerHeader.containsKey("jwk")) {
+            val refusal = embeddedIssuerJwkRefusal(issuerHeader["jwk"], configuredSource,
+                (issuerHeader["alg"] as? JsonPrimitive)?.takeIf { it.isString }?.content)
+            if (refusal != null) return holderBindingFailure("SD-JWT issuer JWT embedded jwk refused: $refusal")
         }
         val x5cElement = issuerHeader["x5c"]
         if (x5cElement != null &&
@@ -547,6 +614,9 @@ class VerifyHolderBindingCommandImpl(
 
         val dcApiResponseMode = responseMode?.takeIf { it == "dc_api" || it == "dc_api.jwt" }
         val digitalCredentialsApi = dcApiResponseMode != null
+        // OID4VCI 1.1 Interactive Authorization: the binding context is the Authorization Challenge Endpoint, which the
+        // caller passes as the `ia:`-prefixed holder-binding client id; there is no response URI.
+        val interactiveAuthorization = responseMode == "ia_post" || responseMode == "ia_post.jwt"
         if (clientId.isNullOrBlank()) {
             return Ok(
                 HolderBindingResult(
@@ -563,7 +633,7 @@ class VerifyHolderBindingCommandImpl(
                 ),
             )
         }
-        if (!digitalCredentialsApi && responseUri.isNullOrBlank()) {
+        if (!digitalCredentialsApi && !interactiveAuthorization && responseUri.isNullOrBlank()) {
             return Ok(mdocFailure("mDoc holder-binding verification requires the OID4VP context (responseUri)."))
         }
 
@@ -590,7 +660,25 @@ class VerifyHolderBindingCommandImpl(
         }
 
         val expectedSessionTranscript =
-            if (dcApiResponseMode != null) {
+            if (interactiveAuthorization) {
+                val challengeEndpoint = clientId.takeIf { it.startsWith("ia:https://") }?.removePrefix("ia:")
+                    ?: return Ok(mdocFailure("Interactive Authorization mDoc verification requires the ia:-prefixed challenge endpoint."))
+                if (iso18013MdocGeneratedNonce != null) {
+                    return Ok(mdocFailure("Interactive Authorization mDoc verification cannot use the ISO Annex B mdoc-generated nonce."))
+                }
+                if ((responseMode == "ia_post.jwt") != (verifierEncryptionJwkThumbprint != null)) {
+                    return Ok(mdocFailure("Interactive Authorization mDoc verification needs the encryption-key thumbprint exactly for ia_post.jwt."))
+                }
+                try {
+                    SessionTranscript.fromOid4vciInteractiveAuthorization(
+                        challengeEndpoint = challengeEndpoint,
+                        nonce = expectedNonce,
+                        jwkThumbprint = verifierEncryptionJwkThumbprint,
+                    )
+                } catch (expected: IllegalArgumentException) {
+                    return Ok(mdocFailure(expected.message ?: "Invalid Interactive Authorization mDoc handover context."))
+                }
+            } else if (dcApiResponseMode != null) {
                 val origin = callerOrigin
                 if (origin.isNullOrBlank() || clientId != "origin:$origin") {
                     return Ok(mdocFailure("DC API mDoc verification requires the validated browser origin matching client_id."))

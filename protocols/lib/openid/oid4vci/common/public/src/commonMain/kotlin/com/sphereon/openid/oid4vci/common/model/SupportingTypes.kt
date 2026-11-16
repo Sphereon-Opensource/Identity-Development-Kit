@@ -174,9 +174,9 @@ object Oid4vciErrors {
 }
 
 /**
- * OID4VCI 1.1 Interaction types for IAE
+ * OID4VCI 1.1 Interactive Authorization interaction types (`interaction_type_required` values).
  */
 object Oid4vciInteractionTypes {
-    const val OPENID4VP_PRESENTATION = "urn:openid:dcp:iae:openid4vp_presentation"
-    const val REDIRECT_TO_WEB = "urn:openid:dcp:iae:redirect_to_web"
+    const val OPENID4VP_PRESENTATION = "urn:openid:dcp:ia:openid4vp_presentation"
+    const val AUTH_VIA_WEB = "urn:openid:dcp:ia:auth_via_web"
 }

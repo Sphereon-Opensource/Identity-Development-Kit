@@ -309,8 +309,8 @@ class DefaultWalletInteractionEngineTest {
     fun kvSessionStorePersistsSafeActivityWithAtomicPerUnitSequencesAcrossRestart() =
         runTest {
             val backingStorage = InMemoryKvBackingStorageImpl()
-            val firstStore = KvWalletInteractionSessionStore(createInteractionTestKvStore(backingStorage))
-            val secondStore = KvWalletInteractionSessionStore(createInteractionTestKvStore(backingStorage))
+            val firstStore = recordingKvSessionStore(createInteractionTestKvStore(backingStorage))
+            val secondStore = recordingKvSessionStore(createInteractionTestKvStore(backingStorage))
 
             suspend fun saveTerminal(
                 store: KvWalletInteractionSessionStore,
@@ -345,13 +345,13 @@ class DefaultWalletInteractionEngineTest {
             second.await()
 
             firstStore.remove(WalletInteractionSessionId("activity-one"))
-            val recreatedStore = KvWalletInteractionSessionStore(createInteractionTestKvStore(backingStorage))
-            val activity = recreatedStore.listActivity("wallet")
+            val recreatedKv = createInteractionTestKvStore(backingStorage)
+            val activity = kvActivity(recreatedKv, "wallet")
 
             assertEquals(listOf(1L, 2L), activity.map { it.sequence }.sorted())
             assertEquals(setOf("record-one", "record-two"), activity.flatMap { it.credentialRecordIds }.toSet())
             assertFalse(activity.any { projection -> projection.credentialRecordIds.any { it.startsWith("offer-only") } })
-            assertEquals(1, recreatedStore.listActivity("wallet", afterSequence = 1).size)
+            assertEquals(1, kvActivity(recreatedKv, "wallet", afterSequence = 1).size)
         }
 
     @Test

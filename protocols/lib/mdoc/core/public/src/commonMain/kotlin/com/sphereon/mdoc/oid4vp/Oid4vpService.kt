@@ -64,6 +64,11 @@ data class Oid4vpDeviceAuthenticationContext(
     val verifierEncryptionJwkThumbprint: ByteArray? = null,
     /** Non-null only when explicitly using ISO/IEC TS 18013-7 Annex B. */
     val iso18013MdocGeneratedNonce: String? = null,
+    /**
+     * The OID4VCI 1.1 Interactive Authorization endpoint, required for `ia_post` and `ia_post.jwt`: the transcript is
+     * then the `OpenID4VCIIAEHandover` of this endpoint, not the OpenID4VP handover of `client_id` and `response_uri`.
+     */
+    val interactiveAuthorizationEndpoint: String? = null,
 )
 
 @JsExportCompat

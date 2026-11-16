@@ -27,6 +27,8 @@ import com.sphereon.core.api.service.ActionType
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.isProtectedOwnerBlobPath
+import com.sphereon.data.store.blob.isUnsafeOwnerBlobPrefix
 import com.sphereon.data.store.blob.ListResult
 import com.sphereon.data.store.blob.cas.ContentAddress
 import com.sphereon.data.store.blob.cas.ContentAddressDescriptor
@@ -74,6 +76,7 @@ class BlobStorePutCommand(
         applyDuring: (BlobPutInput) -> BlobPutInput,
     ): IdkResult<BlobDescriptor, IdkError> {
         val input = applyDuring(args)
+        if (listOf(input.target.toBlobInfo().path).any(::isProtectedOwnerBlobPath)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val data = input.dataBase64.decodeFromBase64()
         return blobService.storeBlob(
             target = input.target,
@@ -111,6 +114,7 @@ class BlobStoreGetCommand(
         applyDuring: (BlobGetInput) -> BlobGetInput,
     ): IdkResult<BlobGetOutput, IdkError> {
         val input = applyDuring(args)
+        if (isProtectedOwnerBlobPath(input.info.path)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val result = blobService.getBlob(input.info)
         if (result.isErr) {
             return Err(result.error)
@@ -120,7 +124,7 @@ class BlobStoreGetCommand(
             BlobGetOutput(
                 dataBase64 = resolved.dataBase64,
                 path = resolved.path ?: input.info.path ?: "",
-                storeId = resolved.storeId ?: input.info.storeId ?: blobService.defaultStoreId(),
+                storeId = resolved.storeId,
                 sizeBytes = resolved.sizeBytes,
                 contentType = resolved.contentType,
             ),
@@ -156,6 +160,7 @@ class BlobStoreDeleteCommand(
         applyDuring: (BlobDeleteInput) -> BlobDeleteInput,
     ): IdkResult<BlobDeleteOutput, IdkError> {
         val input = applyDuring(args)
+        if (listOf(input.info.toBlobInfo().path).any(::isProtectedOwnerBlobPath)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val result = blobService.deleteBlob(input.info)
         if (result.isErr) {
             return Err(result.error)
@@ -192,6 +197,7 @@ class BlobStoreStatCommand(
         applyDuring: (BlobStatInput) -> BlobStatInput,
     ): IdkResult<BlobDescriptor, IdkError> {
         val input = applyDuring(args)
+        if (isProtectedOwnerBlobPath(input.info.path)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         return blobService.getBlobInfo(input.info)
     }
 
@@ -224,6 +230,7 @@ class BlobStoreListCommand(
         applyDuring: (BlobListInput) -> BlobListInput,
     ): IdkResult<ListResult, IdkError> {
         val input = applyDuring(args)
+        if (isUnsafeOwnerBlobPrefix(input.options.prefix)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         return blobService.listBlobs(
             info = input.info,
             options = input.options,
@@ -259,6 +266,7 @@ class BlobStoreCopyCommand(
         applyDuring: (BlobCopyInput) -> BlobCopyInput,
     ): IdkResult<BlobDescriptor, IdkError> {
         val input = applyDuring(args)
+        if (listOf(input.source.toBlobInfo().path, input.destination.toBlobInfo().path).any(::isProtectedOwnerBlobPath)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         return blobService.copyBlob(
             source = input.source,
             destination = input.destination,
@@ -294,6 +302,7 @@ class BlobStoreMoveCommand(
         applyDuring: (BlobMoveInput) -> BlobMoveInput,
     ): IdkResult<BlobDescriptor, IdkError> {
         val input = applyDuring(args)
+        if (listOf(input.source.toBlobInfo().path, input.destination.toBlobInfo().path).any(::isProtectedOwnerBlobPath)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         return blobService.moveBlob(
             source = input.source,
             destination = input.destination,
@@ -329,6 +338,7 @@ class CasStoreCommand(
         applyDuring: (CasStoreInput) -> CasStoreInput,
     ): IdkResult<ContentAddressDescriptor, IdkError> {
         val input = applyDuring(args)
+        if (listOf(input.info.toBlobInfo().path).any(::isProtectedOwnerBlobPath)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val data = input.dataBase64.decodeFromBase64()
         return blobService.casStore(
             info = input.info,
@@ -366,6 +376,7 @@ class CasGetCommand(
         applyDuring: (CasGetInput) -> CasGetInput,
     ): IdkResult<BlobGetOutput, IdkError> {
         val input = applyDuring(args)
+        if (isProtectedOwnerBlobPath(input.info.path)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val address = ContentAddress.fromMultibaseString(input.addressMultibase)
         val result =
             blobService.casGet(
@@ -380,7 +391,7 @@ class CasGetCommand(
             BlobGetOutput(
                 dataBase64 = resolved.dataBase64,
                 path = resolved.path ?: "",
-                storeId = resolved.storeId ?: input.info.storeId ?: blobService.defaultStoreId(),
+                storeId = resolved.storeId,
                 sizeBytes = resolved.sizeBytes,
                 contentType = resolved.contentType,
             ),
@@ -416,6 +427,7 @@ class CasVerifyCommand(
         applyDuring: (CasVerifyInput) -> CasVerifyInput,
     ): IdkResult<CasVerifyOutput, IdkError> {
         val input = applyDuring(args)
+        if (isProtectedOwnerBlobPath(input.info.path)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         val address = ContentAddress.fromMultibaseString(input.addressMultibase)
         val result =
             blobService.casVerify(
@@ -457,6 +469,7 @@ class MetadataSearchCommand(
         applyDuring: (MetadataSearchInput) -> MetadataSearchInput,
     ): IdkResult<List<BlobDescriptor>, IdkError> {
         val input = applyDuring(args)
+        if (isUnsafeOwnerBlobPrefix(input.query.pathPrefix)) return Err(IdkError.FORBIDDEN_ERROR(message = "Protected or ambiguous blob path is not accessible through generic blob commands"))
         return blobService.findByMetadata(
             info = input.info,
             query = input.query,

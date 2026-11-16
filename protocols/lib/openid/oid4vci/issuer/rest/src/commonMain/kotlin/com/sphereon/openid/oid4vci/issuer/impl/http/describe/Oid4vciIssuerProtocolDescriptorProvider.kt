@@ -24,6 +24,7 @@ import com.sphereon.core.api.http.describe.HttpAdapterMount
 import com.sphereon.openid.oid4vci.issuer.impl.http.Oid4vciIssuerProtocolHttpAdapter
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetCredentialInvitePageEndpointCommand
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetCredentialOfferEndpointCommand
+import com.sphereon.openid.oid4vci.issuer.impl.http.command.GetIssuerControllerDocumentEndpointCommand
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleCredentialEndpointCommand
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleDeferredCredentialEndpointCommand
 import com.sphereon.openid.oid4vci.issuer.impl.http.command.HandleNotificationEndpointCommand
@@ -75,6 +76,7 @@ class Oid4vciIssuerProtocolDescriptorProvider(
                 ),
             endpoints =
                 listOf(
+                    GetIssuerControllerDocumentEndpointCommand.ENDPOINT,
                     GetCredentialInvitePageEndpointCommand.ENDPOINT,
                     GetCredentialInvitePageEndpointCommand.INSTANCE_ENDPOINT,
                     GetCredentialOfferEndpointCommand.ENDPOINT,
@@ -83,7 +85,11 @@ class Oid4vciIssuerProtocolDescriptorProvider(
                     HandleDeferredCredentialEndpointCommand.ENDPOINT,
                     HandleNotificationEndpointCommand.ENDPOINT,
                 ).map { endpoint ->
-                    endpoint.copy(pathPatterns = endpoint.pathPatterns.map { basePath + it })
+                    endpoint.copy(
+                        pathPatterns = endpoint.pathPatterns.map { path ->
+                            if (path == "/") basePath.ifEmpty { "/" } else basePath + path
+                        },
+                    )
                 },
         )
 }

@@ -25,19 +25,13 @@ import kotlinx.serialization.Serializable
 /**
  * Per-credential-configuration issuance policy.
  *
- * Loaded from ConfigService under the namespace:
- *   `sphereon.oid4vci.issuer.credentials.<credentialConfigurationId>`
- *
- * Properties (all have safe defaults so an unconfigured credential works out of the box):
+ * The grant fields come from the issuer's own credential configuration settings, `grants.preAuthorizedCode.enabled`,
+ * `grants.preAuthorizedCode.txCode.enabled` and `grants.authorizationCode.enabled`, else its credential defaults (see
+ * [Oid4vciIssuerConfigProvider.credentialOfferGrantPolicy]); unset, a grant is allowed and asks no transaction code.
+ * The remaining fields are loaded from ConfigService under `oid4vci.issuer.credentials.[<credentialConfigurationId>]`:
  *
  * | Config key (relative to namespace) | Property | Default |
  * |---|---|---|
- * | `iae.enabled` | [iaeEnabled] | `false` |
- * | `iae.interaction-type` | [iaeInteractionType] | `urn:openid:dcp:iae:openid4vp_presentation` |
- * | `iae.dcql-query-id` | [iaeDcqlQueryId] | `null` |
- * | `grants.pre-authorized-code.allowed` | [preAuthorizedCodeAllowed] | `true` |
- * | `grants.pre-authorized-code.tx-code-required` | [txCodeRequired] | `false` |
- * | `grants.authorization-code.allowed` | [authorizationCodeAllowed] | `true` |
  * | `nonce.ttl-seconds` | [nonceTtlSeconds] | `300` |
  * | `deferred.retry-interval-seconds` | [deferredRetryIntervalSeconds] | `5` |
  * | `encryption.response-required` | [encryptionResponseRequired] | `false` |
@@ -45,18 +39,6 @@ import kotlinx.serialization.Serializable
 @JsExportCompat
 @Serializable
 data class CredentialIssuancePolicyConfig(
-    /** Whether Identity Assurance Evidence (IAE) is required for this credential type. */
-    val iaeEnabled: Boolean = false,
-    /**
-     * IAE interaction type URN. Defaults to OpenID4VP presentation.
-     * Must be one of the URNs defined in OID4VCI 1.1 Section 6.1.
-     */
-    val iaeInteractionType: String = "urn:openid:dcp:iae:openid4vp_presentation",
-    /**
-     * Optional DCQL query ID to use when constructing the IAE VP request.
-     * When null, the verifier service uses a minimal default query.
-     */
-    val iaeDcqlQueryId: String? = null,
     /** Whether the pre-authorized_code grant is permitted for this credential type. */
     val preAuthorizedCodeAllowed: Boolean = true,
     /** Whether a transaction code (tx_code) is required for the pre-authorized_code grant. */
@@ -75,6 +57,18 @@ data class CredentialIssuancePolicyConfig(
         const val CONFIG_NAMESPACE = "oid4vci.issuer.credentials"
     }
 }
+
+/**
+ * The offer grants a credential configuration allows, as the issuer's configuration states them (the configuration's
+ * own `grants` settings, else the issuer's credential defaults). A null field is unset.
+ */
+@JsExportCompat
+@Serializable
+data class CredentialOfferGrantPolicy(
+    val preAuthorizedCodeEnabled: Boolean? = null,
+    val txCodeRequired: Boolean? = null,
+    val authorizationCodeEnabled: Boolean? = null,
+)
 
 /**
  * Resolves [CredentialIssuancePolicyConfig] for a given credential configuration ID.

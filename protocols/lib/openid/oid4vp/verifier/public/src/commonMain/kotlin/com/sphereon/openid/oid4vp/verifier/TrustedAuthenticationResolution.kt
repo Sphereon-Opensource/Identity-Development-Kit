@@ -13,6 +13,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.resolution.IdentifierOptsOrResult
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonArray
@@ -46,6 +47,12 @@ data class TrustedAuthenticationResolution(
     val certificateProfiles: Set<String> = emptySet(),
     /** Which credential claim names [controller]; see [CredentialIssuerControllerClaim]. */
     val controllerClaim: CredentialIssuerControllerClaim = CredentialIssuerControllerClaim.ISSUER,
+    /**
+     * Admitted issuer public keys for Data Integrity verification, independent of JOSE `kid`.
+     * This projection is purpose-specific and is never consumed for holder binding or JWT key selection.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val credentialIssuerPublicKeys: List<Jwk>? = null,
 ) {
     init {
         require(
@@ -57,7 +64,31 @@ data class TrustedAuthenticationResolution(
         require(documentTypes == null || documentTypes.all { it.isNotBlank() }) { "trusted_authentication_document_type_blank" }
         require(certificateProfiles.all { it.isNotBlank() }) { "trusted_authentication_certificate_profile_blank" }
         require(controller.isNotBlank()) { "trusted_authentication_resolution_controller_blank" }
-        require((identifier != null) xor (trustedJwks != null)) {
+        val issuerPublicKeys = credentialIssuerPublicKeys
+        require(identifier == null || (trustedJwks == null && issuerPublicKeys == null)) {
+            "trusted_authentication_resolution_requires_exactly_one_source"
+        }
+        if (issuerPublicKeys != null) {
+            require(
+                purpose == TrustedAuthenticationPurpose.CREDENTIAL_ISSUER &&
+                    controllerClaim == CredentialIssuerControllerClaim.ISSUER,
+            ) {
+                "trusted_authentication_issuer_public_keys_require_direct_credential_issuer_purpose"
+            }
+            require(issuerPublicKeys.isNotEmpty()) {
+                "trusted_authentication_issuer_public_keys_empty"
+            }
+            issuerPublicKeys.forEach { key ->
+                require(
+                    key.d == null && key.p == null && key.q == null && key.dP == null && key.dQ == null &&
+                        key.qInv == null && key.k == null && key.x5c == null && key.x5t == null &&
+                        key.x5u == null && key.x5t_S256 == null,
+                ) {
+                    "trusted_authentication_issuer_jwk_must_be_public"
+                }
+            }
+        }
+        require(identifier != null || trustedJwks != null || issuerPublicKeys != null) {
             "trusted_authentication_resolution_requires_exactly_one_source"
         }
         if (trustedJwks != null) {

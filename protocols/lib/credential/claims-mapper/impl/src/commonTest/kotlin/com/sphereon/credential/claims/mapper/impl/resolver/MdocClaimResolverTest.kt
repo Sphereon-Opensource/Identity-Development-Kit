@@ -15,6 +15,7 @@ import com.sphereon.cbor.CborUInt
 import com.sphereon.cbor.TDate
 import com.sphereon.cbor.toCborItem
 import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.crypto.core.cose.CoseAlgorithm
 import com.sphereon.crypto.core.cose.CoseCurve
 import com.sphereon.crypto.core.cose.CoseHeaderCbor
@@ -55,16 +56,19 @@ class MdocClaimResolverTest {
             credential = credential,
             format = CredentialFormat.MSO_MDOC,
             claimPaths = listOf(
-                listOf(NAMESPACE, "family_name"),
-                listOf(NAMESPACE, "age_over_18"),
-                listOf(NAMESPACE, "not_present"),
+                listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("family_name")),
+                listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("age_over_18")),
+                listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("not_present")),
             ),
         )
 
         assertTrue(result.isOk)
-        assertEquals(JsonPrimitive("Lindgren"), result.value["$NAMESPACE.family_name"])
-        assertEquals(JsonPrimitive(true), result.value["$NAMESPACE.age_over_18"])
-        assertFalse(result.value.containsKey("$NAMESPACE.not_present"))
+        assertEquals(JsonPrimitive("Lindgren"), result.value.single { it.path == listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("family_name")) }.value)
+        assertEquals(JsonPrimitive(true), result.value.single { it.path == listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("age_over_18")) }.value)
+        assertFalse(result.value.any { it.path == listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("not_present")) })
+        val widened = resolver.extractClaims(credential, CredentialFormat.MSO_MDOC, listOf(listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Property("family_name"), ClaimPathSegment.Property("extra")), listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.Index(0)), listOf(ClaimPathSegment.Property(NAMESPACE), ClaimPathSegment.AnyArrayElement)))
+        assertTrue(widened.isOk)
+        assertTrue(widened.value.isEmpty())
     }
 
     @Test
@@ -79,13 +83,13 @@ class MdocClaimResolverTest {
             )
         val credential = issuerSignedCodec.encode(signed).getOrThrow().encodeToBase64Url()
 
-        val result = resolver.extractAllClaimsWithPaths(credential, CredentialFormat.MSO_MDOC)
+        val result = resolver.extractAllClaims(credential, CredentialFormat.MSO_MDOC)
 
         assertTrue(result.isOk)
         assertEquals(
             listOf(
-                listOf("org.with.dot", "field.with.dot"),
-                listOf("org.with", "dot.field.with.dot"),
+                listOf(ClaimPathSegment.Property("org.with.dot"), ClaimPathSegment.Property("field.with.dot")),
+                listOf(ClaimPathSegment.Property("org.with"), ClaimPathSegment.Property("dot.field.with.dot")),
             ),
             result.value.map { it.path },
         )

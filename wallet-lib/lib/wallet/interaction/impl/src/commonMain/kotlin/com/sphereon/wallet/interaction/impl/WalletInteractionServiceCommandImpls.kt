@@ -36,9 +36,6 @@ import com.sphereon.wallet.interaction.GetWalletInteractionEventsCommand
 import com.sphereon.wallet.interaction.GetWalletInteractionEventsResult
 import com.sphereon.wallet.interaction.GetWalletInteractionStateArgs
 import com.sphereon.wallet.interaction.GetWalletInteractionStateCommand
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityArgs
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityCommand
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityResult
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksArgs
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksCommand
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksResult
@@ -520,32 +517,6 @@ class ConsumeWalletInteractionCompletionHandoffCommandImpl(
 
 @Inject
 @SingleIn(SessionScope::class)
-class ListWalletInteractionActivityCommandImpl(
-    execution: SessionExecution,
-    private val engine: DefaultWalletInteractionEngine,
-) : TypedServiceCommandAdapter<ListWalletInteractionActivityArgs, ListWalletInteractionActivityResult, IdkError>(
-        commandId = ListWalletInteractionActivityCommand.COMMAND_ID,
-        execution = execution,
-        inputTypeToken = typeToken<ListWalletInteractionActivityArgs>(),
-        outputTypeToken = typeToken<ListWalletInteractionActivityResult>(),
-    ),
-    ListWalletInteractionActivityCommand {
-    override val commandId: String get() = ListWalletInteractionActivityCommand.COMMAND_ID
-
-    override suspend fun doExecute(
-        args: ListWalletInteractionActivityArgs,
-        applyDuring: (ListWalletInteractionActivityArgs) -> ListWalletInteractionActivityArgs,
-    ): IdkResult<ListWalletInteractionActivityResult, IdkError> =
-        walletInteractionCommand {
-            val input = applyDuring(args)
-            ListWalletInteractionActivityResult(
-                engine.listActivity(input.walletUnitId, input.afterSequence, input.limit),
-            )
-        }
-}
-
-@Inject
-@SingleIn(SessionScope::class)
 class ListWalletInteractionTasksCommandImpl(
     execution: SessionExecution,
     private val engine: DefaultWalletInteractionEngine,
@@ -631,11 +602,6 @@ interface WalletInteractionCommandDescriptors {
     @IntoMap
     @StringKey(ConsumeWalletInteractionCompletionHandoffCommand.COMMAND_ID)
     fun consumeWalletInteractionCompletionHandoff(impl: ConsumeWalletInteractionCompletionHandoffCommandImpl): ServiceCommand<*, *, *> = impl
-
-    @Provides
-    @IntoMap
-    @StringKey(ListWalletInteractionActivityCommand.COMMAND_ID)
-    fun listWalletInteractionActivity(impl: ListWalletInteractionActivityCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides
     @IntoMap

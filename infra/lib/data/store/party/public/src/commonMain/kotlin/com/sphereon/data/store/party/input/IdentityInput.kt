@@ -84,4 +84,10 @@ data class IdentityUpdateInput
         /** New privacy mode (null = keep current) */
         @SerialName("privacyMode")
         val privacyMode: IdentityPrivacyMode? = null,
+        /**
+         * New owning person/org party (null = keep current). Attaches an identity that was first
+         * recorded without an owner, for example on a first encounter, to the party it belongs to.
+         */
+        @SerialName("ownerId")
+        val ownerId: Uuid? = null,
     )

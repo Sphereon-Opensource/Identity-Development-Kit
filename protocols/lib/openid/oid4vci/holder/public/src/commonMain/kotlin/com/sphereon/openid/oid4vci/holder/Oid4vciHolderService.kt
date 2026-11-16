@@ -16,9 +16,12 @@
 
 package com.sphereon.openid.oid4vci.holder
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.crypto.jose.jws.JwsIdentifierMode
 import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
@@ -135,6 +138,70 @@ interface Oid4vciHolderService {
         requestEncryptionEnc: String? = null,
         decryptionKeyId: String? = null,
     ): IdkResult<CredentialResponse, IdkError>
+
+    /**
+     * Same request as [requestCredential], also returning the exact plaintext the Credential
+     * Response was parsed from (the HTTP body, or the decrypted JWE plaintext). An implementation
+     * that cannot observe the plaintext returns it as null.
+     */
+    @JsExportIgnoreCompat
+    suspend fun requestCredentialWithBody(
+        credentialEndpoint: String,
+        accessToken: String,
+        dpopProofJwt: String? = null,
+        credentialConfigurationId: String? = null,
+        credentialIdentifier: String? = null,
+        proofs: CredentialRequestProofs? = null,
+        credentialResponseEncryption: RequestedCredentialResponseEncryption? = null,
+        requestEncryptionJwk: JsonObject? = null,
+        requestEncryptionAlg: String? = null,
+        requestEncryptionEnc: String? = null,
+        decryptionKeyId: String? = null,
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
+        val result =
+            requestCredential(
+                credentialEndpoint = credentialEndpoint,
+                accessToken = accessToken,
+                dpopProofJwt = dpopProofJwt,
+                credentialConfigurationId = credentialConfigurationId,
+                credentialIdentifier = credentialIdentifier,
+                proofs = proofs,
+                credentialResponseEncryption = credentialResponseEncryption,
+                requestEncryptionJwk = requestEncryptionJwk,
+                requestEncryptionAlg = requestEncryptionAlg,
+                requestEncryptionEnc = requestEncryptionEnc,
+                decryptionKeyId = decryptionKeyId,
+            )
+        return if (result.isErr) Err(result.error) else Ok(ReceivedCredentialResponse(result.value, plaintextBody = null))
+    }
+
+    /** Same request as [requestDeferredCredential], also returning the exact response plaintext; see [requestCredentialWithBody]. */
+    @JsExportIgnoreCompat
+    suspend fun requestDeferredCredentialWithBody(
+        deferredCredentialEndpoint: String,
+        accessToken: String,
+        dpopProofJwt: String? = null,
+        transactionId: String,
+        credentialResponseEncryption: RequestedCredentialResponseEncryption? = null,
+        requestEncryptionJwk: JsonObject? = null,
+        requestEncryptionAlg: String? = null,
+        requestEncryptionEnc: String? = null,
+        decryptionKeyId: String? = null,
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
+        val result =
+            requestDeferredCredential(
+                deferredCredentialEndpoint = deferredCredentialEndpoint,
+                accessToken = accessToken,
+                dpopProofJwt = dpopProofJwt,
+                transactionId = transactionId,
+                credentialResponseEncryption = credentialResponseEncryption,
+                requestEncryptionJwk = requestEncryptionJwk,
+                requestEncryptionAlg = requestEncryptionAlg,
+                requestEncryptionEnc = requestEncryptionEnc,
+                decryptionKeyId = decryptionKeyId,
+            )
+        return if (result.isErr) Err(result.error) else Ok(ReceivedCredentialResponse(result.value, plaintextBody = null))
+    }
 
     suspend fun sendNotification(
         notificationEndpoint: String,

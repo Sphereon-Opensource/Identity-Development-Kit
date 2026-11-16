@@ -101,6 +101,7 @@ class CreateSignedAuthorizationRequestCommandImplTest {
     private fun createCommand(mockJarCommand: MockCreateSignedJarCommand = MockCreateSignedJarCommand()): CreateSignedAuthorizationRequestCommandImpl {
         val createAuthRequestCommand =
             CreateAuthorizationRequestCommandImpl(
+                parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
                 execution = testContext.execution,
                 authorizationSessionStore = TestAuthorizationSessionStore(),
                 requestObjectSigningConfig =

@@ -25,6 +25,38 @@ import kotlin.test.assertTrue
  */
 class HandleCredentialRequestCompletenessDeferralTest {
     @Test
+    fun mandatoryWildcardAppliesToEachExistingElementWithoutImposingMinimumArraySize() {
+        val property = com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("items")
+        val child = com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("name")
+        val any = com.sphereon.data.store.credential.design.model.ClaimPathSegment.AnyArrayElement
+        val claims = listOf(
+            com.sphereon.data.store.credential.design.model.ClaimPresentation(path = listOf(property), labels = emptyList(), mandatory = true),
+            com.sphereon.data.store.credential.design.model.ClaimPresentation(path = listOf(property, any, child), labels = emptyList(), mandatory = true),
+        )
+        val paths = claims.filter { it.mandatory }.map { it.path }
+        assertTrue(missingMandatoryTypedClaimPaths(paths, mapOf("items" to JsonArray(emptyList()))).isEmpty())
+        assertTrue(missingMandatoryTypedClaimPaths(paths, mapOf("items" to JsonArray(listOf(JsonObject(mapOf("name" to JsonPrimitive("Ada"))))))).isEmpty())
+        assertEquals(listOf(claims[1].path), missingMandatoryTypedClaimPaths(paths, mapOf("items" to JsonArray(listOf(JsonObject(emptyMap()))))))
+        assertEquals(listOf(claims[1].path), missingMandatoryTypedClaimPaths(paths, mapOf("items" to JsonObject(emptyMap()))))
+        assertEquals(paths, missingMandatoryTypedClaimPaths(paths, emptyMap()))
+    }
+
+    @Test
+    fun typedMandatoryPathsDistinguishLiteralDotsNumericPropertiesAndArrayIndices() {
+        val literal = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("a.b"))
+        val numeric = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("object"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("0"))
+        val index = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("items"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Index(0))
+        val attributes = mapOf<String, kotlinx.serialization.json.JsonElement>(
+            "a.b" to kotlinx.serialization.json.JsonPrimitive("literal"),
+            "object" to kotlinx.serialization.json.JsonObject(mapOf("0" to kotlinx.serialization.json.JsonPrimitive("numeric"))),
+            "items" to kotlinx.serialization.json.JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive("indexed"))),
+        )
+        assertTrue(missingMandatoryTypedClaimPaths(listOf(literal, numeric, index), attributes).isEmpty())
+        val wrong = listOf(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("items"), com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("0"))
+        assertEquals(listOf(wrong), missingMandatoryTypedClaimPaths(listOf(wrong), attributes))
+    }
+
+    @Test
     fun finalMandatoryGateRequiresEveryNamespacedMdlClaim() {
         val mandatory =
             setOf(

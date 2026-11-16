@@ -198,6 +198,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                 CreateAuthorizationRequestCommandImpl(
                     execution = execution,
                     authorizationSessionStore = sessionStore,
+                    parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(execution),
                     requestObjectSigningConfig = sharedSigningConfig,
                 )
 
@@ -214,6 +215,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                     validateAuthorizationResponseCommand = MockValidateAuthorizationResponseCommand(),
                     authorizationSessionStore = sessionStore,
                     responseCodeStore = responseCodeStore,
+                    postPresentationHookExecutor = com.sphereon.openid.oid4vp.verifier.hook.CallerSessionPostPresentationHookExecutor(),
                 )
 
             val retrieve =

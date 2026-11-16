@@ -31,6 +31,16 @@ import com.sphereon.core.api.http.describe.HttpMethod
 import com.sphereon.core.api.http.describe.MediaType
 import com.sphereon.core.api.http.describe.OpenApiHints
 import com.sphereon.di.session.SessionScope
+import com.sphereon.wallet.interaction.AcquireWalletInteractionControllerBody
+import com.sphereon.wallet.interaction.AcquireWalletInteractionControllerArgs
+import com.sphereon.wallet.interaction.AcquireWalletInteractionControllerCommand
+import com.sphereon.wallet.interaction.RenewWalletInteractionControllerBody
+import com.sphereon.wallet.interaction.RenewWalletInteractionControllerArgs
+import com.sphereon.wallet.interaction.RenewWalletInteractionControllerCommand
+import com.sphereon.wallet.interaction.GetWalletInteractionControllerArgs
+import com.sphereon.wallet.interaction.GetWalletInteractionControllerCommand
+import com.sphereon.wallet.interaction.GetWalletInteractionControllerResult
+import com.sphereon.wallet.interaction.WalletInteractionControllerLeaseResult
 import com.sphereon.wallet.interaction.CancelWalletInteractionArgs
 import com.sphereon.wallet.interaction.ConsumeWalletInteractionAuthorizationHandoffCommand
 import com.sphereon.wallet.interaction.ConsumeWalletInteractionCompletionHandoffCommand
@@ -44,9 +54,6 @@ import com.sphereon.wallet.interaction.GetWalletInteractionEventsArgs
 import com.sphereon.wallet.interaction.GetWalletInteractionEventsCommand
 import com.sphereon.wallet.interaction.GetWalletInteractionStateArgs
 import com.sphereon.wallet.interaction.GetWalletInteractionStateCommand
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityArgs
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityCommand
-import com.sphereon.wallet.interaction.ListWalletInteractionActivityResult
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksArgs
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksCommand
 import com.sphereon.wallet.interaction.ListWalletInteractionTasksResult
@@ -84,10 +91,9 @@ import kotlinx.serialization.json.Json
 
 private const val PARAM_WALLET_UNIT_ID = "walletUnitId"
 private const val PARAM_SESSION_ID = "sessionId"
-private const val PARAM_AFTER_SEQUENCE = "afterSequence"
 private const val PARAM_LIMIT = "limit"
-private const val ACTIVITY_LIMIT_MIN = 1
-private const val ACTIVITY_LIMIT_MAX = 500
+private const val TASK_LIMIT_MIN = 1
+private const val TASK_LIMIT_MAX = 500
 private const val WALLET_INTERACTION_TAG = "wallet-interaction"
 
 /** Answer to a conditional dispatch the session has already moved past. Nothing was applied. */
@@ -252,21 +258,6 @@ interface RegisterWalletInteractionSensitiveInputHttpEndpointCommand : HttpEndpo
     }
 }
 
-interface ListWalletInteractionActivityHttpEndpointCommand : HttpEndpointCommand {
-    companion object {
-        const val COMMAND_ID: String = WalletInteractionApiConstants.EndpointCommands.LIST_ACTIVITY
-        val ENDPOINT: HttpEndpointDescriptor =
-            walletInteractionEndpoint(
-                method = HttpMethod.GET,
-                pathPattern = WalletInteractionApiConstants.Paths.ACTIVITY,
-                produces = JSON_MEDIA,
-                operationId = "listWalletInteractionActivity",
-                commandId = WalletInteractionApiConstants.Commands.LIST_ACTIVITY,
-                handlerCommandId = COMMAND_ID,
-            )
-    }
-}
-
 interface ListWalletInteractionTasksHttpEndpointCommand : HttpEndpointCommand {
     companion object {
         const val COMMAND_ID: String = WalletInteractionApiConstants.EndpointCommands.LIST_TASKS
@@ -345,13 +336,15 @@ object WalletInteractionHttpEndpoints {
             ResumeWalletInteractionHttpEndpointCommand.ENDPOINT,
             DispatchWalletInteractionActionHttpEndpointCommand.ENDPOINT,
             CancelWalletInteractionHttpEndpointCommand.ENDPOINT,
+            GetWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
+            AcquireWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
+            RenewWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
             GetWalletInteractionStateHttpEndpointCommand.ENDPOINT,
             GetWalletInteractionEventsHttpEndpointCommand.ENDPOINT,
             HandleWalletInteractionFrameHttpEndpointCommand.ENDPOINT,
             RegisterWalletInteractionSensitiveInputHttpEndpointCommand.ENDPOINT,
             ConsumeWalletInteractionAuthorizationHandoffHttpEndpointCommand.ENDPOINT,
             ConsumeWalletInteractionCompletionHandoffHttpEndpointCommand.ENDPOINT,
-            ListWalletInteractionActivityHttpEndpointCommand.ENDPOINT,
             ListWalletInteractionTasksHttpEndpointCommand.ENDPOINT,
         )
 }
@@ -459,6 +452,8 @@ class DispatchWalletInteractionActionHttpEndpointCommandImpl(
                                 action = body.action,
                                 expectedProcessRevision = body.expectedRevision,
                                 idempotencyKey = body.idempotencyKey,
+                                appRegistrationId = body.appRegistrationId,
+                                controllerLeaseId = body.controllerLeaseId,
                             ),
                         ).orAbort(),
                 ).json(WalletInteractionStateEnvelope.serializer())
@@ -811,43 +806,6 @@ class ConsumeWalletInteractionCompletionHandoffHttpEndpointCommandImpl(
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesIntoMap(SessionScope::class, binding = binding<HttpEndpointCommand>())
-@StringKey(ListWalletInteractionActivityHttpEndpointCommand.COMMAND_ID)
-class ListWalletInteractionActivityHttpEndpointCommandImpl(
-    execution: SessionExecution,
-    private val command: ListWalletInteractionActivityCommand,
-) : WalletInteractionHttpEndpointCommandAdapter(
-        id = ListWalletInteractionActivityHttpEndpointCommand.COMMAND_ID,
-        execution = execution,
-        endpoint = ListWalletInteractionActivityHttpEndpointCommand.ENDPOINT,
-    ),
-    ListWalletInteractionActivityHttpEndpointCommand {
-    override suspend fun doExecute(
-        args: GenericHttpRequest,
-        applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
-    ): IdkResult<GenericHttpResponse, IdkError> =
-        runWalletInteractionEndpoint {
-            val request = applyDuring(args)
-            val walletUnitId = request.walletUnitId().orAbort()
-            val afterSequence = request.afterSequence().orAbort()
-            val limit =
-                request
-                    .optionalIntQueryParam(PARAM_LIMIT, min = ACTIVITY_LIMIT_MIN, max = ACTIVITY_LIMIT_MAX)
-                    .orAbort()
-            val listArgs =
-                ListWalletInteractionActivityArgs(
-                    walletUnitId = walletUnitId,
-                    afterSequence = afterSequence,
-                ).let { base -> if (limit == null) base else base.copy(limit = limit) }
-            command
-                .execute(listArgs)
-                .orAbort()
-                .json(ListWalletInteractionActivityResult.serializer())
-        }
-}
-
-@Inject
-@SingleIn(SessionScope::class)
-@ContributesIntoMap(SessionScope::class, binding = binding<HttpEndpointCommand>())
 @StringKey(ListWalletInteractionTasksHttpEndpointCommand.COMMAND_ID)
 class ListWalletInteractionTasksHttpEndpointCommandImpl(
     execution: SessionExecution,
@@ -867,7 +825,7 @@ class ListWalletInteractionTasksHttpEndpointCommandImpl(
             val walletUnitId = request.walletUnitId().orAbort()
             val limit =
                 request
-                    .optionalIntQueryParam(PARAM_LIMIT, min = ACTIVITY_LIMIT_MIN, max = ACTIVITY_LIMIT_MAX)
+                    .optionalIntQueryParam(PARAM_LIMIT, min = TASK_LIMIT_MIN, max = TASK_LIMIT_MAX)
                     .orAbort()
             val listArgs =
                 ListWalletInteractionTasksArgs(walletUnitId = walletUnitId)
@@ -954,14 +912,6 @@ private fun GenericHttpRequest.sensitiveInputBody(json: Json): IdkResult<Registe
     }
 }
 
-private fun GenericHttpRequest.afterSequence(): IdkResult<Long?, IdkError> {
-    val raw = queryParams[PARAM_AFTER_SEQUENCE] ?: return Ok(null)
-    val sequence =
-        raw.toLongOrNull()?.takeIf { it >= 0 }
-            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "wallet_interaction_activity_after_sequence_invalid"))
-    return Ok(sequence)
-}
-
 private fun walletInteractionEndpoint(
     method: HttpMethod,
     pathPattern: String,
@@ -981,3 +931,120 @@ private fun walletInteractionEndpoint(
         handlerCommandId = handlerCommandId,
         tags = setOf(WALLET_INTERACTION_TAG),
     )
+
+interface GetWalletInteractionControllerHttpEndpointCommand : HttpEndpointCommand {
+    companion object {
+        const val COMMAND_ID: String = WalletInteractionApiConstants.EndpointCommands.GET_CONTROLLER
+        val ENDPOINT: HttpEndpointDescriptor = walletInteractionEndpoint(
+            method = HttpMethod.GET,
+            pathPattern = WalletInteractionApiConstants.Paths.CONTROLLER,
+
+            produces = JSON_MEDIA,
+            operationId = "getWalletInteractionController",
+            commandId = WalletInteractionApiConstants.Commands.GET_CONTROLLER,
+            handlerCommandId = COMMAND_ID,
+        )
+    }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+@ContributesIntoMap(SessionScope::class, binding = binding<HttpEndpointCommand>())
+@StringKey(GetWalletInteractionControllerHttpEndpointCommand.COMMAND_ID)
+class GetWalletInteractionControllerHttpEndpointCommandImpl(
+    execution: SessionExecution,
+    private val command: GetWalletInteractionControllerCommand,
+) : WalletInteractionHttpEndpointCommandAdapter(
+    id = GetWalletInteractionControllerHttpEndpointCommand.COMMAND_ID,
+    execution = execution,
+    endpoint = GetWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
+), GetWalletInteractionControllerHttpEndpointCommand {
+    override suspend fun doExecute(
+        args: GenericHttpRequest,
+        applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
+    ): IdkResult<GenericHttpResponse, IdkError> = runWalletInteractionEndpoint {
+        val request = applyDuring(args)
+        val walletUnitId = request.walletUnitId().orAbort()
+        val sessionId = request.sessionId().orAbort()
+
+        command.execute(GetWalletInteractionControllerArgs(walletUnitId, sessionId)).orAbort().json(GetWalletInteractionControllerResult.serializer())
+    }
+}
+
+interface AcquireWalletInteractionControllerHttpEndpointCommand : HttpEndpointCommand {
+    companion object {
+        const val COMMAND_ID: String = WalletInteractionApiConstants.EndpointCommands.ACQUIRE_CONTROLLER
+        val ENDPOINT: HttpEndpointDescriptor = walletInteractionEndpoint(
+            method = HttpMethod.POST,
+            pathPattern = WalletInteractionApiConstants.Paths.ACQUIRE_CONTROLLER,
+            consumes = JSON_MEDIA,
+            produces = JSON_MEDIA,
+            operationId = "acquireWalletInteractionController",
+            commandId = WalletInteractionApiConstants.Commands.ACQUIRE_CONTROLLER,
+            handlerCommandId = COMMAND_ID,
+        )
+    }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+@ContributesIntoMap(SessionScope::class, binding = binding<HttpEndpointCommand>())
+@StringKey(AcquireWalletInteractionControllerHttpEndpointCommand.COMMAND_ID)
+class AcquireWalletInteractionControllerHttpEndpointCommandImpl(
+    execution: SessionExecution,
+    private val command: AcquireWalletInteractionControllerCommand,
+) : WalletInteractionHttpEndpointCommandAdapter(
+    id = AcquireWalletInteractionControllerHttpEndpointCommand.COMMAND_ID,
+    execution = execution,
+    endpoint = AcquireWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
+), AcquireWalletInteractionControllerHttpEndpointCommand {
+    override suspend fun doExecute(
+        args: GenericHttpRequest,
+        applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
+    ): IdkResult<GenericHttpResponse, IdkError> = runWalletInteractionEndpoint {
+        val request = applyDuring(args)
+        val walletUnitId = request.walletUnitId().orAbort()
+        val sessionId = request.sessionId().orAbort()
+        val body = request.requireJsonBody<AcquireWalletInteractionControllerBody>(json).orAbort()
+        command.execute(AcquireWalletInteractionControllerArgs(walletUnitId, sessionId, body.appRegistrationId, body.expectedProcessRevision, body.idempotencyKey)).orAbort().json(WalletInteractionControllerLeaseResult.serializer())
+    }
+}
+
+interface RenewWalletInteractionControllerHttpEndpointCommand : HttpEndpointCommand {
+    companion object {
+        const val COMMAND_ID: String = WalletInteractionApiConstants.EndpointCommands.RENEW_CONTROLLER
+        val ENDPOINT: HttpEndpointDescriptor = walletInteractionEndpoint(
+            method = HttpMethod.POST,
+            pathPattern = WalletInteractionApiConstants.Paths.RENEW_CONTROLLER,
+            consumes = JSON_MEDIA,
+            produces = JSON_MEDIA,
+            operationId = "renewWalletInteractionController",
+            commandId = WalletInteractionApiConstants.Commands.RENEW_CONTROLLER,
+            handlerCommandId = COMMAND_ID,
+        )
+    }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+@ContributesIntoMap(SessionScope::class, binding = binding<HttpEndpointCommand>())
+@StringKey(RenewWalletInteractionControllerHttpEndpointCommand.COMMAND_ID)
+class RenewWalletInteractionControllerHttpEndpointCommandImpl(
+    execution: SessionExecution,
+    private val command: RenewWalletInteractionControllerCommand,
+) : WalletInteractionHttpEndpointCommandAdapter(
+    id = RenewWalletInteractionControllerHttpEndpointCommand.COMMAND_ID,
+    execution = execution,
+    endpoint = RenewWalletInteractionControllerHttpEndpointCommand.ENDPOINT,
+), RenewWalletInteractionControllerHttpEndpointCommand {
+    override suspend fun doExecute(
+        args: GenericHttpRequest,
+        applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
+    ): IdkResult<GenericHttpResponse, IdkError> = runWalletInteractionEndpoint {
+        val request = applyDuring(args)
+        val walletUnitId = request.walletUnitId().orAbort()
+        val sessionId = request.sessionId().orAbort()
+        val body = request.requireJsonBody<RenewWalletInteractionControllerBody>(json).orAbort()
+        command.execute(RenewWalletInteractionControllerArgs(walletUnitId, sessionId, body.appRegistrationId, body.controllerLeaseId, body.expectedLeaseRevision, body.idempotencyKey)).orAbort().json(WalletInteractionControllerLeaseResult.serializer())
+    }
+}

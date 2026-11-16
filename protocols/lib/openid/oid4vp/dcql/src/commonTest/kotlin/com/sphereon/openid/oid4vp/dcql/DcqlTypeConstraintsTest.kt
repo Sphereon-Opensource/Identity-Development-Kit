@@ -26,10 +26,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DcqlTypeConstraintsTest {
-    private fun w3c(vararg alternatives: List<String>) =
+    private fun w3c(vararg alternatives: List<String>, format: String = "ldp_vc") =
         DcqlCredentialQuery(
             id = "q",
-            format = "ldp_vc",
+            format = format,
             meta = buildJsonObject { put("type_values", JsonArray(alternatives.map { JsonArray(it.map(::JsonPrimitive)) })) },
         )
 
@@ -48,6 +48,22 @@ class DcqlTypeConstraintsTest {
     @Test
     fun shouldReadTheTypeValueAlternativesOfAW3cQuery() {
         assertEquals(listOf(listOf("A", "B"), listOf("C")), w3c(listOf("A", "B"), listOf("C")).typeValueAlternatives())
+    }
+
+    @Test
+    fun shouldReadTheTypeValueAlternativesOfEveryW3cFormat() {
+        for (format in listOf("jwt_vc_json", "jwt_vc_json-ld", "ldp_vc", "vc", "vc+jwt")) {
+            assertEquals(listOf(listOf("A", "B")), w3c(listOf("A", "B"), format = format).typeValueAlternatives(), format)
+        }
+    }
+
+    @Test
+    fun shouldRequireTypeValuesForTheVcdm20Formats() {
+        for (format in listOf("vc", "vc+jwt", "jwt_vc_json-ld")) {
+            kotlin.test.assertFailsWith<IllegalArgumentException>(format) {
+                DcqlCredentialQuery(id = "q", format = format, meta = buildJsonObject { })
+            }
+        }
     }
 
     @Test

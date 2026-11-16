@@ -64,6 +64,32 @@ class KvBlobStoreTest {
         }
 
     @Test
+    fun separateRevisionChainIsNotAdvertisedAsAtomicBlobCas() = runTest {
+        assertFalse(store.capabilities.supportsRevisions)
+        assertFalse(store.capabilities.supportsConditionalWrites)
+        val target = info("cas/document")
+        assertTrue(store.put(target, "old".encodeToByteArray()).isOk)
+        assertTrue(store.put(target, "new".encodeToByteArray(), PutOptions(expectedRevision = 1)).isErr)
+        assertEquals("old", store.get(target).value.data.decodeToString())
+    }
+
+    @Test
+    fun listingHonorsEveryContinuationToken() = runTest {
+        repeat(11) { index -> assertTrue(store.put(info("credentials/$index/record"), byteArrayOf(1)).isOk) }
+        val paths = mutableListOf<String>()
+        var token: String? = null
+        do {
+            val page = store.list(info("credentials"), ListOptions(prefix = "credentials/", recursive = true, maxResults = 3, pageToken = token))
+            assertTrue(page.isOk)
+            paths.addAll(page.value.descriptors.map { it.path })
+            token = page.value.nextPageToken
+        } while (token != null)
+        assertEquals(11, paths.size)
+        assertEquals(11, paths.toSet().size)
+        assertEquals(paths.sorted(), paths)
+    }
+
+    @Test
     fun getNotFoundReturnsError() =
         runTest {
             val result = store.get(info("nonexistent.txt"))

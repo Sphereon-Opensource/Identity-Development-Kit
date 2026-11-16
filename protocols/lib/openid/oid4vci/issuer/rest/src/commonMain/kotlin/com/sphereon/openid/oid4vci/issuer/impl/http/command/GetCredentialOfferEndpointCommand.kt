@@ -214,6 +214,7 @@ class GetCredentialOfferEndpointCommandImpl(
                 txCodeRequired = template.txCodeRequired,
                 preSeededAttributes = template.preSeededAttributes,
                 initialLifecycleFields = template.initialConnectorFields,
+                trustedContext = template.trustedContext,
                 offerTtlSeconds = template.offerTtlSeconds,
                 scheme = template.scheme,
                 uriLifecycle = offerSession.uriLifecycle,

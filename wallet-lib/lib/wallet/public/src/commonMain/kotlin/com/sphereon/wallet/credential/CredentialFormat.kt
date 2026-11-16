@@ -16,6 +16,8 @@
 
 package com.sphereon.wallet.credential
 
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
+import com.sphereon.data.store.credential.design.model.DesignClaimPath
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -45,6 +47,29 @@ data class CredentialDisplayProperties(
     }
 }
 
+/**
+ * The display entry to show for [languageTag]: the entry in exactly that language, else one in the same
+ * primary language, else the entry that names no language, else the first one.
+ */
+fun List<CredentialDisplayProperties>.displayForLanguage(languageTag: String?): CredentialDisplayProperties? =
+    pickForLanguage(languageTag) { it.locale }
+
+/** The claim label to show for [languageTag], chosen in the same order as [displayForLanguage]. */
+fun List<CredentialClaimDisplay>.claimDisplayForLanguage(languageTag: String?): CredentialClaimDisplay? =
+    pickForLanguage(languageTag) { it.locale }
+
+private inline fun <T> List<T>.pickForLanguage(languageTag: String?, locale: (T) -> String?): T? {
+    if (isEmpty()) return null
+    val wanted = languageTag?.trim()?.takeIf { it.isNotEmpty() }?.replace('_', '-')?.lowercase() ?: return first()
+    val tags = map { locale(it)?.trim()?.replace('_', '-')?.lowercase()?.takeIf(String::isNotEmpty) }
+    val primary = wanted.substringBefore('-')
+    val index = tags.indexOf(wanted).takeIf { it >= 0 }
+        ?: tags.indexOfFirst { it?.substringBefore('-') == primary }.takeIf { it >= 0 }
+        ?: tags.indexOfFirst { it == null }.takeIf { it >= 0 }
+        ?: 0
+    return this[index]
+}
+
 @Serializable
 data class CredentialLogoProperties(
     val uri: String? = null,
@@ -59,7 +84,7 @@ data class CredentialImageProperties(
 
 @Serializable
 data class CredentialClaimMetadata(
-    val path: List<String>,
+    val path: DesignClaimPath,
     val mandatory: Boolean? = null,
     @SerialName("value_type")
     val valueType: String? = null,
@@ -67,7 +92,8 @@ data class CredentialClaimMetadata(
 ) {
     init {
         require(path.isNotEmpty()) { "CredentialClaimMetadata.path must not be empty" }
-        require(path.all { it.isNotBlank() }) { "CredentialClaimMetadata.path entries must not be blank" }
+        require(path.all { it !is ClaimPathSegment.Property || it.name.isNotBlank() }) { "CredentialClaimMetadata property names must not be blank" }
+        require(path.all { it !is ClaimPathSegment.Index || it.index >= 0 }) { "CredentialClaimMetadata indexes must be non-negative" }
     }
 }
 

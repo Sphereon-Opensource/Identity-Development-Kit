@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlin.time.Instant
 import kotlin.jvm.JvmInline
 
 @Serializable
@@ -718,6 +719,12 @@ data class WalletCounterpartySummary(
     val displayNameSource: WalletAttributeSource? = null,
     /** Expandable attributed facts. Absence is the common case. */
     val detail: WalletCounterpartyDetail? = null,
+    /**
+     * The name under which the wallet's own contacts know this party: the name the holder chose,
+     * else the default the wallet stored for the contact. Shown in preference to any name the
+     * interaction supplied. It is the wallet's own data and never a claim about the party.
+     */
+    val contactName: String? = null,
 ) {
     init {
         require(identifier.isNotBlank()) { "wallet_counterparty_identifier_blank" }
@@ -816,6 +823,67 @@ data class WalletCredentialPreview(
     val claims: List<WalletClaimDescriptor> = emptyList(),
     /** Domain-resolved face from the accepted credential record, not renderer fallback data. */
     val branding: WalletCredentialBranding? = null,
+    /** Receipt of the stored credential body. Present only on received credentials, never on offer previews. */
+    val receipt: WalletCredentialReceipt? = null,
+)
+
+/** How the wallet obtained a credential body. */
+@Serializable
+enum class WalletCredentialReceiptChannel {
+    OID4VCI,
+    FILE_IMPORT,
+}
+
+/** How far a recognised credential profile was checked. */
+@Serializable
+enum class WalletProfileValidationLevel {
+    FULL,
+    STRUCTURAL,
+}
+
+/** A public credential profile (for example Open Badges 3.0.3) the received body was recognised as. */
+@Serializable
+data class WalletRecognisedCredentialProfile(
+    val id: String,
+    val version: String,
+    val validation: WalletProfileValidationLevel,
+    val notes: List<String> = emptyList(),
+)
+
+/** Whether the certificate chain of a sealed credential was admitted by a configured trust source. */
+@Serializable
+enum class WalletSealChainTrust {
+    TRUSTED,
+    UNTRUSTED,
+    NOT_EVALUATED,
+}
+
+/**
+ * Seal check of a sealed credential file. [signatureValid] covers the signature itself;
+ * [chainTrust] is separate. [level] is the level the wallet's checks achieved (for example `B-B`).
+ */
+@Serializable
+data class WalletCredentialSealStatus(
+    val signatureValid: Boolean,
+    val chainTrust: WalletSealChainTrust,
+    val trustSource: String? = null,
+    val signingTime: Instant? = null,
+    val level: String,
+)
+
+/**
+ * Receipt of a received credential body: [sha256] is the lowercase hex SHA-256 over the UTF-8 bytes
+ * of the body exactly as the wallet stored it.
+ */
+@Serializable
+data class WalletCredentialReceipt(
+    val sha256: String,
+    val channel: WalletCredentialReceiptChannel,
+    val credentialConfigurationId: String? = null,
+    val profile: WalletRecognisedCredentialProfile? = null,
+    val receivedAt: Instant,
+    /** Seal check of a sealed credential file; null for credentials received over OID4VCI. */
+    val seal: WalletCredentialSealStatus? = null,
 )
 
 @Serializable
@@ -862,6 +930,8 @@ data class WalletCredentialRequirement(
     val purpose: WalletRegisteredPurpose? = null,
     /** Per-candidate cost, keyed to [candidateCredentialIds]. Empty means cost was not computed. */
     val candidateDisclosures: List<WalletCandidateDisclosure> = emptyList(),
+    /** The DCQL request names only OpenID Federation authorities; this is not a trust outcome. */
+    val requiresFederationAuthority: Boolean = false,
 )
 
 @Serializable

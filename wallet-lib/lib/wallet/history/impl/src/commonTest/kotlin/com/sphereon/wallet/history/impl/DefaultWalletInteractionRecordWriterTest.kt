@@ -1,0 +1,415 @@
+/*
+ * Copyright 2026 Sphereon International B.V.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ */
+
+package com.sphereon.wallet.history.impl
+
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.wallet.credential.CredentialInstance
+import com.sphereon.wallet.credential.CredentialRecord
+import com.sphereon.wallet.history.WalletCardInstanceState
+import com.sphereon.wallet.history.WalletCardVersionState
+import com.sphereon.wallet.history.WalletCredentialStatusObservation
+import com.sphereon.wallet.history.WalletCredentialStatusResolver
+import com.sphereon.wallet.history.WalletCredentialStatusValue
+import com.sphereon.wallet.history.WalletInteractionRecordKind
+import com.sphereon.wallet.history.WalletInteractionRecordQuery
+import com.sphereon.wallet.history.WalletPartyIdentifierTypes
+import com.sphereon.wallet.history.WalletPartySourceKind
+import com.sphereon.wallet.history.WalletRecordApprover
+import com.sphereon.wallet.history.WalletRecordEntryKind
+import com.sphereon.wallet.history.WalletRecordOrder
+import com.sphereon.wallet.history.WalletRecordOutcome
+import com.sphereon.wallet.history.WalletRecordValueCapture
+import com.sphereon.wallet.interaction.WalletAttributeSource
+import com.sphereon.wallet.interaction.WalletAttributeSourceKind
+import com.sphereon.wallet.interaction.WalletAttributedString
+import com.sphereon.wallet.interaction.WalletCandidateDisclosure
+import com.sphereon.wallet.interaction.WalletCounterpartyClientAuthentication
+import com.sphereon.wallet.interaction.WalletCounterpartyDetail
+import com.sphereon.wallet.interaction.WalletCounterpartyOrganisation
+import com.sphereon.wallet.interaction.WalletCounterpartyRole
+import com.sphereon.wallet.interaction.WalletCounterpartySummary
+import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
+import com.sphereon.wallet.interaction.WalletCredentialPreview
+import com.sphereon.wallet.interaction.WalletCredentialRequirement
+import com.sphereon.wallet.interaction.WalletCredentialSelectionRequest
+import com.sphereon.wallet.interaction.WalletDisclosureSummary
+import com.sphereon.wallet.interaction.WalletEntryPointKind
+import com.sphereon.wallet.interaction.WalletEntryPointSummary
+import com.sphereon.wallet.interaction.WalletInteractionFlowKind
+import com.sphereon.wallet.interaction.WalletInteractionSessionId
+import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.WalletInteractionStatus
+import com.sphereon.wallet.interaction.WalletMultiLangString
+import com.sphereon.wallet.interaction.WalletProtocol
+import com.sphereon.wallet.interaction.WalletRegisteredPurpose
+import com.sphereon.wallet.interaction.WalletRequestedClaim
+import com.sphereon.wallet.interaction.WalletTrustChain
+import com.sphereon.wallet.interaction.WalletTrustChainHop
+import com.sphereon.wallet.interaction.WalletTrustChainHopPosition
+import com.sphereon.wallet.interaction.WalletTrustChainLinks
+import com.sphereon.wallet.interaction.WalletTrustSource
+import com.sphereon.wallet.interaction.WalletTrustSourceType
+import com.sphereon.wallet.interaction.WalletTrustStatus
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.Instant
+
+class DefaultWalletInteractionRecordWriterTest {
+    private val clock = SteppingClock()
+    private val credentials = TestCredentialStore()
+    private val records = KvWalletInteractionRecordStore(memoryKv(), clock)
+    private val parties = KvWalletPartySourceStore(memoryKv())
+    private val snapshotter = WalletRecordCredentialSnapshotter(credentials, TestClaimValues(mapOf("adl" to ADL_VALUES)), ContextBoundTestProtector)
+    private val writer = DefaultWalletInteractionRecordWriter(records, snapshotter, parties, clock = clock)
+
+    @Test
+    fun aCompletedReceiveSealsTheNewInstancesClaimsAndContact() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = (1..3).map { instance("adl", "adl-v1-$it", "receive-1") }))
+
+            val sealed = writer.interactionEnded(receiveState("receive-1")).getOrThrow()!!
+            val record = sealed.record
+
+            assertEquals(interactionRecordId("receive-1"), record.recordId)
+            assertEquals(WalletInteractionRecordKind.RECEIVED, record.kind)
+            assertEquals(WalletRecordOutcome.STORED, record.outcome)
+            assertEquals(WalletRecordEntryKind.LINK, record.entry?.kind)
+            assertEquals("kw1c", record.partyId)
+            val credential = record.credentials.single()
+            assertEquals(listOf("adl-v1-1", "adl-v1-2", "adl-v1-3"), credential.instances.map { it.instanceId })
+            assertEquals("ADL achievement", credential.face?.name)
+            assertEquals(WalletRecordValueCapture.SEALED, credential.claims.capture)
+            assertEquals(setOf("assessment_result", "level", "student_number"), credential.claims.claims.map { it.path.single() }.toSet())
+            assertEquals("Assessment result", credential.claims.claims.first { it.path == listOf("assessment_result") }.label)
+            assertTrue(credential.claims.sealedValues!!.isNotBlank())
+            assertTrue("Passed with distinction" !in WalletRecordChainHasher.canonical(record), "claim values must not be stored in the clear")
+
+            val opened = snapshotter.open(UNIT, record.recordId, credential).getOrThrow()
+            assertEquals(ADL_VALUES, opened)
+            // The envelope is bound to its record: opening it under another record fails.
+            assertTrue(snapshotter.open(UNIT, "interaction:other", credential).isErr)
+
+            val contact = parties.get(UNIT, "kw1c").getOrThrow()!!
+            assertEquals(setOf(WalletCounterpartyRole.ISSUER), contact.roles)
+            assertTrue(contact.sources.any { it.kind == WalletPartySourceKind.FEDERATION_ENTITY_METADATA && it.vouchedBy == "IedereenZorgt" })
+            assertTrue(contact.identifiers.any { it.type == WalletPartyIdentifierTypes.FEDERATION_ENTITY && it.value == "https://kw1c.example" })
+
+            // A second terminal save of the same session does not write a second record.
+            assertEquals(sealed.seal, writer.interactionEnded(receiveState("receive-1")).getOrThrow()!!.seal)
+        }
+
+    @Test
+    fun aPresentationRecordsTheInstanceDisclosedClaimsPurposeAndCertificate() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = (1..2).map { instance("adl", "adl-v1-$it", "receive-1") }))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            val presented = credentials.records.getValue("adl").let { record ->
+                record.copy(instances = listOf(instance("adl", "adl-v1-1", "receive-1", presentedIn = "share-1"), record.instances[1]))
+            }
+            credentials.putCredential(UNIT, presented)
+            clock.advance(60)
+
+            val record = writer.interactionEnded(shareState("share-1", WalletInteractionStatus.Completed)).getOrThrow()!!.record
+
+            assertEquals(WalletInteractionRecordKind.SHARED, record.kind)
+            assertEquals(WalletRecordOutcome.DELIVERED, record.outcome)
+            assertEquals(WalletRecordEntryKind.QR_CODE, record.entry?.kind)
+            assertEquals("Recognition of prior learning", record.purpose?.text)
+            assertEquals(listOf(interactionRecordId("receive-1")), record.references.previousRecordIds)
+            val credential = record.credentials.single()
+            assertEquals(listOf("adl-v1-1"), credential.instances.map { it.instanceId })
+            assertEquals(listOf(listOf("assessment_result"), listOf("level")), credential.claims.claims.map { it.path })
+            assertEquals(
+                mapOf("assessment_result" to JsonPrimitive("Passed with distinction"), "level" to JsonPrimitive("Niveau 3")),
+                snapshotter.open(UNIT, record.recordId, credential).getOrThrow(),
+            )
+            assertEquals("x509_san_dns:verifier.example", record.technical.clientId)
+            assertEquals(listOf("adl"), record.technical.queryIds)
+
+            val contact = WalletContactResolver.resolve(parties.get(UNIT, "brabantzorg").getOrThrow()!!)
+            // The certificate is vouched for by its CA and wins over the self-declared client name.
+            assertEquals("Sphereon ID Tech", contact.displayName?.value)
+            assertEquals(WalletPartySourceKind.X509_CERTIFICATE, contact.displayName?.source)
+            assertEquals("https://brabantzorg.example/privacy-wallet", contact.privacyPolicy?.value)
+            assertEquals(false, contact.privacyPolicy?.vouched)
+            assertEquals("Amsterdam, North Holland, NL", contact.locations.single().value)
+            assertEquals("https://brabantzorg.example/logo.svg", contact.logo.uri)
+            assertEquals(WalletPartySourceKind.CLIENT_METADATA, contact.logo.source)
+            assertTrue(contact.identifiers.any { it.type == WalletPartyIdentifierTypes.X509 && it.value == certificateThumbprint(TEST_CERTIFICATE) })
+
+            val card = WalletCardHistoryProjector.project(UNIT, "adl", records.collect(WalletInteractionRecordQuery(UNIT, credentialRecordId = "adl", order = WalletRecordOrder.OLDEST_FIRST, limit = 50)).getOrThrow())!!
+            val version = card.versions.single()
+            assertEquals(WalletCardInstanceState.USED, version.instances.first { it.instanceId == "adl-v1-1" }.state)
+            assertEquals(WalletCardInstanceState.AVAILABLE, version.instances.first { it.instanceId == "adl-v1-2" }.state)
+            assertEquals("brabantzorg", card.relyingParties.single().partyId)
+            assertEquals("adl-v1-1", card.relyingParties.single().instanceId)
+        }
+
+    @Test
+    fun aDeclinedRequestKeepsWhatWasAskedButNoValues() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1"))))
+
+            val record = writer.interactionEnded(shareState("share-2", WalletInteractionStatus.Cancelled, selected = false)).getOrThrow()!!.record
+
+            assertEquals(WalletInteractionRecordKind.DECLINED, record.kind)
+            assertEquals(WalletRecordOutcome.DECLINED, record.outcome)
+            val credential = record.credentials.single()
+            assertTrue(credential.instances.isEmpty())
+            assertEquals(WalletRecordValueCapture.NOT_CAPTURED, credential.claims.capture)
+            assertEquals(2, credential.claims.claims.size)
+        }
+
+    @Test
+    fun lifecycleEventsBuildVersionsAndInstancesAndSurviveDeletion() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = (1..2).map { instance("adl", "adl-v1-$it", "receive-1") }))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            clock.advance(10)
+            credentials.putCredential(UNIT, credentials.records.getValue("adl").let { it.copy(instances = it.instances + instance("adl", "adl-v2-1", "refresh-1")) })
+            val refresh = writer.interactionEnded(receiveState("refresh-1")).getOrThrow()!!.record
+            assertEquals(WalletInteractionRecordKind.REFRESHED, refresh.kind)
+            assertEquals(listOf(interactionRecordId("receive-1")), refresh.references.previousRecordIds)
+
+            clock.advance(10)
+            val statusResolver =
+                object : WalletCredentialStatusResolver {
+                    override suspend fun resolve(
+                        record: CredentialRecord,
+                        instance: CredentialInstance,
+                    ): IdkResult<WalletCredentialStatusObservation?, IdkError> =
+                        Ok(WalletCredentialStatusObservation(WalletCredentialStatusValue.REVOKED, "https://kw1c.example/status/1", 7))
+                }
+            val check = CredentialStatusScheduledCheck(credentials, statusResolver, records, writer, clock)
+            val run = check.run(UNIT).getOrThrow()
+            assertEquals(1, run.recordIds.size)
+            // The same status is not recorded twice.
+            assertTrue(check.run(UNIT).getOrThrow().recordIds.isEmpty())
+
+            clock.advance(10)
+            val envelope = credentials.getCredentialEnvelope(UNIT, "adl").getOrThrow()!!
+            val deletion =
+                writer.recordDeletion(envelope, WalletRecordApprover(principal = "marieke", displayName = "Marieke Bos"), clock.now().epochSeconds).getOrThrow()
+            assertEquals(WalletInteractionRecordKind.DELETED, deletion.record.kind)
+            assertEquals("kw1c", deletion.record.partyId)
+            credentials.deleteCredential(UNIT, "adl").getOrThrow()
+
+            val card =
+                WalletCardHistoryProjector.project(
+                    UNIT,
+                    "adl",
+                    records.collect(WalletInteractionRecordQuery(UNIT, credentialRecordId = "adl", order = WalletRecordOrder.OLDEST_FIRST, limit = 50)).getOrThrow(),
+                )!!
+            assertTrue(card.deleted)
+            assertEquals("ADL achievement", card.face?.name)
+            assertEquals(listOf(2, 1), card.versions.map { it.number })
+            assertTrue(card.versions.all { it.state == WalletCardVersionState.DELETED })
+            assertEquals(WalletCredentialStatusValue.REVOKED, card.versions.first().status)
+            assertEquals(interactionRecordId("receive-1"), card.versions.last().versionId)
+            assertEquals(interactionRecordId("refresh-1"), card.versions.last().replacedByVersionId)
+            assertTrue(card.versions.flatMap { it.instances }.all { it.state == WalletCardInstanceState.DELETED })
+            assertTrue(records.verify(UNIT).getOrThrow().intact)
+        }
+
+    @Test
+    fun theStatusCheckRecordsExpiryOnce() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1", validUntil = Instant.fromEpochSeconds(1_793_000_050)))))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            clock.advance(100)
+            val check = CredentialStatusScheduledCheck(credentials, noStatus, records, writer, clock)
+
+            val first = check.run(UNIT).getOrThrow()
+            val second = check.run(UNIT).getOrThrow()
+
+            assertEquals(1, first.recordIds.size)
+            assertTrue(second.recordIds.isEmpty())
+            val expired = records.get(UNIT, first.recordIds.single()).getOrThrow()!!.record
+            assertEquals(WalletInteractionRecordKind.EXPIRED, expired.kind)
+            assertEquals(1_793_000_050, expired.occurredAtEpochSeconds)
+        }
+
+    private val noStatus =
+        object : WalletCredentialStatusResolver {
+            override suspend fun resolve(
+                record: CredentialRecord,
+                instance: CredentialInstance,
+            ): IdkResult<WalletCredentialStatusObservation?, IdkError> = Ok(null)
+        }
+
+    @Test
+    fun aNewVersionThatReplacedTheOldInstancesIsARefresh() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1"))))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            clock.advance(10)
+            // The store kept only the new instance of the same credential record.
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v2-1", "refresh-1"))))
+
+            val refresh = writer.interactionEnded(receiveState("refresh-1")).getOrThrow()!!.record
+
+            assertEquals(WalletInteractionRecordKind.REFRESHED, refresh.kind)
+            assertEquals(listOf(interactionRecordId("receive-1")), refresh.references.previousRecordIds)
+        }
+
+    @Test
+    fun aNewVersionUnderANewRecordLinksToTheRecordItReplaced() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1"))))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            clock.advance(10)
+            // The issuer's new version replaced the old record: same issuer, configuration and subject.
+            credentials.records.remove("adl")
+            credentials.putCredential(UNIT, adlRecord(id = "adl-2", instances = listOf(instance("adl-2", "adl-v2-1", "refresh-1"))))
+
+            val refresh = writer.interactionEnded(receiveState("refresh-1", credentialId = "adl-2")).getOrThrow()!!.record
+
+            assertEquals(WalletInteractionRecordKind.REFRESHED, refresh.kind)
+            assertEquals(listOf(interactionRecordId("receive-1")), refresh.references.previousRecordIds)
+            assertNotNull(refresh.credentials.single().lineage)
+        }
+
+    @Test
+    fun aCardForAnotherSubjectOrAfterADeletionIsNotARefresh() =
+        runTest {
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1"))))
+            writer.interactionEnded(receiveState("receive-1")).getOrThrow()
+            clock.advance(10)
+            val envelope = credentials.getCredentialEnvelope(UNIT, "adl").getOrThrow()!!
+            writer.recordDeletion(envelope, WalletRecordApprover(principal = "marieke"), clock.now().epochSeconds).getOrThrow()
+            credentials.deleteCredential(UNIT, "adl").getOrThrow()
+            clock.advance(10)
+            credentials.putCredential(UNIT, adlRecord(id = "adl-2", instances = listOf(instance("adl-2", "adl-v2-1", "receive-2"))))
+
+            val afterDeletion = writer.interactionEnded(receiveState("receive-2", credentialId = "adl-2")).getOrThrow()!!.record
+            assertEquals(WalletInteractionRecordKind.RECEIVED, afterDeletion.kind)
+
+            clock.advance(10)
+            credentials.putCredential(UNIT, adlRecord(id = "adl-3", instances = listOf(instance("adl-3", "adl-v3-1", "receive-3")), subject = "did:example:other"))
+            val otherSubject = writer.interactionEnded(receiveState("receive-3", credentialId = "adl-3")).getOrThrow()!!.record
+            assertEquals(WalletInteractionRecordKind.RECEIVED, otherSubject.kind)
+        }
+
+    private fun receiveState(
+        sessionId: String,
+        credentialId: String = "adl",
+    ): WalletInteractionState {
+        val issuer =
+            WalletCounterpartySummary(
+                role = WalletCounterpartyRole.ISSUER,
+                identifier = "https://kw1c.example/oid4vci",
+                displayName = "KW1C",
+                displayNameSource = WalletAttributeSource(WalletAttributeSourceKind.SELF_ASSERTED),
+                logoUri = "https://kw1c.example/logo.svg",
+                partyId = "kw1c",
+            )
+        return WalletInteractionState(
+            sessionId = WalletInteractionSessionId(sessionId),
+            walletUnitId = UNIT,
+            status = WalletInteractionStatus.Completed,
+            flowKind = WalletInteractionFlowKind.CredentialReceive,
+            protocol = WalletProtocol.OID4VCI,
+            entryPoint = WalletEntryPointSummary(WalletEntryPointKind.HTTPS_LINK, scheme = "https"),
+            counterparty = issuer,
+            trust =
+                WalletCounterpartyTrustSummary(
+                    counterparty = issuer,
+                    status = WalletTrustStatus.TRUSTED,
+                    sources = listOf(WalletTrustSource(WalletTrustSourceType.OPENID_FEDERATION, "https://iedereenzorgt.example")),
+                    trustChain =
+                        WalletTrustChain(
+                            hops =
+                                listOf(
+                                    WalletTrustChainHop("https://kw1c.example", WalletTrustChainHopPosition.LEAF, "KW1C", assertedBy = "IedereenZorgt"),
+                                    WalletTrustChainHop("https://iedereenzorgt.example", WalletTrustChainHopPosition.ANCHOR, "IedereenZorgt"),
+                                ),
+                            links = WalletTrustChainLinks.VERIFIED,
+                            trustMarks = listOf("Erkende onderwijsinstelling"),
+                        ),
+                    organisation =
+                        WalletCounterpartyOrganisation(
+                            name = "Koning Willem I College",
+                            website = "https://www.kw1c.example",
+                            contacts = listOf("diplomas@kw1c.example"),
+                            attestedBy = "IedereenZorgt",
+                        ),
+                ),
+            receivedCredentialPreview = listOf(WalletCredentialPreview(id = credentialId, name = "ADL achievement")),
+            terminal = true,
+        )
+    }
+
+    private fun shareState(
+        sessionId: String,
+        status: WalletInteractionStatus,
+        selected: Boolean = true,
+    ): WalletInteractionState {
+        val verifier =
+            WalletCounterpartySummary(
+                role = WalletCounterpartyRole.VERIFIER,
+                identifier = "x509_san_dns:verifier.example",
+                displayName = "BrabantZorg verifier",
+                displayNameSource = WalletAttributeSource(WalletAttributeSourceKind.SELF_ASSERTED),
+                logoUri = "https://brabantzorg.example/logo.svg",
+                partyId = "brabantzorg",
+                metadata = mapOf("client_id_scheme" to "X509_SAN_DNS", "response_uri" to "https://brabantzorg.example/response"),
+                detail =
+                    WalletCounterpartyDetail(
+                        privacyPolicyUri = WalletAttributedString("https://brabantzorg.example/privacy-wallet", WalletAttributeSource(WalletAttributeSourceKind.SELF_ASSERTED)),
+                    ),
+            )
+        val claims = listOf(WalletRequestedClaim(listOf(JsonPrimitive("assessment_result"))), WalletRequestedClaim(listOf(JsonPrimitive("level"))))
+        return WalletInteractionState(
+            sessionId = WalletInteractionSessionId(sessionId),
+            walletUnitId = UNIT,
+            status = status,
+            flowKind = WalletInteractionFlowKind.CredentialPresent,
+            protocol = WalletProtocol.OID4VP,
+            entryPoint = WalletEntryPointSummary(WalletEntryPointKind.RAW_QR, scheme = "openid4vp"),
+            counterparty = verifier,
+            trust =
+                WalletCounterpartyTrustSummary(
+                    counterparty = verifier,
+                    status = WalletTrustStatus.TRUSTED,
+                    sources = listOf(WalletTrustSource(WalletTrustSourceType.X509, "verifier.example")),
+                    clientAuthentication =
+                        WalletCounterpartyClientAuthentication(
+                            scheme = WalletCounterpartyClientAuthentication.SCHEME_X509_SAN_DNS,
+                            identifier = "verifier.example",
+                            certificateChain = listOf(TEST_CERTIFICATE),
+                        ),
+                ),
+            credentialSelection =
+                WalletCredentialSelectionRequest(
+                    requirements =
+                        listOf(
+                            WalletCredentialRequirement(
+                                id = "adl",
+                                candidateCredentialIds = listOf("adl"),
+                                requestedClaims = claims,
+                                candidateDisclosures = listOf(WalletCandidateDisclosure("adl", claims)),
+                            ),
+                        ),
+                    satisfiable = true,
+                    purpose =
+                        WalletRegisteredPurpose(
+                            intendedUseIdentifier = "rpl",
+                            purpose = listOf(WalletMultiLangString("en", "Recognition of prior learning")),
+                            source = WalletAttributeSource(WalletAttributeSourceKind.REGISTRAR_REGISTERED, authority = "Registrar"),
+                        ),
+                ),
+            disclosure = WalletDisclosureSummary(verifier = verifier, selectedCredentialIds = if (selected) listOf("adl") else emptyList()),
+            terminal = true,
+        )
+    }
+}

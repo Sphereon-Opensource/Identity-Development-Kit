@@ -151,7 +151,7 @@ internal class NoOpContextConfig(
     override val tenant: TenantConfigService get() = throw NotImplementedError("not needed for pipeline tests")
     override val principal: PrincipalConfigService get() = throw NotImplementedError("not needed for pipeline tests")
 
-    override fun conf(level: ConfigLevel): ConfigService = throw NotImplementedError("not needed for pipeline tests")
+    override fun conf(level: ConfigLevel): ConfigService = app
 }
 
 internal class TestSessionExecution(
@@ -251,6 +251,7 @@ internal class NoOpOfferStore : CredentialOfferStore {
 /** Minimal AS bridge for tests that do not exercise the bridge layer. */
 internal class NoOpAsBridge : Oid4vciAuthorizationServerBridge {
     var lastRegisterPreAuthCodeArgs: RegisterPreAuthCodeArgs? = null
+    var validatedTokenContext: ValidatedTokenContext? = null
 
     override suspend fun registerPreAuthorizedCode(args: RegisterPreAuthCodeArgs): IdkResult<RegisteredPreAuthCode, IdkError> {
         lastRegisterPreAuthCodeArgs = args
@@ -262,7 +263,8 @@ internal class NoOpAsBridge : Oid4vciAuthorizationServerBridge {
 
     override suspend fun consumePreAuthorizedCode(args: ConsumePreAuthCodeArgs): IdkResult<ConsumedPreAuthCode, IdkError> = throw UnsupportedOperationException("not used in support fakes")
 
-    override suspend fun validateAccessToken(args: ValidateAccessTokenArgs): IdkResult<ValidatedTokenContext, IdkError> = throw UnsupportedOperationException("not used in support fakes")
+    override suspend fun validateAccessToken(args: ValidateAccessTokenArgs): IdkResult<ValidatedTokenContext, IdkError> =
+        validatedTokenContext?.let { Ok(it) } ?: throw UnsupportedOperationException("not used in support fakes")
 
     override suspend fun augmentAsMetadata(args: AugmentAsMetadataArgs): IdkResult<JsonObject, IdkError> = throw UnsupportedOperationException("not used in support fakes")
 }

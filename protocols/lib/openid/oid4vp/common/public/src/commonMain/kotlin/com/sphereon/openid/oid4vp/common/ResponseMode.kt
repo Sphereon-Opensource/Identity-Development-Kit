@@ -99,17 +99,17 @@ enum class ResponseMode(
      * Used when the verifier is the issuer itself and the presentation is part of an
      * authorization round-trip rather than a standalone verification flow.
      */
-    @SerialName("iae_post")
-    IAE_POST("iae_post"),
+    @SerialName("ia_post")
+    IAE_POST("ia_post"),
 
     /**
      * IAE POST JWT response mode
      *
-     * Same as iae_post, but the response parameters are JWT-secured (JARM).
+     * Same as ia_post, but the response parameters are JWT-secured (JARM).
      * Provides additional privacy protection for the VP token in IAE flows.
      */
-    @SerialName("iae_post.jwt")
-    IAE_POST_JWT("iae_post.jwt"),
+    @SerialName("ia_post.jwt")
+    IAE_POST_JWT("ia_post.jwt"),
     ;
 
     companion object {

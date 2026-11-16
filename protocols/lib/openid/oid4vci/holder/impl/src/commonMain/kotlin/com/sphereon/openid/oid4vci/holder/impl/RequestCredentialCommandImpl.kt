@@ -196,6 +196,7 @@ class RequestCredentialCommandImpl(
                             )
                         }
                     log.debug("Successfully received credential response (status: ${response.status.value})")
+                    applied.responseBodySink?.accept(plaintextBody)
                     Ok(credentialResponse)
                 }
 

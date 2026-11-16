@@ -40,7 +40,7 @@ import kotlinx.serialization.json.JsonObject
  *     clientId("wallet-app")
  *     redirectUri("https://wallet.example.com/callback")
  *
- *     interactionTypes(IaeInteractionType.OPENID4VP_PRESENTATION, IaeInteractionType.REDIRECT_TO_WEB)
+ *     interactionTypes(IaeInteractionType.OPENID4VP_PRESENTATION, IaeInteractionType.AUTH_VIA_WEB)
  *
  *     pkce {
  *         codeChallenge("E9Melhoa2...")
@@ -125,7 +125,7 @@ class InitiateIaeArgsBuilder {
      * Configure PKCE via the [PkceBuilder] DSL.
      *
      * Sets both [codeChallenge] and [codeChallengeMethod] in one block.
-     * Required when [IaeInteractionType.REDIRECT_TO_WEB] is among the supported types.
+     * Required when [IaeInteractionType.AUTH_VIA_WEB] is among the supported types.
      */
     fun pkce(builder: PkceBuilder.() -> Unit) {
         val pkce = PkceBuilder().apply(builder).build()
@@ -190,7 +190,7 @@ class InitiateIaeArgsBuilder {
  * Builder for [FollowUpIaeArgs].
  *
  * Either [vpResponse] (for an openid4vp_presentation follow-up) or
- * [codeVerifier] (for a redirect_to_web follow-up) should be set,
+ * [codeVerifier] (for an auth_via_web follow-up) should be set,
  * but the spec allows both to be absent in edge cases.
  */
 @Oid4vciDsl
@@ -199,10 +199,20 @@ class FollowUpIaeArgsBuilder {
     private var authSession: String? = null
     private var openid4vpResponse: JsonObject? = null
     private var codeVerifier: String? = null
+    private var interactionTypeUrns: List<String>? = null
 
     /** URL of the AS IAE endpoint (POST /iae). */
     fun iaeEndpoint(url: String) {
         iaeEndpoint = url
+    }
+
+    /**
+     * The interaction types the wallet offered in the initial request. A follow-up response that
+     * requires any other `interaction_type_required` makes the holder abort the flow.
+     */
+    fun interactionTypes(vararg types: IaeInteractionType) {
+        require(types.isNotEmpty()) { "At least one interaction type must be provided" }
+        interactionTypeUrns = types.map { it.urn }
     }
 
     /**
@@ -226,7 +236,7 @@ class FollowUpIaeArgsBuilder {
     /**
      * Set the PKCE code_verifier.
      *
-     * Supplied when responding to a [IaeInteractionType.REDIRECT_TO_WEB] challenge,
+     * Supplied when responding to an [IaeInteractionType.AUTH_VIA_WEB] challenge,
      * if PKCE verification is performed inline at the IAE endpoint (rather than deferred
      * to the token endpoint).
      */
@@ -240,5 +250,6 @@ class FollowUpIaeArgsBuilder {
             authSession = requireNotNull(authSession) { "authSession must be set" },
             openid4vpResponse = openid4vpResponse,
             codeVerifier = codeVerifier,
+            interactionTypesSupported = interactionTypeUrns,
         )
 }

@@ -14,6 +14,8 @@ import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
 import com.sphereon.openid.oid4vci.common.model.CredentialOffer
 import com.sphereon.openid.oid4vci.common.model.CredentialRequestProofs
 import com.sphereon.openid.oid4vci.common.model.CredentialResponse
+import com.sphereon.openid.oid4vci.common.model.Oid4vciInteractionTypes
+import com.sphereon.openid.oid4vci.holder.ReceivedCredentialResponse
 import com.sphereon.openid.oid4vci.holder.CredentialRequestProofPreparationRequest
 import com.sphereon.openid.oid4vci.holder.PreparedCredentialRequestProof
 import com.sphereon.openid.oid4vci.holder.PreparedCredentialRequestProofBatch
@@ -63,6 +65,8 @@ import com.sphereon.wallet.interaction.WalletNestedPresentationExecutionResult
 import com.sphereon.wallet.interaction.WalletNestedPresentationExecutor
 import com.sphereon.wallet.interaction.WalletNestedPresentationRequest
 import com.sphereon.wallet.interaction.WalletProtocol
+import com.sphereon.wallet.unit.attestation.AuthenticateWalletOid4vciClientArgs
+import com.sphereon.wallet.unit.attestation.CreateWalletOid4vciDpopProofArgs
 import com.sphereon.wallet.unit.SecureComponentUsage
 import com.sphereon.wallet.unit.WalletProviderAttestationSignerRef
 import com.sphereon.wallet.wsca.Wsca
@@ -81,6 +85,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
+import dev.whyoleg.cryptography.random.CryptographyRandom
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
@@ -102,6 +107,13 @@ data class Oid4vciHolderIssuanceOptions(
     val iaeCodeChallenge: String? = null,
     val iaeCodeChallengeMethod: String? = null,
     val haipTokenProofs: Oid4vciHaipTokenProofOptions? = null,
+    /** Server-owned OAuth profile selected after validated authorization-server discovery. */
+    val managedClientProfileId: String? = null,
+    val managedClientAuthentication: Boolean = false,
+    val managedClientWalletAccountId: String? = null,
+    val managedClientOperationBinding: String? = null,
+    val managedClientAuthorizationServerIssuer: String? = null,
+    val managedClientAttestationChallenge: String? = null,
 )
 
 private data class CredentialRequestEncryptionSelection(
@@ -124,6 +136,7 @@ internal data class Oid4vciCredentialRequestTarget(
  */
 object Oid4vciInteractionLaunchAttributes {
     const val SIGNING_ALGORITHM: String = "oid4vci.signing.algorithm"
+    const val MANAGED_CLIENT_PROFILE_REF: String = "oid4vci.managed.client.profile.ref"
     const val CLIENT_ID: String = "oid4vci.client.id"
     const val CLIENT_AUTHENTICATION_METHOD: String = com.sphereon.wallet.interaction.CapturedInteractionLaunchAttributes.OID4VCI_CLIENT_AUTHENTICATION_METHOD
     const val DPOP_ENABLED: String = com.sphereon.wallet.interaction.CapturedInteractionLaunchAttributes.OID4VCI_DPOP_ENABLED
@@ -181,6 +194,7 @@ fun Oid4vciHolderIssuanceOptions.withLaunchAttributes(attributes: Map<String, St
         } ?: fallback
 
     return copy(
+        managedClientProfileId = value(Oid4vciInteractionLaunchAttributes.MANAGED_CLIENT_PROFILE_REF) ?: managedClientProfileId,
         signingAlgorithm = value(Oid4vciInteractionLaunchAttributes.SIGNING_ALGORITHM) ?: signingAlgorithm,
         clientId = value(Oid4vciInteractionLaunchAttributes.CLIENT_ID) ?: clientId,
         clientAuthenticationMethod =
@@ -248,7 +262,29 @@ data class Oid4vciTokenEndpointProofs(
             "attest_jwt_client_auth must use clientAttestationJwt/clientAttestationPopJwt headers in OID4VCI token proofs"
         }
     }
+
+    /**
+     * True when these proofs authenticate the wallet as a client at the token endpoint (attestation-based client
+     * authentication or a client credential). A bare `client_id` is not authentication.
+     */
+    fun authenticatesClient(): Boolean =
+        clientAttestationJwt != null ||
+            (
+                clientAuthentication != null &&
+                    clientAuthentication !is ClientAuthenticationConfig.None &&
+                    clientAuthentication != ClientAuthenticationConfig.Anonymous
+            )
 }
+
+/**
+ * The `iss` of the credential-request proofs for [token]. OID4VCI 1.0 appendix F.1: `iss` MUST be omitted when the
+ * access token was obtained through anonymous access to the token endpoint in the pre-authorized code flow, even when
+ * the wallet sent a `client_id` there. Otherwise it is the wallet's [clientId].
+ */
+internal fun proofIssuer(
+    clientId: String?,
+    token: Oid4vciPrivateSessionState.TokenLeg,
+): String? = clientId.takeUnless { token.anonymousPreAuthorizedAccess }
 
 interface Oid4vciIssuanceOptionsProvider {
     /**
@@ -263,6 +299,15 @@ interface Oid4vciIssuanceOptionsProvider {
         /** Existing aliases for reissuance/refresh; providers must not mint replacements. */
         existingHolderKeyAliases: List<String> = emptyList(),
     ): Oid4vciHolderIssuanceOptions
+
+    /** Resolves authoritative client identity only after native AS metadata validation. */
+    suspend fun afterAuthorizationServerDiscovery(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        options: Oid4vciHolderIssuanceOptions,
+        authorizationServer: ResolvedAuthorizationServer,
+    ): Oid4vciHolderIssuanceOptions = options
 
     /**
      * Returns the holder proof key aliases for the credential request, creating them when
@@ -303,6 +348,21 @@ class SecureComponentOid4vciTokenEndpointProofsProvider(
     private val secureComponentCryptoSurface: Wsca by lazy { secureComponentCryptoSurfaceProvider() }
 
     override suspend fun dpopProof(request: Oid4vciDpopProofRequest): IdkResult<String?, IdkError> {
+        request.options.managedClientProfileId?.let { profileId ->
+            val account = request.options.managedClientWalletAccountId
+                ?: return Err(IdkError.INVALID_STATE(message = "Managed OAuth account is unavailable"))
+            val issuer = request.options.managedClientAuthorizationServerIssuer
+                ?: return Err(IdkError.INVALID_STATE(message = "Managed OAuth authorization server is unavailable"))
+            return secureComponentCryptoSurface.createOid4vciDpopProof(CreateWalletOid4vciDpopProofArgs(
+                walletUnitId = request.context.walletUnitId, walletAccountId = account,
+                authorizationServerIssuer = issuer, profileId = profileId,
+                operationBinding = requireNotNull(request.options.managedClientOperationBinding),
+                interactionSessionId = request.context.sessionId.value,
+                credentialIssuer = request.resolvedOffer.issuerMetadata.credentialIssuer, httpMethod = request.httpMethod,
+                httpUrl = request.httpUrl, nonce = request.nonce, accessToken = request.accessToken,
+            )).map { it.proofJwt }
+        }
+
         val haip = request.options.haipTokenProofs
         if (haip == null && !request.options.dpopEnabled) return Ok(null)
         val clientInstanceKey =
@@ -330,6 +390,27 @@ class SecureComponentOid4vciTokenEndpointProofsProvider(
     }
 
     override suspend fun proofs(request: Oid4vciTokenEndpointProofRequest): IdkResult<Oid4vciTokenEndpointProofs, IdkError> {
+        request.options.managedClientProfileId?.let { profileId ->
+            val account = request.options.managedClientWalletAccountId
+                ?: return Err(IdkError.INVALID_STATE(message = "Managed OAuth account is unavailable"))
+            val issuer = request.options.managedClientAuthorizationServerIssuer
+                ?: return Err(IdkError.INVALID_STATE(message = "Managed OAuth authorization server is unavailable"))
+            if (issuer != request.authorizationServerIssuer) return Err(IdkError.FORBIDDEN_ERROR(message = "Managed OAuth authorization server mismatch"))
+            val auth = secureComponentCryptoSurface.authenticateOid4vciClient(AuthenticateWalletOid4vciClientArgs(
+                walletUnitId = request.context.walletUnitId, walletAccountId = account,
+                authorizationServerIssuer = issuer, profileId = profileId,
+                operationBinding = requireNotNull(request.options.managedClientOperationBinding), endpoint = request.tokenEndpoint,
+                interactionSessionId = request.context.sessionId.value,
+                credentialIssuer = request.resolvedOffer.issuerMetadata.credentialIssuer,
+                challenge = request.options.managedClientAttestationChallenge,
+            )).getOrElse { return Err(it) }
+            if (auth.clientId != request.options.clientId) return Err(IdkError.FORBIDDEN_ERROR(message = "Managed OAuth client identity mismatch"))
+            val dpop = dpopProof(Oid4vciDpopProofRequest(request.context, request.state, request.resolvedOffer,
+                request.options, "POST", request.tokenEndpoint, request.nonce)).getOrElse { return Err(it) }
+            return Ok(Oid4vciTokenEndpointProofs(dpopProofJwt = dpop,
+                clientAttestationJwt = auth.clientAttestationJwt, clientAttestationPopJwt = auth.clientAttestationPopJwt))
+        }
+
         val haip = request.options.haipTokenProofs
         if (haip == null) return finalProfileProofs(request)
         val clientId =
@@ -557,16 +638,39 @@ class HolderServiceOid4vciCredentialRequestProofProvider(
         holder.finalizeCredentialRequestProofs(prepared)
 }
 
+/** The legacy token transport sends no client identity when authentication is absent. */
+internal fun ClientAuthenticationConfig?.credentialProofClientId(): String? =
+    when (this) {
+        null, ClientAuthenticationConfig.Anonymous -> null
+        is ClientAuthenticationConfig.Basic -> credentials.clientId
+        is ClientAuthenticationConfig.Post -> credentials.clientId
+        is ClientAuthenticationConfig.SecretJwt -> assertion.clientId
+        is ClientAuthenticationConfig.PrivateKeyJwt -> assertion.clientId
+        is ClientAuthenticationConfig.None -> clientId
+        is ClientAuthenticationConfig.MutualTls -> clientId
+        // Token endpoint proofs carry attestation headers separately, not this configuration.
+        is ClientAuthenticationConfig.AttestationJwt -> null
+    }?.takeIf(String::isNotBlank)
+
 private fun requireOperationBinding(options: Oid4vciHolderIssuanceOptions): String =
     options.operationBinding?.takeIf { it.isNotBlank() }
         ?: error("OID4VCI secure-component operation requires attended authorization binding")
 
 interface Oid4vciCredentialResponseReceiver {
+    /**
+     * Stores the credentials of [credentialResponse].
+     *
+     * [credentialResponseText] is the issuer's exact Credential Response text that [credentialResponse]
+     * was parsed from (the HTTP body, or the decrypted JWE plaintext of an encrypted response). An
+     * `ldp_vc` credential is a JSON object, so its exact bytes exist only in that text; a receiver that
+     * must store the issuer's bytes refuses `ldp_vc` credentials when the text is absent.
+     */
     suspend fun receiveCredentialResponse(
         context: WalletInteractionContext,
         state: WalletInteractionState,
         resolvedOffer: ResolvedCredentialOffer,
         credentialResponse: CredentialResponse,
+        credentialResponseText: String? = null,
     ): List<WalletCredentialPreview>
 }
 
@@ -658,21 +762,23 @@ class Oid4vciHolderIssuanceExecutor(
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_offer_resolve_failed", resolved.error)
         }
 
-        val options =
+        val initialOptions =
             try {
-                optionsProvider.options(context, state, resolved.value)
+                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
                 return optionsUnavailable(WalletInteractionFailureCodes.OID4VCI_OPTIONS_UNAVAILABLE, "wallet.interaction.error.oid4vci_options_unavailable", cause)
             }
 
+        val options = initialOptions
+
         sessionState.unfinishedIssuedToken()?.let { token ->
             return requestCredentialWithIssuedToken(
                 context = context,
                 state = state,
                 resolvedOffer = resolved.value,
-                options = options,
+                options = options.withHolderKeysProvisionedBeforeRedemption(sessionState),
                 clientId = sessionState.authorization?.clientId ?: sessionState.iae?.clientId ?: options.clientId,
                 token = token,
                 dpopProofFailureRetryable = sessionState.iae != null,
@@ -689,11 +795,19 @@ class Oid4vciHolderIssuanceExecutor(
             return buildAuthorizationRequest(context, state, resolved.value, options)
         }
 
+        // The pre-authorized code is single use (OID4VCI 1.0 section 4.1.1). The holder keys exist
+        // before it is redeemed, so a key failure leaves the offer unspent and genuinely retryable.
+        val keyedOptions =
+            provisionHolderKeysBeforeRedemption(context, state, options).getOrElse { return holderKeysBeforeRedemptionFailure(it) }
+
         val authorizationServer = holder.selectAuthorizationServer(resolved.value.issuerMetadata, preAuthorizedGrant.authorizationServer)
         if (authorizationServer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_SERVER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_authorization_server_resolve_failed", authorizationServer.error)
         }
-        val challengedOptions = options.withAttestationChallenge(authorizationServer.value).getOrElse {
+        val authoritativeOptions = afterDiscovery(context, state, resolved.value, options, authorizationServer.value).getOrElse {
+            return failed(WalletInteractionFailureCodes.OID4VCI_OPTIONS_UNAVAILABLE, "wallet.interaction.error.oid4vci_options_unavailable", it)
+        }
+        val challengedOptions = authoritativeOptions.withAttestationChallenge(authorizationServer.value).getOrElse {
             return failed(WalletInteractionFailureCodes.OID4VCI_ATTESTATION_CHALLENGE_FAILED, "wallet.interaction.error.oid4vci_attestation_challenge_failed", it)
         }
         val tokenEndpoint = authorizationServer.value.tokenEndpoint
@@ -711,8 +825,8 @@ class Oid4vciHolderIssuanceExecutor(
                 authorizationServerIssuer = authorizationServer.value.issuer,
                 preAuthorizedCode = preAuthorizedGrant.preAuthorizedCode,
                 txCode = sessionState.txCode,
-                clientId = options.clientId,
-                redirectUri = options.redirectUri,
+                clientId = challengedOptions.clientId,
+                redirectUri = challengedOptions.redirectUri,
                 dpopProofJwt = tokenProofs.dpopProofJwt,
                 clientAttestationJwt = tokenProofs.clientAttestationJwt,
                 clientAttestationPopJwt = tokenProofs.clientAttestationPopJwt,
@@ -733,14 +847,16 @@ class Oid4vciHolderIssuanceExecutor(
                 authorizationDetails = token.value.authorizationDetails,
                 accessTokenReceivedAtEpochSeconds = Clock.System.now().epochSeconds,
                 accessTokenExpiresInSeconds = token.value.expiresIn,
+                anonymousPreAuthorizedAccess = !tokenProofs.authenticatesClient(),
             )
         context.updateOid4vciState { it.copy(txCodeRejections = 0, tokens = issuedToken) }
         return requestCredentialWithIssuedToken(
             context = context,
             state = state,
             resolvedOffer = resolved.value,
-            options = options,
-            clientId = options.clientId,
+            options = keyedOptions,
+            // The client identity used at the token endpoint; a managed client profile selects it after discovery.
+            clientId = challengedOptions.clientId,
             token = issuedToken,
             dpopProofFailureRetryable = false,
         )
@@ -748,11 +864,74 @@ class Oid4vciHolderIssuanceExecutor(
 
     /**
      * The access token of an exchange whose credential request never reached the proof stage, for
-     * example because holder key provisioning failed. The grant behind it is spent, so a retry
+     * example because the proof nonce could not be fetched. The grant behind it is spent, so a retry
      * continues from the proof nonce with this token instead of exchanging the grant again.
      */
     private fun Oid4vciPrivateSessionState.unfinishedIssuedToken(): Oid4vciPrivateSessionState.TokenLeg? =
         tokens?.takeIf { holderKeyAliases.isEmpty() }
+
+    /**
+     * Provisions the holder keys the credential proofs will be bound to, before a single-use grant
+     * (pre-authorized code, authorization code) is redeemed. The proofs themselves are signed later,
+     * over the issuer's c_nonce. A failure here leaves the grant unspent. The aliases are kept in the
+     * private session, so every later pass of this receive, including a retry that reuses the issued
+     * token, signs with these keys instead of provisioning new ones.
+     */
+    private suspend fun provisionHolderKeysBeforeRedemption(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        options: Oid4vciHolderIssuanceOptions,
+    ): IdkResult<Oid4vciHolderIssuanceOptions, IdkError> {
+        val keyed = options.withHolderKeysProvisionedBeforeRedemption(context.oid4vciState())
+        if (keyed.signingKeyIds.isNotEmpty()) return Ok(keyed)
+        val aliases =
+            try {
+                optionsProvider.holderKeys(context, state, options)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cause: Exception) {
+                return Err(holderKeyProvisioningError(cause))
+            }
+        if (aliases.size != options.batchSize || aliases.any(String::isBlank) || aliases.distinct().size != aliases.size) {
+            return Err(
+                IdkError.fromString(
+                    code = "oid4vci.credential_holder_key_count_mismatch",
+                    message = "OID4VCI requires one distinct provisioned holder key per requested credential",
+                ),
+            )
+        }
+        context.updateOid4vciState { it.copy(preRedemptionHolderKeyAliases = aliases) }
+        return Ok(options.copy(signingKeyIds = aliases))
+    }
+
+    private fun Oid4vciHolderIssuanceOptions.withHolderKeysProvisionedBeforeRedemption(
+        sessionState: Oid4vciPrivateSessionState,
+    ): Oid4vciHolderIssuanceOptions =
+        if (signingKeyIds.isEmpty() && sessionState.preRedemptionHolderKeyAliases.isNotEmpty()) {
+            copy(signingKeyIds = sessionState.preRedemptionHolderKeyAliases)
+        } else {
+            this
+        }
+
+    /** Nothing was redeemed yet: a provisioning failure may be tried again with the same offer. */
+    private fun holderKeysBeforeRedemptionFailure(error: IdkError): Oid4vciIssuanceExecutionResult =
+        if (error.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED) {
+            failed(
+                code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
+                messageKey = "wallet.interaction.error.oid4vci_holder_key_provisioning_failed",
+                error = error,
+                retryable = true,
+            )
+        } else {
+            credentialRequestProofFailure(error)
+        }
+
+    private fun holderKeyProvisioningError(cause: Exception): IdkError =
+        IdkError.fromString(
+            code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
+            message = "Holder proof key provisioning failed: ${cause::class.simpleName ?: "Exception"}: ${cause.message.orEmpty()}",
+            exception = cause,
+        )
 
     /**
      * Everything after a successful token response: proof nonce, holder keys, the proofs' signing
@@ -924,6 +1103,7 @@ class Oid4vciHolderIssuanceExecutor(
                 authorizationDetails = response.authorizationDetails ?: token.authorizationDetails,
                 accessTokenReceivedAtEpochSeconds = Clock.System.now().epochSeconds,
                 accessTokenExpiresInSeconds = response.expiresIn,
+                anonymousPreAuthorizedAccess = token.anonymousPreAuthorizedAccess,
             )
         context.updateOid4vciState { current ->
             val invalidatedPending =
@@ -959,7 +1139,7 @@ class Oid4vciHolderIssuanceExecutor(
                 credentialConfigurationId,
                 cNonce.value,
                 options,
-                clientId,
+                proofIssuer(clientId, token),
             )
                 .getOrElse { return credentialRequestProofFailure(it) }
         val pending =
@@ -1107,7 +1287,7 @@ class Oid4vciHolderIssuanceExecutor(
 
         val baseOptions =
             try {
-                optionsProvider.options(context, state, resolvedOfferForRefresh, existingHolderKeyAliases = holderKeyAliases)
+                restoreManagedOptions(context, state, resolvedOfferForRefresh, optionsProvider.options(context, state, resolvedOfferForRefresh, existingHolderKeyAliases = holderKeyAliases))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
@@ -1204,12 +1384,12 @@ class Oid4vciHolderIssuanceExecutor(
         if (credential.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_REFRESH_CREDENTIAL_REQUEST_FAILED, "wallet.interaction.error.oid4vci_refresh_credential_request_failed", credential.error, retryable = true)
         }
-        val credentialResponse = credential.value
+        val credentialResponse = credential.value.response
         if (credentialResponse.transactionId != null) {
             // Deferred reissuance is not supported: a refresh must complete synchronously.
             return failed(WalletInteractionFailureCodes.OID4VCI_REFRESH_DEFERRED_UNSUPPORTED, "wallet.interaction.error.oid4vci_refresh_deferred_unsupported")
         }
-        return handleCredentialResponse(context, state, resolvedOfferForRefresh, credentialResponse)
+        return handleCredentialResponse(context, state, resolvedOfferForRefresh, credential.value)
     }
 
     private suspend fun requestDeferredCredential(
@@ -1259,7 +1439,7 @@ class Oid4vciHolderIssuanceExecutor(
         }
         val options =
             try {
-                optionsProvider.options(context, state, resolved.value)
+                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
@@ -1424,6 +1604,70 @@ class Oid4vciHolderIssuanceExecutor(
         state: WalletInteractionState,
     ): Oid4vciIssuerNotificationResult = notifyIssuer(context, state, CredentialNotificationEvent.CREDENTIAL_FAILURE, eventDescription = "credential_declined")
 
+    override suspend fun prepareInteractiveAuthorizationPresentation(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletNestedPresentationExecutionResult<List<WalletApprovalOperation>> =
+        nestedPresentationExecutor.preparePresentationApproval(context, state, action)
+
+    override suspend fun declineInteractiveAuthorization(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+    ): Oid4vciIssuerNotificationResult {
+        val iae = context.oid4vciState().iae ?: return Oid4vciIssuerNotificationResult.NotSupported
+        val iaeEndpoint = iae.iaeEndpoint?.takeIf(String::isNotBlank) ?: return Oid4vciIssuerNotificationResult.NotSupported
+        val authSession = iae.authSession?.takeIf(String::isNotBlank) ?: return Oid4vciIssuerNotificationResult.NotSupported
+        // OpenID4VCI 1.1 §6.2.1.1: an error is sent as the OpenID4VP Authorization Error Response parameters.
+        val result =
+            holder.followUpIae(
+                FollowUpIaeArgs(
+                    iaeEndpoint = iaeEndpoint,
+                    authSession = authSession,
+                    openid4vpResponse = buildJsonObject { put("error", JsonPrimitive("access_denied")) },
+                    codeVerifier = iae.codeVerifier?.takeIf { it.isNotBlank() },
+                    interactionTypesSupported = listOf(IAE_OPENID4VP_PRESENTATION),
+                ),
+            )
+        return if (result.isErr) {
+            Oid4vciIssuerNotificationResult.Failed(
+                code = WalletInteractionFailureCodes.OID4VCI_IAE_FOLLOW_UP_FAILED,
+                messageKey = "wallet.interaction.error.oid4vci_iae_follow_up_failed",
+            )
+        } else {
+            Oid4vciIssuerNotificationResult.Sent
+        }
+    }
+
+    private suspend fun restoreManagedOptions(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        options: Oid4vciHolderIssuanceOptions,
+    ): Oid4vciHolderIssuanceOptions {
+        if (!options.managedClientAuthentication && options.managedClientProfileId == null) return options
+        val selected = holder.selectAuthorizationServer(
+            resolvedOffer.issuerMetadata,
+            resolvedOffer.offer.grants?.preAuthorizedCode?.authorizationServer
+                ?: resolvedOffer.offer.grants?.authorizationCode?.authorizationServer,
+        ).getOrElse { error("oid4vci_managed_client_as_unavailable") }
+        return optionsProvider.afterAuthorizationServerDiscovery(context, state, resolvedOffer, options, selected)
+    }
+
+    private suspend fun afterDiscovery(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        options: Oid4vciHolderIssuanceOptions,
+        authorizationServer: ResolvedAuthorizationServer,
+    ): IdkResult<Oid4vciHolderIssuanceOptions, IdkError> = try {
+        Ok(optionsProvider.afterAuthorizationServerDiscovery(context, state, resolvedOffer, options, authorizationServer))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "oid4vci_managed_client_profile_unavailable"))
+    }
+
     private suspend fun buildAuthorizationRequest(
         context: WalletInteractionContext,
         state: WalletInteractionState,
@@ -1433,17 +1677,20 @@ class Oid4vciHolderIssuanceExecutor(
         val authorizationGrant =
             resolvedOffer.offer.grants?.authorizationCode
                 ?: return failed(WalletInteractionFailureCodes.OID4VCI_UNSUPPORTED_GRANT, "wallet.interaction.error.oid4vci_unsupported_grant")
-        val clientId = options.clientId ?: return failed(WalletInteractionFailureCodes.OID4VCI_CLIENT_ID_MISSING, "wallet.interaction.error.oid4vci_client_id_missing")
-        val redirectUri = options.redirectUri ?: return failed(WalletInteractionFailureCodes.OID4VCI_REDIRECT_URI_MISSING, "wallet.interaction.error.oid4vci_redirect_uri_missing")
         val authorizationServer = holder.selectAuthorizationServer(resolvedOffer.issuerMetadata, authorizationGrant.authorizationServer)
         if (authorizationServer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_SERVER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_authorization_server_resolve_failed", authorizationServer.error)
         }
-        val challengedOptions = options.withAttestationChallenge(authorizationServer.value).getOrElse {
+        val authoritativeOptions = afterDiscovery(context, state, resolvedOffer, options, authorizationServer.value).getOrElse {
+            return failed(WalletInteractionFailureCodes.OID4VCI_OPTIONS_UNAVAILABLE, "wallet.interaction.error.oid4vci_options_unavailable", it)
+        }
+        val clientId = authoritativeOptions.clientId ?: return failed(WalletInteractionFailureCodes.OID4VCI_CLIENT_ID_MISSING, "wallet.interaction.error.oid4vci_client_id_missing")
+        val redirectUri = authoritativeOptions.redirectUri ?: return failed(WalletInteractionFailureCodes.OID4VCI_REDIRECT_URI_MISSING, "wallet.interaction.error.oid4vci_redirect_uri_missing")
+        val challengedOptions = authoritativeOptions.withAttestationChallenge(authorizationServer.value).getOrElse {
             return failed(WalletInteractionFailureCodes.OID4VCI_ATTESTATION_CHALLENGE_FAILED, "wallet.interaction.error.oid4vci_attestation_challenge_failed", it)
         }
-        authorizationServer.value.interactiveAuthorizationEndpoint?.takeIf { it.isNotBlank() }?.let { iaeEndpoint ->
-            return initiateInteractiveAuthorization(context, state, resolvedOffer, challengedOptions, authorizationServer.value, iaeEndpoint)
+        authorizationServer.value.authorizationChallengeEndpoint?.takeIf { it.isNotBlank() }?.let { iaeEndpoint ->
+            return initiateInteractiveAuthorization(context, state, resolvedOffer, challengedOptions, authorizationServer.value, iaeEndpoint, authorizationGrant.issuerState)
         }
         val authorizationEndpoint =
             authorizationServer.value.authorizationEndpoint
@@ -1499,7 +1746,7 @@ class Oid4vciHolderIssuanceExecutor(
                         state = authorizationRequest.value.state,
                         redirectUri = redirectUri,
                         clientId = clientId,
-                        attestationChallenge = challengedOptions.haipTokenProofs?.attestationChallenge,
+                        attestationChallenge = challengedOptions.managedClientAttestationChallenge ?: challengedOptions.haipTokenProofs?.attestationChallenge,
                     ),
             )
         }
@@ -1566,10 +1813,12 @@ class Oid4vciHolderIssuanceExecutor(
         options: Oid4vciHolderIssuanceOptions,
         authorizationServer: ResolvedAuthorizationServer,
         iaeEndpoint: String,
+        issuerState: String?,
     ): Oid4vciIssuanceExecutionResult {
         val clientId = options.clientId ?: return failed(WalletInteractionFailureCodes.OID4VCI_CLIENT_ID_MISSING, "wallet.interaction.error.oid4vci_client_id_missing")
         val redirectUri = options.redirectUri ?: return failed(WalletInteractionFailureCodes.OID4VCI_REDIRECT_URI_MISSING, "wallet.interaction.error.oid4vci_redirect_uri_missing")
         val tokenEndpoint = authorizationServer.tokenEndpoint
+        val pkce = iaePkce(options)
         val result =
             holder.initiateIae(
                 InitiateIaeArgs(
@@ -1578,8 +1827,10 @@ class Oid4vciHolderIssuanceExecutor(
                     redirectUri = redirectUri,
                     interactionTypesSupported = listOf(IAE_OPENID4VP_PRESENTATION),
                     authorizationDetails = resolvedOffer.authorizationDetails(),
-                    codeChallenge = options.iaeCodeChallenge,
-                    codeChallengeMethod = options.iaeCodeChallengeMethod,
+                    codeChallenge = pkce.challenge,
+                    codeChallengeMethod = pkce.method,
+                    // The offer's issuer_state, as an ordinary authorization request sends it (OID4VCI 1.0 section 5.1.3).
+                    issuerState = issuerState,
                 ),
             )
         if (result.isErr) {
@@ -1594,7 +1845,7 @@ class Oid4vciHolderIssuanceExecutor(
                         iaeEndpoint = iaeEndpoint,
                         redirectUri = redirectUri,
                         clientId = clientId,
-                        codeVerifier = options.iaeCodeVerifier,
+                        codeVerifier = pkce.verifier,
                         pending = false,
                     ),
             )
@@ -1646,6 +1897,7 @@ class Oid4vciHolderIssuanceExecutor(
                     authSession = authSession,
                     openid4vpResponse = nestedResponse,
                     codeVerifier = iae.codeVerifier?.takeIf { it.isNotBlank() },
+                    interactionTypesSupported = listOf(IAE_OPENID4VP_PRESENTATION),
                 ),
             )
         if (result.isErr) {
@@ -1665,7 +1917,7 @@ class Oid4vciHolderIssuanceExecutor(
         }
         val options =
             try {
-                optionsProvider.options(context, state, resolved.value)
+                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
@@ -1683,7 +1935,7 @@ class Oid4vciHolderIssuanceExecutor(
     ): Oid4vciIssuanceExecutionResult =
         when (result) {
             is IaeHolderResult.AuthorizationCode -> {
-                exchangeIaeAuthorizationCodeAndRequestCredential(context, state, resolvedOffer, options, result.code)
+                exchangeIaeAuthorizationCodeAndRequestCredential(context, state, resolvedOffer, options, result.authorizationCode)
             }
 
             is IaeHolderResult.Error -> {
@@ -1708,24 +1960,29 @@ class Oid4vciHolderIssuanceExecutor(
         state: WalletInteractionState,
         result: IaeHolderResult.InteractionRequired,
     ): Oid4vciIssuanceExecutionResult {
-        if (result.type != IAE_OPENID4VP_PRESENTATION) {
+        if (result.interactionTypeRequired != IAE_OPENID4VP_PRESENTATION) {
             return failed(
                 code = WalletInteractionFailureCodes.OID4VCI_IAE_INTERACTION_UNSUPPORTED,
                 messageKey = "wallet.interaction.error.oid4vci_iae_interaction_unsupported",
                 retryable = true,
-                arguments = mapOf("interactionType" to result.type),
+                arguments = mapOf("interactionType" to result.interactionTypeRequired),
             )
         }
+        var iaeEndpoint: String? = null
         context.updateOid4vciState {
+            iaeEndpoint = it.iae?.iaeEndpoint
             it.copy(
                 iae =
                     (it.iae ?: Oid4vciPrivateSessionState.IaeLeg()).copy(
                         pending = true,
-                        authSession = result.authSession,
+                        authSession = result.authSession ?: it.iae?.authSession,
                         requestUri = result.requestUri,
                     ),
             )
         }
+        val endpoint =
+            iaeEndpoint?.takeIf { it.isNotBlank() }
+                ?: return failed(WalletInteractionFailureCodes.OID4VCI_IAE_ENDPOINT_MISSING, "wallet.interaction.error.oid4vci_iae_endpoint_missing", retryable = true)
         if (result.openid4vpRequest == null && result.requestUri.isNullOrBlank()) {
             return failed(
                 code = WalletInteractionFailureCodes.OID4VCI_IAE_OPENID4VP_REQUEST_MISSING,
@@ -1736,9 +1993,10 @@ class Oid4vciHolderIssuanceExecutor(
         val request =
             WalletNestedPresentationRequest(
                 protocol = WalletProtocol.OID4VP,
-                interactionType = result.type,
+                interactionType = result.interactionTypeRequired,
                 requestObject = result.openid4vpRequest,
                 requestUri = result.requestUri,
+                interactiveAuthorizationEndpoint = endpoint,
             )
         return when (val prepared = nestedPresentationExecutor.preparePresentation(context, state, request)) {
             is WalletNestedPresentationExecutionResult.Success -> {
@@ -1781,6 +2039,9 @@ class Oid4vciHolderIssuanceExecutor(
             iae.redirectUri
                 ?: return failed(WalletInteractionFailureCodes.OID4VCI_REDIRECT_URI_MISSING, "wallet.interaction.error.oid4vci_redirect_uri_missing", retryable = true)
         val clientId = iae.clientId ?: options.clientId
+        // The authorization code is single use (RFC 6749 section 4.1.2): keys first, then the exchange.
+        val keyedOptions =
+            provisionHolderKeysBeforeRedemption(context, state, options).getOrElse { return holderKeysBeforeRedemptionFailure(it) }
         val tokenProofs =
             tokenEndpointProofs(
                 context = context,
@@ -1827,7 +2088,7 @@ class Oid4vciHolderIssuanceExecutor(
             context = context,
             state = state,
             resolvedOffer = resolvedOffer,
-            options = options,
+            options = keyedOptions,
             clientId = clientId,
             token = issuedToken,
             dpopProofFailureRetryable = true,
@@ -1879,13 +2140,7 @@ class Oid4vciHolderIssuanceExecutor(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (cause: Exception) {
-                    return Err(
-                        IdkError.fromString(
-                            code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
-                            message = "Holder proof key provisioning failed: ${cause::class.simpleName ?: "Exception"}: ${cause.message.orEmpty()}",
-                            exception = cause,
-                        ),
-                    )
+                    return Err(holderKeyProvisioningError(cause))
                 }
             }
         if (holderKeyAliases.size != requestedBatchSize || holderKeyAliases.any(String::isBlank) || holderKeyAliases.distinct().size != holderKeyAliases.size) {
@@ -1978,6 +2233,12 @@ class Oid4vciHolderIssuanceExecutor(
         }
     }
 
+    /**
+     * Failures while preparing or signing credential-request proofs. These run after a grant was
+     * redeemed, so none of them may send the holder back to the same offer: its grant is spent. A key
+     * provisioning failure keeps this session and its issued token, the only recovery OID4VCI allows
+     * (a further Credential Request with the same Access Token), and says the offer itself is used.
+     */
     private fun credentialRequestProofFailure(error: IdkError): Oid4vciIssuanceExecutionResult =
         if (error.code == WalletInteractionFailureCodes.OID4VCI_KEY_ATTESTATION_FAILED) {
             failed(
@@ -1987,8 +2248,8 @@ class Oid4vciHolderIssuanceExecutor(
             )
         } else if (error.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED) {
             failed(
-                code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
-                messageKey = "wallet.interaction.error.oid4vci_holder_key_provisioning_failed",
+                code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION,
+                messageKey = "wallet.interaction.error.oid4vci_holder_key_provisioning_failed_after_redemption",
                 error = error,
                 retryable = true,
             )
@@ -2042,7 +2303,7 @@ class Oid4vciHolderIssuanceExecutor(
         credentialConfigurationId: String?,
         proofs: CredentialRequestProofs?,
         tokenAuthorizationDetails: List<JsonElement>? = null,
-    ): IdkResult<CredentialResponse, IdkError> {
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
         val requestTarget =
             selectCredentialRequestTarget(tokenAuthorizationDetails, credentialConfigurationId)
                 .getOrElse { return Err(it) }
@@ -2051,7 +2312,7 @@ class Oid4vciHolderIssuanceExecutor(
         val credentialEndpoint = resolvedOffer.issuerMetadata.credentialEndpoint
         val requestEncryption = credentialRequestEncryption(resolvedOffer, options.encryptCredentialRequest)
         val initial =
-            holder.requestCredential(
+            holder.requestCredentialWithBody(
                 credentialEndpoint = credentialEndpoint,
                 accessToken = accessToken,
                 dpopProofJwt = dpopProofJwt,
@@ -2067,7 +2328,7 @@ class Oid4vciHolderIssuanceExecutor(
             credentialEndpointDpopProof(context, state, resolvedOffer, options, accessToken, nonce)
                 .getOrElse { return Err(it) }
                 ?: return initial
-        return holder.requestCredential(
+        return holder.requestCredentialWithBody(
             credentialEndpoint = credentialEndpoint,
             accessToken = accessToken,
             dpopProofJwt = retryDpop,
@@ -2092,9 +2353,9 @@ class Oid4vciHolderIssuanceExecutor(
         requestEncryptionJwk: JsonObject?,
         requestEncryptionAlg: String?,
         requestEncryptionEnc: String?,
-    ): IdkResult<CredentialResponse, IdkError> {
+    ): IdkResult<ReceivedCredentialResponse, IdkError> {
         val initial =
-            holder.requestDeferredCredential(
+            holder.requestDeferredCredentialWithBody(
                 deferredCredentialEndpoint = deferredCredentialEndpoint,
                 accessToken = accessToken,
                 dpopProofJwt = dpopProofJwt,
@@ -2115,7 +2376,7 @@ class Oid4vciHolderIssuanceExecutor(
                 nonce = nonce,
             ).getOrElse { return Err(it) }
                 ?: return initial
-        return holder.requestDeferredCredential(
+        return holder.requestDeferredCredentialWithBody(
             deferredCredentialEndpoint = deferredCredentialEndpoint,
             accessToken = accessToken,
             dpopProofJwt = retryDpop,
@@ -2173,7 +2434,7 @@ class Oid4vciHolderIssuanceExecutor(
                 callbackUrl = callback,
                 expectedState = expectedState,
                 expectedIssuer = authorization.authorizationServerIssuer,
-                requireIssuer = options.haipTokenProofs != null,
+                requireIssuer = options.haipTokenProofs != null || options.managedClientProfileId != null,
             )
         if (authorizationResponse.isErr) {
             return failed(
@@ -2193,8 +2454,11 @@ class Oid4vciHolderIssuanceExecutor(
         val clientId = authorization.clientId ?: options.clientId
         val challengedOptions =
             authorization.attestationChallenge?.let { challenge ->
-                options.copy(haipTokenProofs = options.haipTokenProofs?.copy(attestationChallenge = challenge))
+                options.copy(haipTokenProofs = options.haipTokenProofs?.copy(attestationChallenge = challenge), managedClientAttestationChallenge = challenge)
             } ?: options
+        // The authorization code is single use (RFC 6749 section 4.1.2): keys first, then the exchange.
+        val keyedOptions =
+            provisionHolderKeysBeforeRedemption(context, state, options).getOrElse { return holderKeysBeforeRedemptionFailure(it) }
         val tokenProofs =
             tokenEndpointProofs(
                 context = context,
@@ -2241,7 +2505,7 @@ class Oid4vciHolderIssuanceExecutor(
             context = context,
             state = state,
             resolvedOffer = resolvedOffer,
-            options = options,
+            options = keyedOptions,
             clientId = clientId,
             token = issuedToken,
             dpopProofFailureRetryable = false,
@@ -2288,6 +2552,9 @@ class Oid4vciHolderIssuanceExecutor(
                 nonce = nonce,
             ).getOrElse { return Err(it) }
         val retryDpop = retryProofs.dpopProofJwt ?: return initial
+        if (retryProofs.clientAuthentication.credentialProofClientId() != clientAuthentication.credentialProofClientId()) {
+            return Err(IdkError.INVALID_STATE(message = "Token nonce retry changed the client binding"))
+        }
         return holder.exchangePreAuthorizedCode(
             tokenEndpoint = tokenEndpoint,
             preAuthorizedCode = preAuthorizedCode,
@@ -2481,13 +2748,15 @@ class Oid4vciHolderIssuanceExecutor(
     private suspend fun Oid4vciHolderIssuanceOptions.withAttestationChallenge(
         authorizationServer: ResolvedAuthorizationServer,
     ): IdkResult<Oid4vciHolderIssuanceOptions, IdkError> {
-        val haip = haipTokenProofs ?: return Ok(this)
+        val haip = haipTokenProofs
+        if (haip == null && managedClientProfileId == null) return Ok(this)
         val endpoint = authorizationServer.metadata.challengeEndpoint?.takeIf(String::isNotBlank) ?: return Ok(this)
         val response = holder.requestAttestationChallenge(endpoint)
         return if (response.isErr) {
             Err(response.error)
         } else {
-            Ok(copy(haipTokenProofs = haip.copy(attestationChallenge = response.value.attestationChallenge)))
+            Ok(copy(haipTokenProofs = haip?.copy(attestationChallenge = response.value.attestationChallenge),
+                managedClientAttestationChallenge = response.value.attestationChallenge))
         }
     }
 
@@ -2622,10 +2891,11 @@ class Oid4vciHolderIssuanceExecutor(
         context: WalletInteractionContext,
         state: WalletInteractionState,
         resolvedOffer: ResolvedCredentialOffer,
-        credentialResponse: CredentialResponse,
+        received: ReceivedCredentialResponse,
         /** Whether the access token is DPoP-bound; persisted on a deferral for unattended checks. */
         dpopBound: Boolean = false,
     ): Oid4vciIssuanceExecutionResult {
+        val credentialResponse = received.response
         val notificationId = credentialResponse.notificationId
         val notificationEndpoint = resolvedOffer.issuerMetadata.notificationEndpoint
         if (!notificationId.isNullOrBlank() && !notificationEndpoint.isNullOrBlank()) {
@@ -2725,7 +2995,13 @@ class Oid4vciHolderIssuanceExecutor(
         }
         val previews =
             try {
-                credentialReceiver.receiveCredentialResponse(context, state, resolvedOffer, credentialResponse)
+                credentialReceiver.receiveCredentialResponse(
+                    context,
+                    state,
+                    resolvedOffer,
+                    credentialResponse,
+                    credentialResponseText = received.plaintextBody,
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
@@ -2763,7 +3039,7 @@ class Oid4vciHolderIssuanceExecutor(
         if (resolved.isErr) return notificationFailed(resolved.error.code)
         val options =
             try {
-                optionsProvider.options(context, state, resolved.value)
+                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
             } catch (_: Exception) {
                 return notificationFailed("options_unavailable")
             }
@@ -2895,7 +3171,7 @@ class Oid4vciHolderIssuanceExecutor(
 
 }
 
-private const val IAE_OPENID4VP_PRESENTATION: String = "urn:openid:dcp:iae:openid4vp_presentation"
+private const val IAE_OPENID4VP_PRESENTATION: String = Oid4vciInteractionTypes.OPENID4VP_PRESENTATION
 private const val HAIP_PREFERRED_CREDENTIAL_FORMAT: String = "dc+sd-jwt"
 private const val JWT_PROOF_TYPE: String = "jwt"
 private const val DEFERRAL_ACCESS_TOKEN_PARAMETER: String = "deferral_access_token"
@@ -2982,7 +3258,7 @@ private fun signatureAlgorithm(joseAlgorithm: String): SignatureAlgorithm =
     }
 
 /** A DPoP proof accompanies every request made with the access token these options produce. */
-internal fun Oid4vciHolderIssuanceOptions.isDpopBound(): Boolean = dpopEnabled || haipTokenProofs != null
+internal fun Oid4vciHolderIssuanceOptions.isDpopBound(): Boolean = dpopEnabled || haipTokenProofs != null || managedClientProfileId != null
 
 /**
  * The holder DID verification method for a credential request proof, or null for a JWK proof:
@@ -3016,3 +3292,20 @@ internal suspend fun selectHolderDidVerificationMethod(
 private const val JWK_BINDING_METHOD = "jwk"
 private const val DID_JWK_BINDING_METHOD = "did:jwk"
 private const val COSE_KEY_BINDING_METHOD = "cose_key"
+
+/** PKCE pair used by Interactive Authorization: the challenge goes in the initial request, the verifier to the token endpoint. */
+internal data class Oid4vciIaePkce(val verifier: String, val challenge: String, val method: String = "S256")
+
+/**
+ * Returns the S256 PKCE pair for an Interactive Authorization. A verifier supplied by the launch is reused and its
+ * challenge is always derived from it, so a supplied challenge can never diverge from the verifier; otherwise the
+ * wallet generates a fresh 256-bit verifier (RFC 7636 section 4.1).
+ */
+internal fun iaePkce(options: Oid4vciHolderIssuanceOptions): Oid4vciIaePkce {
+    val verifier =
+        options.iaeCodeVerifier?.takeIf(String::isNotBlank)
+            ?: CryptographyRandom.Default.nextBytes(32).encodeToBase64Url()
+    require(verifier.length in 43..128 && verifier.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "-._~" }) { "oid4vci_iae_code_verifier_invalid" }
+    val challenge = hash(verifier.encodeToByteArray(), DigestAlg.SHA256).encodeToBase64Url()
+    return Oid4vciIaePkce(verifier = verifier, challenge = challenge)
+}

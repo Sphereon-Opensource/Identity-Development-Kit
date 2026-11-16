@@ -82,6 +82,7 @@ kotlin {
         }
         val jvmTest by getting {
             dependencies {
+                implementation(projects.libOauth2ClientImpl)
                 implementation(sphereonlib.org.jetbrains.kotlin.test.junit5)
                 implementation(sphereonlib.io.ktor.server.core)
                 implementation(sphereonlib.io.ktor.server.cio)

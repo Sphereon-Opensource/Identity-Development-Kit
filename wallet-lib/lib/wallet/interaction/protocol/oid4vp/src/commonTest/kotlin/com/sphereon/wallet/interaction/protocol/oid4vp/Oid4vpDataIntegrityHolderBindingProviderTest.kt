@@ -445,6 +445,44 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
     }
 
     @Test
+    fun vcdm20VcRequiresTheVerifierToAdvertiseVcAndVcdm11LdpVcRequiresLdpVc() = runTest {
+        val wsca = RecordingWsca()
+        val v2OnLdpOnly = dataIntegrityProvider(wsca).applyHolderBinding(
+            holderBindingRequest(
+                cryptosuites = listOf(EddsaJcs2022Cryptosuite.ID),
+                advertisedFormats = listOf(CredentialFormat.LDP_VC),
+                credential = selectedCredential("credential-1", "https://issuer.example/vc/1", "v2"),
+            ),
+        )
+        assertTrue(v2OnLdpOnly.isErr)
+        assertTrue(v2OnLdpOnly.error.message.defaultMessage?.contains("does not advertise the vc presentation format") == true)
+
+        val v1OnVcOnly = dataIntegrityProvider(wsca).applyHolderBinding(
+            holderBindingRequest(
+                cryptosuites = listOf(EddsaJcs2022Cryptosuite.ID),
+                advertisedFormats = listOf(CredentialFormat.VC),
+                credential = selectedCredential("credential-2", "https://issuer.example/vc/2", "v1"),
+            ),
+        )
+        assertTrue(v1OnVcOnly.isErr)
+        assertTrue(v1OnVcOnly.error.message.defaultMessage?.contains("does not advertise the ldp_vc presentation format") == true)
+        assertTrue(wsca.ensureAlgorithms.isEmpty())
+    }
+
+    @Test
+    fun vcdm20DocumentDeclaredAsLdpVcIsRefusedBeforeAnyWscaOperation() = runTest {
+        val wsca = RecordingWsca()
+        val result = dataIntegrityProvider(wsca).applyHolderBinding(
+            holderBindingRequest(
+                cryptosuites = listOf(EddsaJcs2022Cryptosuite.ID),
+                credential = selectedCredential("credential-1", "https://issuer.example/vc/1", "v2").copy(credentialFormat = CredentialFormat.LDP_VC),
+            ),
+        )
+        assertTrue(result.isErr)
+        assertTrue(wsca.ensureAlgorithms.isEmpty())
+    }
+
+    @Test
     fun presentVerifierProofTypeAllowlistRejectsNonDataIntegrityProof() = runTest {
         val wsca = RecordingWsca()
         val result =
@@ -563,6 +601,7 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
         nonce: String,
         cryptosuites: List<String>? = listOf(EddsaJcs2022Cryptosuite.ID),
         proofTypes: List<String>? = listOf("DataIntegrityProof"),
+        advertisedFormats: List<CredentialFormat> = listOf(CredentialFormat.LDP_VC, CredentialFormat.VC),
     ): ResolvedOid4vpRequest =
         ResolvedOid4vpRequest(
             request =
@@ -579,13 +618,13 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
             clientMetadata =
                 ClientMetadata(
                     vpFormatsSupported =
-                        mapOf(
-                            CredentialFormat.LDP_VC.value to
+                        advertisedFormats.associate { format ->
+                            format.value to
                                 VpFormatInfo(
                                     proofTypeValues = proofTypes,
                                     cryptosuiteValues = cryptosuites,
-                                ),
-                        ),
+                                )
+                        },
                 ),
         )
 
@@ -593,6 +632,7 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
         cryptosuites: List<String>?,
         credential: SelectedCredential,
         proofTypes: List<String>? = listOf("DataIntegrityProof"),
+        advertisedFormats: List<CredentialFormat> = listOf(CredentialFormat.LDP_VC, CredentialFormat.VC),
     ): Oid4vpDataIntegrityHolderBindingRequest =
         Oid4vpDataIntegrityHolderBindingRequest(
             walletUnitId = "wallet-1",
@@ -602,6 +642,7 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
                     nonce = "request-nonce",
                     cryptosuites = cryptosuites,
                     proofTypes = proofTypes,
+                    advertisedFormats = advertisedFormats,
                 ),
             selectedCredentials = listOf(credential),
         )
@@ -642,7 +683,8 @@ class Oid4vpDataIntegrityHolderBindingProviderTest {
                     put("issuer", issuer)
                     putJsonObject("credentialSubject") { put("id", "https://subject.example/$id") }
                 },
-            credentialFormat = CredentialFormat.LDP_VC,
+            // ldp_vc carries VCDM 1.1 documents, vc carries VCDM 2.0 documents
+            credentialFormat = if (version == "v1") CredentialFormat.LDP_VC else CredentialFormat.VC,
             holderKeyRef = "holder-key-$id",
             holderId = "https://holder.example/id",
             holderVerificationMethod = "https://holder.example/jwks#key-1",

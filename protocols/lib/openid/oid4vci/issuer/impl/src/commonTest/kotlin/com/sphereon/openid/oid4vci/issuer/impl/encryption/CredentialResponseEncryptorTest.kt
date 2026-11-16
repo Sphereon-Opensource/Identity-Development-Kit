@@ -243,7 +243,7 @@ class CredentialResponseEncryptorTest {
      * content is not real encryption but produces valid 5-segment JWE structure so the test can
      * assert serialization-level behaviour without pulling a real KMS.
      */
-    private class FakeJweService : JweService {
+    internal class FakeJweService : JweService {
         override val commands: JweService.Commands
             get() = throw UnsupportedOperationException("not used in tests")
 

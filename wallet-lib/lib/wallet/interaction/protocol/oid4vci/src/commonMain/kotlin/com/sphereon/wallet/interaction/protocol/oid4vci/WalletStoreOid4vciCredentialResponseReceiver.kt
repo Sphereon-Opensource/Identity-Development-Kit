@@ -7,6 +7,26 @@
 package com.sphereon.wallet.interaction.protocol.oid4vci
 
 import com.sphereon.core.compat.Uuid
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
+import com.sphereon.crypto.core.generic.DigestAlg
+import com.sphereon.crypto.core.generic.hash
+import com.sphereon.wallet.credential.CredentialReceipt
+import com.sphereon.wallet.credential.CredentialReceiptChannel
+import com.sphereon.wallet.credential.CredentialTypeMetadataCandidate
+import com.sphereon.wallet.credential.ProfileValidationLevel
+import com.sphereon.wallet.credential.RecognisedCredentialProfile
+import com.sphereon.wallet.interaction.WalletCredentialReceipt
+import com.sphereon.wallet.interaction.WalletCredentialSealStatus
+import com.sphereon.wallet.interaction.WalletSealChainTrust
+import com.sphereon.wallet.credential.SealChainTrust
+import com.sphereon.wallet.interaction.WalletCredentialReceiptChannel
+import com.sphereon.wallet.interaction.WalletProfileValidationLevel
+import com.sphereon.wallet.interaction.WalletRecognisedCredentialProfile
+import com.sphereon.wallet.credential.profile.CredentialProfileRecogniser
+import com.sphereon.wallet.credential.profile.CredentialProfileRecognition
+import com.sphereon.wallet.credential.profile.AuthenticatedCredentialProof
+import com.sphereon.wallet.credential.profile.CredentialSecuringMechanism
+import com.sphereon.wallet.credential.profile.StandardCredentialProfileRecogniser
 import com.sphereon.core.api.error.IdkErrorType
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.openid.oid4vci.common.model.CredentialConfigurationSupported
@@ -51,9 +71,10 @@ import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.intOrNull
 import kotlin.time.Clock
 import com.sphereon.openid.oid4vc.common.DisplayProperties as Oid4vcDisplayProperties
 import com.sphereon.openid.oid4vc.common.ImageProperties as Oid4vcImageProperties
@@ -61,23 +82,29 @@ import com.sphereon.openid.oid4vc.common.LogoProperties as Oid4vcLogoProperties
 import com.sphereon.openid.oid4vci.common.model.ClaimDisplay as Oid4vciClaimDisplay
 import com.sphereon.openid.oid4vci.common.model.CredentialClaim as Oid4vciCredentialClaim
 
-private val walletOid4vciJson = Json { encodeDefaults = false; explicitNulls = false }
-
 class WalletStoreOid4vciCredentialResponseReceiver(
     private val credentialStore: WalletCredentialStore,
     private val issuanceSessionStore: WalletIssuanceSessionStore,
     private val acceptance: Oid4vciIssuedCredentialAcceptance,
     private val holderVerificationMethodResolver: WalletHolderVerificationMethodResolver? = null,
+    /**
+     * Recognises public credential profiles (Open Badges 3.0.3, European Learning Model EDC 3.3)
+     * in received W3C credentials. A rejection refuses the whole response; a recognised profile is
+     * recorded on the instance receipt.
+     */
+    private val profileRecogniser: CredentialProfileRecogniser = StandardCredentialProfileRecogniser(),
 ) : Oid4vciCredentialResponseReceiver {
     override suspend fun receiveCredentialResponse(
         context: WalletInteractionContext,
         state: WalletInteractionState,
         resolvedOffer: ResolvedCredentialOffer,
         credentialResponse: CredentialResponse,
+        credentialResponseText: String?,
     ): List<WalletCredentialPreview> {
         var stage = "credential-response-validation"
         var reason = "operation_failed"
         var providerError: IdkErrorType? = null
+        var profileRule: String? = null
         try {
             val sessionState = context.oid4vciState()
             val credentialConfigurationId =
@@ -88,6 +115,15 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             val credentialConfiguration =
                 resolvedOffer.issuerMetadata.credentialConfigurationsSupported[credentialConfigurationId]
                     ?: error("OID4VCI issuer metadata does not contain credential configuration '$credentialConfigurationId'")
+            CredentialFormat.fromValue(credentialConfiguration.format)
+                ?.takeUnless { it.isOid4vcWireFormat }
+                ?.let { offWire ->
+                    reason = "credential_format_not_oid4vci"
+                    error(
+                        "OID4VCI credential configuration '$credentialConfigurationId' declares format '${offWire.value}', which is not an " +
+                            "OID4VC wire format; a credential in that format is only received by file import",
+                    )
+                }
             val credentialFormat =
                 CredentialFormat.fromValueLenient(credentialConfiguration.format)
                     ?: error("Unsupported OID4VCI credential format '${credentialConfiguration.format}'")
@@ -104,11 +140,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             }
             stage = "holder-verification-method"
             val holderVerificationMethods =
-                if (
-                    credentialFormat == CredentialFormat.JWT_VC_JSON ||
-                    credentialFormat == CredentialFormat.JWT_VC_JSON_LD ||
-                    credentialFormat == CredentialFormat.LDP_VC
-                ) {
+                if (credentialFormat.isVcdm) {
                     val resolver = holderVerificationMethodResolver
                         ?: run {
                             reason = "holder_resolver_missing"
@@ -177,13 +209,44 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             val credentialRecordId = existingRecord?.id ?: Uuid.v4String()
             val refreshToken = sessionState.tokens?.refreshToken?.takeIf { it.isNotBlank() }
             stage = "credential-body-validation"
+            // A Data Integrity credential (ldp_vc for VCDM 1.1, vc for VCDM 2.0) is stored as the
+            // issuer's exact text of its `credential` member, never re-serialized, so the stored
+            // bytes (and the receipt digest over them) are the bytes the issuer sent. The text must
+            // parse back to the parsed credential object.
+            val ldpCredentialTexts =
+                if (credentialFormat.isDataIntegrity) {
+                    val responseText =
+                        credentialResponseText ?: run {
+                            reason = "ldp_response_text_unavailable"
+                            error("OID4VCI ldp_vc credentials are stored as the issuer's exact text, but the credential response text is unavailable")
+                        }
+                    val texts =
+                        try {
+                            CredentialResponseTextScanner.credentialValueTexts(responseText)
+                        } catch (malformed: IllegalArgumentException) {
+                            reason = "ldp_response_text_mismatch"
+                            throw malformed
+                        }
+                    if (texts.size != responseItems.size) {
+                        reason = "ldp_response_text_mismatch"
+                        error("OID4VCI credential response text holds ${texts.size} credentials but the parsed response holds ${responseItems.size}")
+                    }
+                    texts.mapIndexed { index, text ->
+                        val reparsed = runCatching { Json.parseToJsonElement(text) }.getOrNull()
+                        if (reparsed !is JsonObject || reparsed != responseItems[index].credential) {
+                            reason = "ldp_response_text_mismatch"
+                            error("OID4VCI ldp_vc credential response item $index text does not parse to the received credential object")
+                        }
+                        text
+                    }
+                } else {
+                    null
+                }
             val newInstances =
                 responseItems.mapIndexed { index, item ->
                     val raw =
-                        if (credentialFormat == CredentialFormat.LDP_VC) {
-                            (item.credential as? JsonObject)?.let {
-                                walletOid4vciJson.encodeToString(JsonElement.serializer(), it)
-                            } ?: error("OID4VCI ldp_vc credential response item must be a JSON object")
+                        if (ldpCredentialTexts != null) {
+                            ldpCredentialTexts[index]
                         } else {
                             (item.credential as? JsonPrimitive)?.content
                                 ?: error("OID4VCI credential response item is not a primitive credential string")
@@ -214,6 +277,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                                 CredentialValidityWindow()
                             },
                         issuedAt = now,
+                        issuanceSessionId = context.sessionId.value,
                         storedAt = now,
                         updatedAt = now,
                     )
@@ -223,15 +287,20 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             // instance before storing anything; a failed verification rejects the whole store
             // operation.
             stage = "credential-signature-verification"
-            // OID4VCI 1.0 §14.4: the Credential Issuer Identifier is the HTTPS URL, but a VCDM
-            // credential signed with a DID key names that DID as its issuer. Its keys are then
-            // resolved for that DID through the deployment's issuer-authentication resolver, which
-            // establishes the DID's admission; the verified issuer must still equal it.
+            // This receiver currently treats a differing DID issuer as a separately admitted
+            // credential issuer. A DID value does not imply automatic substitution from the
+            // OID4VCI protocol issuer; the configured resolver must admit that exact DID. HTTPS
+            // credentials use the offer's already-admitted issuer identity unless the deployment
+            // supplies a separately authenticated protocol-to-credential issuer binding.
             val claimedDidIssuer =
-                acceptance.claimedJwtVcIssuer(credentialFormat, newInstances)
+                acceptance.claimedVcdmIssuer(credentialFormat, newInstances)
                     ?.takeIf { it != resolvedOffer.offer.credentialIssuer && it.startsWith("did:") }
+            // The offer's own issuer authentication is that binding when it authorizes exactly this DID as its credential
+            // `iss`; any other DID must still be admitted separately by the configured resolver.
+            val boundByOfferAuthentication =
+                claimedDidIssuer != null && state.issuerAuthentication?.credentialIssuer == claimedDidIssuer
             val issuerAuthentication =
-                if (claimedDidIssuer == null) {
+                if (claimedDidIssuer == null || boundByOfferAuthentication) {
                     state.issuerAuthentication
                 } else {
                     context.issuerAuthenticationResolver
@@ -239,6 +308,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                             WalletIssuerAuthenticationRequest(
                                 counterparty = WalletCounterpartySummary(role = WalletCounterpartyRole.ISSUER, identifier = claimedDidIssuer),
                                 protocol = WalletProtocol.OID4VCI,
+                                federationEntity = acceptance.claimedFederationEntity(credentialFormat, newInstances),
                             ),
                         )?.admitForIssuer(claimedDidIssuer)
                 }
@@ -248,19 +318,91 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     credentialFormat = credentialFormat,
                     instances = newInstances,
                     issuerAuthentication = issuerAuthentication,
-                    expectedIssuer = claimedDidIssuer ?: resolvedOffer.offer.credentialIssuer,
+                    expectedIssuer = claimedDidIssuer?.takeUnless { boundByOfferAuthentication } ?: resolvedOffer.offer.credentialIssuer,
                 )
             if (verifyResult.isErr) {
                 providerError = verifyResult.error
                 error(verifyResult.error.message.defaultMessage)
             }
 
+            // PROFILE: recognise public credential profiles in the verified W3C credential documents.
+            // A document that claims a known profile but breaks one of its rules is refused.
+            stage = "credential-profile-recognition"
+            val securing =
+                when {
+                    credentialFormat.isDataIntegrity -> CredentialSecuringMechanism.DATA_INTEGRITY
+                    credentialFormat == CredentialFormat.VC_COSE -> CredentialSecuringMechanism.ENVELOPING_COSE
+                    else -> CredentialSecuringMechanism.ENVELOPING_JWT
+                }
+            val profilesByInstance: Map<String, RecognisedCredentialProfile?> =
+                newInstances.associate { instance ->
+                    val document = acceptance.profileDocument(credentialFormat, instance.requireRaw())
+                    val authenticatedProofs =
+                        verifyResult.value.verifiedLdpVcDataIntegrity
+                            .singleOrNull { it.instanceId == instance.id }
+                            ?.authenticatedProofs
+                            ?.map { proof ->
+                                AuthenticatedCredentialProof(
+                                    verificationMethod = proof.verificationMethod,
+                                    authenticatedController = proof.authenticatedController,
+                                    proofPurpose = proof.proofPurpose.value,
+                                )
+                            }
+                            .orEmpty()
+                    val recognition =
+                        document?.let { profileRecogniser.recognise(it, securing, authenticatedProofs) }
+                            ?: CredentialProfileRecognition.NotApplicable
+                    instance.id to
+                        when (recognition) {
+                            CredentialProfileRecognition.NotApplicable -> null
+                            is CredentialProfileRecognition.Recognised -> recognition.profile
+                            is CredentialProfileRecognition.Rejected -> {
+                                profileRule = recognition.rule
+                                val rejection =
+                                    IssuedCredentialVerificationError(
+                                        reason = IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_REJECTED,
+                                        credentialConfigurationId = credentialConfigurationId,
+                                        description =
+                                            "credential claims profile ${recognition.profileId} ${recognition.profileVersion} " +
+                                                "but rule ${recognition.rule} failed: ${recognition.reason}",
+                                    )
+                                providerError = rejection
+                                error(rejection.message.defaultMessage)
+                            }
+                        }
+                }
+
             // RECONCILE: derive ACTUAL type refs from each issued payload; expected (issuer-metadata)
             // refs above stay canonical on the provenance record, and a mismatch is recorded as a
             // diagnostic rather than silently dropped. Issued credentials with no derivable payload
             // type refs are rejected.
             stage = "credential-type-reconciliation"
-            val actualTypeRefsResult = acceptance.actualTypeRefs(credentialConfigurationId, credentialFormat, newInstances)
+            // Persist only a lookup candidate. It is not an authentication result: consumers
+            // must reverify the protected body before trusting metadata for presentation.
+            val metadataByInstance = verifyResult.value.verifiedSdJwtMetadata.associateBy { it.instanceId }
+            // RECEIPT: every accepted instance records the SHA-256 of its body exactly as stored.
+            val acceptedInstances = newInstances.map { instance ->
+                val identity = metadataByInstance[instance.id]
+                val integrity = identity?.integrity
+                val digest = sha256Hex(instance.requireRaw())
+                instance.copy(
+                    typeMetadataCandidate =
+                        if (identity != null && integrity != null) {
+                            CredentialTypeMetadataCandidate(identity.vct, integrity, digest)
+                        } else {
+                            instance.typeMetadataCandidate
+                        },
+                    receipt =
+                        CredentialReceipt(
+                            sha256 = digest,
+                            channel = CredentialReceiptChannel.OID4VCI,
+                            credentialConfigurationId = credentialConfigurationId,
+                            profile = profilesByInstance[instance.id],
+                            receivedAt = now,
+                        ),
+                )
+            }
+            val actualTypeRefsResult = acceptance.actualTypeRefs(credentialConfigurationId, credentialFormat, acceptedInstances)
             if (actualTypeRefsResult.isErr) {
                 providerError = actualTypeRefsResult.error
                 error(actualTypeRefsResult.error.message.defaultMessage)
@@ -285,6 +427,12 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                 }
 
             stage = "credential-record-assembly"
+            val currentDisplay =
+                CredentialDisplayMetadata(
+                    issuerDisplay = resolvedOffer.issuerMetadata.display.toWalletDisplayProperties(),
+                    credentialDisplay = credentialConfiguration.resolvedCredentialDisplay().toWalletDisplayProperties(),
+                    claims = credentialConfiguration.resolvedWalletClaimMetadata(),
+                )
             val updatedRecord =
                 if (refreshTargetCredentialRecordId != null) {
                     // SUPERSEDE: refresh/reissuance replaces only the selected holder instances rather
@@ -292,7 +440,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     // carries the exact instance id it replaces.
                     // Unlike the append/new-record branches below, issuanceProvenance is left untouched
                     // on refresh; only refreshState (rotated token ref, lastRefreshAt, refresh-scoped
-                    // diagnostics) and instances change.
+                    // diagnostics), the display (from the issuer's current metadata) and instances change.
                     val target =
                         existingRecord
                             ?: error("OID4VCI refresh target credential record '$refreshTargetCredentialRecordId' was not found")
@@ -302,12 +450,12 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                         } else {
                             target.refreshState
                         }
-                    require(refreshTargetCredentialInstanceIds.size == newInstances.size) {
+                    require(refreshTargetCredentialInstanceIds.size == acceptedInstances.size) {
                         "OID4VCI refresh response item count must match the selected target instance count"
                     }
                     val refreshedBase =
-                        target.copy(refreshState = preservedRefreshState).withRefreshedInstance(
-                            newInstances.first().copy(replacesInstanceId = refreshTargetCredentialInstanceIds.first()),
+                        target.copy(refreshState = preservedRefreshState, display = target.display.updatedWith(currentDisplay)).withRefreshedInstance(
+                            acceptedInstances.first().copy(replacesInstanceId = refreshTargetCredentialInstanceIds.first()),
                             actualTypeRefs,
                         )
                     val selectedIds = refreshTargetCredentialInstanceIds.toSet()
@@ -322,14 +470,17 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     refreshedBase.copy(
                         instances =
                             replacedExistingInstances +
-                                newInstances.mapIndexed { index, instance ->
+                                acceptedInstances.mapIndexed { index, instance ->
                                     instance.copy(replacesInstanceId = refreshTargetCredentialInstanceIds[index])
                                 },
                     )
                 } else if (existingRecord != null) {
                     val existingProvenance = existingRecord.issuanceProvenance
-                    newInstances.fold(
+                    acceptedInstances.fold(
                         existingRecord.copy(
+                            // The record shows the issuer as its metadata describes it now: a name or branding the
+                            // issuer published after the first issuance reaches the record with the next one.
+                            display = existingRecord.display.updatedWith(currentDisplay),
                             credentialTypeRefs = existingRecord.credentialTypeRefs + actualTypeRefs,
                             refreshState = refreshState ?: existingRecord.refreshState,
                             issuanceProvenance = existingProvenance?.copy(diagnostics = existingProvenance.diagnostics + diagnostics),
@@ -341,7 +492,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     // SUBJECTS: populate credential subjects from the first issued instance once, when
                     // the record is newly created; existing records are not re-populated on append.
                     stage = "credential-subject-resolution"
-                    val subjectsResult = acceptance.resolveSubjects(credentialFormat, newInstances.first().requireRaw())
+                    val subjectsResult = acceptance.resolveSubjects(credentialFormat, acceptedInstances.first().requireRaw())
                     if (subjectsResult.isErr) {
                         providerError = subjectsResult.error
                         error(subjectsResult.error.message.defaultMessage)
@@ -353,13 +504,8 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                         subjectRefs = subjectsResult.value,
                         format = credentialFormat,
                         credentialTypeRefs = actualTypeRefs,
-                        display =
-                            CredentialDisplayMetadata(
-                                issuerDisplay = resolvedOffer.issuerMetadata.display.toWalletDisplayProperties(),
-                                credentialDisplay = credentialConfiguration.resolvedCredentialDisplay().toWalletDisplayProperties(),
-                                claims = credentialConfiguration.resolvedWalletClaimMetadata(),
-                            ),
-                        instances = newInstances,
+                        display = currentDisplay,
+                        instances = acceptedInstances,
                         refreshState = refreshState,
                         issuanceProvenance =
                             IssuanceProvenance(
@@ -395,6 +541,9 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     format = credentialFormat.value,
                     issuer = stored.value.toStoredIssuerSummary(),
                     branding = stored.value.toResolvedBranding(credentialConfigurationId),
+                    // A batch response stores one instance per holder key; the preview stands for the
+                    // record and carries the receipt of the first instance received in this response.
+                    receipt = acceptedInstances.first().receipt?.toWalletCredentialReceipt(),
                 ),
             )
         } catch (cancelled: CancellationException) {
@@ -406,6 +555,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                 details = buildMap {
                     put("code", WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED)
                     put("stage", stage)
+                    profileRule?.let { put("profileRule", it) }
                     put("reason", (providerError as? IssuedCredentialVerificationError)?.reason?.diagnosticCode ?: reason)
                     put("causeType", failure::class.simpleName ?: "Exception")
                     // Closed throw site (class.method only, never the message) for failures that carry no provider error.
@@ -469,7 +619,8 @@ class WalletStoreOid4vciCredentialResponseReceiver(
     ): Set<CredentialTypeRef> =
         buildSet {
             when {
-                format.isSdJwt -> {
+                // `vc+sd-jwt` is a VCDM 2.0 document: its types come from the credential definition, not from a `vct`.
+                format.isSdJwt && format != CredentialFormat.W3C_VC_SD_JWT -> {
                     vct?.takeIf { it.isNotBlank() }?.let {
                         add(
                             CredentialTypeRef(
@@ -556,8 +707,12 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                 CredentialClaimMetadata(
                     path =
                         claim.path.map { element ->
-                            (element as? JsonPrimitive)?.content
-                                ?: error("OID4VCI credential metadata claim paths must contain only string or integer elements")
+                            when {
+                                element is JsonNull -> ClaimPathSegment.AnyArrayElement
+                                element is JsonPrimitive && element.isString -> ClaimPathSegment.Property(element.content)
+                                element is JsonPrimitive && element.intOrNull != null && element.intOrNull!! >= 0 -> ClaimPathSegment.Index(element.intOrNull!!)
+                                else -> error("OID4VCI credential metadata claim paths must contain string, non-negative integer or null elements")
+                            }
                         },
                     mandatory = claim.mandatory,
                     valueType = null,
@@ -607,7 +762,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
     private fun List<Oid4vciCredentialClaim>?.toWalletClaimMetadata(): List<CredentialClaimMetadata> =
         orEmpty().map {
             CredentialClaimMetadata(
-                path = it.path,
+                path = it.path.map(ClaimPathSegment::Property),
                 mandatory = it.mandatory,
                 valueType = it.valueType,
                 display = it.display.toWalletClaimDisplay(),
@@ -628,8 +783,60 @@ class WalletStoreOid4vciCredentialResponseReceiver(
         credentialInstanceId: String,
     ): String = "wallet-units/$walletUnitId/credentials/$credentialRecordId/instances/$credentialInstanceId/body"
 
+    private fun CredentialReceipt.toWalletCredentialReceipt(): WalletCredentialReceipt =
+        WalletCredentialReceipt(
+            sha256 = sha256,
+            channel =
+                when (channel) {
+                    CredentialReceiptChannel.OID4VCI -> WalletCredentialReceiptChannel.OID4VCI
+                    CredentialReceiptChannel.FILE_IMPORT -> WalletCredentialReceiptChannel.FILE_IMPORT
+                },
+            credentialConfigurationId = credentialConfigurationId,
+            profile =
+                profile?.let {
+                    WalletRecognisedCredentialProfile(
+                        id = it.id,
+                        version = it.version,
+                        validation =
+                            when (it.validation) {
+                                ProfileValidationLevel.FULL -> WalletProfileValidationLevel.FULL
+                                ProfileValidationLevel.STRUCTURAL -> WalletProfileValidationLevel.STRUCTURAL
+                            },
+                        notes = it.notes,
+                    )
+                },
+            receivedAt = receivedAt,
+            seal =
+                seal?.let {
+                    WalletCredentialSealStatus(
+                        signatureValid = it.signatureValid,
+                        chainTrust =
+                            when (it.chainTrust) {
+                                SealChainTrust.TRUSTED -> WalletSealChainTrust.TRUSTED
+                                SealChainTrust.UNTRUSTED -> WalletSealChainTrust.UNTRUSTED
+                                SealChainTrust.NOT_EVALUATED -> WalletSealChainTrust.NOT_EVALUATED
+                            },
+                        trustSource = it.trustSource,
+                        signingTime = it.signingTime,
+                        level = it.level,
+                    )
+                },
+        )
+
+    private fun sha256Hex(raw: String): String =
+        hash(raw.encodeToByteArray(), DigestAlg.SHA256)
+            .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+
     private fun failureSite(failure: Throwable): String? =
         FAILURE_SITE_FRAME.find(failure.stackTraceToString())?.let { "${it.groupValues[1]}.${it.groupValues[2]}" }
+
+    /** Each part the issuer's current metadata describes replaces the stored one; a part it no longer describes is kept. */
+    private fun CredentialDisplayMetadata.updatedWith(current: CredentialDisplayMetadata): CredentialDisplayMetadata =
+        CredentialDisplayMetadata(
+            issuerDisplay = current.issuerDisplay.ifEmpty { issuerDisplay },
+            credentialDisplay = current.credentialDisplay.ifEmpty { credentialDisplay },
+            claims = current.claims.ifEmpty { claims },
+        )
 
     private companion object {
         val FAILURE_SITE_FRAME = Regex("""at com\.sphereon\.(?:[\w$]+\.)*?([A-Z][\w$]*)\.([\w$<>-]+)\(""")

@@ -17,6 +17,8 @@
 
 package com.sphereon.mdoc
 
+import com.sphereon.mdoc.oid4vp.toSessionTranscript
+import com.sphereon.mdoc.oid4vp.Oid4vpDeviceAuthenticationContext
 import com.sphereon.cbor.Cbor
 import com.sphereon.cbor.CborArray
 import com.sphereon.cbor.CborByteString
@@ -42,6 +44,7 @@ import com.sphereon.mdoc.transfer.reader.Handover
 import com.sphereon.mdoc.transfer.reader.NfcHandover
 import com.sphereon.mdoc.transfer.reader.OID4VPHandover
 import com.sphereon.mdoc.transfer.reader.OID4VPDCAPIHandover
+import com.sphereon.mdoc.transfer.reader.OID4VCIIAEHandover
 import com.sphereon.mdoc.transfer.reader.QrHandover
 import com.sphereon.mdoc.transfer.reader.ReaderAuthentication
 import com.sphereon.mdoc.transfer.reader.RestApiHandover
@@ -272,6 +275,51 @@ class SessionCborCodecsImplTest {
                 .decodeFromHex(),
             encoded,
         )
+    }
+
+    /** OID4VCI 1.1, mso_mdoc "Interactive Authorization Binding": the published handover and SessionTranscript examples. */
+    @Test
+    fun oid4vciInteractiveAuthorizationHandover_matchesPublishedVectors() {
+        val endpoint = "https://example.com/iae"
+        val nonce = "exc7gBkxjx1rdc9udRrveKvSsJIq80avlXeLHhGwqtA"
+        val thumbprint = "4283ec927ae0f208daaa2d026a814f2b22dca52cf85ffa8f3f8626c6bd669047".decodeFromHex()
+
+        @Suppress("UNCHECKED_CAST")
+        val handover = handoverCodec.encode(OID4VCIIAEHandover.fromInputs(endpoint, nonce, thumbprint) as Handover<*, CborItem<*>>).getOrThrow()
+        assertContentEquals(
+            "82754f70656e49443456434949414548616e646f7665725820df679426cc1bf8996e8eb549ee078815a87a97c5e95c1c5a8ec39eedca28a838".decodeFromHex(),
+            handover,
+        )
+
+        val transcript = sessionTranscriptCodec.encode(SessionTranscript.fromOid4vciInteractiveAuthorization(endpoint, nonce, thumbprint)).getOrThrow()
+        assertContentEquals(
+            "83f6f682754f70656e49443456434949414548616e646f7665725820df679426cc1bf8996e8eb549ee078815a87a97c5e95c1c5a8ec39eedca28a838".decodeFromHex(),
+            transcript,
+        )
+        // The inputs are hashed, so the handover is never materialised from its serialized form.
+        assertTrue(runCatching { sessionTranscriptCodec.decode(transcript).getOrThrow() }.isFailure)
+
+        // The holder reaches the same transcript through its device-authentication context for ia_post.jwt.
+        val context =
+            Oid4vpDeviceAuthenticationContext(
+                responseMode = "ia_post.jwt",
+                clientId = "https://verifier.example.com",
+                authorizationRequestNonce = nonce,
+                verifierEncryptionJwkThumbprint = thumbprint,
+                interactiveAuthorizationEndpoint = endpoint,
+            )
+        assertContentEquals(transcript, sessionTranscriptCodec.encode(context.toSessionTranscript()).getOrThrow())
+        // ia_post carries no thumbprint, and neither mode works without the endpoint or with a response endpoint.
+        assertTrue(runCatching { context.copy(responseMode = "ia_post").toSessionTranscript() }.isFailure)
+        assertTrue(runCatching { context.copy(interactiveAuthorizationEndpoint = null).toSessionTranscript() }.isFailure)
+        assertTrue(runCatching { context.copy(responseUri = "https://verifier.example.com/response").toSessionTranscript() }.isFailure)
+    }
+
+    @Test
+    fun oid4vciInteractiveAuthorizationHandover_refusesThePrefixedOrNonHttpsEndpoint() {
+        assertFailsWith<IllegalArgumentException> { OID4VCIIAEHandover.fromInputs("ia:https://example.com/iae", "n-0S6_WzA2Mj", null) }
+        assertFailsWith<IllegalArgumentException> { OID4VCIIAEHandover.fromInputs("http://example.com/iae", "n-0S6_WzA2Mj", null) }
+        assertFailsWith<IllegalArgumentException> { OID4VCIIAEHandover.fromInputs("https://example.com/iae", "n-0S6_WzA2Mj", ByteArray(16)) }
     }
 
     @Test

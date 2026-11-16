@@ -22,6 +22,7 @@ import com.sphereon.core.api.tracing.TraceContext
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.di.context.IdentityConstants
 import kotlinx.serialization.Serializable
+import kotlin.js.JsName
 import kotlin.jvm.JvmStatic
 
 /**
@@ -261,11 +262,27 @@ data class AuthContext(
          * Extracts auth context from a map of headers.
          */
         @JvmStatic
-        fun fromHeaders(headers: Map<String, String>): AuthContext {
+        fun fromHeaders(headers: Map<String, String>): AuthContext = fromHeaders(headers, allowDpop = false)
+
+        /** DPoP is enabled only by a resource boundary that verifies its proof downstream. */
+        @JvmStatic
+        @JsName("fromHeadersAllowingDpop")
+        fun fromHeaders(headers: Map<String, String>, allowDpop: Boolean): AuthContext {
             fun get(name: String) = RequestUtils.extractHeaderValue(headers, name)
 
             return AuthContext(
-                token = get(AuthHeaders.AUTHORIZATION)?.removePrefix("Bearer ")?.trim(),
+                token = get(AuthHeaders.AUTHORIZATION)?.let { authorization ->
+                    require(authorization.none { it == '\r' || it == '\n' || it == '\t' }) { "Invalid Authorization header" }
+                    val value = authorization.trim()
+                    val separator = value.indexOf(' ')
+                    require(separator > 0) { "Invalid access-token authorization scheme" }
+                    val scheme = value.substring(0, separator)
+                    require(scheme.equals("Bearer", ignoreCase = true) ||
+                        (allowDpop && scheme.equals("DPoP", ignoreCase = true))) { "Unsupported access-token authorization scheme" }
+                    value.substring(separator + 1).trim().also { token ->
+                        require(token.isNotEmpty() && token.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "-._~+/=" }) { "Invalid access token" }
+                    }
+                },
                 apiKey = get(AuthHeaders.X_API_KEY),
                 tenantId = null,
                 userId = null,

@@ -29,11 +29,14 @@ import com.sphereon.crypto.core.generic.hash
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
 import com.sphereon.data.store.credential.design.CredentialDesignService
 import com.sphereon.data.store.credential.design.PublicDesignAssetPaths
 import com.sphereon.data.store.credential.design.config.CredentialDesignConfigProvider
 import com.sphereon.data.store.credential.design.impl.mapper.SdJwtVctDesignMapper
+import com.sphereon.data.store.credential.design.impl.mapper.Oid4vciDesignMapper
+import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.data.store.credential.design.impl.resolution.CredentialTemplateDesignProvider
 import com.sphereon.data.store.credential.design.impl.resolution.DesignResolutionEngine
 import com.sphereon.data.store.credential.design.impl.resolution.JsonLdContextDesignProvider
@@ -52,16 +55,18 @@ import com.sphereon.data.store.credential.design.model.CreateIssuerDesignInput
 import com.sphereon.data.store.credential.design.model.CreateRenderVariantInput
 import com.sphereon.data.store.credential.design.model.CreateVerifierDesignInput
 import com.sphereon.data.store.credential.design.model.CredentialDesignRecord
-import com.sphereon.data.store.credential.design.model.CredentialTypeDescriptor
 import com.sphereon.data.store.credential.design.model.CredentialTypeFormat
 import com.sphereon.data.store.credential.design.model.DesignAssetType
 import com.sphereon.data.store.credential.design.model.DesignBinding
+import com.sphereon.data.store.credential.design.model.DesignEntityType
 import com.sphereon.data.store.credential.design.model.DesignBindingKey
 import com.sphereon.data.store.credential.design.model.DesignFilter
 import com.sphereon.data.store.credential.design.model.DesignHostingMode
 import com.sphereon.data.store.credential.design.model.DesignSourceType
 import com.sphereon.data.store.credential.design.model.EntityLocaleDesign
 import com.sphereon.data.store.credential.design.model.GetDesignAssetInput
+import com.sphereon.data.store.credential.design.command.ImportExternalDesignArgs
+import com.sphereon.data.store.credential.design.validation.importExternalDesignValidator
 import com.sphereon.data.store.credential.design.model.ImportExternalDesignInput
 import com.sphereon.data.store.credential.design.model.IssuerDesignRecord
 import com.sphereon.data.store.credential.design.model.LocalizedCredentialDisplay
@@ -103,6 +108,9 @@ import kotlin.uuid.Uuid
  *
  * Coordinates repositories (metadata) and [BlobService] (content/asset storage).
  * EDK replaces this with a richer implementation as needed.
+ *
+ * Design assets and source snapshots live in the blob store named by [CREDENTIAL_DESIGN_STORE_ID_KEY];
+ * there is no default store.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -118,9 +126,23 @@ class DefaultCredentialDesignService(
     private val blobService: BlobService,
     private val externalFetcher: DesignExternalFetcher,
     private val configProvider: CredentialDesignConfigProvider,
+    private val storeIds: BlobStoreIdResolver,
 ) : CredentialDesignService {
+    private fun designStoreId(): String = storeIds.requireStoreId(CREDENTIAL_DESIGN_STORE_ID_KEY)
+
     private val importJson = Json { ignoreUnknownKeys = true }
     private val mapper = SdJwtVctDesignMapper()
+
+    override suspend fun readCredentialDesignVersionOrigin(tenantId: String, id: Uuid, version: Int): IdkResult<com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin, IdkError> =
+        (credentialDesignRepository as? com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOriginReader)
+            ?.readOrigin(tenantId, id, version)
+            ?: Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design origin owner is unavailable"))
+
+    private suspend fun <T> credentialOwnerRead(block: suspend () -> T): IdkResult<T, IdkError> = try {
+        Ok(block())
+    } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+        Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+    }
 
     /** IDK credential resolution provider chain, ordered by priority (lower = runs first). */
     private val credentialProviders by lazy {
@@ -178,9 +200,17 @@ class DefaultCredentialDesignService(
                 createdAt = now,
                 updatedAt = now,
                 deferral = input.deferral,
+                extensions = input.extensions,
             )
+        com.sphereon.data.store.credential.design.validation.CredentialDesignExtensions.validate(record.extensions).getOrElse { return Err(it) }
         validateCredentialDesignRecord(record)?.let { return it }
-        credentialDesignRepository.create(record)
+        try { credentialDesignRepository.create(record) } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignWriteConflictException) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(message = failure.message ?: "Credential design already exists"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = failure.message ?: "Credential design is protected"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        }
         return Ok(record)
     }
 
@@ -189,7 +219,7 @@ class DefaultCredentialDesignService(
         id: Uuid,
     ): IdkResult<CredentialDesignRecord, IdkError> {
         val record =
-            credentialDesignRepository.findById(tenantId, id)
+            credentialOwnerRead { credentialDesignRepository.findById(tenantId, id) }.getOrElse { return Err(it) }
                 ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Credential design not found: $id"))
         return Ok(record)
     }
@@ -197,18 +227,18 @@ class DefaultCredentialDesignService(
     override suspend fun findCredentialDesignByBinding(
         tenantId: String,
         binding: DesignBinding,
-    ): IdkResult<List<CredentialDesignRecord>, IdkError> = Ok(credentialDesignRepository.findByBinding(tenantId, binding))
+    ): IdkResult<List<CredentialDesignRecord>, IdkError> = credentialOwnerRead { credentialDesignRepository.findByBinding(tenantId, binding) }
 
     override suspend fun findCredentialDesignByBindingKey(
         tenantId: String,
         bindingKey: DesignBindingKey,
         bindingValue: String,
-    ): IdkResult<List<CredentialDesignRecord>, IdkError> = Ok(credentialDesignRepository.findByBindingKey(tenantId, bindingKey, bindingValue))
+    ): IdkResult<List<CredentialDesignRecord>, IdkError> = credentialOwnerRead { credentialDesignRepository.findByBindingKey(tenantId, bindingKey, bindingValue) }
 
     override suspend fun listCredentialDesigns(
         tenantId: String,
         filter: DesignFilter,
-    ): IdkResult<List<CredentialDesignRecord>, IdkError> = Ok(credentialDesignRepository.findAll(tenantId, filter))
+    ): IdkResult<List<CredentialDesignRecord>, IdkError> = credentialOwnerRead { credentialDesignRepository.findAll(tenantId, filter) }
 
     override suspend fun updateCredentialDesign(
         tenantId: String,
@@ -216,7 +246,7 @@ class DefaultCredentialDesignService(
         input: UpdateCredentialDesignInput,
     ): IdkResult<CredentialDesignRecord, IdkError> {
         val existing =
-            credentialDesignRepository.findById(tenantId, id)
+            credentialOwnerRead { credentialDesignRepository.findById(tenantId, id) }.getOrElse { return Err(it) }
                 ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Credential design not found: $id"))
 
         val now = Clock.System.now()
@@ -233,9 +263,21 @@ class DefaultCredentialDesignService(
                 hostingMode = input.hostingMode ?: existing.hostingMode,
                 updatedAt = now,
                 deferral = input.deferral ?: existing.deferral,
+                extensions = input.extensions ?: existing.extensions,
             )
+        com.sphereon.data.store.credential.design.validation.CredentialDesignExtensions.validate(updated.extensions).getOrElse { return Err(it) }
         validateCredentialDesignRecord(updated)?.let { return it }
-        credentialDesignRepository.update(updated)
+        try {
+            val conditional = credentialDesignRepository as? com.sphereon.data.store.credential.design.persistence.ConditionalCredentialDesignRepository
+                ?: return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Conditional credential design updates are unavailable"))
+            conditional.updateIfUnchanged(existing, updated)
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignWriteConflictException) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(message = failure.message ?: "Credential design changed"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = failure.message ?: "Credential design is protected"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        }
         return Ok(updated)
     }
 
@@ -244,9 +286,19 @@ class DefaultCredentialDesignService(
         id: Uuid,
     ): IdkResult<Boolean, IdkError> {
         val existing =
-            credentialDesignRepository.findById(tenantId, id)
+            credentialOwnerRead { credentialDesignRepository.findById(tenantId, id) }.getOrElse { return Err(it) }
                 ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Credential design not found: $id"))
-        credentialDesignRepository.delete(tenantId, existing.id)
+        try {
+            val conditional = credentialDesignRepository as? com.sphereon.data.store.credential.design.persistence.ConditionalCredentialDesignRepository
+                ?: return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Conditional credential design deletion is unavailable"))
+            conditional.deleteIfUnchanged(existing)
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignWriteConflictException) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(message = failure.message ?: "Credential design changed"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = failure.message ?: "Credential design is protected"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        }
         return Ok(true)
     }
 
@@ -501,48 +553,67 @@ class DefaultCredentialDesignService(
         tenantId: String,
         input: ImportExternalDesignInput,
     ): IdkResult<CredentialDesignRecord, IdkError> {
+        if (input.entityType != DesignEntityType.CREDENTIAL) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential import requires entityType CREDENTIAL"))
+        val validation = importExternalDesignValidator(ImportExternalDesignArgs(tenantId, input))
+        if (validation is Invalid) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Validation failed: ${validation.errors.joinToString { "${it.dataPath}: ${it.message}" }}"))
+        if (input.sourceType !in setOf(DesignSourceType.SD_JWT_VCT_METADATA, DesignSourceType.OID4VCI_CREDENTIAL_CONFIGURATION)) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential import source is not supported: ${input.sourceType}"))
+        }
         val fetchResult = externalFetcher.fetch(input.sourceUrl)
         if (fetchResult.isErr) return Err(fetchResult.error)
         val fetched = fetchResult.value
 
-        val snapshotResult = createSnapshotFromFetch(tenantId, input.sourceType, input.sourceUrl, fetched)
-        if (snapshotResult.isErr) return Err(snapshotResult.error)
-        val snapshot = snapshotResult.value
-
-        // Normalize using mapper based on source type
-        val normalized: CredentialDesignRecord? = normalizeCredentialDesign(fetched, input)
-
         val now = Clock.System.now()
         val designId = Uuid.random()
-        val record =
-            if (normalized != null) {
-                normalized.copy(
-                    id = designId,
-                    tenantId = tenantId,
-                    alias = input.alias,
-                    hostingMode = DesignHostingMode.CACHED_EXTERNAL,
-                    bindings = input.bindings,
-                    credentialType = normalized.credentialType ?: credentialTypeFromBindings(input.bindings),
-                    sourceSnapshotIds = listOf(snapshot.id),
-                    createdAt = now,
-                    updatedAt = now,
-                )
-            } else {
-                CredentialDesignRecord(
-                    id = designId,
-                    tenantId = tenantId,
-                    alias = input.alias,
-                    hostingMode = DesignHostingMode.CACHED_EXTERNAL,
-                    bindings = input.bindings,
-                    displays = listOf(LocalizedCredentialDisplay(locale = "und", name = input.alias ?: "Imported")),
-                    sourceSnapshotIds = listOf(snapshot.id),
-                    createdAt = now,
-                    updatedAt = now,
-                    credentialType = credentialTypeFromBindings(input.bindings),
-                )
+        val snapshotId = Uuid.random()
+        val requestedType = input.credentialType
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential type is required"))
+        val variants: List<RenderVariantRecord>
+        val normalized = if (input.sourceType == DesignSourceType.SD_JWT_VCT_METADATA) {
+            val sourceVct = try {
+                importJson.decodeFromString<SdJwtVcTypeMetadata>(fetched.data.decodeToString()).vct
+            } catch (_: Exception) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential source metadata could not be parsed"))
             }
+            if (requestedType.format != CredentialTypeFormat.SD_JWT_VC || requestedType.vct != sourceVct) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential source type does not match the requested identity"))
+            }
+            variants = emptyList()
+            normalizeCredentialDesign(fetched, input)
+                ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Credential source metadata could not be parsed"))
+        } else {
+            val sourceId = input.sourceConfigurationId?.takeIf(String::isNotBlank)
+                ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Source configuration ID is required"))
+            val metadata = try {
+                importJson.decodeFromString<CredentialIssuerMetadata>(fetched.data.decodeToString())
+            } catch (_: Exception) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Issuer metadata could not be parsed"))
+            }
+            val layer = Oid4vciDesignMapper.fromIssuerMetadata(metadata, sourceId, requestedType).getOrElse { return Err(it) }
+            val config = metadata.credentialConfigurationsSupported.getValue(sourceId)
+            variants = Oid4vciDesignMapper.renderVariantsFromConfiguration(tenantId, snapshotId, config)
+            val displays = layer.displays.map { if (it.locale.isBlank()) it.copy(locale = "und") else it }
+                .ifEmpty { listOf(LocalizedCredentialDisplay(locale = "und", name = input.alias ?: sourceId)) }
+            CredentialDesignRecord(
+                id = designId, tenantId = tenantId, hostingMode = DesignHostingMode.CACHED_EXTERNAL,
+                bindings = input.bindings, displays = displays, claims = layer.claims,
+                createdAt = now, updatedAt = now,
+            )
+        }
+        val record = normalized.copy(
+            id = designId, tenantId = tenantId, alias = input.alias, hostingMode = DesignHostingMode.CACHED_EXTERNAL,
+            bindings = input.bindings, credentialType = requestedType, sourceSnapshotIds = listOf(snapshotId),
+            renderVariantIds = variants.map { it.id }, createdAt = now, updatedAt = now,
+        )
         validateCredentialDesignRecord(record)?.let { return it }
-        credentialDesignRepository.create(record)
+        val snapshotResult = createSnapshotFromFetch(tenantId, input.sourceType, input.sourceUrl, fetched, snapshotId = snapshotId)
+        if (snapshotResult.isErr) return Err(snapshotResult.error)
+        variants.forEach { renderVariantRepository.create(it) }
+        try { credentialDesignRepository.create(record) } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = failure.message ?: "Credential design is protected"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        }
         return Ok(record)
     }
 
@@ -652,9 +723,28 @@ class DefaultCredentialDesignService(
         tenantId: String,
         designId: Uuid,
     ): IdkResult<CredentialDesignRecord, IdkError> {
-        val existing =
+        val existing = try {
             credentialDesignRepository.findById(tenantId, designId)
-                ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Credential design not found: $designId"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        } ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Credential design not found: $designId"))
+
+        // Eligibility is checked before external I/O; the final conditional write still
+        // verifies the original record and protection state after the fetch.
+        val conditional = credentialDesignRepository as? com.sphereon.data.store.credential.design.persistence.ConditionalCredentialDesignRepository
+            ?: return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Conditional credential design updates are unavailable"))
+        val protection = credentialDesignRepository as? com.sphereon.data.store.credential.design.persistence.CredentialDesignLocalProtectionReader
+            ?: return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design protection is unavailable"))
+        val kind = try {
+            protection.protectionKind(tenantId, designId)
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design protection is unavailable"))
+        }
+        when (kind) {
+            com.sphereon.data.store.credential.design.command.CredentialDesignProtectionKind.RAW -> Unit
+            null -> return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design protection is unavailable"))
+            else -> return Err(IdkError.FORBIDDEN_ERROR(message = "Credential design is protected"))
+        }
 
         if (existing.hostingMode != DesignHostingMode.CACHED_EXTERNAL) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Design is not a cached external design"))
@@ -693,7 +783,15 @@ class DefaultCredentialDesignService(
                 updatedAt = Clock.System.now(),
             )
         validateCredentialDesignRecord(updated)?.let { return it }
-        credentialDesignRepository.update(updated)
+        try {
+            conditional.updateIfUnchanged(existing, updated)
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignWriteConflictException) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(message = failure.message ?: "Credential design changed"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignProtectedException) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = failure.message ?: "Credential design is protected"))
+        } catch (failure: com.sphereon.data.store.credential.design.persistence.CredentialDesignOwnerUnavailableException) {
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = failure.message ?: "Credential design storage is unavailable"))
+        }
         return Ok(updated)
     }
 
@@ -970,11 +1068,11 @@ class DefaultCredentialDesignService(
 
         // Dedup: only write when this content is not already stored for the tenant. The content
         // type is persisted with the blob so it can be served back later by hash.
-        val existing = blobService.getBlobInfo(BlobInfo(path = blobPath, tenantId = tenantId))
+        val existing = blobService.getBlobInfo(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
         if (existing.isErr) {
             val storeResult =
                 blobService.storeBlob(
-                    target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = input.contentType),
+                    target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = input.contentType),
                     data = input.data,
                 )
             if (storeResult.isErr) return Err(storeResult.error)
@@ -984,6 +1082,7 @@ class DefaultCredentialDesignService(
             blobService.storeBlob(
                 target =
                     BlobInfo(
+                        storeId = designStoreId(),
                         path = DesignAssetBlobPaths.slot(tenantId, input.designId, input.locale, input.assetType),
                         tenantId = tenantId,
                         contentType = "text/plain",
@@ -1004,7 +1103,7 @@ class DefaultCredentialDesignService(
                 uri = publicUri,
                 integrity = "sha256-$b64",
                 contentType = input.contentType,
-                localBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
             )
         return Ok(reference)
     }
@@ -1019,7 +1118,7 @@ class DefaultCredentialDesignService(
         val byHashPrefix = DesignAssetBlobPaths.contentAddressed(tenantId, "")
         val listResult =
             blobService.listBlobs(
-                info = BlobInfo(tenantId = tenantId),
+                info = BlobInfo(storeId = designStoreId(), tenantId = tenantId),
                 options = ListOptions(prefix = byHashPrefix, recursive = true),
             )
         if (listResult.isErr) return Err(listResult.error)
@@ -1043,11 +1142,11 @@ class DefaultCredentialDesignService(
 
         val blobPath = DesignAssetBlobPaths.contentAddressed(tenantId, hexHash)
 
-        val existing = blobService.getBlobInfo(BlobInfo(path = blobPath, tenantId = tenantId))
+        val existing = blobService.getBlobInfo(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
         if (existing.isErr) {
             val storeResult =
                 blobService.storeBlob(
-                    target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = input.contentType),
+                    target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = input.contentType),
                     data = input.data,
                 )
             if (storeResult.isErr) return Err(storeResult.error)
@@ -1059,7 +1158,7 @@ class DefaultCredentialDesignService(
                 uri = publicUri,
                 integrity = "sha256-$b64",
                 contentType = input.contentType,
-                localBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
             ),
         )
     }
@@ -1070,7 +1169,7 @@ class DefaultCredentialDesignService(
     ): IdkResult<ResolvedDesignAsset, IdkError> {
         val notFound = IdkError.NOT_FOUND_ERROR(message = "Design asset not found: ${input.assetType} for design ${input.designId}")
         val slotPath = DesignAssetBlobPaths.slot(tenantId, input.designId, input.locale, input.assetType)
-        val slotResult = blobService.getBlob(BlobInfo(path = slotPath, tenantId = tenantId))
+        val slotResult = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = slotPath, tenantId = tenantId))
         if (slotResult.isErr) {
             return Err(notFound)
         }
@@ -1080,7 +1179,7 @@ class DefaultCredentialDesignService(
         }
 
         val blobPath = DesignAssetBlobPaths.contentAddressed(tenantId, assetHash)
-        val blobResult = blobService.getBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        val blobResult = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
         if (blobResult.isErr) {
             return Err(notFound)
         }
@@ -1096,7 +1195,7 @@ class DefaultCredentialDesignService(
                         uri = PublicDesignAssetPaths.assetPath(assetHash, contentType),
                         integrity = "sha256-${hash(resolved.data, DigestAlg.SHA256).encodeToBase64()}",
                         contentType = contentType,
-                        localBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                        localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
                     ),
             ),
         )
@@ -1110,7 +1209,7 @@ class DefaultCredentialDesignService(
             return Err(IdkError.NOT_FOUND_ERROR(message = "Design asset not found"))
         }
         val blobPath = DesignAssetBlobPaths.contentAddressed(tenantId, hash)
-        val blobResult = blobService.getBlob(BlobInfo(path = blobPath, tenantId = tenantId))
+        val blobResult = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
         if (blobResult.isErr) {
             return Err(IdkError.NOT_FOUND_ERROR(message = "Design asset not found for hash: $hash"))
         }
@@ -1125,7 +1224,7 @@ class DefaultCredentialDesignService(
                     AssetReference(
                         uri = PublicDesignAssetPaths.assetPath(hash),
                         contentType = contentType,
-                        localBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                        localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
                     ),
             ),
         )
@@ -1185,14 +1284,14 @@ class DefaultCredentialDesignService(
         sourceUrl: String,
         fetched: DesignFetchResult,
         fallbackEtag: String? = null,
+        snapshotId: Uuid = Uuid.random(),
     ): IdkResult<SourceSnapshotRecord, IdkError> {
         val now = Clock.System.now()
-        val snapshotId = Uuid.random()
         val blobPath = "vc-designs/$tenantId/snapshots/$snapshotId/content"
 
         val storeResult =
             blobService.storeBlob(
-                target = BlobInfo(path = blobPath, tenantId = tenantId, contentType = fetched.contentType),
+                target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = fetched.contentType),
                 data = fetched.data,
             )
         if (storeResult.isErr) return Err(storeResult.error)
@@ -1204,8 +1303,9 @@ class DefaultCredentialDesignService(
                 sourceType = sourceType,
                 sourceUrl = sourceUrl,
                 etag = fetched.etag ?: fallbackEtag,
+                integrity = "sha256-${hash(fetched.data, DigestAlg.SHA256).encodeToBase64()}",
                 fetchedAt = now,
-                contentBlob = BlobInfo(path = blobPath, tenantId = tenantId),
+                contentBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
             )
         sourceSnapshotRepository.create(snapshot)
         return Ok(snapshot)
@@ -1270,35 +1370,10 @@ class DefaultCredentialDesignService(
         )
     }
 
-    private fun credentialTypeFromBindings(bindings: List<DesignBinding>): CredentialTypeDescriptor? {
-        val credentialTypes = bindings.mapNotNull(::credentialTypeFromBinding).distinct()
-        return credentialTypes.singleOrNull()
-    }
+    companion object {
+        /** Configuration key naming the blob store that holds credential design records, assets and source snapshots. */
+        const val CREDENTIAL_DESIGN_STORE_ID_KEY: String = "credential-design.store-id"
 
-    private fun credentialTypeFromBinding(binding: DesignBinding): CredentialTypeDescriptor? {
-        binding.credentialType?.let { return it }
-        val discriminatorCount = listOf(binding.vct, binding.docType, binding.type).count { !it.isNullOrBlank() }
-        if (discriminatorCount != 1) return null
-        return when {
-            !binding.vct.isNullOrBlank() -> {
-                CredentialTypeDescriptor(format = CredentialTypeFormat.SD_JWT_VC, vct = binding.vct)
-            }
-
-            !binding.docType.isNullOrBlank() -> {
-                CredentialTypeDescriptor(format = CredentialTypeFormat.MSO_MDOC, docType = binding.docType)
-            }
-
-            !binding.type.isNullOrBlank() -> {
-                CredentialTypeDescriptor(format = CredentialTypeFormat.W3C_VC, type = binding.type, context = binding.context)
-            }
-
-            else -> {
-                null
-            }
-        }
-    }
-
-    private companion object {
-        val HASH_PATTERN = Regex("^[0-9a-f]{64}$")
+        private val HASH_PATTERN = Regex("^[0-9a-f]{64}$")
     }
 }

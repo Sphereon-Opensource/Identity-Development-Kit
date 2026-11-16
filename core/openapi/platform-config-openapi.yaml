@@ -99,6 +99,10 @@ servers:
 security:
   - bearer: []
 tags:
+  - name: WorkflowWorker
+    description: >
+      Read-only view of a tenant's workflow worker. The platform provisions the worker when the tenant
+      registers; no route changes it.
   - name: DeveloperConsoleConfig
     description: Tenant-wide Developer Console exposure policy and tool overrides.
   - name: StatusListSigningKeys
@@ -203,6 +207,10 @@ tags:
     description: Values a business wallet pre-fills when a user starts an OID4VP presentation flow.
   - name: BusinessWalletSessionSettings
     description: Browser session lifetime and login/logout redirect settings for a business wallet.
+  - name: BusinessWalletOnboardingSettings
+    description: Who may onboard a professional wallet to a business wallet.
+  - name: BusinessWalletInvitations
+    description: Email invitations that let a professional onboard a wallet to a business wallet.
   - name: BusinessWalletIssuerBindings
     description: >
       n-to-m bindings between a business wallet and the OID4VCI issuer instances it offers. One
@@ -215,6 +223,11 @@ tags:
     description: >
       n-to-m bindings between a business wallet and the authorization servers its users log in
       through. Each binding owns a public PKCE client registration on the bound AS.
+  - name: BusinessWalletMobileAccess
+    description: >
+      Mobile access to business wallets: the accounts tenant and wallet administrators authorize to act
+      on a business wallet from their own edge wallet, through a business conduit, within what the
+      platform operator allows.
   - name: BusinessWalletMemberships
     description: >
       Tenant and wallet scoped operator membership. Membership roles apply only to the named
@@ -272,6 +285,38 @@ paths:
             application/json:
               schema:
                 $ref: './common-components.yml#/components/schemas/ApiError'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
+
+  /tenants/{tenantId}/workflow-worker:
+    parameters:
+      - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+    get:
+      tags: [WorkflowWorker]
+      operationId: getTenantWorkflowWorker
+      summary: Get the tenant's workflow worker
+      description: >
+        Returns the identity and software party of the tenant's workflow worker and whether the tenant's licence
+        lets it run workflows. Read-only and limited to the tenant the caller is signed in to: the tenant
+        administrator reads their own tenant, and another tenant's administrator is refused with 403.
+        A platform administrator's platform-tenant token is refused with 403 for a customer tenant too; operators
+        need a token bound to that tenant that carries the tenant-admin role. Answers 404 when the tenant has no worker.
+      x-products: [vdx]
+      responses:
+        '200':
+          description: The tenant's workflow worker.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/TenantWorkflowWorker'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
         '503':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -476,6 +521,24 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          description: >
+            The tenant already has a live authorization server with the requested `slug` or
+            `issuer`. The error code is `AUTHORIZATION_SERVER_ALREADY_EXISTS`, and `details.field`
+            names the conflicting request field (`slug` or `issuer`; trusted internal
+            registrations can also report `authorizationServerId`). Nothing is created, so a
+            rerun against an existing tenant can treat this as already provisioned.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: AUTHORIZATION_SERVER_ALREADY_EXISTS
+                  message: "Authorization server conflict: issuer 'https://login.acme.example' is already in use in this tenant"
+                  category: CONFLICT
+                  details:
+                    field: issuer
     get:
       tags: [AuthorizationServers]
       summary: List authorization-server resources
@@ -728,6 +791,12 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerConfig'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
     put:
       tags: [AuthorizationServers]
       summary: Replace hosted authorization-server configuration
@@ -749,6 +818,14 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerConfig'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
   /tenants/{tenantId}/authorization-servers/{authorizationServerId}/signing:
     get:
       tags: [AuthorizationServers]
@@ -786,6 +863,110 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerSigning'
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/signing/keys:
+    get:
+      tags: [AuthorizationServers]
+      summary: List actual eligible hosted authorization-server signing keys
+      operationId: listHostedAuthorizationServerSigningKeys
+      x-command-id: rest.authorization-server.signing-keys-list
+      x-products: [edk, vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+      responses:
+        '200':
+          description: Actual eligible keys for the exact addressed authorization server.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerSigningKeys'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '503':
+          description: The authoritative binding collection or addressed signing runtime could not be checked.
+    post:
+      tags: [AuthorizationServers]
+      summary: Add a managed signing key while preserving the current default
+      operationId: addHostedAuthorizationServerSigningKey
+      x-command-id: rest.authorization-server.signing-key-add
+      x-products: [edk, vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/AddHostedAuthorizationServerSigningKeyRequest'
+      responses:
+        '200':
+          description: >-
+            The operation state is returned explicitly. ACTIVE confirms exact runtime
+            acceptance with the previous default preserved. PENDING records a durable
+            proposal without claiming runtime acceptance; retry the same operationId
+            and unchanged request to resume confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerSigningKeyOperation'
+        '400':
+          description: The request or actual key algorithm is unsupported or invalid.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          description: The operation identity, descriptor, AS ownership revision, or preserved default conflicts with authority state.
+        '503':
+          description: Signing authority was unavailable before a durable request could be recorded.
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/signing/keys/reconcile-default:
+    post:
+      tags: [AuthorizationServers]
+      summary: Associate the actual existing managed default with its hosted authorization server
+      operationId: reconcileHostedAuthorizationServerSigningDefault
+      x-command-id: rest.authorization-server.signing-default-reconcile
+      x-products: [edk, vdx]
+      description: >-
+        Requires the normal authenticated tenant-scoped hosted authorization-server
+        management policy. The addressed resource must be the actual hosted server
+        identified by its canonical UUID; the reserved platform alias is not supported.
+        The existing default remains unchanged. A PENDING operation is not evidence
+        that the runtime has accepted the managed key.
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/ReconcileHostedAuthorizationServerSigningDefaultRequest'
+      responses:
+        '200':
+          description: >-
+            The operation state is returned explicitly. ACTIVE confirms fresh runtime
+            eligibility for the same existing default and published key identifier.
+            PENDING records the durable association proposal; retry the same operationId
+            and unchanged request to resume confirmation.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/HostedAuthorizationServerSigningKeyOperation'
+        '400':
+          description: Invalid request, canonical UUID, managed KMS reference, or TOKEN_SIGNING purpose.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          description: The association conflicts with the actual original default, existing proposal, or current authority state.
+        '503':
+          description: The authoritative hosted server or its managed signing runtime could not be checked.
   /tenants/{tenantId}/authorization-servers/{authorizationServerId}/federation-bindings:
     get:
       tags: [FederationBindings]
@@ -1057,7 +1238,7 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
-  /tenants/{tenantId}/kms/shared-providers/{providerId}:enable:
+  /tenants/{tenantId}/kms/shared-providers/{providerId}/enable:
     post:
       tags: [KmsResources]
       summary: Enable an offered platform KMS for this tenant
@@ -1079,7 +1260,7 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
-  /tenants/{tenantId}/kms/shared-providers/{providerId}:disable:
+  /tenants/{tenantId}/kms/shared-providers/{providerId}/disable:
     post:
       tags: [KmsResources]
       summary: Stop using an offered platform KMS
@@ -1204,7 +1385,7 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
-  /tenants/{tenantId}/kms/resources:attach:
+  /tenants/{tenantId}/kms/resources/actions/attach:
     post:
       tags: [KmsResources]
       summary: Attach a tenant-managed cloud KMS resource reference
@@ -1307,6 +1488,15 @@ paths:
     post:
       tags: [KmsResources]
       summary: Validate a typed KMS resource
+      description: >
+        Probes the provider behind a resource whose credential is configured: the service that
+        executes the resource's keys opens the provider with the stored configuration and
+        credential and makes one read-only call. The outcome is recorded as the resource's health,
+        so list and detail report the same value afterwards. `HEALTHY` means the provider answered
+        an authenticated request. `FAILED` means the provider could not be opened or its call
+        failed, and `DEGRADED` means the probe could not be run; both carry a stable
+        `diagnosticCode`. A resource that is detached, retired, or has no configured credential is
+        not probed and is reported as stored. No key is created, read, or deleted.
       operationId: validateKmsResource
       x-products: [edk, vdx]
       parameters:
@@ -2475,7 +2665,7 @@ paths:
             schema:
               $ref: './platform-config-components.yml#/components/schemas/AsInteractiveAuthorizationConfig'
             example:
-              interactiveAuthorizationEndpoint: https://example.com/oauth2/iae
+              authorizationChallengeEndpoint: https://example.com/oauth2/iae
               requirePushedAuthorizationRequests: false
       responses:
         '200':
@@ -2830,7 +3020,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
       responses:
         '200':
           description: OAuth2 clients.
@@ -2848,7 +3038,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
       requestBody:
         required: true
         content:
@@ -2875,6 +3065,53 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/AsClient'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/portal-client:
+    post:
+      tags: [AsClients]
+      summary: Create or link the portal's visitor sign-in client
+      description: >
+        Gives the tenant's portal a public PKCE client on this hosted authorization server, so a portal page whose visitors
+        must sign in can name it in `visitorAuthorization`. `create` registers a client with a server-chosen id
+        (`portal-...`), or returns the portal client the server already has; `link` adds the portal requirements to an
+        existing public client and refuses a confidential client, a disabled client and a client whose default access
+        tokens are issued for another audience. Either way the client authenticates with `none`, uses the authorization
+        code grant with PKCE, allows the requested scopes (`openid` is always included), issues its default access tokens
+        for the audience `enterprise-portal` and registers the one redirect URI `https://<tenant origin>/portal/auth/callback`,
+        which serves every portal page of the tenant. Linking a client without a scope restriction restricts it to the
+        requested scopes. External authorization servers are refused: register the client there and name it on the page.
+      operationId: connectAuthorizationServerPortalClient
+      x-products: [vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/AsPortalClientRequest'
+            examples:
+              create:
+                value:
+                  mode: create
+                  scopes: [openid, profile]
+              link:
+                value:
+                  mode: link
+                  clientId: wallet-web
+      responses:
+        '200':
+          description: The portal client and its redirect URI.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/AsPortalClientResult'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/authorization-servers/{authorizationServerId}/clients/{clientId}:
     get:
       tags: [AsClients]
@@ -2883,7 +3120,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/ClientId'
       responses:
         '200':
@@ -2901,7 +3138,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/ClientId'
       requestBody:
         required: true
@@ -2927,7 +3164,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/ClientId'
       requestBody:
         required: true
@@ -2958,7 +3195,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/ClientId'
       responses:
         '200':
@@ -2978,7 +3215,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
       responses:
         '200':
           description: AS identities.
@@ -2990,16 +3227,23 @@ paths:
       tags: [AsIdentities]
       summary: Create an AS identity
       description: >
-        Creates or reuses an identity by protected email, adds a suspended
-        AUTHENTICABLE application binding, and sends an activation email when
-        routing is available. The request never accepts a password or activation
-        code. If email is unavailable, the response may contain a one-time manual
-        activation link.
+        Creates or reuses an identity by protected login identifier (email or an
+        identifiers entry), adds a suspended AUTHENTICABLE application binding, and
+        sends an activation email when the identity has an email address and routing
+        is available. The request never accepts a password or activation code. If the
+        identity has no email address, or email is unavailable, the response contains
+        a one-time manual activation link. An identity without an email address activates
+        by enrolling a passkey through that link and has no password. A passkey credential
+        id cannot be supplied, and identifiers that mix an existing identity's values with
+        unknown ones are refused with 409. Every identifiers entry must have a type the
+        authorization server accepts for sign-in, otherwise the request is refused with 400.
+        By default only email is accepted; other types are added through the application's
+        login configuration.
       operationId: createAuthorizationServerIdentity
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
       requestBody:
         required: true
         content:
@@ -3013,6 +3257,19 @@ paths:
                   email: sofia.almeida@acme.example
                   givenName: Sofia
                   familyName: Almeida
+              newMember:
+                value:
+                  displayName: Bram de Vries
+                  email: bram.devries@acme.example
+                  roles: [employee]
+              withoutEmail:
+                summary: Without email, after did is added to the application's login configuration
+                value:
+                  displayName: Noor Haddad
+                  identifiers:
+                    - type: did
+                      value: did:jwk:eyJrdHkiOiJFQyJ9
+                  roles: [employee]
       responses:
         '201':
           description: Created or reused identity plus activation delivery state.
@@ -3022,6 +3279,10 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/AsIdentityCreateResult'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
   /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}:
     get:
       tags: [AsIdentities]
@@ -3030,7 +3291,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       responses:
         '200':
@@ -3039,6 +3300,20 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/AsIdentity'
+              examples:
+                member:
+                  summary: Non-admin member linked to a natural-person party
+                  value:
+                    identityId: 5b0e7a52-93c4-4d1e-8a6f-2f4c1d7e9b30
+                    applicationId: 8d6c6f45-f3df-4ed7-b1d7-40c60696e627
+                    partyId: c3a8f1d4-6e2b-4b9a-9d57-1e0f8a2b7c46
+                    displayName: Bram de Vries
+                    email: bram.devries@acme.example
+                    state: ACTIVE
+                    roles: [employee]
+                    lastLoginAt: '2026-01-16T08:00:00Z'
+                    currentUser: false
+                    createdAt: '2026-01-15T09:30:00Z'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     delete:
@@ -3048,7 +3323,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       responses:
         '200':
@@ -3061,16 +3336,18 @@ paths:
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
       tags: [AsIdentities]
-      summary: Enable or disable an AS identity
+      summary: Update an AS identity
       description: >
-        Updates only this identity's binding to the addressed authorization server.
-        Disabling does not delete the identity or affect bindings to other applications.
-        The authenticated administrator cannot disable their own account.
+        Updates the identity's profile and its binding to the addressed authorization
+        server. Names change immediately. A new email is recorded as pending and a
+        verification is sent to it; the current address stays in use until the new one
+        is verified. Disabling does not delete the identity or affect bindings to other
+        applications. The authenticated administrator cannot disable their own account.
       operationId: updateAuthorizationServerIdentity
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       requestBody:
         required: true
@@ -3091,6 +3368,8 @@ paths:
           $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
   /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/activation/resend:
     post:
       tags: [AsIdentities]
@@ -3099,7 +3378,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       responses:
         '200':
@@ -3118,7 +3397,7 @@ paths:
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       responses:
         '200':
@@ -3129,26 +3408,105 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/AsIdentityActionResult'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
-  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/password-change/send:
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/credentials/password:
     post:
       tags: [AsIdentities]
-      summary: Send an AS identity password-change email
-      description: Only verified primary email identifiers are eligible. No password, token, or manual link is exposed to the operator.
-      operationId: sendAuthorizationServerIdentityPasswordChange
+      summary: Send an AS identity password link
+      description: >
+        Issues a single-use link that lets the user set or change their password. The link is
+        emailed to the verified primary address. Only when email delivery is not available for
+        this action is the link returned to the operator, once, for a manual handoff.
+      operationId: sendAuthorizationServerIdentityPasswordLink
       x-products: [edk, vdx]
       parameters:
         - $ref: './platform-config-components.yml#/components/parameters/TenantId'
-        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
         - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
       responses:
         '200':
-          description: Password-change delivery state.
+          description: Password link delivery state.
           content:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/AsIdentityActionResult'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/credentials/passkeys:
+    post:
+      tags: [AsIdentities]
+      summary: Send an AS identity passkey link
+      description: >
+        Issues a single-use link that lets the user register an additional passkey. Delivery
+        follows the password link: emailed when email is available, otherwise returned once to
+        the operator.
+      operationId: sendAuthorizationServerIdentityPasskeyLink
+      x-products: [edk, vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
+        - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
+      responses:
+        '200':
+          description: Passkey link delivery state.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/AsIdentityActionResult'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/credentials/passkeys/{passkeyId}:
+    delete:
+      tags: [AsIdentities]
+      summary: Revoke an AS identity passkey
+      description: >
+        Removes one registered passkey. The user can no longer sign in with it. Revoking the last
+        credential of an active identity is refused.
+      operationId: revokeAuthorizationServerIdentityPasskey
+      x-products: [edk, vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
+        - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
+        - $ref: './platform-config-components.yml#/components/parameters/PasskeyId'
+      responses:
+        '200':
+          description: Identity after the passkey was revoked.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/AsIdentity'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+  /tenants/{tenantId}/authorization-servers/{authorizationServerId}/identities/{identityId}/email/verification:
+    post:
+      tags: [AsIdentities]
+      summary: Resend an AS identity email verification
+      description: >
+        Sends a fresh verification for the identity's pending email address. When email delivery
+        is not available the verification link is returned once to the operator instead.
+      operationId: resendAuthorizationServerIdentityEmailVerification
+      x-products: [edk, vdx]
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/AuthorizationServerAdministrationId'
+        - $ref: './platform-config-components.yml#/components/parameters/IdentityId'
+      responses:
+        '200':
+          description: Email verification delivery state.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/AsIdentityActionResult'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
   /tenants/{tenantId}/oid4vci/issuers/{instanceId}/authorization-server-bindings:
     get:
       tags: [Oid4vciAuthorizationServerSelection]
@@ -3781,7 +4139,15 @@ paths:
     put:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Create or replace a single OID4VCI issuer credential-configuration's non-display settings
+      deprecated: true
       description: >
+        Deprecated singular-namespace write. Use the issuer-instance endpoint
+        `/tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}/credential-config-settings/{credentialConfigurationId}`
+        with the actual registered issuer UUID. The singular namespace does not establish
+        a governed issuer identity. Deployments enforcing governed configuration ownership
+        reject this operation with HTTP 400 before changing settings; singular reads remain available.
+        The legacy request and successful-response shapes are retained for older deployments.
+        Legacy behavior:
         Upserts the non-display settings for one `credential_configuration_id` and registers it in
         the issuer's credential-configuration index. Scalar and list fields are replaced wholesale;
         omitted/null fields are cleared. Design-authored display and claim metadata for the same
@@ -3793,7 +4159,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
+              $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettingsReplace'
       responses:
         '200':
           description: The credential configuration's non-display settings after replacement.
@@ -3802,11 +4168,23 @@ paths:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          description: The request failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
     patch:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Update a single OID4VCI issuer credential-configuration's non-display settings
+      deprecated: true
       description: >
+        Deprecated singular-namespace write. Use the issuer-instance endpoint
+        `/tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}/credential-config-settings/{credentialConfigurationId}`
+        with the actual registered issuer UUID. The singular namespace does not establish
+        a governed issuer identity. Deployments enforcing governed configuration ownership
+        reject this operation with HTTP 400 before changing settings; singular reads remain available.
+        The legacy request and successful-response shapes are retained for older deployments.
+        Legacy behavior:
         Applies RFC 7386 merge-patch semantics to one `credential_configuration_id`. Absent fields
         stay unchanged. Explicit null clears the field. Design-authored display and claim metadata for
         the same configuration are left untouched.
@@ -3829,13 +4207,29 @@ paths:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          description: The request failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
         '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
+          description: The requested entity was not found.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
     delete:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Delete a single OID4VCI issuer credential-configuration's non-display settings
+      deprecated: true
       description: >
+        Deprecated singular-namespace write. Use the issuer-instance endpoint
+        `/tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}/credential-config-settings/{credentialConfigurationId}`
+        with the actual registered issuer UUID. The singular namespace does not establish
+        a governed issuer identity. Deployments enforcing governed configuration ownership
+        reject this operation with HTTP 400 before changing settings; singular reads remain available.
+        The legacy request and successful-response shapes are retained for older deployments.
+        Legacy behavior:
         Removes the `credential_configuration_id` from the issuer's credential-configuration index
         and clears its non-display settings. Design-authored display and claim metadata are not
         deleted.
@@ -3844,6 +4238,12 @@ paths:
       responses:
         '204':
           description: The credential configuration's non-display settings were removed.
+        '400':
+          description: The request failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
   /tenants/{tenantId}/oid4vci/issuer/effective-credential-config-settings:
     get:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
@@ -4300,7 +4700,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
+              $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettingsReplace'
       responses:
         '200':
           description: The credential configuration's non-display settings after replacement.
@@ -4309,7 +4709,37 @@ paths:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          description: The request failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFIGURATION_ALREADY_EXISTS: the governed resource UUID or issuer-scoped protocol identity already exists.
+            Review the current configuration before submitting another write.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '412':
+          description: >-
+            PRECONDITION_FAILED: the configuration or tenant authoring transaction changed while this request was being prepared.
+            Read the current settings and review the change before submitting a new request. No client If-Match header is used.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            Governed signing, presentation or proof settings could not be safely materialized.
+            The error code identifies the readiness or migration requirement, for example CONFIGURATION_PRESENTATION_NOT_READY,
+            CONFIGURATION_CERTIFICATE_NOT_READY or CONFIGURATION_PROOF_MIGRATION_REQUIRED.
+            Reconcile the indicated material or unsupported legacy fields through this owning issuer before resaving.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
     patch:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Update a single OID4VCI issuer instance credential-configuration's non-display settings
@@ -4336,9 +4766,43 @@ paths:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          description: The request failed validation.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
         '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
+          description: The requested entity was not found.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            CONFIGURATION_ALREADY_EXISTS: creation of the governed resource collided with an existing resource UUID or issuer-scoped protocol identity.
+            Read and review the current configuration before submitting another write.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '412':
+          description: >-
+            PRECONDITION_FAILED: the configuration or tenant authoring transaction changed since the initial read for this patch.
+            Read the current settings and review the patch before submitting a new request. No client If-Match header is used.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            Governed signing, presentation or proof settings could not be safely materialized.
+            The error code identifies the readiness or migration requirement, for example CONFIGURATION_PRESENTATION_NOT_READY,
+            CONFIGURATION_CERTIFICATE_NOT_READY or CONFIGURATION_PROOF_MIGRATION_REQUIRED.
+            An empty patch is an explicit reconciliation attempt; it does not bypass these checks.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
     delete:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Delete a single OID4VCI issuer instance credential-configuration's non-display settings
@@ -4351,6 +4815,69 @@ paths:
       responses:
         '204':
           description: The credential configuration's non-display settings were removed.
+        '412':
+          description: >-
+            PRECONDITION_FAILED: the governed configuration version or tenant transaction changed before deletion committed.
+            Read and review the current configuration before submitting a new request. No client If-Match header is used.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            CREDENTIAL_CONFIGURATION_NOT_MATERIALIZED: legacy indexed settings have no governed identity to delete.
+            Explicitly reconcile and resave them through this owning issuer first.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+  /tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}/credential-config-settings/{credentialConfigurationId}/signingkey:
+    parameters:
+      - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+      - $ref: './platform-config-components.yml#/components/parameters/InstanceId'
+      - name: credentialConfigurationId
+        in: path
+        required: true
+        description: The `credential_configuration_id` whose own issuer signing key is provisioned.
+        schema:
+          type: string
+        example: OpenBadgeCredential
+    post:
+      tags: [Oid4vciIssuerCredentialConfigurationSettings]
+      summary: Provision and bind a credential configuration's own issuer signing key
+      description: >
+        Explicitly creates this credential configuration's own issuer signing key in the issuer's KMS resource and binds it
+        to the configuration. The key algorithm follows the configuration's `dataIntegrityCryptosuite`: Ed25519 for
+        `eddsa-rdfc-2022` and `eddsa-jcs-2022`, P-256 for `ecdsa-rdfc-2019`. The key is VDX-managed. An existing key of this
+        configuration is reused, and its algorithm must match the suite. Only an `ldp_vc` or `vc` configuration with a supported suite
+        that is not DID-signed can have one. Equivalent to resaving the configuration with `provisionSigningKey: true`.
+      operationId: provisionOid4vciIssuerInstanceCredentialSigningKey
+      x-products: [vdx]
+      responses:
+        '200':
+          description: The configuration's settings with its own signing key bound.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/CredentialConfigurationSettings'
+        '400':
+          description: >-
+            CONFIGURATION_SIGNING_KEY_PROVISION_NOT_APPLICABLE: the configuration is not an `ldp_vc` or `vc` configuration with a
+            supported `dataIntegrityCryptosuite`, or it is DID-signed. CONFIGURATION_SIGNING_KEY_CRYPTOSUITE_MISMATCH: the
+            configuration's existing key cannot sign with its suite.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '503':
+          description: >-
+            CONFIGURATION_SIGNING_KEY_NOT_READY: the issuer has no usable KMS resource binding, or the KMS refused the key.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
   /tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}/effective-credential-config-settings:
     get:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
@@ -4965,6 +5492,23 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          description: >
+            The public route this issuer would serve is already in use. The error code is
+            `OID4VCI_ISSUER_ALREADY_EXISTS`, and `details.field` names the request field that
+            determines the route: `pathPrefix` when supplied, otherwise `slug` (trusted internal
+            registrations can also report `issuerId`). Nothing is created.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: OID4VCI_ISSUER_ALREADY_EXISTS
+                  message: "OID4VCI issuer conflict: slug 'workforce' is already in use in this tenant"
+                  category: CONFLICT
+                  details:
+                    field: slug
   /tenants/{tenantId}/oid4vci/issuer/instances/{instanceId}:
     get:
       tags: [Oid4vciIssuerInstances]
@@ -5151,6 +5695,25 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          description: >
+            The tenant already has a live verifier with the requested `slug`, or the public route
+            this verifier would serve is already in use. The error code is
+            `OID4VP_VERIFIER_ALREADY_EXISTS`, and `details.field` names the conflicting request
+            field: `slug`, or `pathPrefix` when a supplied path prefix determines the route
+            (trusted internal registrations can also report `verifierId`). Nothing is created. A
+            deleted verifier's slug can be used again.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: OID4VP_VERIFIER_ALREADY_EXISTS
+                  message: "OID4VP verifier conflict: slug 'workforce' is already in use in this tenant"
+                  category: CONFLICT
+                  details:
+                    field: slug
   /tenants/{tenantId}/oid4vp/verifier/instances/{instanceId}:
     get:
       tags: [Oid4vpVerifierInstances]
@@ -5237,6 +5800,130 @@ paths:
                 details:
                   reason: BOUND_TO_BUSINESS_WALLETS
                   blockingWallets: partners
+  /tenants/{tenantId}/business-wallet-allowance:
+    get:
+      tags: [BusinessWallets]
+      summary: Get the tenant's business wallet allowance
+      description: >
+        Whether the tenant may run business wallets, whether it has the enterprise integration, how
+        many it may run, and how many it runs. Where business wallets are allocated per tenant, the platform operator's allocation
+        decides (`source: PLATFORM_ALLOCATION`); otherwise the installation licence does. `used` can
+        exceed `maximum` after the allocation was lowered: existing wallets keep running and new
+        ones are refused. Not licence-gated, so a tenant without business wallets is told so instead
+        of being refused. A path tenant that differs from the caller's tenant is refused with 403.
+      operationId: getBusinessWalletAllowance
+      x-products: [vdx]
+      x-command-id: wallet.rest-instance.allowance
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.allowance.get
+        deploymentShapePredicates: []
+        protectionMode: none
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: The allowance.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletAllowance'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '500':
+          $ref: './common-components.yml#/components/responses/Error'
+  /tenants/{tenantId}/business-wallet-integrity:
+    get:
+      tags: [BusinessWallets]
+      summary: Check the integrity of the tenant's business wallets
+      description: >
+        Reports what is inconsistent between the tenant's business wallet records and their
+        `wallets.<slug>.*` configuration: configuration whose wallet is gone, wallets that cannot be
+        read completely, and holder sections that cannot work (holder role on without a unit, a
+        unit account that is not the wallet, one unit named by several wallets). For every wallet
+        with the holder role on, it also asks the wallet-unit service for the named unit and reports
+        a unit that is missing, revoked, device-resident, single-holder or never became
+        OPERATIONAL. `unitLivenessVerified` is true when every such lookup succeeded, and false when
+        the deployment has no wallet-unit runtime or a lookup failed. Sits beside the
+        wallet routes, so it can never be mistaken for a wallet slug. Tenant administrators only. A
+        path tenant that differs from the caller's tenant is refused with 403.
+      operationId: getBusinessWalletIntegrityReport
+      x-products: [vdx]
+      x-command-id: wallet.rest-instance.integrity-report
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.integrity.report
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: The integrity report.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIntegrityReport'
+              example:
+                tenantId: 7b3c2d9e-1f4a-4c8b-9e2d-5a6f7c8b9d01
+                checkedAt: '2026-11-01T09:00:00Z'
+                walletCount: 2
+                unitLivenessVerified: false
+                findings:
+                  - code: ORPHANED_WALLET_CONFIG
+                    slug: old-partners
+                    partyId: null
+                    configKeyCount: 14
+                    walletUnitId: 0b6f3a52-6d1e-4f7a-9c3b-2e8d5a1f4c90
+                    walletAccountId: 9d4e2c1b-3a5f-4e6d-8b7c-1f2a3b4c5d6e
+                    repair: REMOVE_ORPHANED_CONFIG
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '500':
+          $ref: './common-components.yml#/components/responses/Error'
+  /tenants/{tenantId}/business-wallet-integrity/orphaned-config/{slug}/actions/remove:
+    post:
+      tags: [BusinessWallets]
+      summary: Remove orphaned business wallet configuration
+      description: >
+        Deletes every tenant configuration key under `wallets.<slug>.` when no business wallet has
+        that slug. Refused with 409 (`ALREADY_EXISTS_ERROR`, `details.slug`) while a wallet of that
+        slug exists, so a live wallet's configuration can never be removed this way, and with 404
+        when nothing is stored under the slug. It deletes configuration only: a holder unit the
+        configuration named is not uninstalled. Tenant administrators only; the removal is audited.
+        A path tenant that differs from the caller's tenant is refused with 403.
+      operationId: removeOrphanedBusinessWalletConfig
+      x-products: [vdx]
+      x-command-id: wallet.rest-instance.remove-orphaned-config
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.integrity.remove-orphaned-config
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      responses:
+        '200':
+          description: What was removed.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/RemoveOrphanedBusinessWalletConfigResult'
+              example:
+                slug: old-partners
+                removedConfigKeys: 14
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
   /tenants/{tenantId}/business-wallets:
     get:
       tags: [BusinessWallets]
@@ -5253,6 +5940,15 @@ paths:
         to offer the cascading `detachBindings` delete. Adding `boundDefaultOnly=true` narrows the
         result to the wallets for which that instance is the default of its kind, which is the set
         that cannot be repaired by simply dropping the binding.
+
+
+        Every wallet record is listed. A wallet that cannot be read completely is not dropped and
+        does not fail the list: it comes back with `integrity: INCOMPLETE` and the problems found in
+        `integrityProblems`. An incomplete wallet whose configuration could not be read (or that has
+        no configuration binding) has no known `enabled` state, so the `enabled` filter keeps it.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`). Malformed input is rejected with 400 first.
       operationId: listBusinessWallets
       x-products: [vdx]
       x-license-protection:
@@ -5267,6 +5963,7 @@ paths:
         - $ref: './platform-config-components.yml#/components/parameters/BoundDefaultOnlyQuery'
         - $ref: './platform-config-components.yml#/components/parameters/ManagementModeQuery'
         - $ref: './platform-config-components.yml#/components/parameters/LifecycleStatusQuery'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletEnabledQuery'
         - $ref: './platform-config-components.yml#/components/parameters/PageQuery'
         - $ref: './platform-config-components.yml#/components/parameters/SizeQuery'
       responses:
@@ -5302,11 +5999,19 @@ paths:
                       issuers: 2
                       verifiers: 1
                       authorizationServers: 1
+                    onboarding:
+                      eligibilitySources: [MEMBERSHIP]
+                      emailDomains: []
+                    onboardingReadiness:
+                      ready: true
+                      reasons: []
                 page:
                   page: 0
                   size: 20
                   totalElements: 1
                   totalPages: 1
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
@@ -5325,6 +6030,24 @@ paths:
 
         A newly created wallet has no bindings. It cannot serve traffic until at least one
         authorization-server binding exists.
+
+
+        Error codes (`ApiError.code`, stable): duplicate slug `ALREADY_EXISTS_ERROR` (409,
+        `details.slug`); invalid slug `ILLEGAL_ARGUMENT_ERROR` (400, `details.slug`); invalid
+        onboarding settings `ILLEGAL_ARGUMENT_ERROR` (400, `details["onboarding.organizationId"]`
+        or `details["onboarding.eligibilitySources"]`, or for email domains
+        `details["onboarding.emailDomains[i]"]` when an entry is malformed, non-ASCII (use
+        punycode), a duplicate of an earlier index, or a refused public mail provider, and
+        `details["onboarding.emailDomains"]` when there are more than 100 or none while
+        `EMAIL_DOMAIN` is enabled); wallet instance quota reached
+        `QUOTA_EXCEEDED_ERROR` (429) from the tenant service-instance policy, or `FORBIDDEN` (403)
+        with `details["license.denialReason"] = QUOTA_EXCEEDED` from the licence enforcer;
+        licence missing `FORBIDDEN` (403) with `details["license.denialReason"] = NOT_ENTITLED`; a
+        public route the tenant may not use (unverified host, licence or route policy) is refused
+        with `FORBIDDEN` (403).
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`). Malformed input is rejected with 400 first.
       operationId: createBusinessWallet
       x-products: [vdx]
       x-license-protection:
@@ -5361,17 +6084,20 @@ paths:
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
         '409':
-          description: >
-            The slug is already taken in this tenant, the derived public route collides with an
-            existing tenant public endpoint, or the wallet instance quota is exhausted.
-          content:
-            application/json:
-              schema:
-                $ref: './common-components.yml#/components/schemas/ApiError'
+          $ref: './common-components.yml#/components/responses/Conflict'
+        '429':
+          $ref: './common-components.yml#/components/responses/TooManyRequests'
   /tenants/{tenantId}/business-wallets/{slug}:
     get:
       tags: [BusinessWallets]
       summary: Get a business wallet
+      description: >
+        Returns the wallet the way the list does: a wallet that cannot be read completely comes back
+        with `integrity: INCOMPLETE` and its `integrityProblems` rather than an error, so the console
+        can show what is wrong. 404 only when no wallet has this slug.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWallet
       x-products: [vdx]
       x-license-protection:
@@ -5388,6 +6114,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWallet'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
@@ -5398,6 +6126,19 @@ paths:
         `partyId` are immutable. Changing `host` or `pathPrefix` re-projects the tenant public
         endpoint and changes `publicUrl`, which invalidates the redirect URIs registered for the
         wallet's authorization-server bindings; the command re-registers them against each bound AS.
+
+
+        Error codes (`ApiError.code`, stable): invalid fields `ILLEGAL_ARGUMENT_ERROR` (400);
+        licence missing `FORBIDDEN` (403) with `details["license.denialReason"] = NOT_ENTITLED`; a
+        public route the tenant may not use (unverified host, licence or route policy) is refused
+        with `FORBIDDEN` (403).
+
+
+        Enabling and disabling stays `PATCH {enabled}`; disabling stops new professional onboarding
+        to this wallet but deletes no members, wallet units or bindings.
+
+
+        A path tenant that differs from the caller's tenant is refused with `403` before any lookup, so the answer is the same whether or not the wallet exists.
       operationId: updateBusinessWallet
       x-products: [vdx]
       x-license-protection:
@@ -5425,6 +6166,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWallet'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -5442,6 +6185,9 @@ paths:
         every tenant config key under `wallets.<slug>.`. Bound issuer, verifier, and
         authorization-server instances are untouched; only the join rows go away. Wallets flagged
         `system: true` are protected and are rejected with `409`.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: deleteBusinessWallet
       x-products: [vdx]
       x-license-protection:
@@ -5462,6 +6208,8 @@ paths:
                 deleted: true
                 removedBindings: 4
                 removedConfigKeys: 17
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -5470,10 +6218,280 @@ paths:
             application/json:
               schema:
                 $ref: './common-components.yml#/components/schemas/ApiError'
+  /tenants/{tenantId}/business-wallets/{slug}/holder:
+    post:
+      tags: [BusinessWallets]
+      summary: Enable the holder role on a business wallet
+      description: >
+        Enables the holder role by installing a wallet unit for the wallet and storing the custody
+        linkage and the relying-party policy under `wallets.<slug>.holder.*`. The wallet unit is
+        enrolled under the wallet's own software party, because a business wallet holds credentials
+        as the organisation's software actor.
+
+
+        `rpPolicy` is required and is never derived from the wallet's public origin: the policy is a
+        tenant posture decision and travels as a whole. A blank `rpId` or an `allowedOrigins` list
+        without a non-blank entry is refused with `400` before anything is installed.
+
+
+        `interactionAdmission` is required and has no default. `ordinary` admits an interaction launch
+        that carries no process binding and `process-bound` admits one only through a configured
+        process. It is stored under `wallets.<slug>.holder.interaction-admission` and, like the other
+        holder keys, is written only when missing on a repeat call.
+
+
+        The operation is idempotent. The first call installs the unit and returns `installed: true`.
+        A repeat call installs nothing, returns the stored linkage with `installed: false`, and writes
+        only the holder keys that are missing, provided the stored unit can still carry the role.
+        When the stored unit is missing, revoked, reset or uninstalled, resides on a device, is a
+        single-holder unit or belongs to another account, the call retires it and removes the
+        holder section as a disable does, then installs a fresh unit and returns `installed: true`
+        with the new unit id. Every unit gets the wallet instance id `<slug>:<walletUnitId>`. Only
+        missing keys are written on a repeat call, so an interrupted enablement is repaired without
+        reverting a posture an operator changed afterwards. When the first call also finds the
+        wallet naming a default authorization server that has no WebAuthn settings yet, those are
+        seeded from the same policy so one passkey serves sign-in and holder confirmation.
+
+
+        Requires the `business-wallet.holder.v1` license feature in addition to the base business
+        wallet feature. A deployment without the wallet-unit runtime refuses the call.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
+      operationId: enableBusinessWalletHolder
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.holder.enable
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/EnableBusinessWalletHolderRequest'
+            example:
+              interactionAdmission: ordinary
+              rpPolicy:
+                rpId: acme.example
+                allowedOrigins: [https://acme.example]
+                userVerification: required
+                backupStatePolicy: ALLOW_ANY
+      responses:
+        '200':
+          description: Holder role enabled, or already enabled, with the custody linkage of the wallet.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/EnableBusinessWalletHolderResult'
+              example:
+                slug: partners
+                walletUnitId: 5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+                walletAccountId: 2a19c4d5-7e3b-4f10-8c5a-9b0d1e2f3a44
+                activationKeyRef: activation:5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+                installed: true
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      tags: [BusinessWallets]
+      summary: Disable the holder role on a business wallet
+      description: >
+        Disables the holder role. The wallet-unit service retires the unit the holder section
+        names: every managed registration on the unit (the wallet's own and each operator's) is
+        revoked with its app registrations, every member of the unit is revoked, and the unit moves
+        to `REVOKED`. Then the holder section is removed: every `wallets.<slug>.holder.*` row and
+        `wallets.<slug>.features.holder-enabled`. HOLDER memberships of the wallet are kept and
+        apply again once the role is enabled with a new unit; conduit assignments that name the old
+        unit stop resolving.
+
+
+        A section that names a unit the wallet-unit service does not know is still removed
+        (`unitFound: false`). A section whose account is not the wallet's own party is removed
+        without touching that unit, which belongs to another account. The operation is idempotent:
+        a wallet with no holder section left returns `disabled: false` and changes nothing. A later
+        enable installs a fresh unit.
+
+
+        Authorized like the enable: tenant administrators, or a platform operator acting for the
+        tenant. Requires only the base business wallet licence feature, so a tenant whose holder
+        licence lapsed can still switch the role off. Every call that passes authorization is
+        audited. A deployment without the wallet-unit runtime refuses a section that names a unit.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
+      operationId: disableBusinessWalletHolder
+      x-products: [vdx]
+      x-command-id: wallet.rest-instance.disable-holder
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.holder.disable
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      responses:
+        '200':
+          description: Holder role disabled, or already disabled.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletHolderDisablement'
+              example:
+                slug: partners
+                walletUnitId: 5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+                disabled: true
+                unitFound: true
+                revokedMembers: 2
+                revokedRegistrations: 3
+                removedConfigKeys: 13
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/holder/passkeys/registration/begin:
+    post:
+      tags: [BusinessWallets]
+      summary: Start the calling holder operator's passkey registration
+      description: >
+        Starts a WebAuthn registration for the signed-in operator on the wallet's holder unit. The
+        caller must hold an active `holder` membership in the wallet. The passkey is owned by the
+        caller's own identity and is verified against the relying-party policy the holder role
+        stores; neither comes from the request.
+
+
+        `origin` is the origin of the page that runs the ceremony and must be one of the policy's
+        `allowedOrigins`. The response carries what `navigator.credentials.create()` needs:
+        `challenge` is base64url, and `userHandle` is the UTF-8 value to pass as `user.id`.
+
+
+        Requires the `business-wallet.holder.v1` license feature in addition to the base business
+        wallet feature. A deployment without the wallet-unit runtime refuses the call.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
+      operationId: beginBusinessWalletHolderPasskeyRegistration
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.holder.begin-passkey-registration
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/BeginBusinessWalletHolderPasskeyRegistrationRequest'
+            example:
+              origin: https://acme.example
+              displayName: Wallet operator
+      responses:
+        '200':
+          description: Registration options for the operator's device.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletHolderPasskeyRegistrationOptions'
+              example:
+                challengeId: 8c1d2e3f-4a5b-4c6d-9e7f-0a1b2c3d4e5f
+                challenge: x1Y2z3A4b5C6d7E8f9G0h1I2j3K4l5M6n7O8p9Q0r1S
+                rpId: acme.example
+                rpName: acme.example
+                allowedOrigins: [https://acme.example]
+                userVerification: required
+                attestationPolicy: none
+                allowedTransports: []
+                level3PrfEnabled: false
+                expiresAt: '2026-10-06T12:05:00Z'
+                userHandle: 3f8a9d2e-6b1c-4e5f-9a7d-2c4b6e8f0a1d
+                publicKey:
+                  rp:
+                    id: acme.example
+                    name: acme.example
+                  user:
+                    id: M2Y4YTlkMmUtNmIxYy00ZTVmLTlhN2QtMmM0YjZlOGYwYTFk
+                    name: operator@acme.example
+                    displayName: Acme operator
+                  challenge: x1Y2z3A4b5C6d7E8f9G0h1I2j3K4l5M6n7O8p9Q0r1S
+                  pubKeyCredParams:
+                    - type: public-key
+                      alg: -7
+                    - type: public-key
+                      alg: -257
+                  timeout: 300000
+                  attestation: none
+                  authenticatorSelection:
+                    residentKey: required
+                    userVerification: required
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+  /tenants/{tenantId}/business-wallets/{slug}/holder/passkeys/registration/finish:
+    post:
+      tags: [BusinessWallets]
+      summary: Store the calling holder operator's passkey
+      description: >
+        Finishes the registration that the begin operation started. The wallet unit checks the
+        challenge, its owner, the origin and the attestation, then stores the credential for the
+        caller's identity. The same passkey signs in on the tenant authorization server and confirms
+        receive, present and delete in the wallet. The caller must still hold an active `holder`
+        membership.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
+      operationId: finishBusinessWalletHolderPasskeyRegistration
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.holder.finish-passkey-registration
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/FinishBusinessWalletHolderPasskeyRegistrationRequest'
+            example:
+              challengeId: 8c1d2e3f-4a5b-4c6d-9e7f-0a1b2c3d4e5f
+              credentialId: Qm9sZENyZWRlbnRpYWxJZA
+              attestationObject: o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YQ
+              clientDataJson: eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0
+              origin: https://acme.example
+              transports: [internal]
+      responses:
+        '200':
+          description: The stored passkey.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletHolderPasskeyCredential'
+              example:
+                credentialId: Qm9sZENyZWRlbnRpYWxJZA
+                identityId: 3f8a9d2e-6b1c-4e5f-9a7d-2c4b6e8f0a1d
+                enrolledAt: '2026-10-06T12:01:00Z'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
   /tenants/{tenantId}/business-wallets/{slug}/branding:
     get:
       tags: [BusinessWalletBrandingSettings]
       summary: Get business wallet branding settings
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletBrandingSettings
       x-products: [vdx]
       x-license-protection:
@@ -5490,12 +6508,18 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletBrandingSettingsView'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     put:
       tags: [BusinessWalletBrandingSettings]
       summary: Replace business wallet branding settings
-      description: Replaces the branding section under `wallets.<slug>.branding.*` and clears omitted fields back to defaults.
+      description: >
+        Replaces the branding section under `wallets.<slug>.branding.*` and clears omitted fields back to defaults.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: replaceBusinessWalletBrandingSettings
       x-products: [vdx]
       x-license-protection:
@@ -5520,6 +6544,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletBrandingSettingsView'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/features:
@@ -5531,6 +6557,9 @@ paths:
         feature is not granted to the tenant reads back `false` with `source: license`, whatever the
         stored tenant value is. Enterprise-only flags therefore read `false` on a `standard` wallet,
         and become visible again after an edition upgrade without needing a rewrite.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletFeaturesSettings
       x-products: [vdx]
       x-license-protection:
@@ -5547,6 +6576,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletFeaturesSettingsView'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     put:
@@ -5556,6 +6587,9 @@ paths:
         Replaces the feature section under `wallets.<slug>.features.*` and clears omitted fields
         back to defaults. Writes are accepted for every flag whatever the licensed edition is, so an
         operator can stage a configuration ahead of an upgrade; clamping happens on read.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: replaceBusinessWalletFeaturesSettings
       x-products: [vdx]
       x-license-protection:
@@ -5580,12 +6614,16 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletFeaturesSettingsView'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/issuance-defaults:
     get:
       tags: [BusinessWalletIssuanceDefaultsSettings]
       summary: Get business wallet issuance defaults
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletIssuanceDefaultsSettings
       x-products: [vdx]
       x-license-protection:
@@ -5602,6 +6640,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIssuanceDefaultsSettingsView'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     put:
@@ -5612,6 +6652,9 @@ paths:
         back to defaults. `defaultIssuerId` must name an issuer instance that this wallet already
         has a binding to, and `credentialConfigurationIds` must be a subset of what that binding
         allows.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: replaceBusinessWalletIssuanceDefaultsSettings
       x-products: [vdx]
       x-license-protection:
@@ -5636,12 +6679,16 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIssuanceDefaultsSettingsView'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/verification-defaults:
     get:
       tags: [BusinessWalletVerificationDefaultsSettings]
       summary: Get business wallet verification defaults
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletVerificationDefaultsSettings
       x-products: [vdx]
       x-license-protection:
@@ -5658,6 +6705,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletVerificationDefaultsSettingsView'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     put:
@@ -5668,6 +6717,9 @@ paths:
         fields back to defaults. `defaultVerifierId` must name a verifier instance that this
         wallet already has a binding to, and `queryIds` must be a subset of what that binding
         allows.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: replaceBusinessWalletVerificationDefaultsSettings
       x-products: [vdx]
       x-license-protection:
@@ -5692,12 +6744,16 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletVerificationDefaultsSettingsView'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/session:
     get:
       tags: [BusinessWalletSessionSettings]
       summary: Get business wallet session settings
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletSessionSettings
       x-products: [vdx]
       x-license-protection:
@@ -5714,6 +6770,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletSessionSettingsView'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     put:
@@ -5725,6 +6783,9 @@ paths:
         redirect URI, so the command re-registers the public PKCE client of every
         authorization-server binding of this wallet. `defaultAuthorizationServerId` must identify an
         authorization-server binding of this wallet that is marked default.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: replaceBusinessWalletSessionSettings
       x-products: [vdx]
       x-license-protection:
@@ -5749,8 +6810,408 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletSessionSettingsView'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/onboarding:
+    get:
+      tags: [BusinessWalletOnboardingSettings]
+      summary: Get business wallet onboarding settings
+      description: >
+        Returns who may onboard a professional wallet to this business wallet, the owning
+        organization's display name, and whether onboarding works right now. A wallet that never
+        stored onboarding settings reads as `eligibilitySources: [MEMBERSHIP]`, which is its
+        behaviour before this section existed. The path tenant is checked before any wallet lookup,
+        so the response is the same whether or not the wallet exists; `404` means the wallet does
+        not exist in the caller's own tenant.
+      operationId: getBusinessWalletOnboardingSettings
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.onboarding.get
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      responses:
+        '200':
+          description: Effective onboarding settings and readiness.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletOnboardingSettingsView'
+              example:
+                eligibilitySources: [MEMBERSHIP, ORGANIZATION_RELATIONSHIP]
+                organizationId: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+                emailDomains: []
+                organizationDisplayName: Acme B.V.
+                readiness: { ready: true, reasons: [] }
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    put:
+      tags: [BusinessWalletOnboardingSettings]
+      summary: Replace business wallet onboarding settings
+      description: >
+        Replaces the onboarding section under `wallets.<slug>.onboarding.*`. This uses `PUT`
+        (replace) rather than `PATCH`, deliberately, for consistency with the five sibling
+        settings sections; enabling or disabling the wallet itself stays `PATCH {enabled}` on the
+        wallet. Stored eligibility values this release does not know are dropped by a replace.
+
+
+        Validation failures return `400` with `ApiError.code = ILLEGAL_ARGUMENT_ERROR` and
+        `details` keyed by the failing field: `details.organizationId` when it is missing while
+        `ORGANIZATION_RELATIONSHIP` is enabled, is not a UUID, or does not name an organization of
+        this tenant; `details.eligibilitySources` when a value is unknown or appears more than once;
+        `details["emailDomains[i]"]` when entry `i` is malformed, non-ASCII (use punycode), a
+        duplicate of an earlier index, or a refused public mail provider; `details["emailDomains"]`
+        when there are more than 100 or none while `EMAIL_DOMAIN` is enabled.
+        The path tenant is checked before any wallet lookup, so the response is the same for an
+        existing and a missing wallet; `404` means the wallet does not exist in the caller's tenant.
+      operationId: replaceBusinessWalletOnboardingSettings
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.onboarding.replace
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/BusinessWalletOnboardingSettings'
+            example:
+              eligibilitySources: [ORGANIZATION_RELATIONSHIP]
+              organizationId: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+      responses:
+        '200':
+          description: Effective onboarding settings and readiness after replacement.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletOnboardingSettingsView'
+              example:
+                eligibilitySources: [ORGANIZATION_RELATIONSHIP]
+                organizationId: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+                emailDomains: []
+                organizationDisplayName: Acme B.V.
+                readiness: { ready: true, reasons: [] }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/invitations:
+    post:
+      tags: [BusinessWalletInvitations]
+      summary: Invite a professional to onboard to a business wallet
+      description: >
+        Sends a single-use email invitation to the address. The address is trimmed and lowercased.
+        Returns `409` when this wallet already has an invitation for the address that is `PENDING`
+        or `DELIVERY_FAILED`, and also when the business wallet is disabled. `X-Idempotency-Key` is
+        declared for forward compatibility; the platform does not enforce it yet.
+
+
+        The path tenant is checked before any wallet lookup: a tenant that differs from the caller's
+        is refused with 403 (`FORBIDDEN`), so the response is the same whether or not the wallet
+        exists. This follows the sibling business-wallet routes and diverges from the rest-api-design
+        default of 404 for tenant-scoped resources; it reveals nothing because it does not depend on
+        existence. The wallet is addressed by `{slug}` (the sibling routes' parameter) rather than a
+        generic id. No response carries the invitation token; it exists only in the email.
+        Only the tenant administrator, or a platform administrator acting on the tenant's behalf,
+        may call it; other callers of the tenant are refused with 403 (`FORBIDDEN`).
+        Every response, errors included, carries `Cache-Control: no-store`. The shared error
+        responses do not declare that header in this spec (known gap); the declaration here is on
+        the success responses only.
+      operationId: createBusinessWalletInvitation
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.invitation.create
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/CreateBusinessWalletInvitationRequest'
+            example:
+              email: invitee@companya.com
+      responses:
+        '201':
+          description: The invitation was created.
+          headers:
+            Cache-Control:
+              $ref: './platform-config-components.yml#/components/headers/CacheControlNoStore'
+            Location:
+              description: URI of the new invitation.
+              schema:
+                type: string
+                format: uri-reference
+              example: /api/platform/config/v1/tenants/7b3c2d9e-1f4a-4c8b-9e2d-5a6f7c8b9d01/business-wallets/partners/invitations/inv-0b6f3a52
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletInvitation'
+              example: {id: inv-0b6f3a52, email: invitee@companya.com, status: PENDING, deliveryState: SENT, createdAt: '2026-10-19T09:00:00Z', expiresAt: '2026-10-26T09:00:00Z'}
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
+    get:
+      tags: [BusinessWalletInvitations]
+      summary: List business wallet invitations
+      description: >
+        Lists invitations of this wallet, newest first by default. `status` may be repeated
+        (`status=PENDING&status=EXPIRED`) and matches any of the given values. `email` is an exact
+        match on the normalized address. Invalid enum or sort values return `400`. So does a request
+        that matches more than 5000 invitations in total (the whole wallet unless `email` narrows
+        it); filter by `email` to narrow the result. No matches return `200` with `items: []`.
+        `page` is zero-based; `size` defaults to 20 and is at most 100.
+
+
+        The path tenant is checked before any wallet lookup: a tenant that differs from the caller's
+        is refused with 403 (`FORBIDDEN`), so the response is the same whether or not the wallet
+        exists. This follows the sibling business-wallet routes and diverges from the rest-api-design
+        default of 404 for tenant-scoped resources; it reveals nothing because it does not depend on
+        existence. The wallet is addressed by `{slug}` (the sibling routes' parameter) rather than a
+        generic id. No response carries the invitation token; it exists only in the email.
+        Only the tenant administrator, or a platform administrator acting on the tenant's behalf,
+        may call it; other callers of the tenant are refused with 403 (`FORBIDDEN`). List and get
+        are admin-only too because they return invitee email addresses.
+        Every response, errors included, carries `Cache-Control: no-store`. The shared error
+        responses do not declare that header in this spec (known gap); the declaration here is on
+        the success responses only.
+      operationId: listBusinessWalletInvitations
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.invitation.list
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/InvitationStatusQuery'
+        - $ref: './platform-config-components.yml#/components/parameters/InvitationEmailQuery'
+        - $ref: './common-components.yml#/components/parameters/Page'
+        - $ref: './platform-config-components.yml#/components/parameters/InvitationSizeQuery'
+        - $ref: './platform-config-components.yml#/components/parameters/InvitationSortQuery'
+      responses:
+        '200':
+          description: A page of invitations.
+          headers:
+            Cache-Control:
+              $ref: './platform-config-components.yml#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/PageOfBusinessWalletInvitation'
+              example:
+                items:
+                  - {id: inv-0b6f3a52, email: invitee@companya.com, status: PENDING, deliveryState: SENT, createdAt: '2026-10-19T09:00:00Z', expiresAt: '2026-10-26T09:00:00Z'}
+                page: {page: 0, size: 20, totalElements: 1, totalPages: 1}
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
+  /tenants/{tenantId}/business-wallets/{slug}/invitations/{invitationId}:
+    get:
+      tags: [BusinessWalletInvitations]
+      summary: Get a business wallet invitation
+      description: >
+        Returns one invitation of this wallet. An invitation id that belongs to another wallet or
+        tenant answers `404`.
+
+
+        The path tenant is checked before any wallet lookup: a tenant that differs from the caller's
+        is refused with 403 (`FORBIDDEN`), so the response is the same whether or not the wallet
+        exists. This follows the sibling business-wallet routes and diverges from the rest-api-design
+        default of 404 for tenant-scoped resources; it reveals nothing because it does not depend on
+        existence. The wallet is addressed by `{slug}` (the sibling routes' parameter) rather than a
+        generic id. No response carries the invitation token; it exists only in the email.
+        Only the tenant administrator, or a platform administrator acting on the tenant's behalf,
+        may call it; other callers of the tenant are refused with 403 (`FORBIDDEN`). List and get
+        are admin-only too because they return invitee email addresses.
+        Every response, errors included, carries `Cache-Control: no-store`. The shared error
+        responses do not declare that header in this spec (known gap); the declaration here is on
+        the success responses only.
+      operationId: getBusinessWalletInvitation
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.invitation.get
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletInvitationId'
+      responses:
+        '200':
+          description: The invitation.
+          headers:
+            Cache-Control:
+              $ref: './platform-config-components.yml#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletInvitation'
+              example: {id: inv-0b6f3a52, email: invitee@companya.com, status: PENDING, deliveryState: SENT, createdAt: '2026-10-19T09:00:00Z', expiresAt: '2026-10-26T09:00:00Z'}
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
+  /tenants/{tenantId}/business-wallets/{slug}/invitations/{invitationId}/actions/revoke:
+    post:
+      tags: [BusinessWalletInvitations]
+      summary: Revoke a business wallet invitation
+      description: >
+        Revokes the invitation so its link no longer works. Idempotent: revoking an already revoked
+        invitation returns it unchanged, and a redeemed or expired invitation is returned unchanged
+        without error. The action is named `revoke` where the generic invitation API says `cancel`,
+        to match the ticket and the `REVOKED` status.
+
+
+        The path tenant is checked before any wallet lookup: a tenant that differs from the caller's
+        is refused with 403 (`FORBIDDEN`), so the response is the same whether or not the wallet
+        exists. This follows the sibling business-wallet routes and diverges from the rest-api-design
+        default of 404 for tenant-scoped resources; it reveals nothing because it does not depend on
+        existence. The wallet is addressed by `{slug}` (the sibling routes' parameter) rather than a
+        generic id. No response carries the invitation token; it exists only in the email.
+        Only the tenant administrator, or a platform administrator acting on the tenant's behalf,
+        may call it; other callers of the tenant are refused with 403 (`FORBIDDEN`).
+        Every response, errors included, carries `Cache-Control: no-store`. The shared error
+        responses do not declare that header in this spec (known gap); the declaration here is on
+        the success responses only.
+      operationId: revokeBusinessWalletInvitation
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.invitation.revoke
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletInvitationId'
+      responses:
+        '200':
+          description: The invitation after the revoke.
+          headers:
+            Cache-Control:
+              $ref: './platform-config-components.yml#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletInvitation'
+              example: {id: inv-0b6f3a52, email: invitee@companya.com, status: REVOKED, deliveryState: SENT, createdAt: '2026-10-19T09:00:00Z', revokedAt: '2026-10-19T10:00:00Z', expiresAt: '2026-10-26T09:00:00Z'}
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
+  /tenants/{tenantId}/business-wallets/{slug}/invitations/{invitationId}/actions/resend:
+    post:
+      tags: [BusinessWalletInvitations]
+      summary: Resend a business wallet invitation
+      description: >
+        Issues a replacement invitation with a new link and sends it; the replacement carries
+        `replacesInvitationId`, and the original is revoked when it was still active. Allowed when
+        the invitation is `PENDING`, `DELIVERY_FAILED` or `EXPIRED`; `409` for `REVOKED` and
+        `REDEEMED`, when an active invitation already exists for the address, and when the business
+        wallet is disabled.
+        `X-Idempotency-Key` is declared for forward compatibility; the platform does not enforce
+        it yet.
+
+
+        The path tenant is checked before any wallet lookup: a tenant that differs from the caller's
+        is refused with 403 (`FORBIDDEN`), so the response is the same whether or not the wallet
+        exists. This follows the sibling business-wallet routes and diverges from the rest-api-design
+        default of 404 for tenant-scoped resources; it reveals nothing because it does not depend on
+        existence. The wallet is addressed by `{slug}` (the sibling routes' parameter) rather than a
+        generic id. No response carries the invitation token; it exists only in the email.
+        Only the tenant administrator, or a platform administrator acting on the tenant's behalf,
+        may call it; other callers of the tenant are refused with 403 (`FORBIDDEN`).
+        Every response, errors included, carries `Cache-Control: no-store`. The shared error
+        responses do not declare that header in this spec (known gap); the declaration here is on
+        the success responses only.
+      operationId: resendBusinessWalletInvitation
+      x-products: [vdx]
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.invitation.resend
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletInvitationId'
+        - $ref: './platform-config-components.yml#/components/parameters/IdempotencyKeyHeader'
+      responses:
+        '201':
+          description: The replacement invitation.
+          headers:
+            Cache-Control:
+              $ref: './platform-config-components.yml#/components/headers/CacheControlNoStore'
+            Location:
+              description: URI of the replacement invitation.
+              schema:
+                type: string
+                format: uri-reference
+              example: /api/platform/config/v1/tenants/7b3c2d9e-1f4a-4c8b-9e2d-5a6f7c8b9d01/business-wallets/partners/invitations/inv-0b6f3a52
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletInvitation'
+              example: {id: inv-0b6f3a52, email: invitee@companya.com, status: PENDING, deliveryState: SENT, createdAt: '2026-10-19T09:00:00Z', replacesInvitationId: inv-0a1b2c3d, expiresAt: '2026-10-26T09:00:00Z'}
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+        '503':
+          $ref: './common-components.yml#/components/responses/Error'
   /tenants/{tenantId}/business-wallets/{slug}/issuers:
     get:
       tags: [BusinessWalletIssuerBindings]
@@ -5758,6 +7219,9 @@ paths:
       description: >
         Lists the OID4VCI issuer instances bound to this wallet. Each row is a join between one
         wallet and one issuer; the same issuer can be bound by other wallets in the same tenant.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: listBusinessWalletIssuerBindings
       x-products: [vdx]
       x-license-protection:
@@ -5788,6 +7252,9 @@ paths:
       description: >
         Binds an OID4VCI issuer instance to this wallet. Adding the same issuer twice to one wallet
         is rejected with `409`; binding an issuer that other wallets already use is normal.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: addBusinessWalletIssuerBinding
       x-products: [vdx]
       x-license-protection:
@@ -5816,6 +7283,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIssuerBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           description: The wallet or the requested issuer instance does not exist in this tenant.
           content:
@@ -5836,6 +7305,8 @@ paths:
     get:
       tags: [BusinessWalletIssuerBindings]
       summary: Get a business wallet issuer binding
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletIssuerBinding
       x-products: [vdx]
       x-license-protection:
@@ -5853,6 +7324,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIssuerBinding'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
@@ -5862,6 +7335,9 @@ paths:
         Updates the mutable configuration this join row carries. `instanceId` is immutable; point
         the wallet at a different issuer by removing this row and adding another. Setting `default`
         clears the flag on the wallet's other issuer bindings.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: updateBusinessWalletIssuerBinding
       x-products: [vdx]
       x-license-protection:
@@ -5890,6 +7366,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletIssuerBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -5908,6 +7386,9 @@ paths:
         Removes the join row. The issuer instance itself is untouched and stays available to the
         other wallets that bind it. Removing the binding that `issuance-defaults.defaultIssuerId`
         points at also clears that default.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: removeBusinessWalletIssuerBinding
       x-products: [vdx]
       x-license-protection:
@@ -5921,6 +7402,8 @@ paths:
       responses:
         '204':
           description: Removed.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/verifiers:
@@ -5930,6 +7413,9 @@ paths:
       description: >
         Lists the OID4VP verifier instances bound to this wallet. Each row is a join between one
         wallet and one verifier; the same verifier can be bound by other wallets in the same tenant.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: listBusinessWalletVerifierBindings
       x-products: [vdx]
       x-license-protection:
@@ -5960,6 +7446,9 @@ paths:
       description: >
         Binds an OID4VP verifier instance to this wallet. Adding the same verifier twice to one
         wallet is rejected with `409`; binding a verifier that other wallets already use is normal.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: addBusinessWalletVerifierBinding
       x-products: [vdx]
       x-license-protection:
@@ -5988,6 +7477,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletVerifierBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           description: The wallet or the requested verifier instance does not exist in this tenant.
           content:
@@ -6008,6 +7499,8 @@ paths:
     get:
       tags: [BusinessWalletVerifierBindings]
       summary: Get a business wallet verifier binding
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletVerifierBinding
       x-products: [vdx]
       x-license-protection:
@@ -6025,6 +7518,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletVerifierBinding'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
@@ -6033,6 +7528,9 @@ paths:
       description: >
         Updates the mutable configuration this join row carries. `instanceId` is immutable. Setting
         `default` clears the flag on the wallet's other verifier bindings.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: updateBusinessWalletVerifierBinding
       x-products: [vdx]
       x-license-protection:
@@ -6060,6 +7558,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletVerifierBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -6078,6 +7578,9 @@ paths:
         Removes the join row. The verifier instance itself is untouched and stays available to the
         other wallets that bind it. Removing the binding that
         `verification-defaults.defaultVerifierId` points at also clears that default.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: removeBusinessWalletVerifierBinding
       x-products: [vdx]
       x-license-protection:
@@ -6091,6 +7594,8 @@ paths:
       responses:
         '204':
           description: Removed.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/authorization-servers:
@@ -6102,6 +7607,9 @@ paths:
         between one wallet and one AS instance; the same AS can be bound by other wallets in the
         same tenant. The row marked `default` is the AS the wallet uses when it does not show an
         IdP picker.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: listBusinessWalletAuthorizationServerBindings
       x-products: [vdx]
       x-license-protection:
@@ -6138,6 +7646,9 @@ paths:
         binding an AS that other wallets already use is normal. The first authorization-server
         binding of a wallet becomes the default automatically, because a wallet with no default AS
         cannot bootstrap a session.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: addBusinessWalletAuthorizationServerBinding
       x-products: [vdx]
       x-license-protection:
@@ -6168,6 +7679,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletAuthorizationServerBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           description: The wallet or the requested authorization-server instance does not exist in this tenant.
           content:
@@ -6192,6 +7705,8 @@ paths:
     get:
       tags: [BusinessWalletAuthorizationServerBindings]
       summary: Get a business wallet authorization-server binding
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletAuthorizationServerBinding
       x-products: [vdx]
       x-license-protection:
@@ -6209,6 +7724,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletAuthorizationServerBinding'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
@@ -6220,6 +7737,9 @@ paths:
         `default` clears the flag on the wallet's other authorization-server bindings; clearing
         `default` on the only binding that has it is rejected with `409`, because a wallet with no
         default authorization server cannot bootstrap a session.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: updateBusinessWalletAuthorizationServerBinding
       x-products: [vdx]
       x-license-protection:
@@ -6248,6 +7768,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletAuthorizationServerBinding'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -6276,6 +7798,9 @@ paths:
         is rejected too, even when others remain: no survivor is promoted, because that would move
         every user's sign-in to an authorization server nobody chose. Make another binding the
         default first. The blocking condition is reported in `details`.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: removeBusinessWalletAuthorizationServerBinding
       x-products: [vdx]
       x-license-protection:
@@ -6289,6 +7814,8 @@ paths:
       responses:
         '204':
           description: Removed.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
         '409':
@@ -6311,6 +7838,8 @@ paths:
     get:
       tags: [BusinessWalletMemberships]
       summary: List business wallet memberships
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: listBusinessWalletMemberships
       x-products: [vdx]
       x-license-protection:
@@ -6329,6 +7858,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMembershipList'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     post:
@@ -6338,6 +7869,9 @@ paths:
         Grants a non-empty set of wallet-local roles to one identity in the same tenant. A timestamp
         makes the grant effective from that instant. Null records a pending grant that does not
         authorize until activated by an update.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: addBusinessWalletMembership
       x-products: [vdx]
       x-license-protection:
@@ -6362,6 +7896,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMembership'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           description: The wallet or identity was not found in this tenant.
           content:
@@ -6378,6 +7914,9 @@ paths:
         Resolves the authenticated principal after token exchange for this tenant and wallet. This
         operation is intended for a server-side wallet BFF. A missing membership and a membership
         whose `activatedAt` is null or in the future produce the same not-found response.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getCurrentBusinessWalletMembership
       x-products: [vdx]
       x-license-protection:
@@ -6394,12 +7933,154 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMembership'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/conduit/accounts:
+    get:
+      tags: [BusinessWalletMobileAccess]
+      summary: List the accounts authorized for mobile access to a business wallet
+      description: >
+        Mobile access lets an operator act on a business wallet from their own edge wallet, through a
+        business conduit. The licence decides whether the tenant has it (`licensed`); each wallet has
+        it unless its administrators switched it off (`enabled`). Tenant administrators and the
+        wallet's administrators then authorize individual accounts. Authorizations stay listed while
+        mobile access is off, so they can still be revoked; they authorize nothing while `allowed` is
+        false. Tenant administrators (including a platform operator acting for the tenant) and
+        administrator members of the wallet only.
+      operationId: listBusinessWalletConduitAccounts
+      x-products: [vdx]
+      x-command-id: business-wallet.rest-conduit-account.list
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.conduit-account.list
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      responses:
+        '200':
+          description: The wallet's mobile access and its authorized accounts.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletConduitAccountList'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/conduit/access:
+    put:
+      tags: [BusinessWalletMobileAccess]
+      summary: Switch mobile access to a business wallet on or off
+      description: >
+        Mobile access is on for every wallet of a tenant whose licence includes it, until an
+        administrator switches it off here. Switching it off keeps the account authorizations, which
+        authorize nothing until it is switched on again; they can still be revoked. Refused with 403
+        (`business_wallet_mobile_access_not_licensed`) when the licence does not include mobile
+        access. The change is audited. Tenant administrators (including a platform operator acting
+        for the tenant) and administrator members of the wallet only.
+      operationId: setBusinessWalletMobileAccess
+      x-products: [vdx]
+      x-command-id: business-wallet.rest-mobile-access.set
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.mobile-access.set
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/SetBusinessWalletMobileAccessRequest'
+      responses:
+        '200':
+          description: The wallet's mobile access after the change.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMobileAccess'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/business-wallets/{slug}/conduit/accounts/{identityId}:
+    put:
+      tags: [BusinessWalletMobileAccess]
+      summary: Authorize an account for mobile access to a business wallet
+      description: >
+        Authorizes a member of the wallet for mobile access, or replaces the actions and expiry of its
+        authorization. Refused when the licence does not include mobile access or the wallet has it
+        switched off, when an action is unknown, or when the account is not an active member. Tenant
+        administrators and administrator members of the wallet only.
+      operationId: authorizeBusinessWalletConduitAccount
+      x-products: [vdx]
+      x-command-id: business-wallet.rest-conduit-account.authorize
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.conduit-account.authorize
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletMemberIdentityId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/AuthorizeBusinessWalletConduitAccountRequest'
+      responses:
+        '200':
+          description: The stored authorization.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/BusinessWalletConduitAccount'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+    delete:
+      tags: [BusinessWalletMobileAccess]
+      summary: Revoke an account's mobile access to a business wallet
+      description: >
+        The account's assignments stop working at their next check. Tenant administrators and
+        administrator members of the wallet only.
+      operationId: revokeBusinessWalletConduitAccount
+      x-products: [vdx]
+      x-command-id: business-wallet.rest-conduit-account.revoke
+      x-license-protection:
+        entitlementKey: vdx.business-wallet.conduit-account.revoke
+        deploymentShapePredicates: [packaging=container, environment=production]
+        protectionMode: licensed
+      parameters:
+        - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletSlug'
+        - $ref: './platform-config-components.yml#/components/parameters/BusinessWalletMemberIdentityId'
+      responses:
+        '204':
+          description: Revoked.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
   /tenants/{tenantId}/business-wallets/{slug}/members/{identityId}:
     get:
       tags: [BusinessWalletMemberships]
       summary: Get a business wallet membership
+      description: >
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: getBusinessWalletMembership
       x-products: [vdx]
       x-license-protection:
@@ -6417,6 +8098,8 @@ paths:
             application/json:
               schema:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMembership'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     patch:
@@ -6425,6 +8108,9 @@ paths:
       description: >
         Replaces roles and/or activation time. An explicit null `activatedAt` makes the grant
         ineffective without revoking it. Revocation is the separate DELETE operation.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: updateBusinessWalletMembership
       x-products: [vdx]
       x-license-protection:
@@ -6450,6 +8136,8 @@ paths:
                 $ref: './platform-config-components.yml#/components/schemas/BusinessWalletMembership'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     delete:
@@ -6458,6 +8146,9 @@ paths:
       description: >
         Revokes the membership as an auditable write. Existing wallet sessions are rejected at
         their next bounded membership recheck rather than waiting for the identity token to expire.
+
+
+        A path tenant that differs from the caller's tenant is refused with 403 (`FORBIDDEN`) before any lookup, so the response is identical whether or not the wallet exists.
       operationId: removeBusinessWalletMembership
       x-products: [vdx]
       x-license-protection:
@@ -6471,8 +8162,108 @@ paths:
       responses:
         '204':
           description: Membership removed.
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+  /tenants/{tenantId}/wallet/kms/signing-bindings/{role}/{instanceId}:
+    parameters:
+      - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+      - name: role
+        in: path
+        required: true
+        schema:
+          type: string
+          enum: [oauth-client-authentication-signing, wallet-provider-attestation-signing]
+      - name: instanceId
+        in: path
+        required: true
+        description: The configured provider-attester instance ID; OAuth client authentication requires default.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'
+    get:
+      tags: [WalletKmsConfig]
+      operationId: getWalletKmsSigningBinding
+      summary: Read a typed wallet signing binding
+      x-products: [edk, vdx]
+      responses:
+        '200':
+          description: Effective public configuration with value and source markers.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/WalletKmsSigningBindingResponse'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+    put:
+      tags: [WalletKmsConfig]
+      operationId: installWalletKmsSigningBinding
+      summary: Install an immutable typed wallet signing binding
+      description: >-
+        Requires a caller scoped to the selected tenant. Installs an exact binding to an active KMS resource authorized for this tenant using
+        the existing resource authority and sharing policy. Platform-tenant configuration is
+        refused. Provider attestation requires an exact alias. OAuth client authentication
+        selects only its tenant resource; each client key alias remains code-owned.
+        Installation is atomic. An identical repeat is idempotent; replacing an existing
+        handle or alias is refused. Provider IDs, key locators and arbitrary configuration
+        property names are never accepted.
+      x-products: [edk, vdx]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './platform-config-components.yml#/components/schemas/WalletKmsSigningBindingRequest'
+      responses:
+        '200':
+          description: Installed public configuration with value and source markers.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/WalletKmsSigningBindingResponse'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+  /tenants/{tenantId}/wallet/kms/signing-bindings/wallet-provider-attestation-signing/{instanceId}/adopt-existing:
+    parameters:
+      - $ref: './platform-config-components.yml#/components/parameters/TenantId'
+      - name: instanceId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'
+    post:
+      tags: [WalletKmsConfig]
+      operationId: adoptExistingWalletProviderAttestationPublication
+      summary: Publish an existing managed provider attestation key
+      description: >-
+        Requires a fresh AAL2 tenant owner session scoped to the selected tenant.
+        Uses only the immutable provider-attestation signing binding already installed
+        for this instance. The request has no body and cannot select a key or resource.
+        Validates the existing managed key against its linked active certificate chain
+        and the physical provider public key before publishing an immutable logical
+        reference. Preserves the existing key-reference UUID, provider key and
+        certificate chain. Does not generate, replace or delete key material.
+        An identical repeat is idempotent; a conflicting publication is refused.
+      x-products: [edk, vdx]
+      responses:
+        '200':
+          description: Verified logical publication for the existing managed key.
+          content:
+            application/json:
+              schema:
+                $ref: './platform-config-components.yml#/components/schemas/WalletProviderAttestationPublicationResponse'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          description: The logical publication is already bound to a different key.
 components:
   securitySchemes:
     bearer:

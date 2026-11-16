@@ -53,6 +53,7 @@ import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationServ
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciCredentialAuthorizationSelection
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciIssuerAuthorizationPolicyProvider
 import com.sphereon.openid.oid4vci.issuer.bridge.Oid4vciAuthorizationServerBridge
+import com.sphereon.openid.oid4vci.issuer.bridge.TokenClientIdentification
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidateAccessTokenArgs
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedTokenContext
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedWalletInstanceAttestationEvidence
@@ -77,6 +78,7 @@ import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
 import com.sphereon.openid.oid4vci.issuer.impl.hook.PostIssuanceHookDispatcher
 import com.sphereon.openid.oid4vci.issuer.impl.nonce.NonceManager
 import com.sphereon.openid.oid4vci.issuer.impl.proof.ProofVerifier
+import com.sphereon.openid.oid4vci.issuer.impl.proof.expectedProofIssuer
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
@@ -85,6 +87,8 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
+import com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocumentUrlResolver
+import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.CredentialRequestIdentity
 import com.sphereon.openid.oid4vci.issuer.store.CredentialRequestIdentityStore
@@ -218,6 +222,14 @@ class HandleCredentialRequestCommandImpl(
      * is refused. Null for an unversioned design store: the design bound to the configuration is used as stored.
      */
     private val issuanceDesignVersionSelector: IssuanceDesignVersionSelector? = null,
+    private val governedContentValidatorFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatorFactory? = null,
+    private val governedCredentialTransformerFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformerFactory? = null,
+    private val issuerControllerDocumentUrlResolver: IssuerControllerDocumentUrlResolver,
+    /**
+     * Owner of the claims of configurations issued after an Interactive Authorization. Without one, no configuration
+     * is governed and a token's Interactive Authorization grant is ignored.
+     */
+    private val iaeGrantIssuanceOwner: com.sphereon.openid.oid4vci.issuer.iae.IaeGrantIssuanceOwner? = null,
     /**
      * Decides, before anything is signed, that a session bound to an invitation yields one credential. A `Provider`
      * because Metro keys an optional binding apart from the non-null one a host contributes, so a plain nullable
@@ -774,11 +786,18 @@ class HandleCredentialRequestCommandImpl(
                     proofType = proofs.proofType,
                     proofValues = proofs.proofValues,
                     audience = expectedAudience,
-                    expectedClientId = tokenContext.clientId.takeIf { it.isNotEmpty() },
+                    expectedClientId = expectedProofIssuer(tokenContext),
                     credentialConfigId = configId,
                     session = session,
                     proofTypeSupported = proofTypeSupported,
-                ).getOrElse { return Err(it) }
+                ).getOrElse { return Err(it) }.let { verified ->
+                    // A claimed, unauthenticated client id only checks the proof `iss`; it never names the holder.
+                    if (tokenContext.clientIdentification == TokenClientIdentification.ANONYMOUS) {
+                        verified.map { it.copy(holderIdentifier = null) }
+                    } else {
+                        verified
+                    }
+                }
             } else {
                 null
             }
@@ -819,9 +838,26 @@ class HandleCredentialRequestCommandImpl(
             } else {
                 initialContribution
             }
-        val contributedVcdmProperties = effectiveContribution.vcdmProperties
+        // A prepared credential is the complete, already assembled content: the offer data fed
+        // the step that prepared it. Pre-seeded, accumulated, claim-source and contributed
+        // attributes are therefore not merged into it, and no separate subjects or VCDM
+        // properties accompany it.
+        val contributedPreparedCredential = effectiveContribution.preparedCredential
+        // Holder binding applies to a prepared credential only; the format handler resolves the
+        // holder DID from the proof of each credential request.
+        val contributedBindHolder = effectiveContribution.bindHolderToCredentialSubject
+        if (contributedBindHolder && contributedPreparedCredential == null) {
+            return Err(
+                com.sphereon.openid.oid4vci.issuer.impl.format.invalidPreparedCredential(
+                    "bindHolderToCredentialSubject requires a prepared credential",
+                ),
+            )
+        }
+        val contributedVcdmProperties =
+            if (contributedPreparedCredential != null) JsonObject(emptyMap()) else effectiveContribution.vcdmProperties
         val contributedCredentialId = effectiveContribution.credentialId
-        val contributedCredentialSubjects = effectiveContribution.credentialSubjects
+        val contributedCredentialSubjects =
+            if (contributedPreparedCredential != null) emptyList() else effectiveContribution.credentialSubjects
 
         // 6. Merge attributes (priority: wallet-initiated config → claim sources → preSeeded →
         // accumulated → contributed)
@@ -855,19 +891,48 @@ class HandleCredentialRequestCommandImpl(
         session?.accumulatedAttributes?.let { mergedAttributes.putAll(it) }
         mergedAttributes.putAll(effectiveContribution.attributes)
 
-        // 6a. §6.1 completeness-driven deferral decision tree.
-        val completenessResult = runCompletenessDeferral(session, configId, tokenContext.cnfJkt)
+        // Freeze the design selection before any path can create deferred work.
+        val tenantId = execution.sessionContext.context.tenant.tenantId
+
+        // A configuration governed by the Interactive Authorization owner is issued only for a completed
+        // Interactive Authorization, with the owner's claims; the owner's claims always win.
+        // Owner configuration is keyed by the issuer instance, so an issuer without one governs nothing.
+        val iaeIssuerInstanceId = instanceIdProvider.currentInstanceId()?.takeIf(String::isNotBlank)
+        if (iaeGrantIssuanceOwner != null && iaeIssuerInstanceId != null) {
+            val owner = iaeGrantIssuanceOwner
+            val issuerInstanceId = iaeIssuerInstanceId
+            val governed = owner.governs(tenantId, issuerInstanceId, configId).getOrElse { return Err(it) }
+            if (governed) {
+                val ownerClaims =
+                    iaeGrantClaims(owner, tenantId, issuerInstanceId, configId, tokenContext, mergedAttributes)
+                        .getOrElse { return Err(it) }
+                mergedAttributes.putAll(ownerClaims)
+            }
+        }
+        val designSelection = if (session != null) {
+            session.designSelections?.get(configId) ?: return Err(IdkError.fromString(
+                code = "issuance_design_rebind_required", message = "Issuance session has no immutable design selection; create a new offer"))
+        } else selectIssuanceDesign(credentialDesignService, issuanceDesignVersionSelector, tenantId, configId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
+        val resolvedDesign = resolveSelectedIssuanceDesign(credentialDesignService, designSelection, tenantId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
+
+        val governedValidation = prepareGovernedContent(credentialDesignService, designSelection, tenantId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
+        val governedTransformer = prepareGovernedTransformer(credentialDesignService, designSelection, tenantId, configuration.format, governedCredentialTransformerFactory).getOrElse { return Err(it) }
+
+        // The DID proven by the (first) credential-request proof is kept on a deferred transaction so that
+        // re-execution can bind a prepared credential to the holder. The DID only, never the key.
+        val deferralHolderDid =
+            batchVerifiedProofs?.firstOrNull()?.let {
+                com.sphereon.openid.oid4vci.issuer.impl.format.holderDidFromProofOrNull(it.verifiedHolderDid, it.keyId, it.holderBindingKey)
+            }
+        val completenessResult = runCompletenessDeferral(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid)
         if (completenessResult != null) return completenessResult
 
-        // 6b. Resolve credential design if a design service is available
-        val tenantId = execution.sessionContext.context.tenant.tenantId
-        val resolvedDesign =
-            credentialDesignService?.let { service ->
-                resolveIssuanceDesign(service, issuanceDesignVersionSelector, tenantId, configId).getOrElse { return Err(it) }
-            }
-
-        val sdPolicies: Map<String, SdPolicy> =
-            resolvedDesign?.design?.claims?.let(::designIssuanceSdPolicies) ?: emptyMap()
+        val designClaims = resolvedDesign?.design?.claims.orEmpty()
+        val typedSd = configuration.format == com.sphereon.openid.oid4vc.common.CredentialFormat.SD_JWT_VC.value
+        val sdPolicies: Map<String, SdPolicy> = if (typedSd && designClaims.isNotEmpty()) {
+            typedSdPolicyProjection(designClaims, mergedAttributes)
+                ?: return Err(unsupportedTypedSdPolicyError())
+        } else designIssuanceSdPolicies(designClaims)
 
         // Extract mandatory claims from resolved design
         val mandatoryClaims: Set<String> =
@@ -878,7 +943,25 @@ class HandleCredentialRequestCommandImpl(
                 ?.map { claim -> Oid4vciDesignMapper.claimPathString(claim) }
                 ?.toSet() ?: emptySet()
 
-        val missingMandatoryClaims = missingMandatoryClaimPaths(mandatoryClaims, mergedAttributes)
+        val missingMandatoryClaims = if (supportsStructuralCredentialSubject(configuration.format) && designClaims.isNotEmpty()) {
+            val subjects =
+                contributedCredentialSubjects.ifEmpty {
+                    if (contributedPreparedCredential != null) {
+                        // Mandatory claims are checked against the prepared credentialSubject only.
+                        preparedCredentialSubjects(contributedPreparedCredential) ?: listOf(JsonObject(emptyMap()))
+                    } else {
+                        listOf(JsonObject(mergedAttributes))
+                    }
+                }
+            subjects.flatMap { subject -> missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, subject).map { it.toString() } }
+        } else missingMandatoryClaimPaths(mandatoryClaims, mergedAttributes)
+        val missingVcldMandatoryClaims = if (typedSd && mergedAttributes.containsKey("ld")) {
+            missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, mergedAttributes)
+        } else emptyList()
+        if (missingVcldMandatoryClaims.isNotEmpty()) {
+            return Err(IdkError.fromString(code = Oid4vciErrors.INVALID_CREDENTIAL_REQUEST,
+                message = "missing mandatory VCLD claims"))
+        }
         if (missingMandatoryClaims.isNotEmpty()) {
             return Err(
                 IdkError.fromString(
@@ -899,6 +982,18 @@ class HandleCredentialRequestCommandImpl(
                                 "refusing to issue without platform config",
                     ),
                 )
+
+        // Native HTTPS Data Integrity has a distinct, CID-resolvable controller identity. Resolve
+        // it from the server-owned tenant/instance binding; never accept it from request arguments.
+        // JWT proof audience and OID4VCI protocol URLs continue to use expectedAudience unchanged.
+        val dataIntegrityControllerUrl =
+            if (com.sphereon.openid.oid4vc.common.CredentialFormat.fromValue(configuration.format)?.isDataIntegrity == true &&
+                signingConfig.signingKeyMode == SigningKeyMode.JwkThumbprint
+            ) {
+                issuerControllerDocumentUrlResolver.resolve().getOrElse { return Err(it) }
+            } else {
+                null
+            }
         // A configured validity period is optional. Preserve its absence for the format
         // handler, which owns the credential's temporal representation and requirements.
         val expirationInDays = signingConfig.expirationInDays
@@ -945,10 +1040,23 @@ class HandleCredentialRequestCommandImpl(
                 ),
         ).getOrElse { return Err(it) }
 
+        // Attributes handed to the format handler; a prepared credential carries its own content.
+        val issuanceAttributes: Map<String, JsonElement> =
+            if (contributedPreparedCredential != null) emptyMap() else mergedAttributes
+
         // 8. Dispatch to format handler
         val handler =
             formatHandlers.firstOrNull { it.canHandle(request, configuration) }
-                ?: return Err(IdkError.fromString(code = "unsupported_credential_format", message = "No format handler for format: ${configuration.format}"))
+                ?: return Err(
+                    IdkError.fromString(
+                        code = "unsupported_credential_format",
+                        message = "No format handler for format: ${configuration.format}",
+                    ),
+                )
+        if (governedValidation != null && handler !is com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatingFormatHandler)
+            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Selected format handler cannot validate governed content"))
+        if (session == null && handler.mayDefer) return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(
+            message = "Deferred issuance without a durable issuance operation is unavailable"))
 
         // The one decision that an invitation yields one credential is taken here, atomically, before the signer runs. It has
         // two parts: the reservation of the invitation, which is never given back (not even when signing fails), and the
@@ -978,16 +1086,24 @@ class HandleCredentialRequestCommandImpl(
                                             subject = tokenContext.subject,
                                             clientId = tokenContext.clientId,
                                             issuerIdentifier = expectedAudience,
+                                            dataIntegrityControllerUrl = dataIntegrityControllerUrl,
+                                            issuerInstanceId = instanceId,
                                             credentialConfigurationId = configId,
                                             credentialConfiguration = configuration,
                                             holderBindingKey = verifiedProof.holderBindingKey,
                                             holderIdentifier = verifiedProof.holderIdentifier,
                                             holderKeyId = verifiedProof.keyId,
+                                            verifiedHolderDid = verifiedProof.verifiedHolderDid,
                                             keyAttestation = verifiedProof.keyAttestation,
-                                            attributes = mergedAttributes,
+                                            attributes = issuanceAttributes,
                                             vcdmProperties = contributedVcdmProperties,
                                             credentialId = contributedCredentialId,
                                             credentialSubjects = contributedCredentialSubjects,
+                                            preparedCredential = contributedPreparedCredential,
+                                            bindHolderToCredentialSubject = contributedBindHolder,
+                                            governedContentValidator = governedValidation,
+                                            governedCredentialTransformer = governedTransformer,
+                                            tenantId = tenantId,
                                             sdPolicies = sdPolicies,
                                             mandatoryClaims = mandatoryClaims,
                                             signingKeyAlias = signingConfig.signingKeyAlias,
@@ -1014,7 +1130,7 @@ class HandleCredentialRequestCommandImpl(
                 // If any credential in the batch is deferred, the entire response is deferred
                 if (envelopes.any { it.deferred }) {
                     if (session?.boundUsageToken != null) return Err(deferralRefusal())
-                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt).getOrElse { return Err(it) })
+                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid).getOrElse { return Err(it) })
                 }
 
                 var notificationId: String? = null
@@ -1039,16 +1155,24 @@ class HandleCredentialRequestCommandImpl(
                         subject = tokenContext.subject,
                         clientId = tokenContext.clientId,
                         issuerIdentifier = expectedAudience,
+                        dataIntegrityControllerUrl = dataIntegrityControllerUrl,
+                        issuerInstanceId = instanceId,
                         credentialConfigurationId = configId,
                         credentialConfiguration = configuration,
                         holderBindingKey = verifiedProof?.holderBindingKey,
                         holderIdentifier = verifiedProof?.holderIdentifier,
                         holderKeyId = verifiedProof?.keyId,
+                        verifiedHolderDid = verifiedProof?.verifiedHolderDid,
                         keyAttestation = verifiedProof?.keyAttestation,
-                        attributes = mergedAttributes,
+                        attributes = issuanceAttributes,
                         vcdmProperties = contributedVcdmProperties,
                         credentialId = contributedCredentialId,
                         credentialSubjects = contributedCredentialSubjects,
+                        preparedCredential = contributedPreparedCredential,
+                        bindHolderToCredentialSubject = contributedBindHolder,
+                        governedContentValidator = governedValidation,
+                        governedCredentialTransformer = governedTransformer,
+                        tenantId = tenantId,
                         sdPolicies = sdPolicies,
                         mandatoryClaims = mandatoryClaims,
                         signingKeyAlias = signingConfig.signingKeyAlias,
@@ -1068,7 +1192,7 @@ class HandleCredentialRequestCommandImpl(
 
                 if (envelope.deferred) {
                     if (session?.boundUsageToken != null) return Err(deferralRefusal())
-                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt).getOrElse { return Err(it) })
+                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid).getOrElse { return Err(it) })
                 }
 
                 CredentialResponse(
@@ -1188,12 +1312,12 @@ class HandleCredentialRequestCommandImpl(
         expectedAudience: String,
         tokenContext: ValidatedTokenContext,
     ): Map<String, JsonElement> =
-        mapOf(
-            "oid4vci.credentialConfigurationId" to JsonPrimitive(configId),
-            "oid4vci.expectedAudience" to JsonPrimitive(expectedAudience),
-            "oid4vci.subject" to JsonPrimitive(tokenContext.subject),
-            "oid4vci.clientId" to JsonPrimitive(tokenContext.clientId),
-        )
+        buildMap {
+            put("oid4vci.credentialConfigurationId", JsonPrimitive(configId))
+            put("oid4vci.expectedAudience", JsonPrimitive(expectedAudience))
+            put("oid4vci.subject", JsonPrimitive(tokenContext.subject))
+            tokenContext.clientId?.let { put("oid4vci.clientId", JsonPrimitive(it)) }
+        }
 
     private fun CredentialResponse.toPostIssuancePhaseFields(configId: String): Map<String, JsonElement> =
         buildMap {
@@ -1227,6 +1351,8 @@ class HandleCredentialRequestCommandImpl(
         session: IssuanceSession?,
         configId: String,
         cnfJkt: String?,
+        designSelection: com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection,
+        holderDid: String? = null,
     ): IdkResult<CredentialResponse, IdkError>? {
         val nonNullSession = session?.takeIf { it.lifecycleCorrelationId != null }
         val hook = lifecycleHook
@@ -1237,7 +1363,7 @@ class HandleCredentialRequestCommandImpl(
             // Before anything is written: an invitation-bound session cannot defer, because the signing claim has no
             // deferred counterpart and nothing completes a pending entry for it.
             if (nonNullSession.boundUsageToken != null) return Err(deferralRefusal())
-            createDeferredResponse(nonNullSession, configId, cnfJkt)
+            createDeferredResponse(nonNullSession, configId, cnfJkt, designSelection, holderDid)
                 .also {
                     if (it.isOk) {
                         sessionStore.update(nonNullSession.copy(status = IssuanceSessionStatus.DEFERRED))
@@ -1283,22 +1409,22 @@ class HandleCredentialRequestCommandImpl(
         session: IssuanceSession?,
         configId: String,
         cnfJkt: String?,
+        designSelection: com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection,
+        holderDid: String? = null,
     ): IdkResult<CredentialResponse, IdkError> {
+        if (session == null) return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(
+            message = "Deferred issuance without a durable issuance session is unavailable"))
         val transactionId = Uuid.random().toString()
         val now = Clock.System.now()
         val entry =
             DeferredCredentialEntry(
                 transactionId = transactionId,
-                issuanceSessionId =
-                    session?.sessionId
-                        ?: pendingHistoryProtocolSessionId
-                        ?: return Err(IdkError.INVALID_STATE(message = "protocolSessionId must be resolved before deferral")),
-                instanceId =
-                    session?.instanceId
-                        ?: pendingHistoryInstanceId
-                        ?: return Err(IdkError.INVALID_STATE(message = "instanceId must be resolved before deferral")),
+                issuanceSessionId = session.sessionId,
+                instanceId = session.instanceId,
                 credentialConfigurationId = configId,
                 status = DeferredCredentialStatus.PENDING,
+                designSelection = designSelection,
+                holderDid = holderDid,
                 retryAfterSeconds = 5,
                 createdAt = now.toEpochMilliseconds(),
                 expiresAt = now.plus(1.hours).toEpochMilliseconds(),

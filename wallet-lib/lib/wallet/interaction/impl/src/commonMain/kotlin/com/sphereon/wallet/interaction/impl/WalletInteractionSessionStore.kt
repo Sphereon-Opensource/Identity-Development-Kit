@@ -6,7 +6,13 @@
 
 package com.sphereon.wallet.interaction.impl
 
+import com.sphereon.wallet.history.WalletInteractionRecordKind
+import com.sphereon.wallet.history.WalletRecordOutcome
+import com.sphereon.wallet.history.WalletSealedInteractionRecord
+import com.sphereon.wallet.interaction.WalletCounterpartySummary
+import com.sphereon.wallet.interaction.WalletFailureDisposition
 import com.sphereon.wallet.interaction.WalletInteractionInput
+import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletInteractionActivityProjection
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
 import com.sphereon.wallet.interaction.WalletInteractionState
@@ -42,12 +48,6 @@ interface WalletInteractionSessionStore {
 
     suspend fun remove(sessionId: WalletInteractionSessionId)
 
-    suspend fun listActivity(
-        walletUnitId: String,
-        afterSequence: Long? = null,
-        limit: Int = 100,
-    ): List<WalletInteractionActivityProjection> = emptyList()
-
     /** Open holder tasks of [walletUnitId], most recently updated first. */
     suspend fun listTasks(
         walletUnitId: String,
@@ -82,28 +82,46 @@ class ProcessLocalWalletInteractionLiveEventBus(
         }
 }
 
-internal fun WalletInteractionState.activityProjection(
-    sequence: Long,
-    recordedAtEpochSeconds: Long? = null,
-): WalletInteractionActivityProjection {
-    val effectiveRecordedAt = recordedAtEpochSeconds
-        ?: activity?.metadata?.get("recordedAtEpochSeconds")?.toLongOrNull()
-        ?: kotlin.time.Clock.System.now().epochSeconds
+/** A final state that ends the interaction. A resumable failure can still continue, so it does not. */
+fun WalletInteractionState.endsInteraction(): Boolean =
+    terminal && error?.disposition != WalletFailureDisposition.RESUMABLE
+
+/** Record kinds the business conduit lists as interaction activity. */
+val WALLET_ACTIVITY_RECORD_KINDS: Set<WalletInteractionRecordKind> =
+    setOf(
+        WalletInteractionRecordKind.RECEIVED,
+        WalletInteractionRecordKind.SHARED,
+        WalletInteractionRecordKind.DECLINED,
+        WalletInteractionRecordKind.FAILED,
+        WalletInteractionRecordKind.SIGN_IN,
+    )
+
+/** The business conduit activity row of an interaction record. Records without an interaction session are not activity. */
+fun WalletSealedInteractionRecord.toActivityProjection(): WalletInteractionActivityProjection? {
+    val sessionId = record.technical.sessionId ?: return null
     return WalletInteractionActivityProjection(
-        sequence = sequence,
-        recordedAtEpochSeconds = effectiveRecordedAt,
-        sessionId = sessionId.value,
-        walletUnitId = walletUnitId,
-        flowKind = flowKind,
-        status = status,
-        counterparty = counterparty,
-        credentialRecordIds = when (flowKind) {
-            com.sphereon.wallet.interaction.WalletInteractionFlowKind.CredentialReceive -> receivedCredentialPreview.mapTo(linkedSetOf()) { it.id }
-            com.sphereon.wallet.interaction.WalletInteractionFlowKind.CredentialPresent,
-            com.sphereon.wallet.interaction.WalletInteractionFlowKind.AttendedPresent,
-            -> disclosure?.selectedCredentialIds.orEmpty().toSet()
-            null -> emptySet()
-        },
-        authorizationDecision = activity?.authorizationDecision,
+        sequence = seal.sequence,
+        recordedAtEpochSeconds = record.occurredAtEpochSeconds,
+        sessionId = sessionId,
+        walletUnitId = record.walletUnitId,
+        flowKind = record.technical.flowKind,
+        status =
+            when (record.outcome) {
+                WalletRecordOutcome.DECLINED, WalletRecordOutcome.CANCELLED -> WalletInteractionStatus.Cancelled
+                WalletRecordOutcome.FAILED -> WalletInteractionStatus.Failed
+                else -> WalletInteractionStatus.Completed
+            },
+        counterparty =
+            record.counterparty?.let { counterparty ->
+                WalletCounterpartySummary(
+                    role = counterparty.role,
+                    identifier = counterparty.identifier,
+                    displayName = counterparty.displayName,
+                    logoUri = counterparty.logoUri,
+                    partyId = counterparty.partyId,
+                )
+            },
+        credentialRecordIds = record.credentials.mapTo(linkedSetOf()) { it.credentialRecordId },
+        authorizationDecision = record.decision,
     )
 }

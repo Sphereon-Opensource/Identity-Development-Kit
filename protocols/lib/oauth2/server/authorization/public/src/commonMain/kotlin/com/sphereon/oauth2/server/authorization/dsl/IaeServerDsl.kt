@@ -205,7 +205,7 @@ class HandleIaeInitialRequestArgsBuilder {
  * Builder for [HandleIaeFollowUpArgs].
  *
  * Either [vpResponse] (for openid4vp_presentation follow-up) or
- * [codeVerifier] (for redirect_to_web follow-up) should typically be set,
+ * [codeVerifier] (for auth_via_web follow-up) should typically be set,
  * but both are optional per spec.
  */
 @Oid4vciDsl
@@ -237,7 +237,7 @@ class HandleIaeFollowUpArgsBuilder {
      * Set the PKCE code_verifier.
      *
      * Supplied when the AS verifies PKCE inline at the IAE endpoint (rather than deferred
-     * to the token endpoint). Associated with [IaeInteractionType.REDIRECT_TO_WEB] flow.
+     * to the token endpoint). Associated with the [IaeInteractionType.AUTH_VIA_WEB] flow.
      */
     fun codeVerifier(verifier: String) {
         codeVerifier = verifier

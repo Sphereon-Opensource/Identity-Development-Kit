@@ -14,20 +14,21 @@ import com.sphereon.credential.claims.mapper.api.mapper.ClaimsMappingService
 import com.sphereon.credential.claims.mapper.api.model.CredentialWithId
 import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
 import com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaim
-import com.sphereon.credential.claims.mapper.api.resolver.TypedCredentialClaimResolver
+import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.sdjwt.SdJwtCodec
 import com.sphereon.wallet.credential.CredentialInstance
 import com.sphereon.wallet.credential.CredentialRecord
 import com.sphereon.wallet.credential.CredentialFormat
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlin.time.Clock
 
 /**
  * Projects typed, holder-visible claim values from a wallet record through the existing
- * format-specific claim resolver set. Keys use the resolver's dotted claim-path representation;
- * mdoc keys therefore retain both namespace and element name.
+ * format-specific claim resolver set using canonical typed path segments.
  */
 class WalletCredentialClaimValuesResolver(
     private val claimsMappingService: ClaimsMappingService,
@@ -54,10 +55,10 @@ class WalletCredentialClaimValuesResolver(
             return extractionError(record.id, "Typed namespace/element paths are only available for mdoc credentials")
         }
         val raw = instance.raw ?: return extractionError(record.id, "The credential body is not loaded")
-        val resolver = credentialClaimResolvers.singleOrNull { it.supports(instance.format) } as? TypedCredentialClaimResolver
+        val resolver = credentialClaimResolvers.singleOrNull { it.supports(instance.format) }
             ?: return extractionError(record.id, "No typed claim resolver is available for the mdoc format")
 
-        return resolver.extractAllClaimsWithPaths(raw, instance.format)
+        return resolver.extractAllClaims(raw, instance.format)
     }
 
     /**
@@ -67,7 +68,7 @@ class WalletCredentialClaimValuesResolver(
     suspend fun resolve(
         record: CredentialRecord,
         credentialInstanceId: String? = null,
-    ): IdkResult<Map<String, JsonElement>, IdkError> {
+    ): IdkResult<List<TypedCredentialClaim>, IdkError> {
         val now = clock.now()
         val instance =
             if (credentialInstanceId == null) {
@@ -115,13 +116,21 @@ class WalletCredentialClaimValuesResolver(
             if (parsed.isErr) return false
             return parsed.value.payload.fullPayload.containsDisclosurePath(path)
         }
-        val pathSegments = mutableListOf<String>()
-        for (component in path) {
-            val property = (component as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: return false
-            pathSegments += property
-        }
-        val result = resolver.extractClaim(raw, instance.format, pathSegments)
-        return result.isOk && result.value != null
+        if (path.isEmpty()) return false
+        val pathSegments =
+            path.map { component ->
+                when {
+                    component == JsonNull -> ClaimPathSegment.AnyArrayElement
+                    component is JsonPrimitive && component.isString -> ClaimPathSegment.Property(component.content)
+                    component is JsonPrimitive -> {
+                        val index = component.intOrNull?.takeIf { it >= 0 } ?: return false
+                        ClaimPathSegment.Index(index)
+                    }
+                    else -> return false
+                }
+            }
+        val result = resolver.extractClaims(raw, instance.format, listOf(pathSegments))
+        return result.isOk && result.value.isNotEmpty()
     }
 
     private fun <T> extractionError(

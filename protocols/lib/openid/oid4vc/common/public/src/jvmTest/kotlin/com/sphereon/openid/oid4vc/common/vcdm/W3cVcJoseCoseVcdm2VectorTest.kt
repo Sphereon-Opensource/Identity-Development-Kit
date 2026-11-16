@@ -7,6 +7,7 @@
 package com.sphereon.openid.oid4vc.common.vcdm
 
 import com.sphereon.crypto.jose.jws.StrictCompactJws
+import com.sphereon.openid.oid4vc.common.CredentialFormat
 import java.security.MessageDigest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -37,6 +38,21 @@ class W3cVcJoseCoseVcdm2VectorTest {
             val actual = MessageDigest.getInstance("SHA-256").digest(rawBytes).toHex()
             assertEquals(expected, actual, "pinned W3C JOSE vector hash mismatch: $name")
         }
+    }
+
+    @Test
+    fun `official vcdm 2 jose credential vector classifies as vc+jwt not a vcdm 1 format`() {
+        // The vector carries typ vc+jwt; its string iat makes strict JWT classification reject it,
+        // so the format/version helpers are exercised against the classified document root.
+        val parsed = historicalCredential("credential-jose-minimal.txt")
+        val document = VcdmClassifier.classifyDocument(parsed.payload).value
+
+        assertEquals("vc+jwt", parsed.protectedHeader["typ"]?.jsonPrimitive?.content)
+        assertEquals(VcdmVersion.V2_0, document.version)
+        assertEquals(CredentialFormat.VC, VcdmClassifier.embeddedProofCredentialFormat(document))
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.VC_JWT, document.version).isOk)
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.JWT_VC_JSON, document.version).isErr)
+        assertTrue(VcdmClassifier.requireFormatMatchesVersion(CredentialFormat.LDP_VC, document.version).isErr)
     }
 
     @Test

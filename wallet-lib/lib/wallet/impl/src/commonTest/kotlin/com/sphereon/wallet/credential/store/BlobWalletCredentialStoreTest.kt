@@ -19,11 +19,18 @@ package com.sphereon.wallet.credential.store
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.decodeFromBase64Url
+import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.wallet.credential.CredentialStatusPointer
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.generic.DigestAlg
+import com.sphereon.crypto.core.generic.hash
 import com.sphereon.data.store.blob.BlobDescriptor
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobInfoType
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreCapabilities
 import com.sphereon.data.store.blob.InMemoryBlobStoreConfig
 import com.sphereon.data.store.blob.PutOptions
 import com.sphereon.data.store.blob.ResolvedBlobInfo
@@ -40,14 +47,18 @@ import com.sphereon.data.store.kv.memory.InMemoryKvStoreFactoryImpl
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.wallet.credential.BodyStorageKind
 import com.sphereon.wallet.credential.BodyStorageRef
-import com.sphereon.wallet.credential.CredentialFormat
 import com.sphereon.wallet.credential.CredentialBindingRef
+import com.sphereon.wallet.credential.CredentialFormat
 import com.sphereon.wallet.credential.CredentialInstance
 import com.sphereon.wallet.credential.CredentialLifecycleState
 import com.sphereon.wallet.credential.CredentialMetadata
 import com.sphereon.wallet.credential.CredentialMetadataFilter
+import com.sphereon.wallet.credential.CredentialReceipt
+import com.sphereon.wallet.credential.CredentialReceiptChannel
 import com.sphereon.wallet.credential.CredentialRecord
 import com.sphereon.wallet.credential.CredentialRefreshMethod
+import com.sphereon.wallet.credential.CredentialSealStatus
+import com.sphereon.wallet.credential.CredentialTypeMetadataCandidate
 import com.sphereon.wallet.credential.CredentialTypeRef
 import com.sphereon.wallet.credential.CredentialTypeRefKind
 import com.sphereon.wallet.credential.CredentialTypeRefSource
@@ -61,12 +72,15 @@ import com.sphereon.wallet.credential.IssuanceSessionStatus
 import com.sphereon.wallet.credential.KeyRef
 import com.sphereon.wallet.credential.LocalWalletCredentialStore
 import com.sphereon.wallet.credential.LocalWalletIssuanceSessionStore
+import com.sphereon.wallet.credential.ProfileValidationLevel
+import com.sphereon.wallet.credential.RecognisedCredentialProfile
 import com.sphereon.wallet.credential.RecordSyncState
-import com.sphereon.wallet.credential.ReplayWalletOperationsArgs
 import com.sphereon.wallet.credential.RefreshPolicy
 import com.sphereon.wallet.credential.RefreshState
 import com.sphereon.wallet.credential.RemoteWalletCredentialStore
 import com.sphereon.wallet.credential.RemoteWalletIssuanceSessionStore
+import com.sphereon.wallet.credential.ReplayWalletOperationsArgs
+import com.sphereon.wallet.credential.SealChainTrust
 import com.sphereon.wallet.credential.SecretRef
 import com.sphereon.wallet.credential.StorageProfile
 import com.sphereon.wallet.credential.StoreRef
@@ -74,28 +88,30 @@ import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.credential.WalletDeferredAccessTokenRemoteMirrorOperation
 import com.sphereon.wallet.credential.WalletDeferredAccessTokenRemoteMirrorPolicy
 import com.sphereon.wallet.credential.WalletDeferredAccessTokenRemoteMirrorRequest
-import com.sphereon.wallet.credential.WalletUnitProfile
-import com.sphereon.wallet.credential.WalletProfilePurpose
 import com.sphereon.wallet.credential.WalletOperation
 import com.sphereon.wallet.credential.WalletOperationReplayResult
 import com.sphereon.wallet.credential.WalletOperationSyncService
 import com.sphereon.wallet.credential.WalletOperationType
+import com.sphereon.wallet.credential.WalletProfilePurpose
 import com.sphereon.wallet.credential.WalletStorageMode
 import com.sphereon.wallet.credential.WalletStorageProfileResolver
+import com.sphereon.wallet.credential.WalletUnitProfile
 import com.sphereon.wallet.credential.walletCredentialInstanceBodyPath
 import com.sphereon.wallet.credential.walletCredentialMetadataPath
 import com.sphereon.wallet.credential.walletCredentialRecordEnvelopePath
 import com.sphereon.wallet.credential.walletDeferredAccessTokenPath
 import com.sphereon.wallet.credential.walletRefreshTokenPath
-import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 private const val WALLET_A = "wallet-a"
 private const val WALLET_B = "wallet-b"
@@ -110,7 +126,7 @@ private class TestBlobStoreService(
 
     override fun getStoreConfig(storeId: String) = InMemoryBlobStoreConfig(id = storeId)
 
-    override fun getStore(storeId: String) = store
+    override suspend fun getStore(storeId: String) = store
 }
 
 private class TestKvStoreService(
@@ -231,7 +247,7 @@ private class BodyReadTrackingBlobService(
 
     override suspend fun getBlob(info: BlobInfoType): IdkResult<ResolvedBlobInfo, IdkError> {
         val path = info.path
-        if (path != null && path.startsWith("wallet-units/") && path.endsWith("/body")) {
+        if (path != null && path.startsWith("wallet-units/") && (path.endsWith("/body") || path.contains("/body-"))) {
             bodyReadCount++
         }
         return delegate.getBlob(info)
@@ -243,7 +259,7 @@ private class BodyReadTrackingBlobService(
         options: PutOptions,
     ): IdkResult<BlobDescriptor, IdkError> {
         val path = target.path
-        if (path?.startsWith("wallet-units/") == true && path.endsWith("/body")) {
+        if (path?.startsWith("wallet-units/") == true && (path.endsWith("/body") || path.contains("/body-"))) {
             bodyWriteCount++
         }
         return delegate.storeBlob(target, data, options)
@@ -283,7 +299,7 @@ private class ConcurrentEnvelopeWriteBlobService(
 
 private fun createTrackingStore(): Pair<BodyReadTrackingBlobService, BlobWalletCredentialStore> {
     val tracking = BodyReadTrackingBlobService(createTestBlobService())
-    return tracking to BlobWalletCredentialStore(tracking, TestWalletCredentialBodyProtector)
+    return tracking to BlobWalletCredentialStore(tracking, TestWalletCredentialBodyProtector, testWalletStoreIds)
 }
 
 private fun typeRef(value: String = "https://credentials.example.com/employee") =
@@ -344,8 +360,364 @@ private fun makeRecord(
     updatedAt = NOW,
 )
 
+private const val SEALED_TEXT_SHA256 = "69aff04cba9745af22c0f756906bed5236800bfb6a89c8f240234f0ea2e2cb60"
+
+// Hand-authored fixed bytes using the pre-versioned envelope/sidecar contract. The
+// signed body is a separate blob and is never embedded in this envelope.
+private const val LEGACY_ENVELOPE = """{"id":"legacy","walletUnitId":"wallet-a","issuerRef":{"type":"did","value":"did:example:issuer"},"format":"dc+sd-jwt","credentialTypeRefs":[{"format":"dc+sd-jwt","kind":"SD_JWT_VCT","value":"https://example.test/vct","source":"CREDENTIAL_PAYLOAD"}],"instances":[{"id":"legacy-instance","walletUnitId":"wallet-a","credentialRecordId":"legacy","format":"dc+sd-jwt","bodyStorageRef":{"kind":"BLOB","path":"wallet-units/wallet-a/credentials/legacy/instances/legacy-instance/body"},"lifecycleState":"ACTIVE","storedAt":"2027-01-15T08:00:00Z","updatedAt":"2027-01-15T08:00:00Z"}],"createdAt":"2027-01-15T08:00:00Z","updatedAt":"2027-01-15T08:00:00Z"}"""
+private const val LEGACY_SIDECAR = """{"credentialRecordId":"legacy","walletUnitId":"wallet-a","issuerRef":{"type":"did","value":"did:example:issuer"},"format":"dc+sd-jwt","credentialTypeRefs":[{"format":"dc+sd-jwt","kind":"SD_JWT_VCT","value":"https://example.test/vct","source":"CREDENTIAL_PAYLOAD"}],"lifecycleSummary":{"lifecycleState":"ACTIVE","validityState":"UNKNOWN"},"instanceCount":1,"activeInstanceCount":1,"boundInstanceCount":0,"updatedAt":"2027-01-15T08:00:00Z"}"""
+
 class BlobWalletCredentialStoreTest {
-    private fun buildStore(): BlobWalletCredentialStore = BlobWalletCredentialStore(createTestBlobService(), TestWalletCredentialBodyProtector)
+    @Test
+    fun protectedOwnerReadinessRejectsGenericRemoteBeforeAnyBlobOperation() = runTest {
+        val backing = createTestBlobService()
+        var touched = false
+        val remote = object : BlobService by backing {
+            override suspend fun getCapabilities(storeId: String): BlobStoreCapabilities =
+                BlobStoreCapabilities(supportsRevisions = true, supportsConditionalWrites = true, supportsProtectedOwnerAccess = false)
+            override suspend fun getBlob(info: BlobInfoType): IdkResult<ResolvedBlobInfo, IdkError> {
+                touched = true
+                return backing.getBlob(info)
+            }
+        }
+        val store = BlobWalletCredentialStore(remote, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertEquals("WALLET_CREDENTIAL_OWNER_UNAVAILABLE", store.checkOwnerReadiness().error.code)
+        assertEquals("WALLET_CREDENTIAL_OWNER_UNAVAILABLE", store.putCredential(WALLET_A, makeRecord("remote")).error.code)
+        assertTrue(!touched)
+    }
+
+    private fun buildStore(): BlobWalletCredentialStore = BlobWalletCredentialStore(createTestBlobService(), TestWalletCredentialBodyProtector, testWalletStoreIds)
+
+    @Test
+    fun receiptAndSealSurviveTheStoreWhileTheSealedBodyStaysByteForByte() = runTest {
+        val (blobs, store) = createTrackingStore()
+        // A sealed file as imported: unusual spacing and a trailing newline a re-serialization would drop.
+        val sealedText = "{\"payload\":\"{}\",\"signatures\":[ ]}\n"
+        val receipt =
+            CredentialReceipt(
+                sha256 = SEALED_TEXT_SHA256,
+                channel = CredentialReceiptChannel.FILE_IMPORT,
+                profile = RecognisedCredentialProfile("elm-edc", "3.3", ProfileValidationLevel.STRUCTURAL, listOf("SHACL validation not applied: http://data.europa.eu/snb/model/ap/edc-accredited")),
+                receivedAt = NOW,
+                seal = CredentialSealStatus(signatureValid = true, chainTrust = SealChainTrust.NOT_EVALUATED, signingTime = NOW, level = "B-B"),
+            )
+        val base = makeRecord("sealed")
+        val record =
+            base.copy(
+                format = CredentialFormat.JADES_VC_JSON,
+                instances = base.instances.map { it.copy(format = CredentialFormat.JADES_VC_JSON, raw = sealedText, receipt = receipt) },
+            )
+
+        assertTrue(store.putCredential(WALLET_A, record).isOk)
+        blobs.resetBodyReadCount()
+
+        val envelope = assertNotNull(store.getCredentialEnvelope(WALLET_A, "sealed").value)
+        assertEquals(receipt, envelope.instances.single().receipt, "the receipt is read from the envelope")
+        assertEquals(0, blobs.bodyReadCount, "reading the receipt never opens the sealed body")
+        val stored = assertNotNull(store.getCredential(WALLET_A, "sealed").value).instances.single()
+        assertEquals(sealedText, stored.raw, "the sealed body comes back byte for byte")
+        assertEquals(receipt, stored.receipt)
+    }
+
+    @Test
+    fun literalUnversionedEnvelopeAndSidecarRemainReadableWithoutOpeningBody() = runTest {
+        val (blobs, store) = createTrackingStore()
+        // Existing store populates the separately protected signed body and metadata index.
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isOk)
+        val legacyBody = TestWalletCredentialBodyProtector.protect(WALLET_A, "legacy", "legacy-instance", "raw-legacy".encodeToByteArray()).value
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialInstanceBodyPath(WALLET_A, "legacy", "legacy-instance")), legacyBody).isOk)
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy")), LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        blobs.resetBodyReadCount()
+        blobs.resetBodyWriteCount()
+        val envelope = assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        assertEquals("legacy-instance", envelope.instances.single().id)
+        assertEquals(null, envelope.instances.single().raw)
+        assertEquals(null, envelope.instances.single().receipt, "an instance stored before receipts existed has none")
+        assertEquals("https://example.test/vct", envelope.credentialTypeRefs.single().value)
+        assertEquals("legacy", assertNotNull(store.getMetadata(WALLET_A, "legacy").value).credentialRecordId)
+        assertEquals(0, blobs.bodyReadCount)
+        assertEquals(0, blobs.bodyWriteCount)
+        assertEquals("raw-legacy", assertNotNull(store.getCredential(WALLET_A, "legacy").value).instances.single().raw)
+    }
+
+    @Test
+    fun legacyEnvelopeIsUpgradedWithoutTouchingSignedBody() = runTest {
+        val (blobs, store) = createTrackingStore()
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isOk)
+        val legacyBody = TestWalletCredentialBodyProtector.protect(WALLET_A, "legacy", "legacy-instance", "raw-legacy".encodeToByteArray()).value
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialInstanceBodyPath(WALLET_A, "legacy", "legacy-instance")), legacyBody).isOk)
+        val envelopeInfo = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        val sidecarInfo = BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy"))
+        assertTrue(blobs.storeBlob(envelopeInfo, LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(blobs.storeBlob(sidecarInfo, LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        val bodyInfo = BlobInfo(storeId = "memory", path = walletCredentialInstanceBodyPath(WALLET_A, "legacy", "legacy-instance"))
+        val beforeBody = blobs.getBlob(bodyInfo).value.data.copyOf()
+        blobs.resetBodyReadCount(); blobs.resetBodyWriteCount()
+        assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        assertEquals(0, blobs.bodyReadCount)
+        assertEquals(0, blobs.bodyWriteCount)
+        val stored = testJson.parseToJsonElement(blobs.getBlob(envelopeInfo).value.data.decodeToString()).jsonObject
+        assertEquals(2, stored["schemaVersion"]?.jsonPrimitive?.content?.toInt())
+        val archive = assertNotNull(stored["migrationArchive"]).jsonObject
+        val sourceBytes = archive.getValue("envelopeBase64Url").jsonPrimitive.content.decodeFromBase64Url()
+        val sidecarBytes = archive.getValue("sidecarBase64Url").jsonPrimitive.content.decodeFromBase64Url()
+        assertEquals(LEGACY_ENVELOPE, sourceBytes.decodeToString())
+        assertEquals(LEGACY_SIDECAR, sidecarBytes.decodeToString())
+        fun digest(bytes: ByteArray) = hash(bytes, DigestAlg.SHA256).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+        assertEquals(digest(sourceBytes), archive.getValue("envelopeSha256").jsonPrimitive.content)
+        assertEquals(digest(sidecarBytes), archive.getValue("sidecarSha256").jsonPrimitive.content)
+        assertEquals(beforeBody.toList(), blobs.getBlob(bodyInfo).value.data.toList())
+    }
+
+    @Test
+    fun legacySidecarPreservesOriginalAndOmitsAmbiguousNumericPaths() = runTest {
+        val (blobs, store) = createTrackingStore()
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isOk)
+        val envelopeInfo = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        val sidecarInfo = BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy"))
+        val oldSidecar = LEGACY_SIDECAR.replaceFirst("{", "{\"display\":{\"claims\":[{\"path\":[\"a.b\"]},{\"path\":[\"items\",\"0\"]},{\"path\":[\"items\",\"*\"]},{\"path\":[{\"type\":\"index\",\"index\":0}]}]},")
+        assertTrue(blobs.storeBlob(envelopeInfo, LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(blobs.storeBlob(sidecarInfo, oldSidecar.encodeToByteArray()).isOk)
+        blobs.resetBodyReadCount(); blobs.resetBodyWriteCount()
+        val before = assertNotNull(store.getMetadata(WALLET_A, "legacy").value)
+        assertEquals(2, before.display.claims.size)
+        assertEquals(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Property("a.b"), before.display.claims[0].path.single())
+        assertEquals(com.sphereon.data.store.credential.design.model.ClaimPathSegment.Index(0), before.display.claims[1].path.single())
+        assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        val archive = testJson.parseToJsonElement(blobs.getBlob(envelopeInfo).value.data.decodeToString()).jsonObject.getValue("migrationArchive").jsonObject
+        assertEquals(oldSidecar, archive.getValue("sidecarBase64Url").jsonPrimitive.content.decodeFromBase64Url().decodeToString())
+        assertEquals(0, blobs.bodyReadCount); assertEquals(0, blobs.bodyWriteCount)
+    }
+
+    @Test
+    fun concurrentLegacyMigrationRetriesWithoutChangingArchive() = runTest {
+        val blobs = createTestBlobService()
+        val envelopeInfo = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        assertTrue(blobs.storeBlob(envelopeInfo, LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        val other = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val racing = BlobWalletCredentialStore(ConcurrentEnvelopeWriteBlobService(blobs) {
+            assertNotNull(other.getCredentialEnvelope(WALLET_A, "legacy").value)
+        }, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertNotNull(racing.getCredentialEnvelope(WALLET_A, "legacy").value)
+        val root = testJson.parseToJsonElement(blobs.getBlob(envelopeInfo).value.data.decodeToString()).jsonObject
+        val archive = root.getValue("migrationArchive").jsonObject
+        assertEquals(LEGACY_ENVELOPE, archive.getValue("envelopeBase64Url").jsonPrimitive.content.decodeFromBase64Url().decodeToString())
+        assertEquals(LEGACY_SIDECAR, archive.getValue("sidecarBase64Url").jsonPrimitive.content.decodeFromBase64Url().decodeToString())
+    }
+
+    @Test
+    fun tamperedArchivedLegacyBytesFailClosed() = runTest {
+        val (blobs, store) = createTrackingStore()
+        val envelopeInfo = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        assertTrue(blobs.storeBlob(envelopeInfo, LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        val stored = blobs.getBlob(envelopeInfo).value.data.decodeToString()
+        val altered = stored.replace(LEGACY_ENVELOPE.encodeToByteArray().encodeToBase64Url(), "Y29ycnVwdA")
+        assertTrue(altered != stored)
+        assertTrue(blobs.storeBlob(envelopeInfo, altered.encodeToByteArray()).isOk)
+        assertTrue(store.getCredentialEnvelope(WALLET_A, "legacy").isErr)
+    }
+
+    @Test
+    fun legacyRecordRemainsReadableWithoutCasButCannotBeRewritten() = runTest {
+        val backing = createTestBlobService()
+        val info = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        assertTrue(backing.storeBlob(info, LEGACY_ENVELOPE.encodeToByteArray()).isOk)
+        assertTrue(backing.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        val nonCas = object : BlobService by backing {
+            override suspend fun getCapabilities(storeId: String): BlobStoreCapabilities = BlobStoreCapabilities.MINIMAL
+        }
+        val store = BlobWalletCredentialStore(nonCas, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isErr)
+        assertEquals(LEGACY_ENVELOPE, backing.getBlob(info).value.data.decodeToString())
+    }
+
+    @Test
+    fun futureEnvelopeVersionFailsClosedWithoutRewritingIt() = runTest {
+        val (blobs, store) = createTrackingStore()
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isOk)
+        val info = BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "legacy"))
+        val future = LEGACY_ENVELOPE.replaceFirst("{", "{\"schemaVersion\":999,").encodeToByteArray()
+        assertTrue(blobs.storeBlob(info, future).isOk)
+        blobs.resetBodyReadCount(); blobs.resetBodyWriteCount()
+        assertTrue(store.getCredentialEnvelope(WALLET_A, "legacy").isErr)
+        assertEquals(future.toList(), blobs.getBlob(info).value.data.toList())
+        assertEquals(0, blobs.bodyReadCount)
+        assertEquals(0, blobs.bodyWriteCount)
+    }
+
+    @Test
+    fun orphanedActiveLegacySidecarCannotResurrectCredential() = runTest {
+        val (blobs, store) = createTrackingStore()
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), LEGACY_SIDECAR.encodeToByteArray()).isOk)
+        assertEquals(null, store.getMetadata(WALLET_A, "legacy").value)
+        assertTrue(store.listMetadata(WALLET_A, CredentialMetadataFilter()).value.isEmpty())
+    }
+
+    @Test
+    fun versionedEnvelopeRemainsMetadataAuthorityWhenSidecarIsStale() = runTest {
+        val (blobs, store) = createTrackingStore()
+        assertTrue(store.putCredential(WALLET_A, makeRecord("legacy")).isOk)
+        val stale = LEGACY_SIDECAR.replace("\"validityState\":\"UNKNOWN\"", "\"validityState\":\"UNKNOWN\",\"tombstone\":true")
+        assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, "legacy")), stale.encodeToByteArray()).isOk)
+        assertNotNull(store.getCredentialEnvelope(WALLET_A, "legacy").value)
+        assertEquals(false, assertNotNull(store.getMetadata(WALLET_A, "legacy").value).lifecycleSummary.tombstone)
+    }
+
+    @Test
+    fun contentAddressMismatchFailsBeforeOpeningBody() = runTest {
+        val blobs = createTestBlobService()
+        val store = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertTrue(store.putCredential(WALLET_A, makeRecord("tampered")).isOk)
+        val ref = assertNotNull(store.getCredentialEnvelope(WALLET_A, "tampered").value).instances.single().bodyStorageRef
+        assertTrue(blobs.storeBlob(BlobInfo(path = ref.path, storeId = ref.storeRef!!.id), "different".encodeToByteArray()).isOk)
+        val result = store.getCredential(WALLET_A, "tampered")
+        assertTrue(result.isErr)
+        assertEquals("WALLET_BODY_INTEGRITY_INVALID", result.error.code)
+    }
+
+    @Test
+    fun versionedEnvelopeAndBodyRemainReadableAfterStoreRestart() = runTest {
+        val blobs = createTestBlobService()
+        val initialStore = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertTrue(initialStore.putCredential(WALLET_A, makeRecord("restart")).isOk)
+        val first = assertNotNull(initialStore.getCredentialEnvelope(WALLET_A, "restart").value)
+        val restarted = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val loaded = assertNotNull(restarted.getCredential(WALLET_A, "restart").value)
+        assertEquals(first.instances.single().bodyStorageRef, loaded.instances.single().bodyStorageRef)
+        assertEquals("raw-restart", loaded.instances.single().raw)
+        assertEquals("restart", assertNotNull(restarted.getMetadata(WALLET_A, "restart").value).credentialRecordId)
+    }
+
+    @Test
+    fun losingReplacementCannotOverwriteWinningOrPreviousBody() = runTest {
+        val blobs = createTestBlobService()
+        val store = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val initial = makeRecord("race")
+        assertTrue(store.putCredential(WALLET_A, initial).isOk)
+        val initialRef = assertNotNull(store.getCredentialEnvelope(WALLET_A, "race").value).instances.single().bodyStorageRef
+        val initialBytes = blobs.getBlob(BlobInfo(path = initialRef.path, storeId = initialRef.storeRef!!.id)).value.data.copyOf()
+        fun replacement(raw: String) = initial.copy(instances = initial.instances.map { it.copy(raw = raw) })
+        val racing = BlobWalletCredentialStore(ConcurrentEnvelopeWriteBlobService(blobs) {
+            assertTrue(store.putCredential(WALLET_A, replacement("winner")).isOk)
+        }, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertTrue(racing.putCredential(WALLET_A, replacement("loser")).isErr)
+        assertEquals("winner", assertNotNull(store.getCredential(WALLET_A, "race").value).instances.single().raw)
+        assertEquals(initialBytes.toList(), blobs.getBlob(BlobInfo(path = initialRef.path, storeId = initialRef.storeRef!!.id)).value.data.toList())
+    }
+
+    @Test
+    fun identicalConcurrentBodiesUseTheStoredDescriptor() = runTest {
+        val blobs = createTestBlobService()
+        val store = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val initial = makeRecord("same-race")
+        assertTrue(store.putCredential(WALLET_A, initial).isOk)
+        val replacement = initial.copy(instances = initial.instances.map { it.copy(raw = "same replacement") })
+        val racing = BlobWalletCredentialStore(ConcurrentEnvelopeWriteBlobService(blobs) {
+            assertTrue(store.putCredential(WALLET_A, replacement).isOk)
+        }, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        assertTrue(racing.putCredential(WALLET_A, replacement).isErr)
+        val winner = assertNotNull(store.getCredential(WALLET_A, "same-race").value).instances.single()
+        val protectedBlob = blobs.getBlob(BlobInfo(path = winner.bodyStorageRef.path, storeId = winner.bodyStorageRef.storeRef!!.id))
+        assertTrue(protectedBlob.isOk)
+        assertEquals(protectedBlob.value.descriptor.path, winner.bodyStorageRef.path)
+        assertEquals(protectedBlob.value.descriptor.storeId, winner.bodyStorageRef.storeRef?.id)
+        assertEquals("same replacement", winner.raw)
+    }
+
+    @Test
+    fun deletionWinsAgainstInFlightReplacement() = runTest {
+        val blobs = createTestBlobService()
+        val store = BlobWalletCredentialStore(blobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val initial = makeRecord("delete-race")
+        assertTrue(store.putCredential(WALLET_A, initial).isOk)
+        val racing = BlobWalletCredentialStore(ConcurrentEnvelopeWriteBlobService(blobs) {
+            assertTrue(store.deleteCredential(WALLET_A, "delete-race").value)
+        }, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val replacement = initial.copy(instances = initial.instances.map { it.copy(raw = "replacement") })
+        assertTrue(racing.putCredential(WALLET_A, replacement).isErr)
+        assertEquals(null, store.getCredential(WALLET_A, "delete-race").value)
+        assertEquals(true, assertNotNull(store.getMetadata(WALLET_A, "delete-race").value).lifecycleSummary.tombstone)
+    }
+
+    @Test
+    fun metadataListingReadsEveryBlobPage() = runTest {
+        val (blobs, store) = createTrackingStore()
+        repeat(1001) { index ->
+            val id = "legacy-$index"
+            assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, id)), LEGACY_ENVELOPE.replace("legacy", id).encodeToByteArray()).isOk)
+            assertTrue(blobs.storeBlob(BlobInfo(storeId = "memory", path = walletCredentialMetadataPath(WALLET_A, id)), LEGACY_SIDECAR.replace("legacy", id).encodeToByteArray()).isOk)
+        }
+        val listed = store.listMetadata(WALLET_A, CredentialMetadataFilter())
+        assertTrue(listed.isOk)
+        assertEquals(1001, listed.value.map { it.credentialRecordId }.toSet().size)
+    }
+
+    @Test
+    fun putReadsTheStatusReferencesSoTheEnvelopeCarriesThem() =
+        runTest {
+            val store = buildStore()
+            val header = """{"alg":"ES256","typ":"dc+sd-jwt"}""".encodeToByteArray().encodeToBase64Url()
+            val payload =
+                """{"vct":"https://example.com/adl","status":{"status_list":{"idx":412,"uri":"https://issuer.example/status/3"}}}"""
+                    .encodeToByteArray()
+                    .encodeToBase64Url()
+            val base = makeRecord("record-status")
+            val record = base.copy(instances = base.instances.map { it.copy(raw = "$header.$payload.c2ln~") })
+
+            store.putCredential(WALLET_A, record).getOrThrow()
+
+            val envelope = store.getCredentialEnvelope(WALLET_A, "record-status").getOrThrow()!!
+            assertEquals(
+                listOf(CredentialStatusPointer(CredentialStatusPointer.TOKEN_STATUS_LIST, "https://issuer.example/status/3", 412)),
+                envelope.instances.single().statusPointers,
+            )
+            assertEquals(null, envelope.instances.single().raw)
+        }
+
+    @Test
+    fun aBitstringEntryKeepsItsPurpose() {
+        val vc =
+            """{"credentialStatus":[{"type":"BitstringStatusListEntry","statusPurpose":"revocation","statusListIndex":"94567","statusListCredential":"https://issuer.example/status/1"}]}"""
+        assertEquals(
+            listOf(CredentialStatusPointer(CredentialStatusPointer.BITSTRING_STATUS_LIST, "https://issuer.example/status/1", 94567, "revocation")),
+            credentialStatusPointers(CredentialFormat.LDP_VC, vc),
+        )
+        // vc is the VCDM 2.0 Data Integrity format and carries the same bare document
+        assertEquals(
+            listOf(CredentialStatusPointer(CredentialStatusPointer.BITSTRING_STATUS_LIST, "https://issuer.example/status/1", 94567, "revocation")),
+            credentialStatusPointers(CredentialFormat.VC, vc),
+        )
+        assertTrue(credentialStatusPointers(CredentialFormat.SD_JWT_VC, "not-a-jwt").isEmpty())
+    }
+
+    /** A later save without the body (metadata only) keeps the references read when the body was stored. */
+    @Test
+    fun aSaveWithoutTheBodyKeepsTheStatusReferencesReadAtReceipt() =
+        runTest {
+            val store = buildStore()
+            val header = """{"alg":"ES256","typ":"dc+sd-jwt"}""".encodeToByteArray().encodeToBase64Url()
+            val payload =
+                """{"vct":"https://example.com/adl","status":{"status_list":{"idx":7,"uri":"https://issuer.example/status/9"}}}"""
+                    .encodeToByteArray()
+                    .encodeToBase64Url()
+            val base = makeRecord("record-status-kept")
+            store.putCredential(WALLET_A, base.copy(instances = base.instances.map { it.copy(raw = "$header.$payload.c2ln~") })).getOrThrow()
+            val stored = store.getCredentialEnvelope(WALLET_A, "record-status-kept").getOrThrow()!!
+            val expected = listOf(CredentialStatusPointer(CredentialStatusPointer.TOKEN_STATUS_LIST, "https://issuer.example/status/9", 7))
+            assertEquals(expected, stored.instances.single().statusPointers)
+
+            // The envelope comes back without its body and without pointers supplied by the caller.
+            store.putCredential(WALLET_A, stored.copy(instances = stored.instances.map { it.copy(statusPointers = emptyList()) })).getOrThrow()
+
+            val resaved = store.getCredentialEnvelope(WALLET_A, "record-status-kept").getOrThrow()!!
+            assertEquals(expected, resaved.instances.single().statusPointers)
+            assertEquals(stored.instances.single().bodyStorageRef, resaved.instances.single().bodyStorageRef, "the immutable body is reused")
+        }
 
     @Test
     fun putAndGetCredentialRoundTrip() =
@@ -359,7 +731,7 @@ class BlobWalletCredentialStoreTest {
             val getResult = store.getCredential(WALLET_A, "record-1")
             assertTrue(getResult.isOk)
             assertNotNull(getResult.value)
-            assertEquals(record, getResult.value)
+            assertEquals(record.copy(instances = record.instances.mapIndexed { i, instance -> instance.copy(bodyStorageRef = getResult.value!!.instances[i].bodyStorageRef) }), getResult.value)
         }
 
     @Test
@@ -434,7 +806,7 @@ class BlobWalletCredentialStoreTest {
     fun envelopeUpdateRetriesAgainstConcurrentInstanceAddition() =
         runTest {
             val delegate = createTestBlobService()
-            val existingStore = BlobWalletCredentialStore(delegate, TestWalletCredentialBodyProtector)
+            val existingStore = BlobWalletCredentialStore(delegate, TestWalletCredentialBodyProtector, testWalletStoreIds)
             val record = makeRecord("record-concurrent-envelope")
             assertTrue(existingStore.putCredential(WALLET_A, record).isOk)
 
@@ -456,7 +828,7 @@ class BlobWalletCredentialStoreTest {
                         )
                     assertTrue(existingStore.putCredential(WALLET_A, current.copy(instances = current.instances + added)).isOk)
                 }
-            val store = BlobWalletCredentialStore(racingBlobService, TestWalletCredentialBodyProtector)
+            val store = BlobWalletCredentialStore(racingBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
 
             val updateResult =
                 store.updateCredentialEnvelope(WALLET_A, record.id) { envelope ->
@@ -535,25 +907,22 @@ class BlobWalletCredentialStoreTest {
     fun putStoresProtectedCredentialInPerInstanceBodyAndEnvelopeWithoutRaw() =
         runTest {
             val blobService = createTestBlobService()
-            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector)
+            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
             val record = makeRecord("record-body")
 
             val putResult = store.putCredential(WALLET_A, record)
             assertTrue(putResult.isOk)
 
-            val envelopeBlob = blobService.getBlob(BlobInfo(path = walletCredentialRecordEnvelopePath(WALLET_A, "record-body")))
+            val envelopeBlob = blobService.getBlob(BlobInfo(storeId = "memory", path = walletCredentialRecordEnvelopePath(WALLET_A, "record-body")))
             assertTrue(envelopeBlob.isOk)
             val envelope = testJson.decodeFromString<CredentialRecord>(envelopeBlob.value.data.decodeToString())
             assertNull(envelope.instances.single().raw)
-            assertEquals(
-                walletCredentialInstanceBodyPath(WALLET_A, "record-body", "record-body-instance"),
-                envelope.instances
-                    .single()
-                    .bodyStorageRef.path,
-            )
+            assertTrue(envelope.instances.single().bodyStorageRef.path.startsWith(
+                walletCredentialInstanceBodyPath(WALLET_A, "record-body", "record-body-instance") + "-",
+            ))
 
             val bodyBlob =
-                blobService.getBlob(BlobInfo(path = walletCredentialInstanceBodyPath(WALLET_A, "record-body", "record-body-instance")))
+                blobService.getBlob(BlobInfo(storeId = "memory", path = envelope.instances.single().bodyStorageRef.path))
             assertTrue(bodyBlob.isOk)
             val protectedBody = bodyBlob.value.data.decodeToString()
             assertTrue(protectedBody.startsWith("test-protected:"))
@@ -567,7 +936,7 @@ class BlobWalletCredentialStoreTest {
     fun refreshPersistsNewInstanceBodyAndUpdatesMetadataWithoutLosingOldBody() =
         runTest {
             val blobService = createTestBlobService()
-            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector)
+            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
             val record =
                 makeRecord("record-refresh")
                     .copy(
@@ -595,8 +964,9 @@ class BlobWalletCredentialStoreTest {
 
             assertTrue(store.putCredential(WALLET_A, refreshed).isOk)
 
-            val oldBody = blobService.getBlob(BlobInfo(path = walletCredentialInstanceBodyPath(WALLET_A, "record-refresh", oldInstance.id)))
-            val newBody = blobService.getBlob(BlobInfo(path = walletCredentialInstanceBodyPath(WALLET_A, "record-refresh", newInstance.id)))
+            val storedInstances = assertNotNull(store.getCredential(WALLET_A, "record-refresh").value).instances
+            val oldBody = blobService.getBlob(BlobInfo(storeId = "memory", path = storedInstances.first { it.id == oldInstance.id }.bodyStorageRef.path))
+            val newBody = blobService.getBlob(BlobInfo(storeId = "memory", path = storedInstances.first { it.id == newInstance.id }.bodyStorageRef.path))
             assertTrue(oldBody.isOk)
             assertTrue(newBody.isOk)
             val protectedOldBody = oldBody.value.data.decodeToString()
@@ -671,17 +1041,18 @@ class BlobWalletCredentialStoreTest {
     fun getMetadataPropagatesNonNotFoundBlobReadFailure() =
         runTest {
             val blobService = createTestBlobService()
-            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector)
+            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
             assertTrue(store.putCredential(WALLET_A, makeRecord("record-metadata-error")).isOk)
             val failure = IdkError.fromString(code = "BLOB_PERMISSION_DENIED", message = "denied")
             val failingStore =
                 BlobWalletCredentialStore(
                     FailingGetBlobService(
                         delegate = blobService,
-                        failingPaths = setOf(walletCredentialMetadataPath(WALLET_A, "record-metadata-error")),
+                        failingPaths = setOf(walletCredentialRecordEnvelopePath(WALLET_A, "record-metadata-error")),
                         error = failure,
                     ),
                     TestWalletCredentialBodyProtector,
+                    testWalletStoreIds,
                 )
 
             val result = failingStore.getMetadata(WALLET_A, "record-metadata-error")
@@ -694,7 +1065,7 @@ class BlobWalletCredentialStoreTest {
     fun getCredentialPropagatesNonNotFoundEnvelopeReadFailure() =
         runTest {
             val blobService = createTestBlobService()
-            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector)
+            val store = BlobWalletCredentialStore(blobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
             assertTrue(store.putCredential(WALLET_A, makeRecord("record-envelope-error")).isOk)
             val failure = IdkError.fromString(code = "BLOB_BACKEND_ERROR", message = "blob backend unavailable")
             val failingStore =
@@ -705,6 +1076,7 @@ class BlobWalletCredentialStoreTest {
                         error = failure,
                     ),
                     TestWalletCredentialBodyProtector,
+                    testWalletStoreIds,
                 )
 
             val result = failingStore.getCredential(WALLET_A, "record-envelope-error")
@@ -732,7 +1104,7 @@ class BlobWalletCredentialStoreTest {
     @Test
     fun issuanceSessionStorePersistsSessionsSecretsAndFiltersByWallet() =
         runTest {
-            val store = BlobWalletIssuanceSessionStore(createTestBlobService())
+            val store = BlobWalletIssuanceSessionStore(createTestBlobService(), testWalletStoreIds)
             val sessionA = makeSession("session-a", WALLET_A, IssuanceSessionStatus.DEFERRED)
             val sessionB = makeSession("session-b", WALLET_B, IssuanceSessionStatus.CREATED)
 
@@ -752,7 +1124,7 @@ class BlobWalletCredentialStoreTest {
     @Test
     fun refreshTokenRoundTripsAndDoesNotCollideWithDeferredAccessToken() =
         runTest {
-            val store = BlobWalletIssuanceSessionStore(createTestBlobService())
+            val store = BlobWalletIssuanceSessionStore(createTestBlobService(), testWalletStoreIds)
             val credentialRecordId = "record-refresh-a"
 
             val deferredRef = store.storeDeferredAccessToken(WALLET_A, credentialRecordId, "access-token-shared-id")
@@ -772,7 +1144,7 @@ class BlobWalletCredentialStoreTest {
     @Test
     fun operationQueueIsWalletScopedSortedAndRemovable() =
         runTest {
-            val queue = BlobWalletOperationQueue(createTestBlobService())
+            val queue = BlobWalletOperationQueue(createTestBlobService(), testWalletStoreIds)
             val opLate = makeOperation("op-late", WALLET_A, Instant.fromEpochSeconds(1_800_000_100))
             val opOtherWallet = makeOperation("op-other", WALLET_B, Instant.fromEpochSeconds(1_800_000_050))
             val opEarly = makeOperation("op-early", WALLET_A, Instant.fromEpochSeconds(1_800_000_010))
@@ -793,18 +1165,18 @@ class BlobWalletCredentialStoreTest {
     fun blobWalletDeviceIdProviderPersistsStableDeviceId() =
         runTest {
             val blobService = createTestBlobService()
-            val firstProvider = BlobWalletDeviceIdProvider(blobService)
+            val firstProvider = BlobWalletDeviceIdProvider(blobService, testWalletStoreIds)
             val first = firstProvider.deviceId()
             assertTrue(first.isOk)
 
-            val second = BlobWalletDeviceIdProvider(blobService).deviceId()
+            val second = BlobWalletDeviceIdProvider(blobService, testWalletStoreIds).deviceId()
             assertTrue(second.isOk)
 
             assertEquals(first.value, second.value)
             assertEquals(
                 first.value,
                 blobService
-                    .getBlob(BlobInfo(path = walletDeviceIdPath()))
+                    .getBlob(BlobInfo(storeId = "memory", path = walletDeviceIdPath()))
                     .value.data
                     .decodeToString()
             )
@@ -814,9 +1186,9 @@ class BlobWalletCredentialStoreTest {
     fun hybridPutUsesPersistedDeviceIdForPendingOperation() =
         runTest {
             val localBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
-            val deviceIdProvider = BlobWalletDeviceIdProvider(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
+            val deviceIdProvider = BlobWalletDeviceIdProvider(localBlobService, testWalletStoreIds)
             val expectedDeviceId = deviceIdProvider.deviceId().value
             val hybridStore =
                 HybridWalletCredentialStore(
@@ -845,13 +1217,13 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
             val hybridStore =
                 HybridWalletCredentialStore(
                     localStore = localStore,
                     remoteStore = remoteStore,
-                    operationQueue = BlobWalletOperationQueue(localBlobService),
+                    operationQueue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds),
                     deviceId = "device-1",
                 )
             val record = makeRecord("record-hybrid-repair")
@@ -860,7 +1232,7 @@ class BlobWalletCredentialStoreTest {
             assertTrue(localStore.putCredential(WALLET_A, record).isOk)
             val localBodyDelete =
                 localBlobService.deleteBlob(
-                    BlobInfo(path = walletCredentialInstanceBodyPath(WALLET_A, "record-hybrid-repair", "record-hybrid-repair-instance")),
+                    BlobInfo(storeId = "memory", path = assertNotNull(localStore.getCredential(WALLET_A, "record-hybrid-repair").value).instances.single().bodyStorageRef.path),
                 )
             assertTrue(localBodyDelete.isOk)
             assertEquals(true, localBodyDelete.value)
@@ -891,9 +1263,9 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
             val offlineHybridStore =
                 HybridWalletCredentialStore(
                     localStore = localStore,
@@ -932,9 +1304,9 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
             val operationTypes =
                 listOf(
                     WalletOperationType.UPDATE_METADATA,
@@ -989,9 +1361,9 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
             val hybridStore =
                 HybridWalletCredentialStore(
                     localStore = localStore,
@@ -1043,9 +1415,9 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
             val hybridStore =
                 HybridWalletCredentialStore(
                     localStore = localStore,
@@ -1085,6 +1457,22 @@ class BlobWalletCredentialStoreTest {
         }
 
     @Test
+    fun hybridReplicationRetainsUntrustedCandidateAndProtectedBody() = runTest {
+        val localBlobs = createTestBlobService()
+        val remoteBlobs = createTestBlobService()
+        val local = BlobWalletCredentialStore(localBlobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val remote = BlobWalletCredentialStore(remoteBlobs, TestWalletCredentialBodyProtector, testWalletStoreIds)
+        val hybrid = HybridWalletCredentialStore(local, remote, BlobWalletOperationQueue(localBlobs, testWalletStoreIds), "device-1")
+        val initial = makeRecord("candidate-replication")
+        val candidate = CredentialTypeMetadataCandidate("https://example.test/vct", "sha256-test", "untrusted-test-hash")
+        val record = initial.copy(instances = initial.instances.map { it.copy(typeMetadataCandidate = candidate) })
+        assertTrue(hybrid.putCredential(WALLET_A, record).isOk)
+        val remoteInstance = assertNotNull(remote.getCredential(WALLET_A, record.id).value).instances.single()
+        assertEquals(candidate, remoteInstance.typeMetadataCandidate)
+        assertEquals("raw-candidate-replication", remoteInstance.raw)
+    }
+
+    @Test
     fun hybridMetadataQueriesIncludeRemoteOnlySidecarsWithoutReadingBodies() =
         runTest {
             val (localBlobService, localStore) = createTrackingStore()
@@ -1093,7 +1481,7 @@ class BlobWalletCredentialStoreTest {
                 HybridWalletCredentialStore(
                     localStore = localStore,
                     remoteStore = remoteStore,
-                    operationQueue = BlobWalletOperationQueue(localBlobService),
+                    operationQueue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds),
                     deviceId = "device-1",
                 )
             val ref = typeRef("https://credentials.example.com/remote-only")
@@ -1118,9 +1506,9 @@ class BlobWalletCredentialStoreTest {
         runTest {
             val localBlobService = createTestBlobService()
             val remoteBlobService = createTestBlobService()
-            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector)
-            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector)
-            val queue = BlobWalletOperationQueue(localBlobService)
+            val localStore = BlobWalletCredentialStore(localBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val remoteStore = BlobWalletCredentialStore(remoteBlobService, TestWalletCredentialBodyProtector, testWalletStoreIds)
+            val queue = BlobWalletOperationQueue(localBlobService, testWalletStoreIds)
             val hybridStore =
                 HybridWalletCredentialStore(
                     localStore = localStore,
@@ -1202,7 +1590,7 @@ class BlobWalletCredentialStoreTest {
 
             fun remoteBlobService() = createTestBlobService(remoteBlobBacking, remoteKvBacking, "remote")
 
-            val instanceStore = BlobWalletUnitStore(localBlobService())
+            val instanceStore = BlobWalletUnitStore(localBlobService(), BlobStoreIdResolver { "local" })
             val profile =
                 StorageProfile(
                     id = "$walletUnitId:managed-hybrid",
@@ -1227,9 +1615,9 @@ class BlobWalletCredentialStoreTest {
                 )
             assertTrue(instanceStore.putWalletUnit(instance, profile).isOk)
 
-            val localStore = BlobWalletCredentialStore(localBlobService(), TestWalletCredentialBodyProtector)
-            val remoteStore = RemoteBlobWalletCredentialStore(BlobWalletCredentialStore(remoteBlobService(), TestWalletCredentialBodyProtector))
-            val queue = BlobWalletOperationQueue(localBlobService())
+            val localStore = BlobWalletCredentialStore(localBlobService(), TestWalletCredentialBodyProtector, BlobStoreIdResolver { "local" })
+            val remoteStore = RemoteBlobWalletCredentialStore(BlobWalletCredentialStore(remoteBlobService(), TestWalletCredentialBodyProtector, BlobStoreIdResolver { "remote" }))
+            val queue = BlobWalletOperationQueue(localBlobService(), BlobStoreIdResolver { "local" })
             val router =
                 StorageProfileRoutingWalletCredentialStore(
                     storageProfileResolver = instanceStore,
@@ -1239,9 +1627,9 @@ class BlobWalletCredentialStoreTest {
                 )
             assertTrue(router.putCredential(walletUnitId, makeRecord("record-managed", walletUnitId)).isOk)
 
-            val recreatedInstanceStore = BlobWalletUnitStore(localBlobService())
-            val recreatedLocalStore = BlobWalletCredentialStore(localBlobService(), TestWalletCredentialBodyProtector)
-            val recreatedRemoteStore = RemoteBlobWalletCredentialStore(BlobWalletCredentialStore(remoteBlobService(), TestWalletCredentialBodyProtector))
+            val recreatedInstanceStore = BlobWalletUnitStore(localBlobService(), BlobStoreIdResolver { "local" })
+            val recreatedLocalStore = BlobWalletCredentialStore(localBlobService(), TestWalletCredentialBodyProtector, BlobStoreIdResolver { "local" })
+            val recreatedRemoteStore = RemoteBlobWalletCredentialStore(BlobWalletCredentialStore(remoteBlobService(), TestWalletCredentialBodyProtector, BlobStoreIdResolver { "remote" }))
             val recreatedRouter =
                 StorageProfileRoutingWalletCredentialStore(
                     storageProfileResolver = recreatedInstanceStore,
@@ -1251,7 +1639,7 @@ class BlobWalletCredentialStoreTest {
                         HybridWalletCredentialStore(
                             recreatedLocalStore,
                             recreatedRemoteStore,
-                            BlobWalletOperationQueue(localBlobService()),
+                            BlobWalletOperationQueue(localBlobService(), BlobStoreIdResolver { "local" }),
                             "device-1",
                         ),
                 )

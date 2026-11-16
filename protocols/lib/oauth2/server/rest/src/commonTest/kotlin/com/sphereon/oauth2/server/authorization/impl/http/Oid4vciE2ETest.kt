@@ -40,6 +40,7 @@ import com.sphereon.oauth2.common.model.ClientAuthenticationConfig
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.PkceMethod
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.common.model.TokenIntrospectionResponse
 import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.server.authorization.audit.NoOpOAuth2AuditEmitter
@@ -1482,6 +1483,13 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                 ),
             ).getOrElse { error -> return Err(error) }
 
+        // Only an anonymous pre-authorized code redemption (OID4VCI 1.0 §6.1) may omit client_id; it then names the
+        // fixed anonymous client, as the production pre-authorized grant handler does.
+        if (tokenRequest.clientId == null && tokenRequest.grantParameters !is GrantParameters.PreAuthorizedCode) {
+            return Err(IdkError.fromDTO(AuthorizationServerError.InvalidClient(details = "client_id is required")))
+        }
+        val requestClientId: String = tokenRequest.clientId ?: PreAuthorizedAnonymousAccess.CLIENT_ID
+
         return when (val params = tokenRequest.grantParameters) {
             is GrantParameters.AuthorizationCode -> {
                 val verified =
@@ -1490,7 +1498,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                             VerifyAuthorizationCodeGrantArgs(
                                 code = params.code,
                                 redirectUri = params.redirectUri,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 codeVerifier = params.codeVerifier,
                             ),
                         ).getOrElse { error -> return Err(error) }
@@ -1499,7 +1507,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                         .execute(
                             CreateAccessTokenArgs(
                                 subject = verified.subject,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 scope = verified.scope,
                                 dpopJkt = verified.dpopJkt,
                             ),
@@ -1509,7 +1517,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                         .execute(
                             CreateRefreshTokenArgs(
                                 subject = verified.subject,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 scope = verified.scope,
                                 dpopJkt = verified.dpopJkt,
                             ),
@@ -1532,7 +1540,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                             .execute(
                                 CreateIdTokenArgs(
                                     subject = verified.subject,
-                                    clientId = tokenRequest.clientId,
+                                    clientId = requestClientId,
                                     nonce = verified.codeData.nonce,
                                     authTime = verified.codeData.authTime,
                                     acr = verified.codeData.acr,
@@ -1589,7 +1597,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                         .execute(
                             VerifyRefreshTokenGrantArgs(
                                 refreshToken = params.refreshToken,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 requestedScope = params.scope,
                             ),
                         ).getOrElse { error -> return Err(error) }
@@ -1598,7 +1606,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                         .execute(
                             CreateAccessTokenArgs(
                                 subject = verified.subject,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 scope = verified.scope,
                                 dpopJkt = verified.dpopJkt,
                             ),
@@ -1617,7 +1625,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                     commands.verifyClientCredentialsGrant
                         .execute(
                             VerifyClientCredentialsGrantArgs(
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 requestedScope = params.scope,
                             ),
                         ).getOrElse { error -> return Err(error) }
@@ -1626,7 +1634,7 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                         .execute(
                             CreateAccessTokenArgs(
                                 subject = verified.subject,
-                                clientId = tokenRequest.clientId,
+                                clientId = requestClientId,
                                 scope = verified.scope,
                             ),
                         ).getOrElse { error -> return Err(error) }
@@ -1656,8 +1664,8 @@ private class Oid4vciFakeHandleTokenRequestCommand(
                     commands.createAccessToken
                         .execute(
                             CreateAccessTokenArgs(
-                                subject = verified.subject ?: tokenRequest.clientId,
-                                clientId = tokenRequest.clientId,
+                                subject = verified.subject ?: "${PreAuthorizedAnonymousAccess.SUBJECT_PREFIX}${verified.sessionId}",
+                                clientId = requestClientId,
                                 audience = listOfNotNull(verified.issuerIdentifier),
                             ),
                         ).getOrElse { error -> return Err(error) }

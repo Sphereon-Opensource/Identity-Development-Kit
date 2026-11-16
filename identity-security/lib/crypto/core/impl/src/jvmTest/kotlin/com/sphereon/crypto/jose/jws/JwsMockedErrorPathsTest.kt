@@ -1606,7 +1606,7 @@ class JwsMockedErrorPathsTest {
         }
 
     @Test
-    fun testVerifyJws_WithEmbeddedJwk() =
+    fun testVerifyJws_InvalidEmbeddedJwkRejectsWithoutKms() =
         runTest {
             val mockExecution = mockk<SessionExecution>(relaxed = true)
             val mockIdentifierService = mockk<com.sphereon.crypto.resolution.IdentifierService>()
@@ -1629,9 +1629,9 @@ class JwsMockedErrorPathsTest {
             val result = command.execute(args)
 
             assertTrue(result.isOk, "Should succeed with embedded JWK")
-            // A header-embedded public key is verified locally, never by the signature service; this
-            // placeholder key and signature do not verify.
-            assertFalse(result.value.isValid, "A placeholder embedded key does not verify")
+            // An embedded `jwk` is supplied public material: it is verified in process, not by the (mocked) managed-key
+            // KMS signature service, so this placeholder key and signature do not verify.
+            assertFalse(result.value.isValid, "a placeholder embedded JWK must not verify: ${result.value.errorMessages}")
             coVerify(exactly = 0) { mockSignatureService.isValidRawSignature(any(), any(), any()) }
         }
 
@@ -2010,21 +2010,40 @@ class JwsMockedErrorPathsTest {
     // Additional VerifyJwsCommandImpl Branch Coverage Tests
     // ========================================================================
 
+    /**
+     * A holder or counterparty key supplied as public material (here a `jwk` identifier, the same for a DID verification
+     * method or a cnf key) is verified in process, never through the managed-key KMS signature command. That command is
+     * authorized per managed key; external public keys must not need such a grant.
+     */
     @Test
-    fun testVerifyJws_WithExternalIdentifierResult() =
+    fun testVerifyJws_WithExternalIdentifierResultVerifiesWithoutSignatureService() =
         runTest {
             val mockExecution = mockk<SessionExecution>(relaxed = true)
             val mockIdentifierService = mockk<com.sphereon.crypto.resolution.IdentifierService>()
             val mockSignatureService = mockk<SignatureService>()
 
-            // Create an ExternalIdentifierResult (different from ManagedIdentifierKeyResult)
-            val ecJwk = Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "test-x", y = "test-y")
-            val resolvedKeyInfo = ResolvedKeyInfo.fromKey(ecJwk)
+            val nimbusJwk = ECKeyGenerator(com.nimbusds.jose.jwk.Curve.P_256).keyID("holder-key").generate()
+            val jwsObject =
+                JWSObject(
+                    JWSHeader.Builder(JWSAlgorithm.ES256).keyID("holder-key").type(JOSEObjectType.JWT).build(),
+                    Payload("""{"nonce":"n-1"}"""),
+                )
+            jwsObject.sign(ECDSASigner(nimbusJwk))
+            val publicJwk = nimbusJwk.toPublicJWK()
+            val holderJwk =
+                Jwk(
+                    kty = JwaKeyType.EC,
+                    crv = JwaCurve.P_256,
+                    x = publicJwk.x.toString(),
+                    y = publicJwk.y.toString(),
+                    kid = publicJwk.keyID,
+                )
+            val resolvedKeyInfo = ResolvedKeyInfo.fromKey(holderJwk)
             val externalResult =
-                com.sphereon.crypto.resolution.extern.ExternalIdentifierResult.Jwk(
+                ExternalIdentifierResult.Jwk(
                     identifierOpts =
                         com.sphereon.crypto.resolution.extern
-                            .ExternalIdentifierJwkOpts(identifier = ecJwk),
+                            .ExternalIdentifierJwkOpts(identifier = holderJwk),
                     jwks = arrayOf(resolvedKeyInfo),
                     keyInfo = resolvedKeyInfo,
                     x5c = null,
@@ -2032,8 +2051,8 @@ class JwsMockedErrorPathsTest {
 
             coEvery { mockIdentifierService.resolve(any<com.sphereon.crypto.resolution.IdentifierOptsOrResult>()) } returns
                 IdkResult.ok(externalResult)
-
-            coEvery { mockSignatureService.isValidRawSignature(any(), any(), any()) } returns true
+            coEvery { mockSignatureService.isValidRawSignature(any(), any(), any()) } throws
+                IllegalStateException("supplied public key material must not reach the managed-key KMS signature command")
 
             val command =
                 com.sphereon.crypto.jose.jws.command.VerifyJwsCommandImpl(
@@ -2042,15 +2061,50 @@ class JwsMockedErrorPathsTest {
                     signatureService = mockSignatureService,
                 )
 
-            val jwsWithKid = JwsCompact("eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Qta2lkIn0.dGVzdA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-            val args = VerifyJwsArgs(jws = jwsWithKid, identifier = null)
-            val result = command.execute(args)
+            val valid = command.execute(VerifyJwsArgs(jws = JwsCompact(jwsObject.serialize()), identifier = null))
+            assertTrue(valid.isOk, "Should return a verification result")
+            assertTrue(valid.value.isValid, "the supplied public key verifies its own signature in process: ${valid.value.errorMessages}")
 
-            assertTrue(result.isOk, "Should succeed with ExternalIdentifierResult")
-            // An external result carries public material, so it is verified locally; this placeholder
-            // key and signature do not verify, and the signature service is never asked.
-            assertFalse(result.value.isValid, "A placeholder external key does not verify")
+            // A tampered signature is refused by the same in-process check.
+            val parts = jwsObject.serialize().split('.')
+            val tampered = "${parts[0]}.${parts[1]}.${parts[2].reversed()}"
+            val invalid = command.execute(VerifyJwsArgs(jws = JwsCompact(tampered), identifier = null))
+            assertTrue(invalid.isOk)
+            assertFalse(invalid.value.isValid, "a changed signature is refused")
+
             coVerify(exactly = 0) { mockSignatureService.isValidRawSignature(any(), any(), any()) }
+        }
+
+    @Test
+    fun testVerifyJws_ManagedIdentifierStillUsesSignatureService() =
+        runTest {
+            val ecJwk = Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "test-x", y = "test-y")
+
+            @Suppress("UNCHECKED_CAST")
+            val managedKeyInfo =
+                ManagedKeyInfo<JwkType>(
+                    alias = "managed-key",
+                    providerId = "tenant-kms",
+                    resolvedKeyInfo = ResolvedKeyInfo<JwkType>(key = ecJwk, keyVisibility = KeyVisibility.PUBLIC),
+                ) as ManagedKeyInfo<KeyType>
+            val managed = ManagedIdentifierKeyResult(context = IdentifierContext(), keyInfo = managedKeyInfo, identifier = ecJwk)
+
+            assertFalse(
+                com.sphereon.crypto.jose.jws.command.verifiesInProcess(managed, managedKeyInfo),
+                "a managed key keeps the KMS signature command and its authorization",
+            )
+            assertTrue(
+                com.sphereon.crypto.jose.jws.command.verifiesInProcess(
+                    ExternalIdentifierResult.Jwk(
+                        identifierOpts = com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts(identifier = ecJwk),
+                        jwks = arrayOf(ResolvedKeyInfo.fromKey(ecJwk)),
+                        keyInfo = ResolvedKeyInfo.fromKey(ecJwk),
+                        x5c = null,
+                    ),
+                    ResolvedKeyInfo.fromKey(ecJwk),
+                ),
+                "a supplied public JWK is verified in process",
+            )
         }
 
     @Test

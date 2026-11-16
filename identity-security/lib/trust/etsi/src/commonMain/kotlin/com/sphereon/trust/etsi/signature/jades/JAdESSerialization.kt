@@ -16,12 +16,17 @@ import com.sphereon.core.api.encodeTo
 /** Byte-preserving JWS compact serialization helpers used by JAdES. */
 object JAdESSerialization {
     /**
-     * Returns the exact ASCII signing input represented by a compact JWS.
+     * Returns the exact signing input represented by a compact JWS.
      * No trimming, JSON parsing, or re-serialization is performed.
+     *
+     * With [unencodedPayload] (the protected header declares `b64=false`, RFC 7797) the payload segment is the raw
+     * payload instead of Base64URL text, so it is taken as is and only has to be free of dots. A detached raw
+     * payload is then used byte for byte.
      */
     fun compactSigningInput(
         serializedJws: ByteArray,
         detachedContent: ByteArray? = null,
+        unencodedPayload: Boolean = false,
     ): ByteArray? {
         val firstDot = serializedJws.indexOf(DOT)
         val secondDot = serializedJws.indexOf(DOT, firstDot + 1)
@@ -36,14 +41,18 @@ object JAdESSerialization {
         val serializedPayload = serializedJws.copyOfRange(firstDot + 1, secondDot)
         val signatureSegment = serializedJws.copyOfRange(secondDot + 1, serializedJws.size)
         if (!isBase64UrlSegment(protectedSegment) ||
-            (serializedPayload.isNotEmpty() && !isBase64UrlSegment(serializedPayload)) ||
+            (!unencodedPayload && serializedPayload.isNotEmpty() && !isBase64UrlSegment(serializedPayload)) ||
             !isBase64UrlSegment(signatureSegment)
         ) {
             return null
         }
         val payloadSegment =
             if (serializedPayload.isEmpty()) {
-                (detachedContent?.encodeTo(Encoding.BASE64URL) ?: return null).encodeToByteArray()
+                if (unencodedPayload) {
+                    detachedContent ?: return null
+                } else {
+                    (detachedContent?.encodeTo(Encoding.BASE64URL) ?: return null).encodeToByteArray()
+                }
             } else {
                 serializedPayload
             }

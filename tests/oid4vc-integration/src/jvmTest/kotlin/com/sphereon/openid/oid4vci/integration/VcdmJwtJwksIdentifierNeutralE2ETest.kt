@@ -262,7 +262,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
                                     credentialQueryId = QUERY_ID,
                                     credentialId = "jwks-vcdm-negative-credential",
                                     presentation = JsonPrimitive(credential),
-                                    credentialFormat = CredentialFormat.JWT_VC_JSON_LD,
+                                    credentialFormat = CredentialFormat.VC_JWT,
                                     holderKeyRef = holderKey.keyRef,
                                     holderId = holder,
                                     holderVerificationMethod = holderKey.kid,
@@ -530,7 +530,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
         DcqlCredentialQuery(
             id = QUERY_ID,
             format = version.format.value,
-            meta = w3cVcMeta(listOf("VerifiableCredential", version.credentialType)),
+            meta = w3cVcMeta(expandedTestTypeValues(version.credentialType)),
         )
 
     private fun verifierService(): Oid4vpVerifierService = (ctx.session.graph as VcdmJwksVerifierTestGraph).oid4vpVerifierService
@@ -600,7 +600,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
         val credentialTyp: String,
     ) {
         V11(CredentialFormat.JWT_VC_JSON, "VCDM 1.1", "JwksVcdm11Credential", "https://www.w3.org/2018/credentials/v1", "JWT"),
-        V20(CredentialFormat.JWT_VC_JSON_LD, "VCDM 2.0", "JwksVcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
+        V20(CredentialFormat.VC_JWT, "VCDM 2.0", "JwksVcdm2Credential", "https://www.w3.org/ns/credentials/v2", "vc+jwt"),
     }
 
     private companion object {

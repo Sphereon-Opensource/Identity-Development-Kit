@@ -79,6 +79,7 @@ class OkdBlobStore(
 
     override val capabilities: BlobStoreCapabilities =
         BlobStoreCapabilities(
+            supportsListing = false,
             supportsTempUrls = true,
         )
 
@@ -254,7 +255,7 @@ class OkdBlobStore(
     ): IdkResult<ListResult, IdkError> {
         // OKD doesn't have a generic document listing endpoint.
         // Documents are listed via person or association queries (relational, out of blob scope).
-        return Ok(ListResult(descriptors = emptyList()))
+        return Err(BlobStoreError.Unsupported("list").toIdkError())
     }
 
     override suspend fun createTempUrl(

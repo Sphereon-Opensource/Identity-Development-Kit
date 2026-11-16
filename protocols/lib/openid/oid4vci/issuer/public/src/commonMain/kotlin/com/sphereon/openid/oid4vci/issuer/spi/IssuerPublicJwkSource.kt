@@ -18,4 +18,7 @@ import kotlinx.serialization.json.JsonObject
  */
 interface IssuerPublicJwkSource {
     suspend fun resolvePublicJwk(keyName: String): JsonObject?
+
+    /** Credential selection is authoritative; implementations must not substitute an issuer default. */
+    suspend fun resolveCredentialPublicJwk(keyName: String, credentialConfigurationId: String, issuerInstanceId: String? = null): JsonObject? = null
 }

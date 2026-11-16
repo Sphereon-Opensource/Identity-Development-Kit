@@ -36,6 +36,15 @@ components:
       schema:
         type: string
         format: uuid
+
+    AuthorizationServerAdministrationId:
+      name: authorizationServerId
+      in: path
+      required: true
+      description: Stable UUID of a tenant authorization-server resource, or the reserved `platform` identifier for the built-in platform authorization-server client and identity administration routes only.
+      schema:
+        type: string
+        pattern: '^(platform|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$'
       example: 996d5f68-8836-4af1-b6da-1330b42a2805
     FederationBindingId:
       name: federationBindingId
@@ -97,6 +106,15 @@ components:
         type: string
         format: uuid
       example: 1d9f5c3a-2b7e-4f81-9c0d-6a8bd7f6d211
+    PasskeyId:
+      name: passkeyId
+      in: path
+      required: true
+      description: Identifier of one passkey registered to the identity.
+      schema:
+        type: string
+        minLength: 1
+      example: 7c1f0a2e-5b44-4a8e-9d0b-3f6e2a91c4d7
     ManagementModeQuery:
       name: managementMode
       in: query
@@ -154,6 +172,17 @@ components:
         type: string
         pattern: '^[a-z][a-z0-9-]{0,62}$'
       example: partners
+    BusinessWalletEnabledQuery:
+      name: enabled
+      in: query
+      required: false
+      description: >
+        Narrows the list to wallets whose `enabled` flag equals this value. A value other than
+        `true` or `false` is rejected with `400`; a filter that matches nothing returns `200` with
+        an empty `items` array.
+      schema:
+        type: boolean
+      example: true
     BusinessWalletMemberIdentityId:
       name: identityId
       in: path
@@ -222,7 +251,254 @@ components:
         type: boolean
         default: false
 
+    BusinessWalletInvitationId:
+      name: invitationId
+      in: path
+      required: true
+      description: Identifier of a business wallet invitation.
+      schema:
+        type: string
+        minLength: 1
+      example: inv-0b6f3a52
+    IdempotencyKeyHeader:
+      name: X-Idempotency-Key
+      in: header
+      required: false
+      description: Optional client-chosen key for retrying a mutation. Declared for forward compatibility; the platform does not enforce it yet.
+      schema:
+        type: string
+        maxLength: 255
+      example: 6f1c2a8e-3b7d-4c55-9d0a-1e2f3a4b5c6d
+    InvitationStatusQuery:
+      name: status
+      in: query
+      required: false
+      description: Restrict to invitations with any of these statuses. Repeat the parameter for several values.
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          $ref: '#/components/schemas/BusinessWalletInvitationStatus'
+      example: [PENDING, DELIVERY_FAILED]
+    InvitationEmailQuery:
+      name: email
+      in: query
+      required: false
+      description: Exact match on the normalized (trimmed, lowercase) invited address.
+      schema:
+        type: string
+        maxLength: 320
+      example: invitee@companya.com
+    InvitationSizeQuery:
+      name: size
+      in: query
+      required: false
+      description: Number of invitations per page.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    InvitationSortQuery:
+      name: sort
+      in: query
+      required: false
+      description: Sort order; a leading `-` sorts descending.
+      schema:
+        type: string
+        enum: [createdAt, -createdAt, expiresAt, -expiresAt]
+        default: -createdAt
+
+  headers:
+    CacheControlNoStore:
+      description: Always `no-store`; invitation data is not cacheable.
+      schema:
+        type: string
+        enum: [no-store]
+
   schemas:
+    AsPortalClientRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [create, link]
+          description: '`create` registers or reuses the portal client; `link` prepares an existing public client.'
+        clientId:
+          type: string
+          minLength: 1
+          description: The client to link. Required for `link` and refused for `create`.
+        scopes:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          default: [openid]
+          items: { type: string, minLength: 1, maxLength: 128 }
+          description: The scopes portal visitors sign in with. `openid` is always included.
+        publicOrigin:
+          type: string
+          format: uri
+          description: >
+            The tenant origin to register the callback on, `https://<host>`. Needed only when the tenant publishes several
+            hosts, and it must be one of them.
+    AsPortalClientResult:
+      type: object
+      required: [clientId, redirectUri, scopes, audience, outcome]
+      properties:
+        clientId:
+          type: string
+          description: The client to name in a portal page's `visitorAuthorization.clientId`.
+        redirectUri: { type: string, format: uri, description: 'The portal callback the client registers, `https://<tenant origin>/portal/auth/callback`.' }
+        scopes:
+          type: array
+          items: { type: string }
+          description: The scopes the client allows for portal sign-in, `openid` first.
+        audience:
+          type: string
+          description: The default access-token audience, `enterprise-portal`.
+        outcome:
+          type: string
+          enum: [created, unchanged, linked]
+          description: Whether a client was created, an existing portal client was reused, or an existing client was linked.
+    BusinessWalletAllowance:
+      type: object
+      required: [tenantId, source, allowed, enterpriseAllowed, used]
+      properties:
+        tenantId:
+          type: string
+        source:
+          type: string
+          enum: [PLATFORM_ALLOCATION, INSTALLATION_LICENCE]
+          description: Who decided the allowance.
+        allowed:
+          type: boolean
+          description: Whether the tenant may run business wallets.
+        enterpriseAllowed:
+          type: boolean
+          description: Whether the enterprise integration settings are available.
+        maximum:
+          type: integer
+          format: int64
+          nullable: true
+          description: How many business wallets the tenant may run; null when only the installation licence bounds it.
+        used:
+          type: integer
+          format: int64
+          description: How many business wallets the tenant runs.
+        suspendedWallets:
+          type: array
+          description: >
+            When business wallets are not allowed, the wallets the tenant still has. Their
+            administration is refused until business wallets are allowed again; nothing is deleted.
+          items:
+            $ref: '#/components/schemas/SuspendedBusinessWallet'
+        mobileAccessAllowed:
+          type: boolean
+          description: >
+            Whether the tenant may give operators mobile access to its business wallets through
+            business conduits. Each wallet then has it unless its administrators switch it off.
+    BusinessWalletConduitAccount:
+      type: object
+      required: [identityId, actionScopes, authorizedAt, revision, live]
+      properties:
+        identityId:
+          type: string
+          format: uuid
+        actionScopes:
+          type: array
+          items:
+            type: string
+            enum: [present, receive]
+        authorizedAt:
+          type: string
+          format: date-time
+        authorizedById:
+          type: string
+          nullable: true
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        revision:
+          type: integer
+          format: int64
+        live:
+          type: boolean
+          description: False once `expiresAt` has passed; the account must be authorized again.
+    BusinessWalletConduitAccountList:
+      type: object
+      required: [slug, licensed, enabled, allowed, allowedActionScopes, accounts]
+      properties:
+        slug:
+          type: string
+        licensed:
+          type: boolean
+          description: Whether the licence includes mobile access for this tenant.
+        enabled:
+          type: boolean
+          description: The wallet's mobile access switch. On unless an administrator switched it off.
+        allowed:
+          type: boolean
+          description: Whether account authorizations work now, that is `licensed` and `enabled`.
+        allowedActionScopes:
+          type: array
+          description: The actions accounts may be authorized for; empty while `allowed` is false.
+          items:
+            type: string
+            enum: [present, receive]
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BusinessWalletConduitAccount'
+    AuthorizeBusinessWalletConduitAccountRequest:
+      type: object
+      required: [actionScopes]
+      properties:
+        actionScopes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [present, receive]
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the authorization ends; absent until revoked.
+    BusinessWalletMobileAccess:
+      type: object
+      description: Whether a business wallet has mobile access through business conduits.
+      required: [slug, licensed, enabled, allowed]
+      properties:
+        slug:
+          type: string
+        licensed:
+          type: boolean
+          description: Whether the licence includes mobile access for this tenant. Without it the switch cannot be changed.
+        enabled:
+          type: boolean
+          description: The wallet's mobile access switch. On unless an administrator switched it off.
+        allowed:
+          type: boolean
+          description: Whether account authorizations work now, that is `licensed` and `enabled`.
+    SetBusinessWalletMobileAccessRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+          description: Switch mobile access to the wallet on or off.
+    SuspendedBusinessWallet:
+      type: object
+      required: [slug, displayName]
+      properties:
+        slug:
+          type: string
+        displayName:
+          type: string
     StatusListSigningKeyBindingRequest:
       type: object
       additionalProperties: false
@@ -246,6 +522,56 @@ components:
           $ref: '#/components/schemas/StringConfigField'
         kmsKeyAlias:
           $ref: '#/components/schemas/StringConfigField'
+    WalletKmsSigningBindingRequest:
+      type: object
+      additionalProperties: false
+      required: [kmsResourceHandle]
+      properties:
+        kmsResourceHandle:
+          type: string
+          pattern: '^krh_[A-Za-z0-9_-]{20,128}$'
+          description: Opaque active KMS resource authorized for this tenant.
+        kmsKeyAlias:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Required for provider attestation; forbidden for OAuth client authentication.
+    WalletKmsSigningBindingResponse:
+      type: object
+      additionalProperties: false
+      properties:
+        kmsResourceHandle:
+          type: object
+          required: [value, source]
+          properties:
+            value: { type: string }
+            source: { $ref: '#/components/schemas/ValueSource' }
+        kmsKeyAlias:
+          type: object
+          required: [value, source]
+          properties:
+            value: { type: string }
+            source: { $ref: '#/components/schemas/ValueSource' }
+    WalletProviderAttestationPublicationResponse:
+      type: object
+      additionalProperties: false
+      required: [logicalResourceId, keyReferenceId, publicKeyThumbprint, alreadyPublished]
+      properties:
+        logicalResourceId:
+          type: string
+          pattern: '^kma_[0-9a-f]{64}$'
+          description: Immutable logical publication for the configured tenant, resource and alias.
+        keyReferenceId:
+          type: string
+          minLength: 1
+          description: Existing physical key-reference ID, preserved without reindexing.
+        publicKeyThumbprint:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: SHA-256 JWK thumbprint verified against the provider and linked certificate.
+        alreadyPublished:
+          type: boolean
+          description: True when the identical publication was already installed.
     ValueSource:
       type: string
       description: >
@@ -1218,6 +1544,16 @@ components:
       type: object
       additionalProperties: false
       properties:
+        federationAutomaticRegistrationMode:
+          type: string
+          nullable: true
+          enum: [PAR_ONLY, SIGNED_JAR_OR_AUTHENTICATED_PAR, null]
+          description: >-
+            Explicit per-AS automatic federation request policy. Omit or set null to inherit
+            deployment configuration, whose normal default is PAR_ONLY. PAR_ONLY requires
+            authenticated PAR. SIGNED_JAR_OR_AUTHENTICATED_PAR also permits direct requests
+            with verified asymmetric federation RP JAR proof. Tenant, trust, key, and FAPI
+            requirements remain in force.
         publicBaseUrl:
           type: string
           format: uri
@@ -1250,11 +1586,22 @@ components:
           minimum: 0
         signingAlgorithm:
           type: string
-          enum: [ES256, ES384, EdDSA, PS256]
+          enum: [ES256, ES384, ES512, RS256, EdDSA, PS256]
         claimMappings:
           type: object
           additionalProperties:
             type: string
+        memberRoles:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/AuthorizationServerRoleName'
+          default: []
+          description: >-
+            Roles tenant administrators may assign to non-admin members of this
+            authorization server. The reserved roles tenant-admin, platform-admin and
+            tenant-provisioning are never member roles.
 
     ReplaceHostedAuthorizationServerConfigurationRequest:
       type: object
@@ -1275,6 +1622,120 @@ components:
       properties:
         kmsReference:
           $ref: '#/components/schemas/TypedKmsReference'
+    AddHostedAuthorizationServerSigningKeyRequest:
+      type: object
+      additionalProperties: false
+      required: [operationId, kmsReference]
+      description: >-
+        Add an existing tenant-owned managed signing key to this exact hosted authorization
+        server. The public key determines its algorithm and key identifier. This operation
+        preserves the current default signer and every existing eligible signing algorithm.
+        Retry an uncertain result with the same operationId and unchanged request.
+      properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Durable idempotency identity for this exact key-addition request.
+        defaultPolicy:
+          type: string
+          enum: [PRESERVE]
+          default: PRESERVE
+        kmsReference:
+          allOf:
+            - $ref: '#/components/schemas/TypedKmsReference'
+            - type: object
+              properties:
+                purpose:
+                  type: string
+                  enum: [TOKEN_SIGNING]
+    ReconcileHostedAuthorizationServerSigningDefaultRequest:
+      type: object
+      additionalProperties: false
+      required: [operationId, kmsReference]
+      description: >-
+        Associate the actual existing managed default signer with this exact hosted
+        authorization server through a durable PENDING proposal and authenticated runtime
+        proof. This operation preserves the existing published key identifier and default;
+        it does not select a replacement default. Retry an uncertain result with the same
+        operationId and unchanged request. Tenant and authorization-server identifiers
+        belong exclusively in the path. Provider coordinates, public key material, and
+        claims of runtime acceptance are not accepted from the caller.
+      properties:
+        operationId:
+          type: string
+          format: uuid
+          description: Durable idempotency identity for this exact original-default association.
+        kmsReference:
+          allOf:
+            - $ref: '#/components/schemas/TypedKmsReference'
+            - type: object
+              properties:
+                purpose:
+                  type: string
+                  enum: [TOKEN_SIGNING]
+    HostedAuthorizationServerSigningKey:
+      type: object
+      additionalProperties: false
+      required: [kid, algorithm, default]
+      description: An actual eligible ACTIVE signing key confirmed by the addressed authorization server.
+      properties:
+        kid:
+          type: string
+          minLength: 1
+        algorithm:
+          type: string
+          enum: [ES256, ES384, ES512, RS256, EdDSA, PS256]
+        default:
+          type: boolean
+          description: Whether this key is the current default signer for this exact authorization server.
+    HostedAuthorizationServerSigningKeys:
+      type: object
+      additionalProperties: false
+      required: [authorizationServerId, revision, defaultKid, keys]
+      description: >-
+        Public collection joined to the authoritative bindings and the actual addressed
+        authorization server's eligible signing store. PENDING or unconfirmed references
+        are excluded. An unavailable authority or runtime returns an error instead of an
+        empty or fabricated successful collection. No provider configuration or private key
+        material is returned.
+      properties:
+        authorizationServerId:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+        defaultKid:
+          type: string
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/HostedAuthorizationServerSigningKey'
+    HostedAuthorizationServerSigningKeyOperation:
+      type: object
+      additionalProperties: false
+      required: [operationId, authorizationServerId, state, revision]
+      description: >-
+        PENDING is a durable request with no claim that the runtime can sign with the key.
+        ACTIVE means exact authenticated runtime acceptance was confirmed for the same
+        tenant, authorization server, key, request digest, and preserved default.
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        authorizationServerId:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum: [PENDING, ACTIVE]
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        key:
+          $ref: '#/components/schemas/HostedAuthorizationServerSigningKey'
     Oid4vciAuthorizationServerBinding:
       type: object
       additionalProperties: false
@@ -1509,8 +1970,14 @@ components:
         username:
           type: string
           nullable: true
-          description: SMTP username when authentication is required.
+          description: >
+            SMTP username when authentication is required. For `OAUTH2_CLIENT_CREDENTIALS` this is
+            the mailbox the access token sends as.
           example: support@acme.example
+        authentication:
+          $ref: '#/components/schemas/SmtpAuthenticationMode'
+        oauth2:
+          $ref: '#/components/schemas/SmtpOAuth2Config'
         credentialState:
           $ref: '#/components/schemas/SmtpCredentialState'
         useStarttls:
@@ -1556,8 +2023,15 @@ components:
         username:
           type: string
           nullable: true
-          description: SMTP username when authentication is required.
+          description: >
+            SMTP username when authentication is required. For `OAUTH2_CLIENT_CREDENTIALS` this is
+            required and is the mailbox the access token sends as; the account's From address must be
+            that mailbox or one it has Send As rights for.
           example: support@acme.example
+        authentication:
+          $ref: '#/components/schemas/SmtpAuthenticationMode'
+        oauth2:
+          $ref: '#/components/schemas/SmtpOAuth2Config'
         credential:
           $ref: '#/components/schemas/SmtpCredentialMutation'
         useStarttls:
@@ -1586,26 +2060,72 @@ components:
       description: Read-safe authentication state for this SMTP account. It never reveals a binding, locator, or secret identifier.
       enum: [NOT_REQUIRED, CONFIGURED, MISSING, DEGRADED]
 
+    SmtpAuthenticationMode:
+      type: string
+      default: PASSWORD
+      description: >
+        How an account with a username authenticates. `PASSWORD` uses AUTH LOGIN or PLAIN with the
+        stored password. `OAUTH2_CLIENT_CREDENTIALS` uses AUTH XOAUTH2 with an access token the email
+        service obtains with the OAuth 2.0 client credentials grant, using the stored client secret;
+        Exchange Online requires this once Basic authentication for SMTP AUTH is disabled. Both
+        require STARTTLS or SMTPS.
+      enum: [PASSWORD, OAUTH2_CLIENT_CREDENTIALS]
+
+    SmtpOAuth2Config:
+      type: object
+      additionalProperties: false
+      description: >
+        Non-secret OAuth 2.0 client settings of an `OAUTH2_CLIENT_CREDENTIALS` account. Required for
+        that mode and rejected for `PASSWORD`. The client secret is written only through
+        `credential.clientSecret`.
+      required: [tokenEndpoint, clientId]
+      properties:
+        tokenEndpoint:
+          type: string
+          format: uri
+          description: >
+            HTTPS token endpoint on a public host, without credentials, query or fragment. For
+            Microsoft Entra ID: `https://login.microsoftonline.com/{directoryTenantId}/oauth2/v2.0/token`.
+          example: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/oauth2/v2.0/token
+        clientId:
+          type: string
+          minLength: 1
+          description: Application (client) ID of the app registration.
+          example: 11111111-1111-1111-1111-111111111111
+        scope:
+          type: string
+          minLength: 1
+          default: https://outlook.office365.com/.default
+          description: Scope requested with the client credentials grant. Exchange Online SMTP needs the default.
+
     SmtpCredentialMutation:
       type: object
       additionalProperties: false
       description: >
-        Resource-specific SMTP password create or rotation request. `password` is
-        write-only and is stored directly in the account's immutable credential
-        binding. Existing-secret attach and locator changes are unavailable until
-        the typed binding writer supports them; raw secret identifiers are never accepted.
+        Create or rotate the account's credential, or remove it. `password` (for `PASSWORD`) and
+        `clientSecret` (for `OAUTH2_CLIENT_CREDENTIALS`) are write-only and are stored through the
+        secret authority as a credential only the email service can read. Raw secret identifiers,
+        provider references and existing-secret attachment are not accepted.
       properties:
         password:
           type: string
           writeOnly: true
           minLength: 1
           description: Plaintext SMTP password to create or rotate; never returned, logged, or retained in browser state.
+        clientSecret:
+          type: string
+          writeOnly: true
+          minLength: 1
+          description: OAuth 2.0 client secret to create or rotate; never returned, logged, or retained in browser state.
         detach:
           type: boolean
           default: false
-          description: Remove the account's SMTP credential binding. Cannot be combined with `password`.
+          description: >
+            Withdraw the email service's access to the account's credential. Cannot be combined
+            with `password` or `clientSecret`.
       oneOf:
         - required: [password]
+        - required: [clientSecret]
         - required: [detach]
 
     EmailAccountConfig:
@@ -2705,12 +3225,16 @@ components:
     AwsKmsConfiguration:
       type: object
       additionalProperties: false
-      required: [region]
+      required: [region, accessKeyId]
       properties:
         region:
           type: string
           pattern: '^[a-z]{2}-[a-z]+-[0-9]+$'
           maxLength: 32
+        accessKeyId:
+          type: string
+          pattern: '^[A-Z0-9]{16,128}$'
+          description: AWS access key id of the IAM identity the provider signs as. It is an identifier, not a secret; the matching secret access key is attached separately as a write-only credential.
         endpointUrl:
           type: string
           format: uri
@@ -3190,25 +3714,25 @@ components:
       type: object
       description: Plain write shape for OID4VCI interactive authorization endpoint (IAE) settings. PUT omits or nulls clear tenant-set values back to defaults.
       properties:
-        interactiveAuthorizationEndpoint:
+        authorizationChallengeEndpoint:
           type: string
-          description: Interactive authorization endpoint advertised by the authorization server.
+          description: Authorization challenge endpoint (OAuth 2.0 for First-Party Applications) that the authorization server advertises for OID4VCI interactive authorization.
         requirePushedAuthorizationRequests:
           type: boolean
           description: Requires pushed authorization requests (PAR) for interactive authorization when true.
       example:
-        interactiveAuthorizationEndpoint: https://example.com/oauth2/iae
+        authorizationChallengeEndpoint: https://example.com/oauth2/iae
         requirePushedAuthorizationRequests: false
     AsInteractiveAuthorizationConfigView:
       type: object
       required: [requirePushedAuthorizationRequests]
       properties:
-        interactiveAuthorizationEndpoint:
+        authorizationChallengeEndpoint:
           $ref: '#/components/schemas/StringConfigField'
         requirePushedAuthorizationRequests:
           $ref: '#/components/schemas/BooleanConfigField'
       example:
-        interactiveAuthorizationEndpoint: { value: 'https://example.com/oauth2/iae', source: tenant }
+        authorizationChallengeEndpoint: { value: 'https://example.com/oauth2/iae', source: tenant }
         requirePushedAuthorizationRequests: { value: false, source: default }
     AsWebAuthnConfig:
       type: object
@@ -3387,12 +3911,6 @@ components:
           description: OAuth2 token endpoint client authentication methods advertised by the authorization server.
           items:
             $ref: '#/components/schemas/AsClientAuthMethod'
-        publicClientsAllowAny:
-          type: boolean
-          description: Allows unregistered public clients when the AS public-client fallback is enabled.
-        publicClientsPermissiveRedirectUri:
-          type: boolean
-          description: Allows permissive redirect URI matching for public-client fallback.
       example:
         grantTypesEnabled: [authorization_code, refresh_token, password]
         responseTypesSupported: [code]
@@ -3400,11 +3918,9 @@ components:
         subjectTypesSupported: [public]
         pkceMethodsSupported: [S256]
         tokenEndpointAuthMethodsSupported: [client_secret_basic, client_secret_post]
-        publicClientsAllowAny: true
-        publicClientsPermissiveRedirectUri: true
     AsGrantsConfigView:
       type: object
-      required: [grantTypesEnabled, responseTypesSupported, scopesSupported, subjectTypesSupported, pkceMethodsSupported, tokenEndpointAuthMethodsSupported, publicClientsAllowAny, publicClientsPermissiveRedirectUri]
+      required: [grantTypesEnabled, responseTypesSupported, scopesSupported, subjectTypesSupported, pkceMethodsSupported, tokenEndpointAuthMethodsSupported]
       properties:
         grantTypesEnabled:
           $ref: '#/components/schemas/StringListConfigField'
@@ -3418,10 +3934,6 @@ components:
           $ref: '#/components/schemas/StringListConfigField'
         tokenEndpointAuthMethodsSupported:
           $ref: '#/components/schemas/StringListConfigField'
-        publicClientsAllowAny:
-          $ref: '#/components/schemas/BooleanConfigField'
-        publicClientsPermissiveRedirectUri:
-          $ref: '#/components/schemas/BooleanConfigField'
     AsFeaturesConfig:
       type: object
       description: Typed OAuth2/OIDC feature policy for the authorization server.
@@ -3886,13 +4398,29 @@ components:
           type: boolean
           description: True when the client registration existed and was deleted.
 
+    AuthorizationServerRoleName:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,62}$'
+      description: >
+        Role name issued by an authorization server. The reserved administrator
+        roles tenant-admin, platform-admin and tenant-provisioning are never member roles.
+      example: employee
     AsIdentityCreateRequest:
       type: object
       description: >
-        Creates or reuses a real identity by protected email and adds a suspended
-        AUTHENTICABLE binding to this AS instance. Passwords and activation-code
-        choices are deliberately not accepted by this administrative operation.
-      required: [displayName, email]
+        Creates or reuses a real identity by protected login identifier and adds a suspended
+        AUTHENTICABLE binding to this AS instance. At least one login-usable identifier is
+        required: either email or an entry in identifiers. Every identifier type must be accepted
+        by this authorization server for sign-in and must be searchable, or the request is refused.
+        By default only email is accepted; other types are added through the application's login
+        configuration. Without an email address the response carries a one-time manual activation link instead
+        of a sent invitation, and the person activates by enrolling a passkey; no password is set
+        for such an identity. When both email and identifiers are given, the email stays the login
+        handle. A passkey credential id cannot be supplied. If any supplied identifier already
+        belongs to an existing identity, all of them must, otherwise the request is refused with 409.
+        Passwords and activation-code choices are deliberately not accepted by this administrative
+        operation.
+      required: [displayName]
       properties:
         displayName:
           type: string
@@ -3902,8 +4430,19 @@ components:
         email:
           type: string
           format: email
-          description: Primary email used for protected lookup and activation delivery.
+          description: >
+            Optional primary email used for protected lookup and activation delivery. Required
+            only when no identifiers entry is supplied.
           example: sofia.almeida@acme.example
+        identifiers:
+          type: array
+          maxItems: 20
+          description: >
+            Login-usable identifiers to link to the identity, for example a wallet key identifier
+            or a phone number. Used instead of, or next to, email. Each type must be enabled in the
+            application's login configuration.
+          items:
+            $ref: '#/components/schemas/AsIdentityIdentifierInput'
         givenName:
           type: string
           nullable: true
@@ -3912,22 +4451,35 @@ components:
           nullable: true
         roles:
           type: array
-          minItems: 1
-          maxItems: 1
+          maxItems: 20
           uniqueItems: true
           items:
-            type: string
-            enum: [tenant-admin, platform-admin]
+            $ref: '#/components/schemas/AuthorizationServerRoleName'
           description: >
-            Exact administrator role to issue from this authorization server.
-            Tenant authorization servers accept tenant-admin; the platform
-            management authorization server accepts platform-admin.
+            Roles to issue from this authorization server. When omitted or empty, the
+            authorization server's administrator role is issued (tenant-admin
+            for tenant authorization servers, platform-admin for the platform
+            management authorization server). Otherwise the value is exactly
+            the administrator role, or one or more of the server's
+            memberRoles, never a mix of both.
       example:
         displayName: Sofia Almeida
         email: sofia.almeida@acme.example
         givenName: Sofia
         familyName: Almeida
         roles: [tenant-admin]
+    AsIdentityIdentifierInput:
+      type: object
+      description: One login identifier to link to a created AS identity.
+      required: [type, value]
+      properties:
+        type:
+          $ref: './identity-manager-components.yml#/components/schemas/IdentifierType'
+        value:
+          type: string
+          minLength: 1
+          description: Identifier value. It is stored under the type's protection policy.
+          example: did:jwk:eyJrdHkiOiJFQyJ9
     AsIdentity:
       type: object
       description: Real identity and application-binding lifecycle projection for an AS instance, returned only to authorized administrators.
@@ -3950,6 +4502,18 @@ components:
           nullable: true
           description: Revealed primary email for the authorized AS administration surface.
           example: sofia.almeida@acme.example
+        givenName:
+          type: string
+          nullable: true
+        familyName:
+          type: string
+          nullable: true
+        pendingEmail:
+          type: string
+          nullable: true
+          description: Email address awaiting verification before it replaces the primary email.
+        credentials:
+          $ref: '#/components/schemas/AsIdentityCredentials'
         state:
           type: string
           enum: [PENDING_ACTIVATION, ACTIVE, SUSPENDED, DELIVERY_FAILED, INVITATION_REQUIRED]
@@ -3957,9 +4521,18 @@ components:
           type: array
           uniqueItems: true
           items:
-            type: string
-            enum: [tenant-admin, platform-admin]
+            $ref: '#/components/schemas/AuthorizationServerRoleName'
           description: Exact roles emitted for this identity by the addressed authorization server.
+        partyId:
+          type: string
+          format: uuid
+          nullable: true
+          readOnly: true
+          description: >-
+            Natural-person party this identity represents; null when no single active
+            represents link to a live natural person exists, and also when the link
+            could not be read.
+            Visible only to administrators of the same tenant.
         lastLoginAt:
           type: string
           format: date-time
@@ -3997,32 +4570,84 @@ components:
       additionalProperties: false
       minProperties: 1
       properties:
+        displayName:
+          type: string
+          minLength: 1
+          description: Human-readable name shown in the console and sign-in pages.
+        givenName:
+          type: string
+          nullable: true
+        familyName:
+          type: string
+          nullable: true
+        email:
+          type: string
+          format: email
+          description: >
+            New primary email. It is recorded as pending and a verification is sent to it; the
+            current address keeps working for sign-in and delivery until the new one is verified.
         enabled:
           type: boolean
           description: Enables or suspends this identity's binding to the addressed authorization server.
         roles:
           type: array
           minItems: 1
-          maxItems: 1
+          maxItems: 20
           uniqueItems: true
           items:
-            type: string
-            enum: [tenant-admin, platform-admin]
+            $ref: '#/components/schemas/AuthorizationServerRoleName'
           description: >
             Replaces the identity's roles, then revokes its active sessions and
-            tokens. The role must match the addressed authorization-server
-            persona.
+            tokens. The value is exactly the authorization server's
+            administrator role, or one or more of its memberRoles, never a mix
+            of both.
     AsIdentityActionResult:
       type: object
       required: [identity]
       properties:
         identity:
           $ref: '#/components/schemas/AsIdentity'
+        deliveryState:
+          type: string
+          enum: [DELIVERED, DELIVERY_FAILED, MANUAL]
+          nullable: true
+          description: How the account-action link reached the user. MANUAL means it is in manualActivationLink.
         manualActivationLink:
           type: string
           format: uri
           nullable: true
-          description: Returned exactly once to an authenticated operator for an explicit manual activation handoff.
+          description: >
+            Returned exactly once to an authenticated operator for a manual handoff: an explicit
+            manual activation, or a credential or verification link when email is not available.
+    AsIdentityCredentials:
+      type: object
+      description: Sign-in credentials the identity has registered. Secret material is never exposed.
+      required: [password, passkeys]
+      properties:
+        password:
+          type: boolean
+          description: True when the identity has a password.
+        passkeys:
+          type: array
+          items:
+            $ref: '#/components/schemas/AsIdentityPasskey'
+    AsIdentityPasskey:
+      type: object
+      required: [passkeyId]
+      properties:
+        passkeyId:
+          type: string
+          description: Identifier used to revoke this passkey.
+        createdAt:
+          type: string
+          format: date-time
+          nullable: true
+    AsEmailDeliveryStatus:
+      type: string
+      enum: [AVAILABLE, UNAVAILABLE]
+      description: >
+        Whether the authorization server can email account actions. When UNAVAILABLE, credential
+        and verification links are returned to the operator for a manual handoff instead.
     AsIdentityList:
       type: object
       required: [identities]
@@ -4031,6 +4656,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AsIdentity'
+        emailDelivery:
+          $ref: '#/components/schemas/AsEmailDeliveryStatus'
       example:
         identities:
           - identityId: 1d9f5c3a-2b7e-4f81-9c0d-6a8bd7f6d211
@@ -4354,6 +4981,17 @@ components:
             returns a credential-request error; defer returns the deferred
             (transaction_id) response so an operator can complete the data and
             release the session. Default reject.
+        ignoreUnboundProofIssuer:
+          type: boolean
+          nullable: true
+          description: >-
+            Whether a JWT key proof may carry an `iss` claim when the access token
+            has no client_id to match it against, as after anonymous
+            pre-authorized access. OID4VCI 1.0 Appendix F.1 requires the wallet to
+            omit `iss` there; by default the issuer rejects such a proof with
+            invalid_proof. When true the issuer ignores the unverifiable claim, for
+            wallets that send it anyway. An `iss` that differs from a token-bound
+            client_id is always rejected. Default false.
       example:
         batchCredentialIssuanceMaxSize: 10
         issuanceClockSkewInSeconds: 60
@@ -4373,6 +5011,8 @@ components:
           $ref: '#/components/schemas/JsonObjectConfigField'
         missingRequiredClaims:
           $ref: '#/components/schemas/StringConfigField'
+        ignoreUnboundProofIssuer:
+          $ref: '#/components/schemas/BooleanConfigField'
       example:
         batchCredentialIssuanceMaxSize: { value: 10, source: tenant }
         issuanceClockSkewInSeconds: { value: 60, source: default }
@@ -4706,6 +5346,52 @@ components:
             When more than one remains, a credential offer names the one to use via its
             `authorization_code` grant `authorization_server` parameter.
           example: [123e4567-e89b-12d3-a456-426614174004]
+    InteractiveAuthorizationSettings:
+      type: object
+      description: >
+        OID4VCI 1.1 Interactive Authorization for one credential configuration: before the authorization server
+        issues an authorization code, the wallet presents a credential answering a DCQL query to one of the
+        tenant's verifiers, at the authorization server's authorization challenge endpoint. The query must be
+        bound and enabled on the verifier; that binding pins the query version. The verifier signs the
+        presentation request as its OpenID Federation entity, and every credential query in the DCQL query must
+        require cryptographic holder binding. Configured per credential configuration, never as an issuer default.
+      properties:
+        enabled:
+          type: boolean
+          nullable: true
+          description: Requires Interactive Authorization for this credential configuration when true.
+          example: true
+        verifierId:
+          type: string
+          nullable: true
+          description: The tenant's OID4VP verifier instance that requests and verifies the presentation. Required when enabled.
+          example: education-verifier
+        dcqlQueryId:
+          type: string
+          nullable: true
+          description: The saved DCQL query, bound to `verifierId`, the wallet must answer. Required when enabled.
+          example: diploma-holder
+        interactionType:
+          type: string
+          nullable: true
+          enum: ['urn:openid:dcp:ia:openid4vp_presentation', 'urn:openid:dcp:ia:auth_via_web']
+          description: >-
+            The interaction before issuance: present a credential to `verifierId` (the default), or continue the
+            authorization in the browser at the authorization server, which then needs neither `verifierId` nor
+            `dcqlQueryId`.
+          example: urn:openid:dcp:ia:openid4vp_presentation
+    InteractiveAuthorizationSettingsView:
+      type: object
+      description: Interactive Authorization of a credential configuration with source markers.
+      properties:
+        enabled:
+          $ref: '#/components/schemas/BooleanConfigField'
+        verifierId:
+          $ref: '#/components/schemas/StringConfigField'
+        dcqlQueryId:
+          $ref: '#/components/schemas/StringConfigField'
+        interactionType:
+          $ref: '#/components/schemas/StringConfigField'
     OfferGrantsSettings:
       type: object
       description: OID4VCI credential-offer grant policy for the pre-authorized-code and authorization-code grants.
@@ -4950,7 +5636,9 @@ components:
         resourceId:
           type: string
           format: uuid
-          description: Immutable trust-domain consumer resource UUID for this credential configuration.
+          description: >-
+            Immutable trust-domain consumer resource UUID for this credential configuration. The server
+            assigns it on the first write; it cannot be changed afterwards.
           example: 9c0414bf-e703-4eac-95aa-e417e436e84b
         credentialConfigurationId:
           type: string
@@ -4959,11 +5647,14 @@ components:
         format:
           allOf:
             - $ref: './wallet-credential-components.yml#/components/schemas/CredentialFormat'
+          type: string
           nullable: true
           description: >-
             OID4VCI credential format. This is a credential format only; presentation formats such as
-            `jwt_vp_json` are not valid here. Includes VCDM 1.1 `jwt_vc_json` and VCDM 2.0
-            `jwt_vc_json-ld`.
+            `jwt_vp_json` are not valid here. VCDM 1.1 formats are `jwt_vc_json`, `jwt_vc_json-ld` (JWT with
+            JSON-LD) and `ldp_vc`. VCDM 2.0 formats use the W3C VCDM 2.0 media types: `vc` (Data Integrity,
+            `application/vc`), `vc+jwt`, `vc+sd-jwt` and `vc+cose` (VC-JOSE-COSE). `dc+sd-jwt` is the IETF SD-JWT VC
+            format and is not VCDM.
           example: jwt_vc_json
         scope:
           type: string
@@ -4993,8 +5684,53 @@ components:
             type: string
           description: W3C VC `credentialDefinition.type` values for JSON-LD / JWT VC formats.
           example: [VerifiableCredential, EuPidCredential]
+        credentialDefinitionContexts:
+          type: array
+          nullable: true
+          items:
+            type: string
+            format: uri
+          description: >-
+            Ordered JSON-LD `@context` IRIs of the credential definition (`credential_definition.@context`), VC base
+            context first. The base context fixes the VCDM version and must agree with the format:
+            https://www.w3.org/2018/credentials/v1 (VCDM 1.1) for `ldp_vc` and `jwt_vc_json-ld`,
+            https://www.w3.org/ns/credentials/v2 (VCDM 2.0) for `vc` and `vc+jwt`. Required for `ldp_vc` and `vc` unless a
+            bound credential design states contexts, in which case the design's contexts are authoritative and this value
+            must be absent or exactly equal.
+          example: [https://www.w3.org/ns/credentials/v2, https://example.org/contexts/achievement-v1.json]
+        dataIntegrityCryptosuite:
+          type: string
+          nullable: true
+          enum: [eddsa-rdfc-2022, eddsa-jcs-2022, ecdsa-rdfc-2019]
+          description: >-
+            W3C Data Integrity cryptosuite that secures an `ldp_vc` (VCDM 1.1) or `vc` (VCDM 2.0) credential. Required for
+            those two formats, refused for other formats; when `credentialSigningAlgValuesSupported` is set it must contain this suite. The configuration's
+            signing key must match it: an Ed25519 key for `eddsa-rdfc-2022` and `eddsa-jcs-2022`, a P-256 or P-384 key for
+            `ecdsa-rdfc-2019` (CONFIGURATION_SIGNING_KEY_CRYPTOSUITE_MISMATCH otherwise).
+          example: eddsa-rdfc-2022
+        provisionSigningKey:
+          type: boolean
+          nullable: true
+          writeOnly: true
+          description: >-
+            Request-only. `true` asks this write to provision the configuration's own issuer signing key, VDX-managed, in the
+            issuer's KMS resource, with the algorithm `dataIntegrityCryptosuite` requires, and to bind it. Only for an `ldp_vc` or `vc`
+            configuration that supplies no `kmsResourceHandle`/`kmsKeyAlias` and is not DID-signed. Never stored or returned.
+          example: true
+        credentialDesignId:
+          type: string
+          nullable: true
+          description: >-
+            The credential design this configuration presents, pinned to its published version; returned from the stored pin.
+            On a write it rebinds the configuration to another design that binds this issuer/configuration, which is required
+            when several designs bind it (CONFIGURATION_PRESENTATION_AMBIGUOUS otherwise); a design that does not bind it is
+            refused (CONFIGURATION_DESIGN_NOT_BOUND). Credentials already issued are unaffected. Omitted on a write, the
+            configuration keeps the design it is pinned to.
+          example: 3f2b6c1e-4d5a-4f6b-9c8d-1e2f3a4b5c6d
         grants:
           $ref: '#/components/schemas/OfferGrantsSettings'
+        interactiveAuthorization:
+          $ref: '#/components/schemas/InteractiveAuthorizationSettings'
         cryptographicBindingMethodsSupported:
           type: array
           nullable: true
@@ -5078,6 +5814,14 @@ components:
         are optional. Omit resourceId when creating settings so the server assigns the immutable
         identity; an existing resourceId cannot be changed. Omitted fields stay unchanged.
       properties: *CredentialConfigurationSettingsProperties
+    CredentialConfigurationSettingsReplace:
+      type: object
+      description: >
+        Replacement credential-configuration settings. The `credential_configuration_id` is taken
+        from the request path. Omit resourceId: the server assigns the immutable identity on the
+        first write and keeps the stored one on later replacements. A supplied resourceId must equal
+        the stored value.
+      properties: *CredentialConfigurationSettingsProperties
     CredentialConfigurationSettingsView:
       type: object
       description: >
@@ -5108,8 +5852,16 @@ components:
           $ref: '#/components/schemas/StringConfigField'
         credentialDefinitionTypes:
           $ref: '#/components/schemas/StringListConfigField'
+        credentialDefinitionContexts:
+          $ref: '#/components/schemas/StringListConfigField'
+        dataIntegrityCryptosuite:
+          $ref: '#/components/schemas/StringConfigField'
+        credentialDesignId:
+          $ref: '#/components/schemas/StringConfigField'
         grants:
           $ref: '#/components/schemas/OfferGrantsSettingsView'
+        interactiveAuthorization:
+          $ref: '#/components/schemas/InteractiveAuthorizationSettingsView'
         cryptographicBindingMethodsSupported:
           $ref: '#/components/schemas/StringListConfigField'
         credentialSigningAlgValuesSupported:
@@ -5359,7 +6111,7 @@ components:
     Oid4vpRequestObjectSigningMode:
       type: string
       description: Request-object signing binding mode supported by the OID4VP verifier runtime.
-      enum: [did:jwk, did:web, did:webvh, did:key, x509_san_dns, x509_hash]
+      enum: [did:jwk, did:web, did:webvh, did:key, x509_san_dns, x509_hash, openid_federation]
       example: did:web
     Oid4vpVerifierRequestObjectSigningSettings:
       type: object
@@ -5384,8 +6136,11 @@ components:
             Identifier Prefix (§5.9.3): `decentralized_identifier:` for the DID
             modes (e.g. `decentralized_identifier:did:web:…`), and
             `x509_san_dns:` / `x509_hash:` for the X.509 modes (client_id = the
-            leaf certificate's SAN dNSName / its SHA-256 hash respectively). A
-            bare `did` is not accepted; the method is required.
+            leaf certificate's SAN dNSName / its SHA-256 hash respectively).
+            `openid_federation` emits `openid_federation:` followed by
+            `federationEntityIdentifier`; wallets then take the verifier's metadata
+            from its OpenID Federation Trust Chain. A bare `did` is not accepted;
+            the method is required.
           example: did:web
         kmsResourceHandle:
           type: string
@@ -5432,6 +6187,17 @@ components:
           nullable: true
           description: Verification method fragment used to build the method id when applicable.
           example: request-object
+        federationEntityIdentifier:
+          type: string
+          format: uri
+          nullable: true
+          description: >-
+            The verifier's OpenID Federation Entity Identifier, required for the
+            `openid_federation` mode. It must equal the Entity Identifier of the
+            federation entity the verifier is bound to; the request objects are
+            signed with this verifier's own request-object key, which its
+            federation metadata publishes.
+          example: https://verify.acme.example/oid4vp/hr
       example:
         enabled: true
         mode: did:web
@@ -5467,6 +6233,8 @@ components:
         verificationMethodId:
           $ref: '#/components/schemas/StringConfigField'
         verificationMethodFragment:
+          $ref: '#/components/schemas/StringConfigField'
+        federationEntityIdentifier:
           $ref: '#/components/schemas/StringConfigField'
       example:
         enabled: { value: true, source: tenant }
@@ -5554,14 +6322,6 @@ components:
           type: string
           nullable: true
           description: Optional RFC 8707 resource indicator requested by the testing console.
-        allowTrustAnchorManagement:
-          type: boolean
-          nullable: true
-          description: Allow testing-console users to add DID, issuer-key, and X.509 anchors to selected domains.
-        allowTrustDomainDisable:
-          type: boolean
-          nullable: true
-          description: Allow testing-console users to disable or re-enable selected trust domains.
       example:
         displayName: Acme Workforce Verifier Playground
         themeApplicationId: oid4vp-verifier:workforce:testing
@@ -5589,10 +6349,6 @@ components:
           $ref: '#/components/schemas/StringConfigField'
         resource:
           $ref: '#/components/schemas/StringConfigField'
-        allowTrustAnchorManagement:
-          $ref: '#/components/schemas/BooleanConfigField'
-        allowTrustDomainDisable:
-          $ref: '#/components/schemas/BooleanConfigField'
         publicBaseUrl:
           type: string
           format: uri
@@ -6016,7 +6772,7 @@ components:
         So a binding constrains the WALLET, never the instance. Deleting an issuer or verifier that
         no wallet binds is unaffected by anything here; the `409` fires only where a wallet would
         be left pointing at something that no longer exists.
-      required: [tenantId, partyId, slug, displayName, edition, enabled, managementMode, capability]
+      required: [tenantId, partyId, slug, displayName, edition, enabled, managementMode, capability, onboarding, onboardingReadiness]
       properties:
         tenantId:
           type: string
@@ -6070,8 +6826,38 @@ components:
           example: https://acme.example/wallets/partners
         bindingCounts:
           $ref: '#/components/schemas/BusinessWalletBindingCounts'
+        onboarding:
+          allOf:
+            - $ref: '#/components/schemas/BusinessWalletOnboardingSettings'
+          readOnly: true
+          description: >
+            Effective onboarding settings of this wallet. A wallet that never stored onboarding
+            settings reads as `eligibilitySources: [MEMBERSHIP]`. Responses always include
+            `emailDomains` (normalized, `[]` when none). Changed through the onboarding
+            settings operations, not through the wallet descriptor.
+        onboardingReadiness:
+          allOf:
+            - $ref: '#/components/schemas/BusinessWalletOnboardingReadiness'
+          readOnly: true
+          description: Whether users can onboard to this wallet now, and what an administrator must fix when they cannot.
+        integrity:
+          $ref: '#/components/schemas/BusinessWalletIntegrity'
+        integrityProblems:
+          type: array
+          readOnly: true
+          description: >
+            What could not be read for an `INCOMPLETE` wallet. Empty for a `COMPLETE` one.
+          items:
+            $ref: '#/components/schemas/BusinessWalletIntegrityProblem'
         holder:
           $ref: '#/components/schemas/BusinessWalletHolderSection'
+        mobileAccessEnabled:
+          type: boolean
+          readOnly: true
+          description: >
+            The wallet's mobile access switch (business conduits). On unless an administrator switched
+            it off; it has an effect only where the licence includes mobile access. Changed through
+            the mobile access operation.
         system:
           type: boolean
           default: false
@@ -6111,9 +6897,182 @@ components:
           issuers: 2
           verifiers: 1
           authorizationServers: 1
+        onboarding:
+          eligibilitySources: [MEMBERSHIP]
+          emailDomains: []
+        onboardingReadiness:
+          ready: true
+          reasons: []
         system: false
         createdAt: '2026-08-14T10:05:00Z'
         updatedAt: '2026-08-14T10:05:00Z'
+
+    BusinessWalletIntegrity:
+      type: string
+      enum: [COMPLETE, INCOMPLETE]
+      readOnly: true
+      description: >
+        `COMPLETE` when every part of the wallet could be read. `INCOMPLETE` when the wallet record
+        exists but a part of it could not be read; `integrityProblems` says which. An incomplete
+        wallet is still listed, so it never disappears from the console, and the members that
+        depend on the missing part carry their documented defaults (for example `enabled: true`
+        and `edition: standard` when the wallet's configuration could not be read). Absent from
+        servers that predate this member, which means `COMPLETE`.
+    BusinessWalletIntegrityProblemCode:
+      type: string
+      enum: [SERVER_PARTY_MISSING, CONFIG_BINDING_MISSING, CONFIG_UNREADABLE, READ_FAILED]
+      description: >
+        `SERVER_PARTY_MISSING`: the wallet's server record is gone, so its management and runtime
+        modes are unknown. `CONFIG_BINDING_MISSING`: the wallet has no `wallets.<slug>` binding,
+        so it has no slug, route or configuration; it is listed under its party id.
+        `CONFIG_UNREADABLE`: the wallet's `wallets.<slug>.*` configuration could not be read.
+        `READ_FAILED`: another part of the wallet (its bindings, onboarding or organization) could
+        not be read.
+    BusinessWalletIntegrityProblem:
+      type: object
+      required: [code]
+      properties:
+        code:
+          $ref: '#/components/schemas/BusinessWalletIntegrityProblemCode'
+        message:
+          type: string
+          nullable: true
+          description: The underlying error, for the administrator. Not stable; do not parse it.
+    BusinessWalletIntegrityFindingCode:
+      type: string
+      enum:
+        - ORPHANED_WALLET_CONFIG
+        - WALLET_INCOMPLETE
+        - HOLDER_ENABLED_WITHOUT_UNIT
+        - HOLDER_ACCOUNT_NOT_THIS_WALLET
+        - HOLDER_UNIT_SHARED
+        - HOLDER_UNIT_NOT_FOUND
+        - HOLDER_UNIT_NOT_LIVE
+        - HOLDER_UNIT_NOT_BACKEND
+        - HOLDER_UNIT_NOT_SHARED
+        - HOLDER_UNIT_NOT_OPERATIONAL
+      description: >
+        `ORPHANED_WALLET_CONFIG`: tenant configuration under `wallets.<slug>.` with no business
+        wallet of that slug, typically left behind by an interrupted delete or create. When it
+        names a holder unit (`walletUnitId`), that unit's account is no live business wallet.
+        Repairable by removing the configuration. `WALLET_INCOMPLETE`: the wallet is listed as
+        `INCOMPLETE`; `problems` says why. `HOLDER_ENABLED_WITHOUT_UNIT`: the holder role is on
+        but the wallet names no holder unit or account, so no holder ceremony can run.
+        `HOLDER_ACCOUNT_NOT_THIS_WALLET`: the holder section names an account that is not this
+        wallet's own party, so the unit belongs to another (possibly deleted) wallet.
+        `HOLDER_UNIT_SHARED`: more than one wallet names the same holder unit (`otherSlugs`).
+        The `HOLDER_UNIT_*` codes below come from the wallet-unit service and are reported only for
+        wallets with the holder role on; each carries `unitLifecycleState`, `unitResidence` and
+        `unitSharing` when the unit exists. `HOLDER_UNIT_NOT_FOUND`: the named unit does not exist.
+        `HOLDER_UNIT_NOT_LIVE`: the unit is `REVOKED`, `FACTORY_RESET` or `UNINSTALLED`.
+        `HOLDER_UNIT_NOT_BACKEND`: the unit resides on a device (`LOCAL`), not in the backend
+        wallet-unit service. `HOLDER_UNIT_NOT_SHARED`: the unit is a single-holder unit, so no
+        operator can join it. `HOLDER_UNIT_NOT_OPERATIONAL`: the unit is still `INSTALLED`, so its
+        registration or content key was never completed. Each is repaired by disabling and enabling
+        the holder role, which installs a fresh unit.
+    BusinessWalletIntegrityRepair:
+      type: string
+      enum: [REMOVE_ORPHANED_CONFIG, NONE]
+      description: >
+        `REMOVE_ORPHANED_CONFIG`: the finding is repaired by removing the orphaned configuration.
+        `NONE`: the report offers no repair; an administrator fixes the wallet itself (for example
+        by enabling the holder role again, or by deleting the wallet).
+    BusinessWalletIntegrityFinding:
+      type: object
+      required: [code, slug, repair]
+      properties:
+        code:
+          $ref: '#/components/schemas/BusinessWalletIntegrityFindingCode'
+        slug:
+          type: string
+          description: >
+            The wallet slug, or the slug segment of the orphaned configuration. A wallet without a
+            config binding is named by its party id.
+        partyId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The wallet's party id; null for orphaned configuration, which has no wallet.
+        configKeyCount:
+          type: integer
+          nullable: true
+          description: For `ORPHANED_WALLET_CONFIG`, how many configuration keys a removal deletes.
+        walletUnitId:
+          type: string
+          nullable: true
+          description: The holder unit the configuration names, if any.
+        walletAccountId:
+          type: string
+          nullable: true
+          description: The holder account the configuration names, if any.
+        otherSlugs:
+          type: array
+          description: For `HOLDER_UNIT_SHARED`, the other wallets that name the same unit.
+          items:
+            type: string
+        problems:
+          type: array
+          description: For `WALLET_INCOMPLETE`, what could not be read.
+          items:
+            $ref: '#/components/schemas/BusinessWalletIntegrityProblem'
+        repair:
+          $ref: '#/components/schemas/BusinessWalletIntegrityRepair'
+        unitLifecycleState:
+          type: string
+          nullable: true
+          description: >
+            For the `HOLDER_UNIT_*` findings, the unit's lifecycle state: `INSTALLED`, `OPERATIONAL`,
+            `VALID`, `REVOKED`, `FACTORY_RESET` or `UNINSTALLED`.
+        unitResidence:
+          type: string
+          nullable: true
+          description: For the `HOLDER_UNIT_*` findings, `LOCAL` or `BACKEND`.
+        unitSharing:
+          type: string
+          nullable: true
+          description: For the `HOLDER_UNIT_*` findings, `SINGLE_HOLDER` or `SHARED`.
+    BusinessWalletIntegrityReport:
+      type: object
+      required: [tenantId, checkedAt, walletCount, findings, unitLivenessVerified]
+      properties:
+        tenantId:
+          type: string
+        checkedAt:
+          type: string
+          format: date-time
+        walletCount:
+          type: integer
+          description: How many business wallet records the check read.
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/BusinessWalletIntegrityFinding'
+        unitLivenessVerified:
+          type: boolean
+          description: >
+            True when the holder unit of every wallet with the holder role on was looked up in the
+            wallet-unit service, so the `HOLDER_UNIT_*` findings are complete. False when the
+            deployment has no wallet-unit runtime or a lookup failed; the findings from the wallet
+            records and their `wallets.<slug>.*` configuration stand either way.
+    RemoveOrphanedBusinessWalletConfigResult:
+      type: object
+      required: [slug, removedConfigKeys]
+      properties:
+        slug:
+          type: string
+        removedConfigKeys:
+          type: integer
+          description: How many configuration keys were deleted.
+
+    BusinessWalletHolderInteractionAdmission:
+      type: string
+      enum: [ordinary, process-bound]
+      description: >
+        How the wallet's holder unit admits an interaction launch. `ordinary` admits an interaction
+        that carries no process binding. `process-bound` admits an interaction only through a
+        configured process. There is no default: the holder enable request states it, and a wallet
+        that never stated one refuses interaction launches until it does.
+      example: ordinary
 
     BusinessWalletHolderSection:
       type: object
@@ -6158,6 +7117,14 @@ components:
             custody identifier of the same class as `walletUnitId`, so a browser client never
             receives it and a server-side consumer substitutes it on the client's behalf.
           example: activation:wu-3f8a1c
+        interactionAdmission:
+          allOf:
+            - $ref: '#/components/schemas/BusinessWalletHolderInteractionAdmission'
+          description: >
+            How the holder unit admits an interaction launch for this wallet, stored under
+            `wallets.<slug>.holder.interaction-admission`. Written by the holder enable request.
+            Absent on a wallet that never stated one, and such a wallet refuses interaction
+            launches until enablement is repeated with a value.
         rpPolicy:
           allOf:
             - $ref: './wallet-unit-components.yml#/components/schemas/WebAuthnRpPolicy'
@@ -6189,12 +7156,233 @@ components:
         walletUnitId: wu-3f8a1c
         walletAccountId: 4c1d9e2f-7b3a-4d58-8e6f-0a1b2c3d4e5f
         activationKeyRef: activation:wu-3f8a1c
+        interactionAdmission: ordinary
         rpPolicy:
           rpId: acme.example
           allowedOrigins: [https://acme.example]
           userVerification: required
           backupStatePolicy: ALLOW_ANY
           challengeTtlSeconds: 300
+
+    EnableBusinessWalletHolderRequest:
+      type: object
+      additionalProperties: false
+      description: >
+        Request to enable the holder role on a business wallet. The relying-party policy and the
+        interaction admission are required. The policy is never derived from the wallet's origin and
+        the admission has no default.
+      required: [rpPolicy, interactionAdmission]
+      properties:
+        interactionAdmission:
+          allOf:
+            - $ref: '#/components/schemas/BusinessWalletHolderInteractionAdmission'
+          description: >
+            How the wallet's holder unit admits an interaction launch, stored under
+            `wallets.<slug>.holder.interaction-admission`. `ordinary` admits an interaction that
+            carries no process binding and `process-bound` admits one only through a configured
+            process.
+        rpPolicy:
+          allOf:
+            - $ref: './wallet-unit-components.yml#/components/schemas/WebAuthnRpPolicy'
+          description: >
+            Relying-party policy the wallet unit's passkey ceremonies for this wallet are verified
+            against. `rpId` and a non-empty `allowedOrigins` are required; the other members take the
+            wallet-unit contract's defaults when omitted. The spellings are the wallet-unit ones,
+            including the upper-case `backupStatePolicy` values.
+      example:
+        interactionAdmission: ordinary
+        rpPolicy:
+          rpId: acme.example
+          allowedOrigins: [https://acme.example]
+          userVerification: required
+          backupStatePolicy: ALLOW_ANY
+
+    EnableBusinessWalletHolderResult:
+      type: object
+      description: Custody linkage of a wallet whose holder role is enabled.
+      required: [slug, walletUnitId, walletAccountId, activationKeyRef, installed]
+      properties:
+        slug:
+          type: string
+          description: Slug of the business wallet.
+          example: partners
+        walletUnitId:
+          type: string
+          description: Identifier of the wallet unit that provides holder custody for this wallet.
+          example: 5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+        walletAccountId:
+          type: string
+          description: Identifier of the wallet account the unit is enrolled under, which is the wallet's own software party.
+          example: 2a19c4d5-7e3b-4f10-8c5a-9b0d1e2f3a44
+        activationKeyRef:
+          type: string
+          description: Reference to the wallet unit's activation key. Reported to the provisioning caller only; it is a custody identifier.
+          example: activation:5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+        installed:
+          type: boolean
+          description: True when this call installed the wallet unit, false when the stored linkage was returned unchanged.
+          example: true
+
+    BusinessWalletHolderDisablement:
+      type: object
+      description: What a holder disable did.
+      required: [slug, disabled, unitFound, revokedMembers, revokedRegistrations, removedConfigKeys]
+      properties:
+        slug:
+          type: string
+          description: Slug of the business wallet.
+          example: partners
+        walletUnitId:
+          type: string
+          nullable: true
+          description: The holder unit the removed section named, if any.
+          example: 5d0e6a3c-2b7f-4a91-8c3d-1e2f3a4b5c6d
+        disabled:
+          type: boolean
+          description: False when the wallet had no holder section left, so nothing changed.
+          example: true
+        unitFound:
+          type: boolean
+          description: >
+            False when the section named no unit, a unit the wallet-unit service does not know, or a
+            unit of another account; the section is removed either way.
+          example: true
+        revokedMembers:
+          type: integer
+          description: Members of the unit this call revoked.
+          example: 2
+        revokedRegistrations:
+          type: integer
+          description: Managed registrations on the unit this call revoked, each with its app registrations.
+          example: 3
+        removedConfigKeys:
+          type: integer
+          description: The `wallets.<slug>.holder.*` and `features.holder-enabled` rows this call deleted.
+          example: 13
+
+    BeginBusinessWalletHolderPasskeyRegistrationRequest:
+      type: object
+      additionalProperties: false
+      description: Starts the calling operator's passkey registration on the wallet's holder unit.
+      required: [origin]
+      properties:
+        origin:
+          type: string
+          description: Origin of the page that runs the ceremony. Must be one of the holder policy's allowed origins.
+          example: https://acme.example
+        displayName:
+          type: string
+          description: Display name the authenticator shows for the credential.
+          example: Wallet operator
+
+    BusinessWalletHolderPasskeyRegistrationOptions:
+      type: object
+      description: What `navigator.credentials.create()` needs to create the operator's passkey.
+      required: [challengeId, challenge, rpId, rpName, allowedOrigins, userVerification, attestationPolicy, allowedTransports, level3PrfEnabled, expiresAt, publicKey]
+      properties:
+        publicKey:
+          $ref: './wallet-unit-components.yml#/components/schemas/PublicKeyCredentialCreationOptionsJSON'
+        challengeId:
+          type: string
+          description: Identifier of the registration challenge. Sent back on finish.
+          example: 8c1d2e3f-4a5b-4c6d-9e7f-0a1b2c3d4e5f
+        challenge:
+          type: string
+          description: The WebAuthn challenge, base64url-encoded.
+          example: x1Y2z3A4b5C6d7E8f9G0h1I2j3K4l5M6n7O8p9Q0r1S
+        rpId:
+          type: string
+          description: Relying-party id the credential is scoped to.
+          example: acme.example
+        rpName:
+          type: string
+          description: Relying-party name shown by the authenticator.
+          example: acme.example
+        allowedOrigins:
+          type: array
+          items:
+            type: string
+          description: Origins the ceremony may run on.
+          example: [https://acme.example]
+        userVerification:
+          type: string
+          description: WebAuthn user verification requirement.
+          example: required
+        attestationPolicy:
+          type: string
+          description: WebAuthn attestation conveyance preference.
+          example: none
+        allowedTransports:
+          type: array
+          items:
+            type: string
+          description: Authenticator transports the policy accepts. Empty accepts any.
+          example: []
+        level3PrfEnabled:
+          type: boolean
+          description: Whether the ceremony requests the PRF extension.
+          example: false
+        expiresAt:
+          type: string
+          format: date-time
+          description: When the challenge expires.
+          example: '2026-10-06T12:05:00Z'
+        userHandle:
+          type: string
+          description: UTF-8 value to pass as `user.id`. It is the operator's identity id.
+          example: 3f8a9d2e-6b1c-4e5f-9a7d-2c4b6e8f0a1d
+
+    FinishBusinessWalletHolderPasskeyRegistrationRequest:
+      type: object
+      additionalProperties: false
+      description: The attestation the browser returned, base64url-encoded as WebAuthn produces it.
+      required: [challengeId, credentialId, attestationObject, clientDataJson, origin]
+      properties:
+        challengeId:
+          type: string
+          description: Identifier of the challenge the begin operation returned.
+          example: 8c1d2e3f-4a5b-4c6d-9e7f-0a1b2c3d4e5f
+        credentialId:
+          type: string
+          description: The credential's raw id, base64url-encoded.
+          example: Qm9sZENyZWRlbnRpYWxJZA
+        attestationObject:
+          type: string
+          description: The authenticator's attestation object, base64url-encoded.
+          example: o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YQ
+        clientDataJson:
+          type: string
+          description: The client data JSON, base64url-encoded.
+          example: eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIn0
+        origin:
+          type: string
+          description: Origin of the page that ran the ceremony.
+          example: https://acme.example
+        transports:
+          type: array
+          items:
+            type: string
+          description: Transports the authenticator reported.
+          example: [internal]
+
+    BusinessWalletHolderPasskeyCredential:
+      type: object
+      description: A stored holder operator passkey.
+      required: [credentialId, identityId, enrolledAt]
+      properties:
+        credentialId:
+          type: string
+          description: The credential's raw id, base64url-encoded.
+          example: Qm9sZENyZWRlbnRpYWxJZA
+        identityId:
+          type: string
+          description: Identity of the operator who owns the passkey.
+          example: 3f8a9d2e-6b1c-4e5f-9a7d-2c4b6e8f0a1d
+        enrolledAt:
+          type: string
+          format: date-time
+          description: When the passkey was stored.
+          example: '2026-10-06T12:01:00Z'
 
     CreateBusinessWalletRequest:
       type: object
@@ -6234,6 +7422,14 @@ components:
           nullable: true
           description: Optional route prefix. When omitted the command derives `/wallets/<slug>`.
           example: /wallets/partners
+        onboarding:
+          allOf:
+            - $ref: '#/components/schemas/BusinessWalletOnboardingSettings'
+          description: >
+            Onboarding settings to store with the new wallet. When omitted, the hosting service's
+            configured default applies (`business-wallet.onboarding.default-eligibility-sources`,
+            `membership` unless configured otherwise) and is written into the wallet, so a later
+            change of that default never changes existing wallets.
       example:
         slug: partners
         displayName: Acme Partner Wallet
@@ -6242,6 +7438,8 @@ components:
         managementMode: MANAGED
         runtimeMode: VDX_MANAGED
         pathPrefix: /wallets/partners
+        onboarding:
+          eligibilitySources: [MEMBERSHIP]
 
     UpdateBusinessWalletRequest:
       type: object
@@ -6308,11 +7506,6 @@ components:
       type: object
       description: Write shape for the business wallet branding section, stored under `wallets.<slug>.branding.*`.
       properties:
-        themeApplicationId:
-          type: string
-          nullable: true
-          description: Theme application id resolved by the theming engine for this wallet shell.
-          example: business-wallet:partners:production
         logoUrl:
           type: string
           format: uri
@@ -6338,7 +7531,6 @@ components:
           description: BCP 47 locale used before the visitor picks one. Must be present in `locales`.
           example: en-US
       example:
-        themeApplicationId: business-wallet:partners:production
         logoUrl: https://cdn.acme.example/partner-wallet-logo.svg
         supportUrl: https://acme.example/support
         locales: [en-US, nl-NL]
@@ -6348,8 +7540,6 @@ components:
       type: object
       description: Effective business wallet branding settings with source markers.
       properties:
-        themeApplicationId:
-          $ref: '#/components/schemas/StringConfigField'
         logoUrl:
           $ref: '#/components/schemas/StringConfigField'
         supportUrl:
@@ -6359,7 +7549,6 @@ components:
         defaultLocale:
           $ref: '#/components/schemas/StringConfigField'
       example:
-        themeApplicationId: { value: 'business-wallet:partners:production', source: tenant }
         logoUrl: { value: https://cdn.acme.example/partner-wallet-logo.svg, source: tenant }
         supportUrl: { value: https://acme.example/support, source: tenant }
         locales: { value: [en-US, nl-NL], source: tenant }
@@ -6659,6 +7848,186 @@ components:
         defaultAuthorizationServerId: { value: 996d5f68-8836-4af1-b6da-1330b42a2805, source: tenant }
         sessionTtlSeconds: { value: 3600, source: default }
         federatedAuthorizationServersAllowed: { value: false, source: default }
+
+    BusinessWalletEligibilitySource:
+      type: string
+      description: >
+        One route by which a user becomes eligible for a professional wallet offer for this
+        business wallet. `EMAIL_DOMAIN` admits a user whose verified account email has one of the
+        `emailDomains`. Later releases add values (`INVITATION`); clients must tolerate values they
+        do not know and render them as an unknown source instead of failing, and the server only
+        ever stores values it can enforce.
+      enum: [MEMBERSHIP, ORGANIZATION_RELATIONSHIP, EMAIL_DOMAIN]
+      example: MEMBERSHIP
+    BusinessWalletOnboardingSettings:
+      type: object
+      description: Who may onboard a professional wallet to a business wallet.
+      required: [eligibilitySources]
+      properties:
+        eligibilitySources:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BusinessWalletEligibilitySource'
+          description: >
+            Which routes make a user eligible for a professional wallet offer for this business
+            wallet. Empty means nobody can onboard. `MEMBERSHIP` admits identities that an
+            administrator added as members (pending or active); `ORGANIZATION_RELATIONSHIP` admits
+            identities with a verified, active employment or membership relationship to
+            `organizationId`.
+        organizationId:
+          type: string
+          format: uuid
+          nullable: true
+          description: >
+            The organization party that owns this business wallet. Required when
+            `eligibilitySources` contains `ORGANIZATION_RELATIONSHIP`. Must be an organization of the
+            same tenant that is not deleted.
+          example: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+        emailDomains:
+          type: array
+          maxItems: 100
+          uniqueItems: true
+          default: []
+          items:
+            type: string
+            minLength: 3
+            maxLength: 253
+            example: companya.com
+          description: >
+            Email domains whose verified account emails may onboard to this business wallet when
+            `eligibilitySources` contains `EMAIL_DOMAIN`. Matched case-insensitively and exactly: a
+            subdomain must be listed on its own. ASCII only; give internationalized domains in their
+            punycode form. Returned normalized (lowercase, no trailing dot). Required non-empty when
+            `EMAIL_DOMAIN` is enabled. Public mail-provider domains are refused.
+      example:
+        eligibilitySources: [ORGANIZATION_RELATIONSHIP]
+        organizationId: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+    BusinessWalletOnboardingReadinessReason:
+      type: string
+      description: >
+        One thing an administrator must fix before users can onboard to this wallet. Later releases
+        may add values; clients render a value they do not know generically.
+      enum: [WALLET_DISABLED, NO_ELIGIBILITY_SOURCE, ORGANIZATION_MISSING, NO_AUTHORIZATION_SERVER]
+      example: NO_AUTHORIZATION_SERVER
+    BusinessWalletOnboardingReadiness:
+      type: object
+      readOnly: true
+      description: Whether users can onboard to a business wallet now, with the reasons when they cannot.
+      required: [ready, reasons]
+      properties:
+        ready:
+          type: boolean
+          description: True when users can onboard to this wallet now. Equivalent to `reasons` being empty.
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/BusinessWalletOnboardingReadinessReason'
+          description: >
+            Empty when ready. `NO_AUTHORIZATION_SERVER` mirrors the public bootstrap rule that a
+            wallet without an enabled authorization-server binding cannot be used.
+            `ORGANIZATION_MISSING` means `ORGANIZATION_RELATIONSHIP` is enabled but `organizationId`
+            is unset or no longer names an organization of this tenant.
+      example:
+        ready: false
+        reasons: [NO_AUTHORIZATION_SERVER]
+    BusinessWalletOnboardingSettingsView:
+      description: Effective onboarding settings of a business wallet with the owning organization's display name and readiness.
+      allOf:
+        - $ref: '#/components/schemas/BusinessWalletOnboardingSettings'
+        - type: object
+          required: [emailDomains, readiness]
+          properties:
+            emailDomains:
+              type: array
+              maxItems: 100
+              items:
+                type: string
+                minLength: 3
+                maxLength: 253
+              description: Always present in responses, normalized and in stored order (`[]` when none). See `BusinessWalletOnboardingSettings.emailDomains`.
+            organizationDisplayName:
+              type: string
+              nullable: true
+              readOnly: true
+              description: Display name of the owning organization party, for display. Null when `organizationId` is unset or names no organization of this tenant.
+              example: Acme B.V.
+            readiness:
+              $ref: '#/components/schemas/BusinessWalletOnboardingReadiness'
+      example:
+        eligibilitySources: [MEMBERSHIP, ORGANIZATION_RELATIONSHIP]
+        organizationId: 0b6f3a52-6f0e-4c1b-9a8e-2d1c3b4a5f60
+        emailDomains: []
+        organizationDisplayName: Acme B.V.
+        readiness: { ready: true, reasons: [] }
+
+    # ---- Business wallet invitations ------------------------------------------
+    # Email invitations for professional wallet onboarding. The token exists only in the email
+    # and never appears in a response or URL.
+
+    CreateBusinessWalletInvitationRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 320
+          description: The address to invite. Stored and matched case-insensitively after trimming.
+          example: invitee@companya.com
+
+    BusinessWalletInvitationStatus:
+      type: string
+      enum: [PENDING, REDEEMED, EXPIRED, REVOKED, DELIVERY_FAILED]
+      description: Business status of an invitation. Clients must tolerate values they do not know.
+
+    BusinessWalletInvitation:
+      type: object
+      required: [id, email, status, deliveryState, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+          description: Invitation id.
+          example: inv-0b6f3a52
+        email:
+          type: string
+          description: The invited address, normalized (trimmed, lowercase).
+          example: invitee@companya.com
+        status:
+          $ref: '#/components/schemas/BusinessWalletInvitationStatus'
+        deliveryState:
+          type: string
+          enum: [PENDING, QUEUED, SENT, DELIVERED, BOUNCED, FAILED, NOT_REQUESTED]
+          description: Last known email delivery state (same values as the invitation API; mirrors invitation-components `deliveryState`).
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        redeemedAt:
+          type: string
+          format: date-time
+          description: The invitation service records this status as CLAIMED; the admin API reports it as REDEEMED with `redeemedAt`.
+        revokedAt:
+          type: string
+          format: date-time
+        replacesInvitationId:
+          type: string
+          description: Set on an invitation created by resend.
+
+    PageOfBusinessWalletInvitation:
+      type: object
+      description: A page of business wallet invitations.
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BusinessWalletInvitation'
+        page:
+          $ref: '#/components/schemas/PlatformConfigPageMeta'
 
     # ---- Business wallet bindings --------------------------------------------
     # Binding rows are the n-to-m join between one wallet and the issuer, verifier, and
@@ -7036,8 +8405,11 @@ components:
 
     BusinessWalletRole:
       type: string
-      description: A role granted only within the addressed business wallet.
-      enum: [admin, issuer, verifier, holder]
+      description: >-
+        A role granted only within the addressed business wallet. `credential.delete` is a
+        permission rather than a function: it lets a holder member delete the business wallet's
+        cards. Administrators hold it without it being granted.
+      enum: [admin, issuer, verifier, holder, credential.delete]
 
     BusinessWalletMembership:
       type: object
@@ -7071,6 +8443,13 @@ components:
         updatedAt:
           type: string
           format: date-time
+        joinedVia:
+          type: string
+          enum: [ADMIN, INVITATION, EMAIL_DOMAIN, ORGANIZATION_RELATIONSHIP]
+          description: How the membership came about. Absent for memberships created before this field existed; there is no backfill.
+        invitationId:
+          type: string
+          description: Id of the accepted invitation. Present only when `joinedVia` is `INVITATION`.
       example:
         identityId: 5de7c2cf-53e4-4be7-97a9-3e1eef873881
         displayName: Alice Operator
@@ -7148,6 +8527,27 @@ components:
           type: boolean
         exposureMode:
           $ref: '#/components/schemas/DeveloperToolExposureMode'
+
+    TenantWorkflowWorker:
+      type: object
+      additionalProperties: false
+      required: [identityId, partyId, licensed]
+      description: A tenant's workflow worker, as the platform provisioned it. No route writes it.
+      properties:
+        identityId:
+          type: string
+          format: uuid
+          readOnly: true
+          description: Workload identity the worker runs as.
+        partyId:
+          type: string
+          format: uuid
+          readOnly: true
+          description: Software party the worker identity represents.
+        licensed:
+          type: boolean
+          readOnly: true
+          description: Whether the tenant's licence currently lets the worker run workflows.
 
     DeveloperConsoleConfig:
       type: object

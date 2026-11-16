@@ -20,8 +20,8 @@ package com.sphereon.crypto.dataintegrity.eddsajcs2022
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
-import com.sphereon.crypto.core.KeyInfo
-import com.sphereon.crypto.core.KeyInfoType
+import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolution
+import com.sphereon.crypto.dataintegrity.resolution.isValidSignature
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.sign.SimpleSignatureService
 import com.sphereon.crypto.dataintegrity.cryptosuite.CryptosuiteVerification
@@ -35,6 +35,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.JsonObject
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * W3C VC-DI 1.0 + VC-DI-EDDSA `eddsa-jcs-2022` cryptosuite "Verify Proof"
@@ -88,9 +89,8 @@ class EddsaJcs2022Verifier(
             return Ok(failed(expected.message ?: "invalid Ed25519 verification key"))
         }
         val hashData = EddsaJcs2022Cryptosuite.hashData(unsecuredDocument, proof.copy(proofValue = ""))
-        val keyInfo = KeyInfo(key = key, kid = proof.verificationMethod)
         val valid =
-            runVerify(keyInfo, hashData, signatureOrFailure)
+            runVerify(resolution, proof.verificationMethod, hashData, signatureOrFailure)
                 ?: return Ok(failed("signature verification raised an unexpected exception"))
 
         return Ok(
@@ -123,16 +123,21 @@ class EddsaJcs2022Verifier(
         }
     }
 
+    /**
+     * External public material is verified in process; a managed key keeps the KMS signature command. Any failure of
+     * either path, including an authorization refusal of the KMS command, fails the proof closed, as in the RDFC suites.
+     */
     private suspend fun runVerify(
-        keyInfo: KeyInfoType<*>,
+        resolution: VerificationMethodResolution,
+        kid: String,
         hashData: ByteArray,
         signature: ByteArray
     ): Boolean? =
         try {
-            signatureService.isValidRawSignature(keyInfo, hashData, signature)
-        } catch (_: IllegalArgumentException) {
-            null
-        } catch (_: IllegalStateException) {
+            resolution.isValidSignature(signatureService, kid, "EdDSA", hashData, signature)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             null
         }
 

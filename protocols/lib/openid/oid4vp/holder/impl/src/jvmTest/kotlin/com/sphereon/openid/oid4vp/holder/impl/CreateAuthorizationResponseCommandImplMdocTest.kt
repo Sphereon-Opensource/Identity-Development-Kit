@@ -222,6 +222,7 @@ class CreateAuthorizationResponseCommandImplMdocTest {
                     issuerSignedCborCodec = IssuerSignedCborCodecImpl(),
                     deviceResponseCborCodec = DeviceResponseCborCodecImpl(),
                     mobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl(),
+                    coseSign1CborCodec = com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl(),
                 )
 
             // 1. The holder generates a device key it controls (PRIVATE: it retains the private

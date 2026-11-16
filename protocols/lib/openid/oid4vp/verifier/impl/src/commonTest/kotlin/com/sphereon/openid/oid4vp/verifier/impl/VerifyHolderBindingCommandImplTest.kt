@@ -185,22 +185,28 @@ class VerifyHolderBindingCommandImplTest {
         }
 
     @Test
-    fun `test W3C VC secured with SD-JWT dispatches to SD-JWT holder binding`() =
+    fun vcdm20SdJwtAndCoseHolderBindingIsRefusedByNameAndNeverVerifiedAsDcSdJwt() =
         runTest {
             val sdJwt = "eyJhbGciOiJFUzI1NiJ9.payload.signature~disc1~eyJhbGciOiJFUzI1NiJ9.kb.sig"
 
-            val args =
-                VerifyHolderBindingArgs(
-                    presentation = sdJwt,
-                    credentialFormat = CredentialFormat.W3C_VC_SD_JWT,
-                    expectedNonce = "nonce123",
-                    expectedAudience = "https://verifier.example.com",
-                )
+            for (format in listOf(CredentialFormat.W3C_VC_SD_JWT, CredentialFormat.VC_COSE)) {
+                val result =
+                    command.execute(
+                        VerifyHolderBindingArgs(
+                            presentation = sdJwt,
+                            credentialFormat = format,
+                            expectedNonce = "nonce123",
+                            expectedAudience = "https://verifier.example.com",
+                        ),
+                    )
 
-            val result = command.execute(args)
-
-            assertIs<Ok<*>>(result)
-            assertEquals("kb-jwt", result.value.bindingMethod)
+                assertIs<Err<*>>(result)
+                assertTrue(result.error.message.defaultMessage.contains(format.value), result.error.message.defaultMessage)
+                if (format == CredentialFormat.VC_COSE) {
+                    // A bare vc+cose credential has no holder proof; it is bound only through a vp+jwt.
+                    assertTrue(result.error.message.defaultMessage.contains("vp+jwt"), result.error.message.defaultMessage)
+                }
+            }
         }
 
     @Test
@@ -343,6 +349,63 @@ class VerifyHolderBindingCommandImplTest {
         assertEquals("https://verifier.example.com", handover.origin)
         assertEquals("nonce456", handover.nonce)
         assertTrue(handover.jwkThumbprint?.contentEquals(thumbprint) == true)
+    }
+
+    @Test
+    fun mdocInteractiveAuthorizationUsesTheChallengeEndpointHandover() = runTest {
+        var transcript: SessionTranscript? = null
+        val captureDeviceAuth = object : DeviceAuthValidation by AlwaysPassDeviceAuthValidation {
+            override suspend fun verifyDeviceAuth(
+                document: Document,
+                expectedSessionTranscript: SessionTranscript,
+            ): VerifySignatureResultType<CoseKeyType> {
+                transcript = expectedSessionTranscript
+                return AlwaysPassDeviceAuthValidation.verifyDeviceAuth(document, expectedSessionTranscript)
+            }
+        }
+        val command = commandForMdocResponse(
+            DeviceResponse(documents = arrayOf(testDocument(MDL_DOC_TYPE)), original = null),
+            deviceAuthValidation = captureDeviceAuth,
+        )
+        val args = mdocArgs().copy(
+            expectedAudience = "ia:https://issuer.example.com/iae",
+            clientId = "ia:https://issuer.example.com/iae",
+            responseUri = null,
+            responseMode = "ia_post",
+        )
+
+        val result = command.execute(args)
+
+        assertIs<Ok<*>>(result)
+        assertTrue(result.value.verified, result.value.errors.joinToString())
+        val handover = assertIs<com.sphereon.mdoc.transfer.reader.OID4VCIIAEHandover>(transcript?.handover)
+        assertEquals("https://issuer.example.com/iae", handover.challengeEndpoint)
+        assertEquals("nonce456", handover.nonce)
+        assertEquals(null, handover.jwkThumbprint)
+        assertEquals(null, transcript?.deviceEngagement)
+        assertEquals(null, transcript?.eReaderKey)
+    }
+
+    @Test
+    fun mdocInteractiveAuthorizationFailsClosedWithoutTheEndpointOrWithAMismatchedEncryptionKey() = runTest {
+        val command = commandForMdocResponse(DeviceResponse(documents = arrayOf(testDocument(MDL_DOC_TYPE)), original = null))
+        val args = mdocArgs().copy(
+            expectedAudience = "ia:https://issuer.example.com/iae",
+            clientId = "ia:https://issuer.example.com/iae",
+            responseUri = null,
+            responseMode = "ia_post",
+        )
+
+        val notIa = command.execute(args.copy(clientId = "x509_san_dns:issuer.example.com"))
+        val plainWithKey = command.execute(args.copy(verifierEncryptionJwkThumbprint = ByteArray(32)))
+        val encryptedWithoutKey = command.execute(args.copy(responseMode = "ia_post.jwt"))
+
+        for (failed in listOf(notIa, plainWithKey, encryptedWithoutKey)) {
+            assertIs<Ok<*>>(failed)
+            assertFalse(failed.value.verified)
+        }
+        assertTrue(notIa.value.errors.any { it.contains("challenge endpoint") })
+        assertTrue(plainWithKey.value.errors.any { it.contains("ia_post.jwt") })
     }
 
     @Test
@@ -738,7 +801,7 @@ class VerifyHolderBindingCommandImplTest {
         }
 
     @Test
-    fun `VCDM 2 JWT presentation uses the final jwt_vc_json-ld query format`() =
+    fun `VCDM 2 JWT presentation uses the final vc+jwt query format`() =
         runTest {
             val result = command.execute(
                 VerifyHolderBindingArgs(

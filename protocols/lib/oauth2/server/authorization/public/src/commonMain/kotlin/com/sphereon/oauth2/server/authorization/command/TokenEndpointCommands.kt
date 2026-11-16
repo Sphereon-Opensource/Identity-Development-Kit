@@ -341,9 +341,10 @@ data class TokenRequestData(
      */
     val grantType: GrantType,
     /**
-     * Client ID (from body or authentication)
+     * Client ID (from body or authentication); `null` when the request identifies no client, which only an
+     * anonymous OID4VCI 1.0 §6.1 pre-authorized code request may do. Grants that need a client refuse a missing one.
      */
-    val clientId: String,
+    val clientId: String?,
     /**
      * Client authentication config (extracted from headers/body)
      */

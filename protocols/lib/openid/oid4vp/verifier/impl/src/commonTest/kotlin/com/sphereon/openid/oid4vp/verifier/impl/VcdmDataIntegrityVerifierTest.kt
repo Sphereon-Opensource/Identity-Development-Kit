@@ -21,6 +21,7 @@ import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwaKeyType
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.openid.oid4vp.verifier.VcdmDataIntegrityVerificationArgs
+import com.sphereon.openid.oid4vp.verifier.AuthenticatedDataIntegrityProof
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -52,6 +53,16 @@ class VcdmDataIntegrityVerifierTest {
         )
 
         assertTrue(result.isOk)
+        assertEquals(
+            listOf(
+                AuthenticatedDataIntegrityProof(
+                    verificationMethod = verificationMethod,
+                    authenticatedController = issuerDid,
+                    proofPurpose = ProofPurpose.ASSERTION_METHOD,
+                ),
+            ),
+            result.value.authenticatedProofs,
+        )
     }
 
     @Test
@@ -301,6 +312,42 @@ class VcdmDataIntegrityVerifierTest {
         assertEquals(setOf(holderDid, "did:example:other"), result.value.authenticatedControllers)
     }
 
+    @Test
+    fun iaProofRequiresFullEndpointAndExactNonce() = runTest {
+        val fullDomain = "ia:https://issuer.example/oid4vci/as/authorization_challenge"
+        val expectedNonce = "fresh-nonce"
+        val vm = "$holderDid#authentication-key"
+        for ((domain, challenge, expected) in listOf(
+            Triple(fullDomain, expectedNonce, true),
+            Triple("ia:https://issuer.example", expectedNonce, false),
+            Triple("ia:https://issuer.example/other", expectedNonce, false),
+            Triple(fullDomain, "wrong-nonce", false),
+        )) {
+            val document = buildJsonObject {
+                putJsonArray("@context") { add(JsonPrimitive("https://www.w3.org/ns/credentials/v2")) }
+                putJsonArray("type") { add(JsonPrimitive("VerifiablePresentation")) }
+                put("holder", holderDid)
+                put("proof", authenticationProof(vm, domain, challenge))
+            }
+            val proof = DataIntegrityProof(
+                cryptosuite = "eddsa-jcs-2022", proofPurpose = ProofPurpose.AUTHENTICATION,
+                verificationMethod = vm, proofValue = "zsignature", domain = domain, challenge = challenge,
+            )
+            val verifier = VcdmDataIntegrityVerifierImpl(
+                facade = FakeDataIntegrityFacade(DataIntegrityVerificationResult(
+                    verified = true, verifiedDocument = JsonObject(document - "proof"), proofs = listOf(proof))),
+                verificationMethodResolver = FakeVerificationMethodResolver(
+                    controller = holderDid, purposes = setOf(ProofPurpose.AUTHENTICATION)),
+                cryptosuiteRegistry = AcceptingCryptosuiteRegistry,
+            )
+            val result = verifier.verify(VcdmDataIntegrityVerificationArgs(
+                document = document, expectedProofPurpose = ProofPurpose.AUTHENTICATION,
+                expectedDomain = fullDomain, expectedChallenge = expectedNonce,
+                requireDomainAndChallenge = true,
+            ))
+            assertEquals(expected, result.isOk, "domain=$domain challenge=$challenge")
+        }
+    }
     private fun authenticationProof(
         verificationMethod: String,
         domain: String,

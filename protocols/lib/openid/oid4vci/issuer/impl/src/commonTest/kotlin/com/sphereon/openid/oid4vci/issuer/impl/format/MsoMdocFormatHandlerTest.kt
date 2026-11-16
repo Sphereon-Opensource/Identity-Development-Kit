@@ -38,6 +38,51 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class MsoMdocFormatHandlerTest {
+    @Test
+    fun refusesAGovernedCredentialTransformerInsteadOfIgnoringIt() =
+        runTest {
+            val signer = NeverSigningIssuerCredentialSigner()
+            val handler =
+                MsoMdocFormatHandler(
+                    signer,
+                    object : com.sphereon.mdoc.data.device.IssuerSignedCborCodec {
+                        override fun encode(value: com.sphereon.mdoc.data.device.IssuerSigned) = error("unused")
+
+                        override fun decode(bytes: ByteArray) = error("unused")
+
+                        override fun decode(item: com.sphereon.cbor.CborItem<*>) = error("unused")
+                    },
+                    object : com.sphereon.mdoc.data.device.IssuerSignedItemCborCodec {
+                        override fun encode(value: com.sphereon.mdoc.data.device.IssuerSignedItem<Any>) = error("unused")
+
+                        override fun encodeItem(value: com.sphereon.mdoc.data.device.IssuerSignedItem<Any>) = error("unused")
+
+                        override fun decode(bytes: ByteArray) = error("unused")
+
+                        override fun decode(item: com.sphereon.cbor.CborItem<*>) = error("unused")
+                    },
+                )
+            val context =
+                com.sphereon.openid.oid4vci.issuer.format.IssuanceContext(
+                    subject = "did:example:holder123",
+                    clientId = "client-1",
+                    issuerIdentifier = "https://issuer.example.com",
+                    credentialConfigurationId = "mdoc-config",
+                    credentialConfiguration = makeConfig("mso_mdoc", doctype = "org.iso.18013.5.1.mDL"),
+                    holderBindingKey = null,
+                    attributes = mapOf("org.iso.18013.5.1.family_name" to JsonPrimitive("Doe")),
+                    signingKeyAlias = "issuer-signing-mdoc",
+                    governedCredentialTransformer = recordingGovernedTransformer { com.sphereon.core.api.Ok(it) },
+                )
+
+            val result = handler.issueCredential(makeRequest("mso_mdoc"), context)
+
+            assertTrue(result.isErr, "a transformer must not be silently ignored")
+            assertEquals("invalid_credential_configuration", result.error.code)
+            assertTrue(result.error.message.defaultMessage.contains("mso_mdoc"))
+            assertEquals(0, signer.attempts, "nothing is signed")
+        }
+
     private fun certificate(
         notBefore: Long,
         notAfter: Long,

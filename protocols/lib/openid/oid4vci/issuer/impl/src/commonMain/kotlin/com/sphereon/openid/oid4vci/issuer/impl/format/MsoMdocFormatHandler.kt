@@ -56,6 +56,11 @@ import com.sphereon.openid.oid4vci.common.model.signingAlgorithms
 import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
+import com.sphereon.openid.oid4vci.issuer.impl.signing.InSessionIssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerMdocSigningRequest
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSigningKey
+import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Provider
@@ -196,13 +201,27 @@ internal fun calculateMdocCertificateValidityWindow(
 @SingleIn(SessionScope::class)
 @ContributesIntoSet(SessionScope::class, binding = binding<CredentialFormatHandler>())
 class MsoMdocFormatHandler(
-    private val mdocSignService: MdocSignService,
-    private val kms: KeyManagerService,
+    private val signer: IssuerCredentialSigner,
     private val issuerSignedCborCodec: IssuerSignedCborCodec,
     private val issuerSignedItemCborCodec: IssuerSignedItemCborCodec,
     private val statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
 ) : CredentialFormatHandler {
+    /** Signs in the caller's own session with the given services; for composition outside a graph. */
+    constructor(
+        mdocSignService: MdocSignService,
+        kms: KeyManagerService,
+        issuerSignedCborCodec: IssuerSignedCborCodec,
+        issuerSignedItemCborCodec: IssuerSignedItemCborCodec,
+        statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
+    ) : this(
+        InSessionIssuerCredentialSigner.of(kms = kms, mdocSignService = mdocSignService),
+        issuerSignedCborCodec,
+        issuerSignedItemCborCodec,
+        statusEnricherProvider,
+    )
+
     override val supportedFormat: String = CredentialFormat.MSO_MDOC.value
+    override val mayDefer: Boolean = false
 
     override suspend fun canHandle(
         request: CredentialRequest,
@@ -214,6 +233,8 @@ class MsoMdocFormatHandler(
         request: CredentialRequest,
         context: IssuanceContext,
     ): IdkResult<CredentialEnvelope, IdkError> {
+        refusePreparedCredential(context, supportedFormat)?.let { return Err(it) }
+        refuseGovernedCredentialTransformer(context, supportedFormat)?.let { return Err(it) }
         val doctype =
             context.credentialConfiguration.doctype
                 ?: return Err(IdkError.fromString(code = "invalid_credential_request", message = "mso_mdoc requires doctype in credential configuration"))
@@ -233,144 +254,24 @@ class MsoMdocFormatHandler(
         // Server-resolved signing key; a credential is never signed under a name derived from a
         // caller-visible identifier such as the credential configuration id or the doctype.
         val keyAlias = context.requireSigningKeyName().getOrElse { return Err(it) }
-        val keyResult = kms.getKeyResult(KeyInfo<Nothing>(alias = keyAlias))
-        if (keyResult.isErr) {
-            return Err(IdkError.fromString(code = "signing_key_unavailable", message = CREDENTIAL_SIGNING_KEY_UNAVAILABLE))
-        }
-        val issuerKeyInfo =
-            keyResult.value.key
-                ?: return Err(IdkError.fromString(code = "signing_key_unavailable", message = CREDENTIAL_SIGNING_KEY_UNAVAILABLE))
-        val kmsX5c = issuerKeyInfo.x5c ?: (issuerKeyInfo.key as? Jwk)?.x5c
-        val configuredX5c = context.signingX5c
-        val x5cChain =
-            when {
-                !kmsX5c.isNullOrEmpty() -> normalizeX5c(kmsX5c).getOrElse { return Err(it) }
-                configuredX5c != null -> normalizeX5c(configuredX5c).getOrElse { return Err(it) }
-                else -> null
-            }
-                ?: return Err(
-                    IdkError.fromString(
-                        code = "signing_certificate_chain_unavailable",
-                        message = "mso_mdoc signing requires an X.509 certificate chain",
-                    ),
-                )
-        val signingKeyInfo =
-            ManagedKeyInfo(
-                alias = issuerKeyInfo.alias,
-                providerId = issuerKeyInfo.providerId,
-                resolvedKeyInfo =
-                    ResolvedKeyInfo(
-                        key = issuerKeyInfo.key,
-                        kid = null,
-                        opts = issuerKeyInfo.opts,
-                        keyVisibility = issuerKeyInfo.keyVisibility,
-                        signatureAlgorithm = issuerKeyInfo.signatureAlgorithm,
-                        alias = issuerKeyInfo.alias,
-                        x5c = x5cChain,
-                        providerId = issuerKeyInfo.providerId,
-                        keyType = issuerKeyInfo.keyType,
-                        keyEncoding = issuerKeyInfo.keyEncoding,
-                        noCache = issuerKeyInfo.noCache,
-                    ),
-            )
-
-        // A claimless mdoc is never a valid fallback. All issuer-signed items must come from the
-        // resolved design/pipeline attributes for this request.
-        val effectiveAttributes = requireMdocAttributes(context.attributes).getOrElse { return Err(it) }
-        val namespacedAttributes = groupAttributesByNamespace(effectiveAttributes, doctype)
-
-        // ISO 18013-5 §9.1.2.4 MSO validity timestamps. Apply clock-skew tolerance and
-        // round to the hour so a batch does not carry a precise shared issuance instant.
-        // The whole-day validity duration keeps `validUntil` on the same coarse boundary.
-        val validityWindow =
-            calculateMdocCertificateValidityWindow(
-                encodedCertificate = x5cChain.first(),
-                nowEpochSeconds = kotlin.time.Clock.System.now().epochSeconds,
-                issuanceClockSkewInSeconds = context.issuanceClockSkewInSeconds,
-                expirationInDays = context.expirationInDays,
-            ).getOrElse { return Err(it) }
-        val signedEpochSeconds = validityWindow.signedEpochSeconds
-        val validFromEpochSeconds = validityWindow.validFromEpochSeconds
-        val validUntilEpochSeconds = validityWindow.validUntilEpochSeconds
-
-        val signed = DateTimeUtils.DEFAULTS.dateTimeLocal(epochSeconds = signedEpochSeconds.toInt())
-        val validFrom = DateTimeUtils.DEFAULTS.dateTimeLocal(epochSeconds = validFromEpochSeconds.toInt())
-        val validUntil = DateTimeUtils.DEFAULTS.dateTimeLocal(epochSeconds = validUntilEpochSeconds.toInt())
-
-        val builder =
-            IssuerSigned
-                .MsoBuilder(issuerSignedItemCborCodec = issuerSignedItemCborCodec)
-                .withDocType(DocType(doctype))
-                .withSigningKeyInfo(signingKeyInfo)
-                .withSigned(signed)
-                .withValidFrom(validFrom)
-                .withValidUntil(validUntil)
-                .withStatus(mdocStatus)
-
-        // Device key from holder's proof of possession (required by ISO 18013-5)
-        val holderJwk =
-            context.holderBindingKey?.let { key ->
-                try {
-                    val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                    json.decodeFromJsonElement(Jwk.serializer(), key)
-                } catch (_: Exception) {
-                    null
-                }
-            }
-        if (holderJwk != null) {
-            builder.withDeviceKeyInfo(ResolvedKeyInfo(key = holderJwk, kid = holderJwk.kid))
-        }
-
-        var digestCounter = 0u
-        for ((namespace, elements) in namespacedAttributes) {
-            val items =
-                elements.map { (elementName, value) ->
-                    val nativeValue =
-                        jsonElementToMdocValue(elementName, value).getOrElse { return Err(it) }
-                    IssuerSignedItem.create(
-                        digestID = DigestID(digestCounter++),
-                        elementIdentifier = DataElementIdentifier(elementName),
-                        elementValue = nativeValue,
-                    ) as IssuerSignedItem<Any>
-                }
-            builder.addNameSpace(NameSpace(namespace), *items.toTypedArray())
-        }
-
-        // ISO 18013-5 requires x5chain in the COSE unprotected header.
-        // The certificate chain is on the ManagedKeyInfo but the signing service
-        // reads it from the inner key type which may not carry it. Pass it explicitly.
-        val unprotectedHeader =
-            CoseHeaderCbor().also { header ->
-                header.x5chain = x5cChain.encodeToCborByteArray(Encoding.BASE64)
-            }
-
-        // Resolve the signing algorithm: prefer key's algorithm, then credential config, then default ES256 for EC keys
-        val sigAlg =
-            issuerKeyInfo.signatureAlgorithm
-                ?: context.credentialConfiguration.signingAlgorithms
-                    .firstOrNull()
-                    ?.let { SignatureAlgorithm.fromJose(it) }
-                ?: SignatureAlgorithm.ECDSA_SHA256
-
-        val document =
-            try {
-                builder.buildAndSignMdoc(
-                    mdocSignService = mdocSignService,
-                    signatureAlgorithm = sigAlg,
-                    requireDeviceX5Chain = false,
-                    unprotectedHeader = unprotectedHeader,
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (expected: Exception) {
-                return Err(IdkError.fromString(message = "Failed to build and sign mdoc: ${expected.message}"))
-            }
-
-        // OID4VCI mso_mdoc: credential is CBOR-encoded IssuerSigned (not full Document)
+        // The key read, the MSO build around it and the COSE_Sign1 signature all run in the signer;
+        // the handler hands over only the unsigned MSO inputs.
         val issuerSignedBytes =
-            issuerSignedCborCodec.encode(document.issuerSigned).getOrElse {
-                return Err(IdkError.fromString(message = "Failed to CBOR-encode IssuerSigned: ${it.message.defaultMessage}"))
-            }
+            signer.signMdoc(
+                IssuerMdocSigningRequest(
+                    key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, SigningKeyMode.X5c, configuredX5c = context.signingX5c),
+                    doctype = doctype,
+                    status = mdocStatus,
+                    attributes = context.attributes,
+                    holderBindingKey = context.holderBindingKey,
+                    issuanceClockSkewInSeconds = context.issuanceClockSkewInSeconds,
+                    expirationInDays = context.expirationInDays,
+                    configuredSignatureAlgorithm =
+                        context.credentialConfiguration.signingAlgorithms.firstOrNull()?.let { SignatureAlgorithm.fromJose(it) },
+                    issuerSignedCborCodec = issuerSignedCborCodec,
+                    issuerSignedItemCborCodec = issuerSignedItemCborCodec,
+                ),
+            ).getOrElse { return Err(it) }
 
         reservedStatus?.let { reserved ->
             checkNotNull(statusEnricher)

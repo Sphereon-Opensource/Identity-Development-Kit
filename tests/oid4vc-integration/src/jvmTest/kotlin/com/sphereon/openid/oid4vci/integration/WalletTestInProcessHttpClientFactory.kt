@@ -98,7 +98,8 @@ class WalletTestInProcessHttpClientFactory(
                     )
 
                 val resp =
-                    when (val selection = routeSelector.select(method, path)) {
+                    WalletTestInProcessHttpCannedResponses.lookup(method, url.protocol.name + "://" + host + path)
+                        ?: when (val selection = routeSelector.select(method, path)) {
                         is HttpAdapterRouteSelection.Selected -> {
                             dispatcher.dispatch(genericRequest, selection.match)
                         }
@@ -138,6 +139,37 @@ class WalletTestInProcessHttpClientFactory(
     override fun getEngineTypesSupported(): List<HttpClientEngineType> = listOf(HttpClientEngineType.CIO)
 
     override fun getEngineTypeDefault(): HttpClientEngineType = HttpClientEngineType.CIO
+}
+
+/**
+ * Exact responses for exact request URLs, answered before in-process routing. For tests that must
+ * control the issuer's response bytes verbatim (whitespace and member order included).
+ */
+internal object WalletTestInProcessHttpCannedResponses {
+    private val responses = mutableMapOf<Pair<String, String>, GenericHttpResponse>()
+
+    @Synchronized
+    fun register(
+        method: String,
+        url: String,
+        response: GenericHttpResponse,
+    ) {
+        responses[method to url] = response
+    }
+
+    @Synchronized
+    fun remove(
+        method: String,
+        url: String,
+    ) {
+        responses.remove(method to url)
+    }
+
+    @Synchronized
+    fun lookup(
+        method: String,
+        url: String,
+    ): GenericHttpResponse? = responses[method to url]
 }
 
 /** Captures holder-originated HTTP exchanges for E2E assertions at the verifier/RP boundary. */

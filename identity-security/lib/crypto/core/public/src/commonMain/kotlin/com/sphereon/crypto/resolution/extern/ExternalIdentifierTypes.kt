@@ -160,6 +160,20 @@ ExternalIdentifierJwksUrlOpts
     ) : ExternalIdentifierOpts(method = IdentifierMethodDefaults.JWKS_URL, identifier = identifier, context = context, lookup = lookup)
 
 /**
+ * Unresolved request to retrieve one exact verification method from an HTTPS
+ * Controller Integrity Document. The document URL and admitted public key are
+ * supplied by trusted issuer admission; neither is inferred from proof input.
+ */
+@JsExportCompat
+data class ExternalIdentifierCidOpts
+    @JvmOverloads
+    constructor(
+        val controllerDocumentUrl: String,
+        val verificationMethodId: String,
+        val admittedPublicKey: JwkType,
+    ) : ExternalIdentifierOpts(method = IdentifierMethodDefaults.CID, identifier = verificationMethodId)
+
+/**
  * Options for external OIDF Entity ID identifiers.
  *
  * Without [entityType] the result holds the Entity's federation keys (its Entity Configuration `jwks`), which sign
@@ -303,6 +317,23 @@ abstract class ExternalIdentifierResult(
         val jwksUrl: String,
         val selectedKid: String? = null,
     ) : ExternalIdentifierResult(method = IdentifierMethodDefaults.JWKS_URL, jwks = jwks, keyInfo = keyInfo, identifierOpts = identifierOpts)
+
+    /**
+     * A selected method and its relationship evidence from an HTTPS CID. The
+     * resolver must validate every field against the requested URL/reference
+     * and admitted public-key pin before producing a verification method.
+     */
+    data class Cid(
+        override val identifierOpts: ExternalIdentifierCidOpts,
+        override val jwks: Array<ExternalJwkInfo>,
+        override val keyInfo: ResolvedKeyInfoType<JwkType>,
+        val documentId: String,
+        val verificationMethodId: String,
+        val controller: String,
+        val verificationMethodType: String,
+        val publicKeyMultibase: String,
+        val assertionMethod: List<String>,
+    ) : ExternalIdentifierResult(method = IdentifierMethodDefaults.CID, jwks = jwks, keyInfo = keyInfo, identifierOpts = identifierOpts)
 
     /**
      * Result for external CNF (Confirmation) identifiers.

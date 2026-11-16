@@ -91,6 +91,8 @@ import com.sphereon.oauth2.server.resource.command.VerifyJwtCommand
 import com.sphereon.oauth2.server.resource.command.StandardJwtArtifactContext
 import com.sphereon.oauth2.server.resource.model.TokenPayload
 import com.sphereon.openid.oid4vci.issuer.bridge.ConsumePreAuthCodeArgs
+import com.sphereon.openid.oid4vci.issuer.bridge.TokenClientIdentification
+import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.openid.oid4vci.issuer.bridge.RegisterPreAuthCodeArgs
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidateAccessTokenArgs
 import com.sphereon.openid.oid4vci.issuer.bridge.Oid4vciAuthorizationServerTarget
@@ -389,7 +391,7 @@ class AsDeploymentModeContractTest {
                 Ok(TokenIntrospectionResponse(active = false)),
             ),
         configProperties: Map<String, String> = emptyMap(),
-        internalClientRoleResolver: InternalClientRoleResolver = InternalClientRoleResolver { null },
+        internalClientRoleResolver: InternalClientRoleResolver = InternalClientRoleResolver { role -> if (role == "issuer") "issuer-service" else null },
         tenantId: String = "test-tenant",
         verifyJwtCommand: VerifyJwtCommand? = null,
     ): Pair<SphereonAsBridge, FakeAuthorizationServerService> {
@@ -528,7 +530,10 @@ class AsDeploymentModeContractTest {
             throw UnsupportedOperationException("DPoP verification not exercised in these contract tests")
     }
 
-    private class CapturingVerifyJwtCommand : VerifyJwtCommand {
+    private class CapturingVerifyJwtCommand(
+        private val subject: String = "subject-123",
+        private val clientId: String? = "wallet-client",
+    ) : VerifyJwtCommand {
         override val isEnabled: Boolean = true
         override val inputTypeToken = typeToken<VerifyJwtArgs>()
         override val outputTypeToken = typeToken<TokenPayload.Jwt>()
@@ -538,13 +543,13 @@ class AsDeploymentModeContractTest {
             received = args
             return Ok(
                 TokenPayload.Jwt(
-                    sub = "subject-123",
+                    sub = subject,
                     iss = args.authorizationServer,
                     aud = listOf(requireNotNull(args.expectedAudience)),
                     exp = Instant.fromEpochSeconds(1_900_000_000),
                     iat = Instant.fromEpochSeconds(1_800_000_000),
                     scope = "credential",
-                    clientId = "wallet-client",
+                    clientId = clientId,
                     dpopJkt = null,
                     jti = "token-jti",
                 ),
@@ -1241,6 +1246,106 @@ class AsDeploymentModeContractTest {
             ),
             verifier.received,
         )
+    }
+
+    private fun externalTokenArgs() = ValidateAccessTokenArgs(
+        authorizationServer = externalTarget(),
+        expectedAudience = "https://issuer.example",
+        accessToken = "signed-access-token",
+    )
+
+    @Test
+    fun externalJwtAccessTokenWithoutClientIdIsRefused() = runTest {
+        // RFC 9068 §2.2: client_id is REQUIRED in a JWT access token; one without it is invalid, not issued to "".
+        val (bridge) = createEmbeddedBridge(verifyJwtCommand = CapturingVerifyJwtCommand(clientId = null))
+        val result = bridge.validateAccessToken(externalTokenArgs())
+        assertTrue(result.isErr, "a JWT access token without client_id must be refused")
+        assertTrue(result.error.message.defaultMessage.contains("client_id"))
+    }
+
+    @Test
+    fun externalJwtAccessTokenWithBlankClientIdIsRefused() = runTest {
+        val (bridge) = createEmbeddedBridge(verifyJwtCommand = CapturingVerifyJwtCommand(clientId = " "))
+        val result = bridge.validateAccessToken(externalTokenArgs())
+        assertTrue(result.isErr, "a JWT access token with a blank client_id must be refused")
+    }
+
+    @Test
+    fun externalJwtAccessTokenWithoutSubjectIsRefused() = runTest {
+        // RFC 9068 §2.2: sub is REQUIRED in a JWT access token.
+        val (bridge) = createEmbeddedBridge(verifyJwtCommand = CapturingVerifyJwtCommand(subject = ""))
+        val result = bridge.validateAccessToken(externalTokenArgs())
+        assertTrue(result.isErr, "a JWT access token without sub must be refused")
+        assertTrue(result.error.message.defaultMessage.contains("sub"))
+    }
+
+    @Test
+    fun externalJwtAccessTokenKeepsItsClientIdAndSubject() = runTest {
+        val (bridge) = createEmbeddedBridge(verifyJwtCommand = CapturingVerifyJwtCommand())
+        val result = bridge.validateAccessToken(externalTokenArgs())
+        assertTrue(result.isOk)
+        assertEquals("wallet-client", result.value.clientId)
+        assertEquals("subject-123", result.value.subject)
+    }
+
+    @Test
+    fun embeddedModeKeepsAnAbsentIntrospectedClientIdAbsent() = runTest {
+        // RFC 7662 §2.2: client_id is OPTIONAL in an introspection response, so its absence stays null instead of "".
+        val (bridge) = createEmbeddedBridge(
+            asService = FakeAuthorizationServerService(Ok(TokenIntrospectionResponse(active = true, sub = "user-1", clientId = null))),
+        )
+        val result = bridge.validateAccessToken(tokenArgs("valid-token"))
+        assertTrue(result.isOk, "an introspected token without client_id is still valid")
+        assertNull(result.value.clientId)
+        assertEquals("user-1", result.value.subject)
+    }
+
+    @Test
+    fun embeddedModeClassifiesAnonymousPreAuthorizedAccessAndCarriesTheClaimedClientId() = runTest {
+        val (bridge) = createEmbeddedBridge(
+            asService = FakeAuthorizationServerService(
+                Ok(
+                    TokenIntrospectionResponse(
+                        active = true,
+                        sub = "pre-authorized:session-1",
+                        clientId = PreAuthorizedAnonymousAccess.CLIENT_ID,
+                        additionalClaims = mapOf(PreAuthorizedAnonymousAccess.CLAIMED_CLIENT_ID_CLAIM to JsonPrimitive("wallet-e2e")),
+                    ),
+                ),
+            ),
+        )
+        val ctx = bridge.validateAccessToken(tokenArgs("valid-token")).value
+        assertEquals(TokenClientIdentification.ANONYMOUS, ctx.clientIdentification)
+        assertEquals("wallet-e2e", ctx.claimedClientId)
+        assertEquals(PreAuthorizedAnonymousAccess.CLIENT_ID, ctx.clientId, "the claimed value never becomes the client_id")
+    }
+
+    @Test
+    fun embeddedModeIgnoresAClaimedClientIdOnAnIdentifiedClientsToken() = runTest {
+        val (bridge) = createEmbeddedBridge(
+            asService = FakeAuthorizationServerService(
+                Ok(
+                    TokenIntrospectionResponse(
+                        active = true,
+                        sub = "user-1",
+                        clientId = "wallet-provider-app",
+                        additionalClaims = mapOf(PreAuthorizedAnonymousAccess.CLAIMED_CLIENT_ID_CLAIM to JsonPrimitive("other")),
+                    ),
+                ),
+            ),
+        )
+        val ctx = bridge.validateAccessToken(tokenArgs("valid-token")).value
+        assertEquals(TokenClientIdentification.AUTHENTICATED_CLIENT, ctx.clientIdentification)
+        assertNull(ctx.claimedClientId)
+    }
+
+    @Test
+    fun embeddedModeRefusesIntrospectionWithoutAnInternalIssuerClient() = runTest {
+        val asService = FakeAuthorizationServerService(Ok(TokenIntrospectionResponse(active = true, sub = "user-1", clientId = "wallet")))
+        val (bridge) = createEmbeddedBridge(asService = asService, internalClientRoleResolver = InternalClientRoleResolver { null })
+        val result = bridge.validateAccessToken(tokenArgs("valid-token"))
+        assertTrue(result.isErr, "the issuer must not introspect as an empty client")
+        assertNull(asService.lastIntrospectTokenArgs, "no introspection call is made without an issuer client")
     }
 
     @Test

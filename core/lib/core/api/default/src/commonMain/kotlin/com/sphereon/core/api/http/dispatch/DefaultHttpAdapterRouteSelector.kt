@@ -209,17 +209,21 @@ private fun routePolicyMatches(
         }
     }
 
+    // Only slug-shaped segments are peeled, exactly as the runtime adapter does. Otherwise a
+    // peel of `.well-known/<name>` could select a route the adapter cannot dispatch.
     when (tenantPathPolicy) {
         TenantPathPolicy.None -> addIfBaseMatches(remainingSegments, remainingSegments, 0)
         is TenantPathPolicy.LeadingSlug -> {
             if (!tenantPathPolicy.required) addIfBaseMatches(remainingSegments, remainingSegments, 0)
             for (depth in 1..minOf(tenantPathPolicy.maxDepth, remainingSegments.size)) {
+                if (!TenantPathPolicy.isPeelableSlugSegment(remainingSegments[depth - 1])) break
                 addIfBaseMatches(remainingSegments.drop(depth), remainingSegments, depth)
             }
         }
         is TenantPathPolicy.WellKnownSuffix -> {
             if (!tenantPathPolicy.required) addIfBaseMatches(remainingSegments, remainingSegments, 0)
             for (depth in 1..minOf(tenantPathPolicy.maxDepth, remainingSegments.size)) {
+                if (!TenantPathPolicy.isPeelableSlugSegment(remainingSegments[remainingSegments.size - depth])) break
                 addIfBaseMatches(remainingSegments.dropLast(depth), remainingSegments, depth)
             }
         }

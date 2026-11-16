@@ -42,7 +42,7 @@ import kotlin.test.assertTrue
 abstract class BlobStoreContract {
     protected abstract fun createStore(): BlobStore
 
-    protected open fun info(path: String): BlobInfo = BlobInfo(path = path)
+    protected open fun info(path: String): BlobInfo = BlobInfo(storeId = "test", path = path)
 
     @Test
     fun sharedCrudListCopyMoveContract() =

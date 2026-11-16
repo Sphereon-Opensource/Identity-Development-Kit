@@ -16,6 +16,14 @@
 
 package com.sphereon.openid.oid4vp.verifier.impl.config
 
+import kotlin.jvm.JvmOverloads
+import com.sphereon.core.api.Err
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.service.StringResult
+import com.sphereon.core.api.IdkResult
+import com.sphereon.oauth2.client.command.CreateSignedJarArgs
+import com.sphereon.openid.oid4vp.verifier.spi.VerifierRequestObjectKeyMaterial
+import com.sphereon.openid.oid4vp.verifier.spi.VerifierRequestObjectCrypto
 import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.conf.PrincipalConfigService
@@ -62,7 +70,7 @@ import dev.zacsweers.metro.Provider
  * The supplier is evaluated PER READ (every property getter calls it again), not cached at
  * construction, so a holder populated mid-session is honoured.
  */
-abstract class AbstractConfigOid4vpVerifierConfigProvider(
+abstract class AbstractConfigOid4vpVerifierConfigProvider @JvmOverloads constructor(
     private val execution: SessionExecution,
     private val managedIdentifierService: ManagedIdentifierService,
     private val kms: KeyManagerService,
@@ -79,6 +87,7 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider(
      * null answer refuses the signing outright.
      */
     private val signingKeyNameResolver: Provider<VerifierSigningKeyNameResolver>? = null,
+    private val requestObjectCrypto: Provider<VerifierRequestObjectCrypto>? = null,
 ) : RequestObjectSigningConfig {
     private val configService: PrincipalConfigService
         get() = execution.conf.conf(ConfigLevel.PRINCIPAL) as PrincipalConfigService
@@ -114,6 +123,7 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider(
      */
     override suspend fun resolveSigningKey(): KeyInfoType<*> {
         val keyName = requireSigningKeyName()
+        requestObjectCrypto?.invoke()?.let { return resolveDeploymentMaterial(it, keyName).signingKey }
         val result = managedIdentifierService.resolve(ManagedOptsAlias(identifier = keyName))
         check(result.isOk) { SIGNING_KEY_UNAVAILABLE }
         val resolved = result.value
@@ -359,10 +369,28 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider(
      * uniform message and no key is created.
      */
     private suspend fun loadJwk(keyName: String): Jwk {
+        requestObjectCrypto?.invoke()?.let { return resolveDeploymentMaterial(it, keyName).publicJwk }
         val keyResult = kms.getKeyResult(KeyInfo<Nothing>(alias = keyName))
         check(keyResult.isOk) { SIGNING_KEY_UNAVAILABLE }
         val managedKey = keyResult.value.key
         return (managedKey?.key as? Jwk) ?: error(SIGNING_KEY_UNAVAILABLE)
+    }
+
+    private suspend fun resolveDeploymentMaterial(
+        crypto: VerifierRequestObjectCrypto,
+        keyName: String,
+    ): VerifierRequestObjectKeyMaterial {
+        val instance = instanceIdProvider()?.takeIf { it.isNotBlank() } ?: error(SIGNING_KEY_UNAVAILABLE)
+        return crypto.material(execution.tenantId, instance, keyName).getOrElse { error(SIGNING_KEY_UNAVAILABLE) }
+    }
+
+    override suspend fun signRequestObject(args: CreateSignedJarArgs):
+        IdkResult<StringResult, IdkError>? {
+        val crypto = requestObjectCrypto?.invoke() ?: return null
+        val instance = instanceIdProvider()?.takeIf { it.isNotBlank() }
+            ?: return Err(IdkError.FORBIDDEN_ERROR(message = SIGNING_KEY_UNAVAILABLE))
+        val keyName = requireSigningKeyName()
+        return crypto.sign(execution.tenantId, instance, keyName, args)
     }
 
     private suspend fun loadX5cChain(keyName: String): List<String> {

@@ -62,6 +62,11 @@ kotlin {
                 // body protector) lives in lib-wallet-public's credential package until the
                 // store contracts re-home (P2+); no cycle: public never depends on this module.
                 api(projects.libWalletPublic)
+                // JAdES seal validation behind CredentialSealVerifier: the signature check is a KMS
+                // call, so it lives in this WSCD module rather than in the file importer. Kept
+                // internal so the ETSI module's own Metro contributions (trust-list resolution and
+                // commands) never become compile-visible to the app graphs that consume this module.
+                implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-trust-etsi:$version" else project(":lib-trust-etsi"))
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
             }
         }

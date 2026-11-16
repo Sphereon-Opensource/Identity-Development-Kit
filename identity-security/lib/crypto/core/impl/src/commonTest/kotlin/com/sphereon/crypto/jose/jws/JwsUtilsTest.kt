@@ -16,10 +16,15 @@
 
 package com.sphereon.crypto.jose.jws
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -39,6 +44,39 @@ class JwsUtilsTest {
         val str = bytes.decodeToString()
         assertTrue(str.contains("sub"))
         assertTrue(str.contains("1234567890"))
+    }
+
+    @Test
+    @kotlin.js.JsName("payloadToBytes_should_preserve_exact_nested_decimal_tokens")
+    fun payloadToBytesPreservesExactNestedDecimalTokensAfterJsonParsing() {
+        // This is the JSON text a persisted owner can return after decoding its stored payload.
+        // Parsing it first prevents the test from relying only on JsonUnquotedLiteral's inline
+        // serializer hint at construction time.
+        val source = """{"value":[[9007199254740993.010,9007199254740992.009],1.010],"escaped":"quote\\\" and newline\\n"}"""
+        val payload = Json.parseToJsonElement(
+            source,
+        ).jsonObject
+        val firstToken = (((payload["value"] as JsonArray)[0] as JsonArray)[0] as JsonPrimitive)
+        assertEquals("9007199254740993.010", firstToken.content, "JSON parsing must preserve the stored numeric token text")
+        val serialized = JwsUtils.payloadToBytes(payload).decodeToString()
+        assertEquals(source, serialized)
+    }
+
+    @Test
+    @kotlin.js.JsName("payloadToBytesPreservesFreshExactNumericLiteral")
+    fun payloadToBytesPreservesFreshExactNumericLiteral() {
+        val payload = JsonObject(mapOf("amount" to JsonUnquotedLiteral("1.010")))
+
+        assertEquals("{\"amount\":1.010}", JwsUtils.payloadToBytes(payload).decodeToString())
+    }
+
+    @Test
+    @kotlin.js.JsName("payloadToBytesRejectsNonJsonNumericLiterals")
+    fun payloadToBytesRejectsNonJsonNumericLiterals() {
+        listOf("NaN", "Infinity", "-Infinity").forEach { invalidToken ->
+            val payload = JsonObject(mapOf("amount" to JsonUnquotedLiteral(invalidToken)))
+            assertFailsWith<IllegalArgumentException>(invalidToken) { JwsUtils.payloadToBytes(payload) }
+        }
     }
 
     @Test

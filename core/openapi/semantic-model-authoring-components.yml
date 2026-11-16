@@ -185,6 +185,17 @@ components:
           type: boolean
           nullable: true
           description: Tightens sensitivity to true. Loosening true -> false is a widening and rejected.
+        connectorIds:
+          type: array
+          nullable: true
+          uniqueItems: true
+          description: |
+            Narrows which connector instances may supply this attribute, for connector fields bound to the
+            attribute's business term. Null reads through to the object model tier; a list keeps only those connectors
+            and an empty list allows none. Narrow-only: the effective list is the intersection with every wider tier.
+          items:
+            type: string
+            minLength: 1
 
     DataProduct:
       type: object
@@ -319,9 +330,15 @@ components:
         - sourceEntity
         - valueType
       properties:
+        entryCodeConcepts:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCodeConceptReference'
+          description: Declared code-to-concept identities inherited from the exact published data-domain revision and narrowed with the effective inline code set.
         entryCodeScheme:
           allOf:
             - { $ref: '#/components/schemas/SkosConceptSchemeReference' }
+          type: object
           nullable: true
         roleRef:
           type: string
@@ -576,6 +593,22 @@ components:
           nullable: true
           description: Optional governed kind of code list represented by this concept scheme.
 
+    EntryCodeConceptReference:
+      type: object
+      description: |
+        Declared identity of one inline entry code in the exact pinned entry-code scheme. This records
+        the code-to-concept URI tuple; it does not itself assert that the vocabulary was loaded or that
+        membership was validated.
+      required: [code, conceptUri]
+      properties:
+        code:
+          type: string
+          minLength: 1
+        conceptUri:
+          type: string
+          minLength: 1
+          description: Exact supplied URI identifying the concept for this code.
+
     CodeListKind:
       type: string
       description: Governance classification of an entry-code scheme.
@@ -603,11 +636,12 @@ components:
     Grounding:
       type: object
       description: Source provenance for a business-term definition.
-      required: [source, retrievedOn, kind]
+      required: [source, citation, retrievedOn, kind]
       properties:
         source:
           type: string
           description: Authoritative source IRI or citation.
+        citation: { type: string, minLength: 1 }
         legalBasis:
           type: object
           allOf:
@@ -677,6 +711,7 @@ components:
         datatypeIri:
           allOf:
             - $ref: '#/components/schemas/RdfIri'
+          type: string
           nullable: true
         mappingKind:
           $ref: '#/components/schemas/RdfOcaMappingKind'
@@ -719,6 +754,7 @@ components:
           codeListKind: CODE_LIST
         grounding:
           source: "https://www.iso.org/iso-3166-country-codes.html"
+          citation: "ISO 3166-1:2020, Codes for the representation of names of countries and their subdivisions, Part 1: Country code"
           retrievedOn: "2026-08-14T10:00:00Z"
           kind: STANDARD
       properties:
@@ -783,6 +819,14 @@ components:
           description: |
             Optional SKOS concept scheme providing the controlled vocabulary for the business term's entry
             codes. A structured RDF/SKOS reference distinct from the plain-string `standard` overlay.
+        entryCodeConcepts:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCodeConceptReference'
+          description: |
+            Optional declared mapping from each inline entry code to its exact concept URI. When supplied,
+            the list covers the inline codes exactly once and requires an entryCodeScheme with an immutable
+            vocabulary id and version. This declaration is not proof of vocabulary membership.
         semanticTerms:
           type: array
           default: []
@@ -1020,6 +1064,50 @@ components:
         description:
           type: string
           nullable: true
+        contentHash:
+          type: string
+          nullable: true
+          pattern: '^[0-9a-f]{64}$'
+          description: Exact raw SHA-256 for a version-pinned root schema; required when resolving external references.
+        referencePins:
+          type: array
+          description: Exact tenant-local immutable pins for external JSON Schema references. Empty legacy bindings omit this field.
+          items:
+            $ref: '#/components/schemas/SchemaReferencePin'
+
+    SchemaReferencePin:
+      type: object
+      description: Exact source-to-target reference edge; URI text is matched literally and is never fetched as a URL.
+      required:
+        - containingSchemaId
+        - containingVersion
+        - containingContentHash
+        - reference
+        - targetSchemaId
+        - targetVersion
+        - targetContentHash
+      properties:
+        containingSchemaId:
+          type: string
+          format: uuid
+        containingVersion:
+          type: string
+        containingContentHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Literal `$ref` value from the containing schema document.
+        targetSchemaId:
+          type: string
+          format: uuid
+        targetVersion:
+          type: string
+        targetContentHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
 
     SchemaAttributeRelation:
       type: string
@@ -1512,7 +1600,9 @@ components:
 
     DataDomainComposedRevision:
       type: object
-      description: Exact published revision snapshot with its authored content composed for reading.
+      description: >-
+        Exact revision snapshot with its authored content composed for reading. The composed read returns only
+        published revisions; the preview read returns a revision in any lifecycle, including a draft.
       required: [revisionId, dataDomainId, tenantId, revision, content, createdAt, updatedAt]
       properties:
         revisionId:
@@ -1529,6 +1619,8 @@ components:
         contentHash:
           type: string
           nullable: true
+          description: >-
+            Stored content hash of a sealed revision. Null for a draft preview, because a draft is not sealed.
         content:
           $ref: '#/components/schemas/DataDomainContent'
         createdAt:
@@ -1548,6 +1640,33 @@ components:
             $ref: '#/components/schemas/DataDomainRevision'
         pagination:
           $ref: './common-components.yml#/components/schemas/PageMeta'
+
+    DataDomainRevisionDiff:
+      type: object
+      required: [dataDomainId, from, to, fromLifecycle, toLifecycle, fromContentHash, toContentHash, changes]
+      properties:
+        dataDomainId: { type: string, format: uuid }
+        from: { type: integer, format: int64 }
+        to: { type: integer, format: int64 }
+        fromLifecycle: { type: string, enum: [DRAFT, SEALED] }
+        toLifecycle: { type: string, enum: [DRAFT, SEALED] }
+        fromContentHash: { type: string, description: Whole-revision content digest (sha256 over canonical JSON). }
+        toContentHash: { type: string }
+        changes:
+          type: array
+          items: { $ref: '#/components/schemas/DataDomainRevisionChange' }
+
+    DataDomainRevisionChange:
+      type: object
+      required: [path, kind, component, key]
+      properties:
+        path: { type: string, description: 'RFC 6901 pointer keyed by component key, e.g. /entities/Person/attributes/givenName; ~ and / in a key are escaped.' }
+        kind: { type: string, enum: [ADDED, REMOVED, CHANGED] }
+        component: { type: string, enum: [NAME, DESCRIPTION, OWNER, ENTITY, ATTRIBUTE, RELATIONSHIP, SCHEMA_BINDING, LOCALIZED_META, GOVERNANCE, OVERLAY_EXTENSION] }
+        key: { type: string, description: 'Component key; empty for name, description, owner and governance.' }
+        entity: { type: string, description: Owning entity of an ATTRIBUTE change. }
+        before: { type: string, description: Canonical digest in `from`; absent when ADDED. }
+        after: { type: string, description: Canonical digest in `to`; absent when REMOVED. }
 
     SemanticAttributeUsage:
       type: object
@@ -1605,10 +1724,30 @@ components:
         pagination:
           $ref: './common-components.yml#/components/schemas/PageMeta'
 
+    OwnerCreationRequest:
+      type: object
+      description: >-
+        Retry-safe identity of one create step inside a longer operation. The owner records the
+        step in the same transaction as the resource it creates. Repeating the same step with the
+        same request returns the resource created first; the same step with a different request is
+        rejected with 409 ALREADY_EXISTS. Scoped to the tenant of the session.
+      required: [operationKey, stepId]
+      properties:
+        operationKey:
+          type: string
+          minLength: 1
+          maxLength: 200
+        stepId:
+          type: string
+          minLength: 1
+          maxLength: 200
+
     CreateDataDomainInput:
       type: object
       required: [name, ownerPartyRef]
       properties:
+        creationRequest:
+          $ref: '#/components/schemas/OwnerCreationRequest'
         name:
           type: string
         ownerPartyRef:
@@ -1837,23 +1976,58 @@ components:
 
     DataDomainValidationResult:
       type: object
-      required: [valid, issues]
+      required: [valid, publishable, issues]
       properties:
         valid:
           type: boolean
+          description: No issue has severity ERROR.
+        publishable:
+          type: boolean
+          description: No issue at all; the revision also meets the publication floor.
         issues:
           type: array
+          description: Every structural violation (ERROR) followed by every publication-floor gap (WARNING).
           items:
             $ref: '#/components/schemas/DataDomainValidationIssue'
 
     DataDomainValidationIssue:
       type: object
-      required: [path, message]
+      required: [path, message, code, severity]
       properties:
         path:
           type: string
+          description: >-
+            RFC 6901 pointer into the revision content, keyed like the revision diff: entity, relationship and
+            schema-binding names or ids, and attribute paths written with dots, for example
+            `/entities/Person/attributes/address.street/definitions`.
         message:
           type: string
+          description: The owner's explanation; a refused save or publication carries the text of its first issue.
+        code:
+          type: string
+          enum:
+            - DUPLICATE_ENTITY_NAME
+            - UNRESOLVED_SPECIALIZES
+            - DUPLICATE_SCHEMA_BINDING_ID
+            - DUPLICATE_SCHEMA_RELATIONSHIP_ID
+            - UNDECLARED_SCHEMA_BINDING
+            - UNKNOWN_SEMANTIC_PATH
+            - NEAR_EQUIVALENCE_WITHOUT_REASON
+            - DERIVATION_WITHOUT_TRANSFORM
+            - DUPLICATE_RELATIONSHIP_NAME
+            - UNRESOLVED_RELATIONSHIP_END
+            - UNDECLARED_ENTRY_CODE_LABEL
+            - MISSING_PREF_LABEL
+            - DUPLICATE_PREF_LABEL_LANGUAGE
+            - MISSING_DEFINITION
+            - MISSING_CONCEPT_SCHEME
+            - MISSING_GROUNDING
+            - MISSING_GROUNDING_CITATION
+            - MISSING_LEGAL_BASIS
+        severity:
+          type: string
+          enum: [ERROR, WARNING]
+          description: ERROR breaks a structural invariant; WARNING only blocks publication.
 
     DataDomainReviewList:
       type: object
@@ -2227,6 +2401,18 @@ components:
           type: boolean
           nullable: true
           description: Tightens the attribute's sensitivity (false -> true only).
+        connectorIds:
+          type: array
+          nullable: true
+          uniqueItems: true
+          description: |
+            Narrows which connector instances may supply this attribute, for connector fields bound to the
+            attribute's business term at the data domain tier. Null reads through to the wider tier; a list keeps
+            only those connectors and an empty list allows none. Narrow-only: the effective list is the intersection
+            with every wider tier.
+          items:
+            type: string
+            minLength: 1
         retention:
           type: object
           allOf:
@@ -2399,9 +2585,15 @@ components:
         overlay bag after the object model's narrow-only overrides were applied over the data domain.
       required: [path, valueType, sourceEntity, overlays]
       properties:
+        entryCodeConcepts:
+          type: array
+          items:
+            $ref: '#/components/schemas/EntryCodeConceptReference'
+          description: Declared code-to-concept identities inherited from the exact published data-domain revision and narrowed with the effective inline code set.
         entryCodeScheme:
           allOf:
             - { $ref: '#/components/schemas/SkosConceptSchemeReference' }
+          type: object
           nullable: true
         path:
           type: array
@@ -2659,17 +2851,16 @@ components:
         set:
           $ref: '#/components/schemas/ProductSelection'
         claimPath:
-          type: array
+          allOf:
+            - $ref: './credential-design-components.yml#/components/schemas/DesignClaimPath'
           nullable: true
-          items:
-            type: string
           description: |
-            OPTIONAL wire claim path within the credential subject, as a flat array of CLEAN segments
-            (no segment carries a dot). When omitted it defaults to the semantic `set` path's segments,
-            so a mapping only states `claimPath` when the wire shape differs (a rename, a re-nesting,
-            or an mdoc element reduction). The mdoc namespace is NEVER a path segment; it is the
-            `namespace` field (or the channel-level namespace), combined with this element by the
-            format converter.
+            Optional typed wire element path. Property names, nonnegative array indexes and
+            any-array-element segments remain distinct. Omitted paths use the selected semantic
+            property segments. Literal property names such as "0" or "*" are never interpreted as
+            indexes or wildcards. The mdoc namespace is supplied separately and prefixed by the
+            format converter. Issuer metadata can retain nested paths; OpenID4VP 1.0 mdoc
+            queries require a namespace and data-element identifier only and reject nested requests.
         namespace:
           type: string
           nullable: true
@@ -2681,6 +2872,119 @@ components:
           allOf:
             - $ref: '#/components/schemas/DisclosureMode'
           default: ALWAYS
+
+    FixedClaimValueAssignment:
+      type: object
+      description: One value a credential channel fixes for every credential, keyed by the wire path of one of its claim mappings.
+      required: [claimPath, value]
+      properties:
+        claimPath:
+          $ref: './credential-design-components.yml#/components/schemas/DesignClaimPath'
+        value:
+          $ref: '#/components/schemas/FixedClaimValue'
+
+    FixedClaimValue:
+      description: |
+        A fixed claim value. `concept` is a concept of a pinned vocabulary revision with its alignment
+        relation and label snapshot; `text` and `number` are literals; `record` is a compound by member name;
+        `list` holds the values of a repeated claim in order.
+      oneOf:
+        - $ref: '#/components/schemas/FixedConceptValue'
+        - $ref: '#/components/schemas/FixedTextValue'
+        - $ref: '#/components/schemas/FixedNumberValue'
+        - $ref: '#/components/schemas/FixedRecordValue'
+        - $ref: '#/components/schemas/FixedListValue'
+      discriminator:
+        propertyName: type
+        mapping:
+          concept: '#/components/schemas/FixedConceptValue'
+          text: '#/components/schemas/FixedTextValue'
+          number: '#/components/schemas/FixedNumberValue'
+          record: '#/components/schemas/FixedRecordValue'
+          list: '#/components/schemas/FixedListValue'
+
+    FixedConceptValue:
+      type: object
+      required: [type, conceptUri, scheme]
+      properties:
+        type:
+          type: string
+          enum: [concept]
+        conceptUri:
+          type: string
+          description: The concept's URI, its identity.
+        scheme:
+          allOf:
+            - $ref: '#/components/schemas/SkosConceptSchemeReference'
+          description: The exact pin (scheme, vocabulary id and version) the concept is a member of.
+        relation:
+          type: string
+          description: The SKOS mapping relation of the claim to the concept, as its full IRI.
+          enum:
+            - http://www.w3.org/2004/02/skos/core#exactMatch
+            - http://www.w3.org/2004/02/skos/core#closeMatch
+            - http://www.w3.org/2004/02/skos/core#broadMatch
+            - http://www.w3.org/2004/02/skos/core#narrowMatch
+            - http://www.w3.org/2004/02/skos/core#relatedMatch
+          default: http://www.w3.org/2004/02/skos/core#exactMatch
+        labels:
+          type: object
+          description: The concept's preferred labels by language tag, as captured when the value was fixed.
+          additionalProperties:
+            type: string
+        notation:
+          type: string
+          nullable: true
+          description: The concept's notation, when the scheme has one.
+
+    FixedTextValue:
+      type: object
+      required: [type, value]
+      properties:
+        type:
+          type: string
+          enum: [text]
+        value:
+          type: string
+        language:
+          type: string
+          nullable: true
+
+    FixedNumberValue:
+      type: object
+      required: [type, value]
+      properties:
+        type:
+          type: string
+          enum: [number]
+        value:
+          type: string
+          description: The exact decimal lexical form.
+          pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
+
+    FixedRecordValue:
+      type: object
+      required: [type, members]
+      properties:
+        type:
+          type: string
+          enum: [record]
+        members:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/FixedClaimValue'
+
+    FixedListValue:
+      type: object
+      required: [type, items]
+      properties:
+        type:
+          type: string
+          enum: [list]
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FixedClaimValue'
 
     VerifiableCredentialChannelRef:
       type: object
@@ -2836,7 +3140,7 @@ components:
             product-backed channels (FORM, PDF_DOCUMENT, VERIFIABLE_CREDENTIAL, API_PAYLOAD) carry
             `id`, `tenantId`, `name`, `version`, `setRef`, `fieldMappings` and their channel-specific
             rendering fields (e.g. `fields`/`stepLabels` for FORM, `templateRef`/`placements` for
-            PDF_DOCUMENT, `credentialFormat`/`claimMappings`/`brandingRef` for VERIFIABLE_CREDENTIAL,
+            PDF_DOCUMENT, `credentialFormat`/`claimMappings`/`brandingRef`/`fixedClaimValues`/`vcType` for VERIFIABLE_CREDENTIAL,
             `payloadName`/`role`/`namingConvention`/`externalPathMappings` for API_PAYLOAD). The OID4VCI
             issuance channel has no `setRef`/`fieldMappings`; it carries a `credentialConfigurations`
             array (each entry: `credentialConfigurationId`, `channelRef`, `signing`, `offer`).

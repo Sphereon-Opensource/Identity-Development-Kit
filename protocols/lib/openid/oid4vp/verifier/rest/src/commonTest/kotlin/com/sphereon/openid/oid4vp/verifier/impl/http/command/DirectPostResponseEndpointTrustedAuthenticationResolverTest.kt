@@ -292,10 +292,40 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
         assertEquals(0, fixture.handle.invocations)
     }
 
-    private fun fixture(session: AuthorizationSession = testSession()): Fixture {
+    @Test
+    fun refusalDiagnosticPreservesOriginalErrorAndNeverLogsItsSensitiveMessage() = runTest {
+        val messages = mutableListOf<String>()
+        val fixture = fixture(messages = messages)
+        val failure = IdkError.fromString("private-vp-token-private-jwk-private-anchor", code = "TRUST_MATERIAL_REFUSED")
+        val resolver = object : VerifierTrustedAuthenticationResolver {
+            override suspend fun resolveTrustedAuthentications(request: VerifierTrustedAuthenticationRequest): IdkResult<List<TrustedAuthenticationResolution>, IdkError> =
+                IdkResult.err(failure)
+        }
+        val result = fixture.endpoint(resolver).execute(request())
+        kotlin.test.assertSame(failure, result.error)
+        assertEquals(0, fixture.handle.invocations)
+        val diagnostic = messages.single { it.startsWith("OID4VP_DIRECT_POST_REFUSED") }
+        assertEquals("OID4VP_DIRECT_POST_REFUSED stage=endpoint code=TRUST_MATERIAL_REFUSED", diagnostic)
+        assertFalse(messages.any { "private-" in it })
+    }
+
+    @Test
+    fun cancellationRemainsCancellationAndEmitsNoRefusalDiagnostic() = runTest {
+        val messages = mutableListOf<String>()
+        val fixture = fixture(messages = messages)
+        val resolver = object : VerifierTrustedAuthenticationResolver {
+            override suspend fun resolveTrustedAuthentications(request: VerifierTrustedAuthenticationRequest): IdkResult<List<TrustedAuthenticationResolution>, IdkError> =
+                throw kotlinx.coroutines.CancellationException("cancelled")
+        }
+        kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> { fixture.endpoint(resolver).execute(request()) }
+        assertEquals(0, fixture.handle.invocations)
+        assertFalse(messages.any { it.startsWith("OID4VP_DIRECT_POST_REFUSED") })
+    }
+
+    private fun fixture(session: AuthorizationSession = testSession(), messages: MutableList<String>? = null): Fixture {
         return Fixture(
             session = session,
-            execution = TestSessionExecution(),
+            execution = TestSessionExecution(messages),
             handle = CapturingHandleDirectPostResponseCommand(),
             store = SingleSessionStore(session),
         )
@@ -456,13 +486,13 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
         private fun <T> unused(): T = error("not used by direct_post resolver tests")
     }
 
-    private class TestSessionExecution : SessionExecution {
+    private class TestSessionExecution(messages: MutableList<String>? = null) : SessionExecution {
         override val tenantId: String = "tenant-from-session-execution"
         override val principalId: String = "verifier-principal"
         override val correlationId: String = "endpoint-correlation"
         override val sessionContextManager: SessionContextManager get() = error("not used")
         override val sessionContext: SessionContext = NoOpSessionContext
-        override val log: SessionLogService = NoOpSessionLogService(sessionContext)
+        override val log: SessionLogService = NoOpSessionLogService(sessionContext, messages)
         override val conf: ContextConfig = NoOpContextConfig
         override val interceptorChain: CommandLifecycleInterceptorChain = EmptyInterceptorChain
     }
@@ -476,13 +506,14 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
 
     private class NoOpSessionLogService(
         override val sessionContext: SessionContext,
+        private val messages: MutableList<String>? = null,
     ) : SessionLogService {
         override val id: String = "direct-post-resolver-test-log"
-        override val isEnabled: Boolean = false
+        override val isEnabled: Boolean = messages != null
         override val scope: IdkScope = IdkScope.SESSION
         override val logManager: SessionLogManager get() = throw IllegalStateException("not used")
         override suspend fun setConfig(config: LoggerConfig): LogService = this
-        override fun executeAsync(message: LogMessage): IdkResult<Unit, IdkErrorType> = Ok(Unit)
+        override fun executeAsync(message: LogMessage): IdkResult<Unit, IdkErrorType> { messages?.add(message.message); return Ok(Unit) }
         override fun toAsync(): AsyncLogService = throw IllegalStateException("not used")
     }
 

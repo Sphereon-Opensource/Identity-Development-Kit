@@ -81,16 +81,20 @@ class HttpBlobServiceClient(
 ) : BlobService {
     private val jsonParser = Json { ignoreUnknownKeys = true }
 
-    override fun defaultStoreId(): String = config.defaultStoreId
+    // Generic HTTP routes cannot access owner namespaces, irrespective of backend capabilities.
+    override suspend fun getCapabilities(storeId: String): com.sphereon.data.store.blob.BlobStoreCapabilities =
+        com.sphereon.data.store.blob.BlobStoreCapabilities.MINIMAL
 
-    private fun resolveStoreId(storeId: String?): String = storeId?.takeIf { it.isNotBlank() && it != "default" } ?: config.defaultStoreId
+    /**
+     * The store on the remote blob service this client reads and writes. It is the configured
+     * [HttpBlobServiceClientConfig.remoteStoreId]; the local store id a request carries names this client's
+     * own store registration and is not forwarded.
+     */
+    private val remoteStoreId: String
+        get() = config.remoteStoreId
 
-    private fun blobsUrl(
-        storeId: String?,
-        path: String? = null,
-    ): String {
-        val store = resolveStoreId(storeId)
-        val base = "${config.baseUrl}/api/blob-stores/$store/blobs"
+    private fun blobsUrl(path: String? = null): String {
+        val base = "${config.baseUrl}/api/blob-stores/$remoteStoreId/blobs"
         return if (path != null) {
             "$base/$path"
         } else {
@@ -156,7 +160,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.put(blobsUrl(target.storeId, path)) {
+                http.put(blobsUrl(path)) {
                     contentType(ContentType.Application.Json)
                     setBody(
                         BlobApiPutBody(
@@ -188,7 +192,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.get("${blobsUrl(blobInfo.storeId, path)}/content") {
+                http.get("${blobsUrl(path)}/content") {
                     applyAuth(authorization.value)
                 }
             if (!response.status.isSuccess()) {
@@ -201,7 +205,7 @@ class HttpBlobServiceClient(
             val descriptor =
                 BlobDescriptor(
                     path = path,
-                    storeId = resolveStoreId(blobInfo.storeId),
+                    storeId = remoteStoreId,
                     sizeBytes = contentLength,
                     contentType = responseContentType,
                     filename = filename,
@@ -219,7 +223,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.get("${blobsUrl(blobInfo.storeId, path)}/stat") {
+                http.get("${blobsUrl(path)}/stat") {
                     applyAuth(authorization.value)
                 }
             if (!response.status.isSuccess()) {
@@ -238,7 +242,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.delete(blobsUrl(blobInfo.storeId, path)) {
+                http.delete(blobsUrl(path)) {
                     applyAuth(authorization.value)
                 }
             if (response.status == HttpStatusCode.NotFound) {
@@ -262,7 +266,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.get(blobsUrl(info.storeId)) {
+                http.get(blobsUrl()) {
                     options.prefix?.let { parameter("prefix", it) }
                     options.pageToken?.let { parameter("pageToken", it) }
                     parameter("maxResults", options.maxResults)
@@ -291,7 +295,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.post("${blobsUrl(sourceInfo.storeId, sourcePath)}/copy") {
+                http.post("${blobsUrl(sourcePath)}/copy") {
                     contentType(ContentType.Application.Json)
                     setBody(BlobCopyMoveBody(destination = destinationPath))
                     applyAuth(authorization.value)
@@ -316,7 +320,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.post("${blobsUrl(sourceInfo.storeId, sourcePath)}/move") {
+                http.post("${blobsUrl(sourcePath)}/move") {
                     contentType(ContentType.Application.Json)
                     setBody(BlobCopyMoveBody(destination = destinationPath))
                     applyAuth(authorization.value)
@@ -348,7 +352,7 @@ class HttpBlobServiceClient(
                             tenantId = info.tenantId ?: "default",
                             dataBase64 = data.encodeToBase64(),
                             algorithm = algorithm,
-                            storeId = info.storeId,
+                            storeId = remoteStoreId,
                             metadata = info.toBlobMetadata(),
                         ),
                     )
@@ -377,7 +381,7 @@ class HttpBlobServiceClient(
                         CasGetBody(
                             tenantId = info.tenantId ?: "default",
                             addressMultibase = address.toMultibaseString(),
-                            storeId = info.storeId,
+                            storeId = remoteStoreId,
                         ),
                     )
                     applyAuth(authorization.value)
@@ -405,7 +409,7 @@ class HttpBlobServiceClient(
                         CasGetBody(
                             tenantId = info.tenantId ?: "default",
                             addressMultibase = address.toMultibaseString(),
-                            storeId = info.storeId,
+                            storeId = remoteStoreId,
                         ),
                     )
                     applyAuth(authorization.value)
@@ -456,7 +460,7 @@ class HttpBlobServiceClient(
         if (authorization.isErr) return Err(authorization.error)
         return try {
             val response =
-                http.post("${blobsUrl(blobInfo.storeId, path)}/temp-url") {
+                http.post("${blobsUrl(path)}/temp-url") {
                     contentType(ContentType.Application.Json)
                     setBody(TempUrlBody(tenantId = blobInfo.tenantId ?: "default", options = options))
                     applyAuth(authorization.value)
@@ -559,7 +563,7 @@ internal data class CasStoreBody(
     val tenantId: String,
     val dataBase64: String,
     val algorithm: DigestAlg = DigestAlg.SHA256,
-    val storeId: String? = null,
+    val storeId: String,
     val metadata: BlobMetadata = BlobMetadata.EMPTY,
 )
 
@@ -567,7 +571,7 @@ internal data class CasStoreBody(
 internal data class CasGetBody(
     val tenantId: String,
     val addressMultibase: String,
-    val storeId: String? = null,
+    val storeId: String,
 )
 
 @Serializable

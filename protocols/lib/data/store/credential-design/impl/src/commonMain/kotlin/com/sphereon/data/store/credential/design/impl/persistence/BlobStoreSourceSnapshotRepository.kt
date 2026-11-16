@@ -20,7 +20,9 @@ package com.sphereon.data.store.credential.design.impl.persistence
 
 import com.sphereon.data.store.blob.BlobInfo
 import com.sphereon.data.store.blob.BlobService
+import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
+import com.sphereon.data.store.credential.design.impl.DefaultCredentialDesignService.Companion.CREDENTIAL_DESIGN_STORE_ID_KEY
 import com.sphereon.data.store.credential.design.model.SourceSnapshotRecord
 import com.sphereon.data.store.credential.design.persistence.SourceSnapshotRepository
 import com.sphereon.di.session.SessionScope
@@ -29,6 +31,9 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -37,13 +42,20 @@ import kotlin.uuid.Uuid
  *
  * Stores source snapshot metadata as JSON documents in the blob store under a `_meta/` prefix.
  * EDK's SQL persistence modules replace this via `@ContributesBinding(replaces=[...])`.
+ *
+ * Snapshot records and their content live in the blob store named by [CREDENTIAL_DESIGN_STORE_ID_KEY].
+ * A persisted [SourceSnapshotRecord.contentBlob] is rebuilt on read with that configured store, so records
+ * written before blob references named their store still decode and point at the store this repository uses.
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<SourceSnapshotRepository>())
 class BlobStoreSourceSnapshotRepository(
     private val blobService: BlobService,
+    private val storeIds: BlobStoreIdResolver,
 ) : SourceSnapshotRepository {
+    private fun designStoreId(): String = storeIds.requireStoreId(CREDENTIAL_DESIGN_STORE_ID_KEY)
+
     private val json = BlobStoreJson
 
     private fun metaPath(id: Uuid): String = "vc-designs/_meta/snapshots/$id/record.json"
@@ -54,11 +66,11 @@ class BlobStoreSourceSnapshotRepository(
         tenantId: String,
         id: Uuid,
     ): SourceSnapshotRecord? {
-        val result = blobService.getBlob(BlobInfo(path = metaPathById(id), tenantId = tenantId))
+        val result = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = metaPathById(id), tenantId = tenantId))
         if (result.isErr) {
             return null
         }
-        return json.decodeFromString<SourceSnapshotRecord>(result.value.data.decodeToString())
+        return decodeRecord(result.value.data.decodeToString())
     }
 
     override suspend fun findBySaid(
@@ -69,11 +81,11 @@ class BlobStoreSourceSnapshotRepository(
     override suspend fun create(record: SourceSnapshotRecord): SourceSnapshotRecord {
         val data = json.encodeToString(record).encodeToByteArray()
         blobService.storeBlob(
-            target = BlobInfo(path = metaPath(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPath(record.id), tenantId = record.tenantId),
             data = data,
         )
         blobService.storeBlob(
-            target = BlobInfo(path = metaPathById(record.id), tenantId = record.tenantId),
+            target = BlobInfo(storeId = designStoreId(), path = metaPathById(record.id), tenantId = record.tenantId),
             data = data,
         )
         return record
@@ -92,7 +104,7 @@ class BlobStoreSourceSnapshotRepository(
     private suspend fun findAllRecords(tenantId: String): List<SourceSnapshotRecord> {
         val listResult =
             blobService.listBlobs(
-                BlobInfo(path = "vc-designs/_meta/snapshots/", tenantId = tenantId),
+                BlobInfo(storeId = designStoreId(), path = "vc-designs/_meta/snapshots/", tenantId = tenantId),
                 ListOptions(prefix = "vc-designs/_meta/snapshots/", recursive = true, maxResults = 1000),
             )
         if (listResult.isErr) {
@@ -105,12 +117,20 @@ class BlobStoreSourceSnapshotRepository(
             if (!path.endsWith("/record.json") || path.contains("/_by-id/")) {
                 continue
             }
-            val blob = blobService.getBlob(BlobInfo(path = path, tenantId = tenantId))
+            val blob = blobService.getBlob(BlobInfo(storeId = designStoreId(), path = path, tenantId = tenantId))
             if (blob.isErr) {
                 continue
             }
-            records.add(json.decodeFromString<SourceSnapshotRecord>(blob.value.data.decodeToString()))
+            records.add(decodeRecord(blob.value.data.decodeToString()))
         }
         return records
+    }
+
+    /** Decodes a persisted record, pointing its content reference at the configured design store. */
+    private fun decodeRecord(text: String): SourceSnapshotRecord {
+        val stored = json.parseToJsonElement(text).jsonObject
+        val contentBlob = stored["contentBlob"] as? JsonObject ?: return json.decodeFromJsonElement(SourceSnapshotRecord.serializer(), stored)
+        val rebound = JsonObject(contentBlob + ("storeId" to JsonPrimitive(designStoreId())))
+        return json.decodeFromJsonElement(SourceSnapshotRecord.serializer(), JsonObject(stored + ("contentBlob" to rebound)))
     }
 }

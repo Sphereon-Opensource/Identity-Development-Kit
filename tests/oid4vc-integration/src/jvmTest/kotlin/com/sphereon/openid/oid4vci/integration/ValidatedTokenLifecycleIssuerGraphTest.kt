@@ -382,10 +382,15 @@ class ValidatedTokenLifecycleIssuerGraphTest {
             if (hook is TypedTokenLifecycleRecorder) {
                 kotlin.test.assertEquals(1, hook.tokens.size, if (credentialResult.isErr) credentialResult.error.message.defaultMessage else "Missing typed TOKEN handoff")
                 val actual = hook.tokens.single()
-                kotlin.test.assertEquals("wallet-e2e", actual.subject)
+                // The offer binds no subject and the wallet's client_id was not authenticated, so the token names the
+                // issuance as its subject and the anonymous client (docs/education-implementation/AS-TOKEN-CLAIMS-DECISION.md).
+                kotlin.test.assertEquals("pre-authorized:${offer.value.sessionId}", actual.subject)
                 kotlin.test.assertEquals(offer.value.sessionId, actual.issuerState)
                 kotlin.test.assertEquals("UniversityDegree", actual.credentialIdentifierMappings[credentialIdentifier])
-                kotlin.test.assertEquals("wallet-e2e", actual.clientId)
+                kotlin.test.assertEquals(com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess.CLIENT_ID, actual.clientId)
+                kotlin.test.assertEquals(com.sphereon.openid.oid4vci.issuer.bridge.TokenClientIdentification.ANONYMOUS, actual.clientIdentification)
+                // The unauthenticated client_id survives only for the proof iss comparison.
+                kotlin.test.assertEquals("wallet-e2e", actual.claimedClientId)
                 kotlin.test.assertTrue(actual.credentialConfigurationIds.contains("UniversityDegree"))
                 kotlin.test.assertTrue(hook.phases.none { it.phase == com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase.TOKEN })
             } else {
@@ -397,7 +402,7 @@ class ValidatedTokenLifecycleIssuerGraphTest {
                     if (credentialResult.isErr) credentialResult.error.message.defaultMessage else "Missing legacy TOKEN handoff"
                 )
                 val actual = hook.phases.single { it.phase == com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase.TOKEN }
-                kotlin.test.assertEquals(kotlinx.serialization.json.JsonPrimitive("wallet-e2e"), actual.fields["oid4vci.subject"])
+                kotlin.test.assertEquals(kotlinx.serialization.json.JsonPrimitive("pre-authorized:${offer.value.sessionId}"), actual.fields["oid4vci.subject"])
                 kotlin.test.assertEquals("trusted-lifecycle-correlation", actual.correlationId)
             }
         } finally {

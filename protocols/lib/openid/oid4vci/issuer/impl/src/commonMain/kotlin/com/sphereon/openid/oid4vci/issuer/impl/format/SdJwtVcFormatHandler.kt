@@ -35,6 +35,10 @@ import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.issuer.format.SdPolicy
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
+import com.sphereon.openid.oid4vci.issuer.impl.signing.InSessionIssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSdJwtSigningRequest
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSigningKey
 import com.sphereon.sdjwt.IssueSdJwtArgs
 import com.sphereon.sdjwt.SdJwtService
 import com.sphereon.sdjwt.dsl.sdJwtPayload
@@ -64,13 +68,24 @@ import kotlin.uuid.Uuid
 @ContributesIntoSet(SessionScope::class, binding = binding<CredentialFormatHandler>())
 @OptIn(ExperimentalUuidApi::class)
 class SdJwtVcFormatHandler(
-    private val sdJwtService: SdJwtService,
-    private val kms: KeyManagerService,
-    private val didProviderRegistry: DidProviderRegistry,
-    private val issuerKeyIdResolver: com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver,
+    private val signer: IssuerCredentialSigner,
     private val statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
-) : CredentialFormatHandler {
+) : CredentialFormatHandler, com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatingFormatHandler {
+    /** Signs in the caller's own session with the given services; for composition outside a graph. */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(
+        sdJwtService: SdJwtService,
+        kms: KeyManagerService,
+        didProviderRegistry: DidProviderRegistry,
+        issuerKeyIdResolver: com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver,
+        statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
+    ) : this(
+        InSessionIssuerCredentialSigner.of(sdJwtService = sdJwtService, kms = kms, issuerKeyIdResolver = issuerKeyIdResolver),
+        statusEnricherProvider,
+    )
+
     override val supportedFormat: String = CredentialFormat.SD_JWT_VC.value
+    override val mayDefer: Boolean = false
 
     override suspend fun canHandle(
         request: CredentialRequest,
@@ -81,19 +96,36 @@ class SdJwtVcFormatHandler(
         request: CredentialRequest,
         context: IssuanceContext,
     ): IdkResult<CredentialEnvelope, IdkError> {
+        refusePreparedCredential(context, supportedFormat)?.let { return Err(it) }
+        refuseGovernedCredentialTransformer(context, supportedFormat)?.let { return Err(it) }
         val vct =
             context.credentialConfiguration.vct
                 ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "vct is required for the IETF SD-JWT VC format"))
 
+        // Freeze the exact application inputs once before any suspending key or status work.
+        val attributes = kotlinx.serialization.json.Json.parseToJsonElement(
+            kotlinx.serialization.json.JsonObject(context.attributes).toString(),
+        ) as kotlinx.serialization.json.JsonObject
+        val policies = context.sdPolicies.toMap()
+        val vcldPaths = if (attributes.containsKey("ld")) {
+            vcldLeafDisclosurePaths(attributes["ld"], policies).getOrElse { return Err(it) }
+        } else emptySet()
+
         // DIIP v5 Appendix B: a federation-entity issuer owns the `fed` claim. An attribute of the
         // same name would either be emitted as a disclosure or collide with the issuer's own value.
         val federationEntityIdentifier = context.federationEntityIdentifier
-        if (federationEntityIdentifier != null && context.attributes.containsKey(FED_CLAIM)) {
+        if (federationEntityIdentifier != null && attributes.containsKey(FED_CLAIM)) {
             return Err(
                 IdkError.ILLEGAL_ARGUMENT_ERROR(
                     message = "the $FED_CLAIM claim is set by a federation-entity issuer and cannot be supplied as an attribute",
                 ),
             )
+        }
+
+        // These are the exact application claim values emitted below, after disclosure-policy filtering.
+        context.governedContentValidator?.let { validator ->
+            val claims = governedSdJwtApplicationClaims(attributes, policies).getOrElse { return Err(it) }
+            validator.validate(claims).getOrElse { return Err(it) }
         }
 
         // Server-resolved signing key. The same name backs the `iss` DID and the JWT header, so a
@@ -118,17 +150,17 @@ class SdJwtVcFormatHandler(
         // OID4VCI Credential Issuer Identifier (used in `credential_issuer`, offers, and
         // metadata discovery) remains the HTTPS URL and is unaffected.
         val signingMode = context.signingKeyMode
+        // The selected assertion method is validated against the signing key inside the signing
+        // operation, before anything is signed, so a mismatch still refuses the credential.
         val signingVerificationMethodId =
             if (signingMode is SigningKeyMode.Did) {
-                val selected =
-                    context.signingVerificationMethodId
-                        ?: return Err(
-                            IdkError.fromString(
-                                code = "invalid_signing_verification_method",
-                                message = "DID signing requires an exact assertionMethod verification method",
-                            ),
-                        )
-                issuerKeyIdResolver.validateDidVerificationMethodId(keyAlias, selected).getOrElse { return Err(it) }
+                context.signingVerificationMethodId
+                    ?: return Err(
+                        IdkError.fromString(
+                            code = "invalid_signing_verification_method",
+                            message = "DID signing requires an exact assertionMethod verification method",
+                        ),
+                    )
             } else {
                 null
             }
@@ -198,8 +230,8 @@ class SdJwtVcFormatHandler(
                 }
 
                 // Add attributes, respecting SD policies
-                for ((name, value) in context.attributes) {
-                    val policy = context.sdPolicies[name] ?: SdPolicy.SELECTIVELY_DISCLOSABLE
+                for ((name, value) in attributes) {
+                    val policy = if (name == "ld") SdPolicy.ALWAYS_DISCLOSED else policies[name] ?: SdPolicy.SELECTIVELY_DISCLOSABLE
                     when (policy) {
                         SdPolicy.ALWAYS_DISCLOSED -> {
                             claim(name, value)
@@ -214,38 +246,18 @@ class SdJwtVcFormatHandler(
                 }
             }
 
-        val issuerKey = ManagedOptsAlias(identifier = keyAlias)
+        val selectedPayload = payload.copy(sdClaims = payload.sdClaims + vcldPaths)
 
-        // Resolve signing key identifier for the JWT protected header, then merge in the
-        // SD-JWT VC `typ` header. Per draft-ietf-oauth-sd-jwt-vc §3.1 the JWT MUST carry
-        // `vc+sd-jwt` has distinct W3C VCDM payload semantics and is not an alias
-        // accepted by this IETF SD-JWT VC handler.
-        val keyIdentifierHeader =
-            resolveIssuerSigningHeader(
-                kms = kms,
-                issuerKeyIdResolver = issuerKeyIdResolver,
-                keyAlias = keyAlias,
-                mode = context.signingKeyMode,
-                signingVerificationMethodId = signingVerificationMethodId,
-                configuredX5c = context.signingX5c,
-            ).getOrElse { return Err(it) }
-        val signingHeader: JsonObject =
-            buildJsonObject {
-                put("typ", JsonPrimitive(CredentialFormat.SD_JWT_VC.value))
-                keyIdentifierHeader?.forEach { (k, v) -> put(k, v) }
-            }
-
+        // The signing key identifier for the JWT protected header is resolved and merged with the
+        // SD-JWT VC `typ` header inside the signing operation. `vc+sd-jwt` has distinct W3C VCDM
+        // payload semantics and is not an alias accepted by this IETF SD-JWT VC handler.
         val result =
-            sdJwtService
-                .issueSdJwt(
-                    IssueSdJwtArgs(
-                        payload = payload,
-                        issuer = issuerKey,
-                        opts =
-                            CreateJwsOpts(
-                                protectedHeader = signingHeader,
-                                noIdentifierInHeader = keyIdentifierHeader != null,
-                            ),
+            signer
+                .issueSdJwtCredential(
+                    IssuerSdJwtSigningRequest(
+                        key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, signingVerificationMethodId, context.signingX5c),
+                        baseProtectedHeader = buildJsonObject { put("typ", JsonPrimitive(CredentialFormat.SD_JWT_VC.value)) },
+                        payload = selectedPayload,
                     ),
                 ).getOrElse { return Err(it) }
 

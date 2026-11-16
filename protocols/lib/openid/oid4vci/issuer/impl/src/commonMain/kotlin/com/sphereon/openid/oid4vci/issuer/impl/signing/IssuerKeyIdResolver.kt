@@ -106,6 +106,9 @@ interface IssuerKeyIdResolver {
 
     /** Returns the bare public JWK (as a JsonObject) for [keyAlias]. */
     suspend fun resolvePublicJwk(keyAlias: String): IdkResult<JsonObject, IdkError>
+
+    suspend fun resolveCredentialPublicJwk(keyAlias: String, credentialConfigurationId: String, issuerInstanceId: String? = null): IdkResult<JsonObject, IdkError> =
+        Err(IdkError.fromString(code = "signing_key_unavailable", message = "The issuer signing key is unavailable"))
 }
 
 @Inject
@@ -213,6 +216,16 @@ class DefaultIssuerKeyIdResolver(
 
     override suspend fun resolvePublicJwk(keyAlias: String): IdkResult<JsonObject, IdkError> {
         val jwk = loadPublicJwk(keyAlias).getOrElse { return Err(it) }
+        return publicProjection(jwk)
+    }
+
+    override suspend fun resolveCredentialPublicJwk(keyAlias: String, credentialConfigurationId: String, issuerInstanceId: String?): IdkResult<JsonObject, IdkError> {
+        if (credentialConfigurationId.isBlank()) return Err(IdkError.fromString(code = "signing_key_unavailable", message = SIGNING_KEY_UNAVAILABLE))
+        val jwk = loadPublicJwk(keyAlias, credentialConfigurationId, issuerInstanceId).getOrElse { return Err(it) }
+        return publicProjection(jwk, includeX5c = true)
+    }
+
+    private fun publicProjection(jwk: Jwk, includeX5c: Boolean = false): IdkResult<JsonObject, IdkError> {
         // Serialise the full JWK and strip non-public / private members — same rule as
         // JwkDidProviderImpl.canonicalBase64UrlJwk so the published JWKS entry key material
         // matches what the DID URL encodes for.
@@ -224,6 +237,7 @@ class DefaultIssuerKeyIdResolver(
         val canonical =
             kotlinx.serialization.json.buildJsonObject {
                 full.forEach { (k, v) -> if (k in PUBLIC_JWK_MEMBERS) put(k, v) }
+                if (includeX5c) full["x5c"]?.let { put("x5c", it) }
             }
         return Ok(canonical)
     }
@@ -243,7 +257,7 @@ class DefaultIssuerKeyIdResolver(
      * created here. Both failure shapes answer identically and without echoing the name, which is
      * process-internal and must not reach a caller through an error message.
      */
-    private suspend fun loadPublicJwk(keyName: String): IdkResult<Jwk, IdkError> {
+    private suspend fun loadPublicJwk(keyName: String, credentialConfigurationId: String? = null, issuerInstanceId: String? = null): IdkResult<Jwk, IdkError> {
         if (keyName.isBlank()) {
             return Err(IdkError.fromString(code = "signing_key_unavailable", message = SIGNING_KEY_UNAVAILABLE))
         }
@@ -256,7 +270,16 @@ class DefaultIssuerKeyIdResolver(
                 return Err(IdkError.fromString(code = "signing_key_unavailable", message = SIGNING_KEY_UNAVAILABLE))
             }
         if (managedPublicJwkSource != null) {
-            val publicJwk = runCatching { managedPublicJwkSource.resolvePublicJwk(keyName) }.getOrNull()
+            // A credential-scoped lookup is authoritative: it never falls back to the issuer default key.
+            val publicJwk = try {
+                if (credentialConfigurationId == null) managedPublicJwkSource.resolvePublicJwk(keyName)
+                else if (issuerInstanceId.isNullOrBlank()) null
+                else managedPublicJwkSource.resolveCredentialPublicJwk(keyName, credentialConfigurationId, issuerInstanceId)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
             val jwk = publicJwk?.let { runCatching { Json.decodeFromJsonElement(Jwk.serializer(), it) }.getOrNull() }
                 ?: return Err(IdkError.fromString(code = "signing_key_unavailable", message = SIGNING_KEY_UNAVAILABLE))
             return Ok(jwk)

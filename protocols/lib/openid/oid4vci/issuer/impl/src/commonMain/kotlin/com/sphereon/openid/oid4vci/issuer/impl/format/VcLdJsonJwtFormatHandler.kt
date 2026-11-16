@@ -46,7 +46,11 @@ import com.sphereon.openid.oid4vci.common.model.CredentialRequest
 import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
+import com.sphereon.openid.oid4vci.issuer.impl.signing.InSessionIssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerCredentialSigner
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerJwtSigningRequest
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSigningKey
 import com.sphereon.statuslist.StatusListSpec
 import com.sphereon.statuslist.spi.CredentialStatusEnricher
 import com.sphereon.statuslist.spi.StatusClaimMergeTarget
@@ -71,8 +75,11 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 /**
- * `jwt_vc_json-ld` format handler — VCDM 2.0 + JSON-LD body enveloped via
- * JOSE per W3C VC JOSE/COSE Section 3.1.1.
+ * `vc+jwt` format handler: a VCDM 2.0 credential secured as a JWS per W3C VC-JOSE-COSE section 3.1.1
+ * (`application/vc+jwt`). The VCDM 2.0 document is the JWS payload.
+ *
+ * VCDM 1.1 JWTs are not issued here: `jwt_vc_json-ld` is the VCDM 1.1 JSON-LD JWT ([JwtVcJsonLdFormatHandler]) and
+ * `jwt_vc_json` the VCDM 1.1 JWT without JSON-LD processing ([JwtVcJsonFormatHandler]).
  *
  * Pipeline on issuance:
  *
@@ -91,26 +98,39 @@ import kotlin.uuid.Uuid
  *    wrapper claim, unlike the VC 1.1 `jwt_vc_json` shape.
  * 5. Sign with JWS; emit the compact serialization.
  *
- * UNTP 0.7.0 mandates this format for issued credentials.
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesIntoSet(SessionScope::class, binding = binding<CredentialFormatHandler>())
 @OptIn(ExperimentalUuidApi::class)
 class VcLdJsonJwtFormatHandler(
-    private val signatureService: SignatureService,
-    private val kms: KeyManagerService,
-    private val issuerKeyIdResolver: IssuerKeyIdResolver,
+    private val signer: IssuerCredentialSigner,
     private val contextValidator: JsonLdContextValidator,
     private val schemaValidator: JsonLdSchemaValidator,
     private val statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
 ) : CredentialFormatHandler {
-    override val supportedFormat: String = CredentialFormat.JWT_VC_JSON_LD.value
+    /** Signs in the caller's own session with the given services; for composition outside a graph. */
+    constructor(
+        signatureService: SignatureService,
+        kms: KeyManagerService,
+        issuerKeyIdResolver: IssuerKeyIdResolver,
+        contextValidator: JsonLdContextValidator,
+        schemaValidator: JsonLdSchemaValidator,
+        statusEnricherProvider: Provider<CredentialStatusEnricher>? = null,
+    ) : this(
+        InSessionIssuerCredentialSigner.of(signatureService = signatureService, kms = kms, issuerKeyIdResolver = issuerKeyIdResolver),
+        contextValidator,
+        schemaValidator,
+        statusEnricherProvider,
+    )
+
+    override val supportedFormat: String = CredentialFormat.VC_JWT.value
+    override val mayDefer: Boolean = false
 
     override suspend fun canHandle(
         request: CredentialRequest,
         configuration: CredentialConfigurationSupported,
-    ): Boolean = configuration.format == CredentialFormat.JWT_VC_JSON_LD.value
+    ): Boolean = configuration.format == CredentialFormat.VC_JWT.value
 
     override suspend fun issueCredential(
         request: CredentialRequest,
@@ -128,6 +148,11 @@ class VcLdJsonJwtFormatHandler(
         request: CredentialRequest,
         context: IssuanceContext,
     ): IdkResult<CredentialEnvelope, IdkError> {
+        refusePreparedCredential(context, supportedFormat)?.let { return Err(it) }
+        // vc+jwt carries VCDM 2.0 only; the VCDM 1.1 base context belongs to jwt_vc_json-ld / jwt_vc_json.
+        if (context.credentialConfiguration.credentialDefinition?.context?.contains(VcdmProfiles.V1_1_CONTEXT) == true) {
+            return Err(invalidVcdm("vc+jwt carries VCDM 2.0; a credential definition with the VCDM 1.1 base context is issued as jwt_vc_json-ld"))
+        }
         val suppliedProperties =
             mergeVcdmIssuanceProperties(context, VcdmVersion.V2_0)
                 .getOrElse { return Err(it) }
@@ -160,7 +185,7 @@ class VcLdJsonJwtFormatHandler(
 
         // Validate all caller-controlled properties before reserving a status entry. A failed
         // context/schema request must not consume an allocation that can never be bound.
-        val unsignedVcBody =
+        val builtVcBody =
             buildVcBody(
                 BuildVcBodyInputs(
                     credentialTypes = credentialTypes,
@@ -174,8 +199,32 @@ class VcLdJsonJwtFormatHandler(
                 ),
             )
 
-        validateContextChain(unsignedVcBody).getOrElse { return Err(it) }
-        validateAgainstSchema(unsignedVcBody, primaryType).getOrElse { return Err(it) }
+        validateContextChain(builtVcBody).getOrElse { return Err(it) }
+        validateAgainstSchema(builtVcBody, primaryType).getOrElse { return Err(it) }
+
+        // A governed profile may rewrite the unsigned VCDM document here, before it becomes the JWT payload: the
+        // iss/jti/iat/exp/cnf claims are derived afterwards from the issuance's own values, never from the transformer.
+        // The transformer sees the document as it will be signed, including the credential id when one is known.
+        val governedTransformer = context.governedCredentialTransformer
+        val unsignedVcBody =
+            applyGovernedVcdmTransform(
+                transformer = governedTransformer,
+                unsigned =
+                    if (governedTransformer != null && context.credentialId != null) {
+                        JsonObject(builtVcBody + ("id" to JsonPrimitive(context.credentialId!!)))
+                    } else {
+                        builtVcBody
+                    },
+                context = context,
+                issuer = credentialIssuer,
+                now = now,
+                errorCode = "invalid_vcdm_credential",
+                extraProtectedKeys = JWT_REGISTERED_CLAIM_KEYS,
+            ) { document ->
+                validateVcdm2Document(document).getOrElse { return@applyGovernedVcdmTransform Err(it) }
+                validateContextChain(document).getOrElse { return@applyGovernedVcdmTransform Err(it) }
+                validateAgainstSchema(document, primaryType)
+            }.getOrElse { return Err(it) }
 
         val statusEnricher = statusEnricherProvider?.invoke()
         val reservedStatus = reserveCredentialStatus(statusEnricher, context).getOrElse { return Err(it) }
@@ -315,7 +364,8 @@ class VcLdJsonJwtFormatHandler(
 
     private suspend fun credentialIssuerIdentifier(context: IssuanceContext): IdkResult<String, IdkError> {
         if (context.signingKeyMode !is SigningKeyMode.Did) return Ok(context.issuerIdentifier)
-        val keyAlias = context.requireSigningKeyName().getOrElse { return Err(it) }
+        context.requireSigningKeyName().getOrElse { return Err(it) }
+        // Validated against the signing key inside the signing operation, before anything is signed.
         val selected =
             context.signingVerificationMethodId
                 ?: return Err(
@@ -324,8 +374,7 @@ class VcLdJsonJwtFormatHandler(
                         message = "DID signing requires an exact assertionMethod verification method",
                     ),
                 )
-        val verificationMethodId = issuerKeyIdResolver.validateDidVerificationMethodId(keyAlias, selected).getOrElse { return Err(it) }
-        return didOfVerificationMethod(verificationMethodId)
+        return didOfVerificationMethod(selected)
     }
 
     private suspend fun signEnvelope(
@@ -334,39 +383,24 @@ class VcLdJsonJwtFormatHandler(
     ): IdkResult<CredentialEnvelope, IdkError> {
         // Server-resolved signing key; the credential configuration id names a configuration, never
         // key material.
-        val issuerKey = ManagedOptsAlias(identifier = context.requireSigningKeyName().getOrElse { return Err(it) })
-        val keyIdentifierHeader =
-            resolveIssuerSigningHeader(
-                kms = kms,
-                issuerKeyIdResolver = issuerKeyIdResolver,
-                keyAlias = issuerKey.identifier,
-                mode = context.signingKeyMode,
-                signingVerificationMethodId = context.signingVerificationMethodId,
-                configuredX5c = context.signingX5c,
-            ).getOrElse { return Err(it) }
-        val protectedHeader =
-            buildJsonObject {
-                put("typ", JsonPrimitive("vc+jwt"))
-                put("cty", JsonPrimitive("vc"))
-                keyIdentifierHeader?.forEach { (name, value) -> put(name, value) }
-            }
+        val keyAlias = context.requireSigningKeyName().getOrElse { return Err(it) }
         val signed =
-            signatureService
-                .sign(
-                    signInput = SignInput(jwtPayload.toString().encodeToByteArray(), mimeType = "application/json"),
-                    keyInfo = KeyInfo<Nothing>(alias = context.requireSigningKeyName().getOrElse { return Err(it) }),
-                    parameters = JwsSignatureParameters(
-                        issuer = issuerKey,
+            signer
+                .signJwtCredential(
+                    IssuerJwtSigningRequest(
+                        key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, context.signingVerificationMethodId, context.signingX5c),
+                        baseProtectedHeader =
+                            buildJsonObject {
+                                put("typ", JsonPrimitive("vc+jwt"))
+                                put("cty", JsonPrimitive("vc"))
+                            },
                         payload = jwtPayload,
-                        opts = CreateJwsOpts(
-                            protectedHeader = protectedHeader,
-                            noIdentifierInHeader = keyIdentifierHeader != null,
-                        ),
+                        alwaysOmitManagedIdentifier = false,
                     ),
                 ).getOrElse { return Err(it) }
         return Ok(
             CredentialEnvelope(
-                credential = JsonPrimitive(signed.signedData.decodeToString()),
+                credential = JsonPrimitive(signed),
                 format = context.credentialConfiguration.format,
             ),
         )
@@ -424,6 +458,17 @@ class VcLdJsonJwtFormatHandler(
     private companion object {
         const val SECONDS_PER_DAY = 24L * 60L * 60L
     }
+}
+
+/** The VCDM 2.0 profile check alone, for a credential document that does not carry JWT claims yet. */
+internal fun validateVcdm2Document(document: JsonObject): IdkResult<Unit, IdkError> {
+    val profile = VcdmProfiles.v2_0.validateCredential(document)
+    if (profile.valid) return Ok(Unit)
+    val error = profile.errors.firstOrNull()
+    return Err(
+        if (error != null) IdkError.fromDTO(error)
+        else invalidVcdm("VCDM 2.0 credential profile rejected the document"),
+    )
 }
 
 /**
