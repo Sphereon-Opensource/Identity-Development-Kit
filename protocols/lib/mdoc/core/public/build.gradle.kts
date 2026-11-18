@@ -57,6 +57,8 @@ kotlin {
                 api(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-cbor-public:$version" else project(":lib-cbor-public"))
                 api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-public:$version" else project(":lib-crypto-core-public"))
                 api(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-link-http-client-public:$version" else project(":lib-data-link-http-client-public"))
+                // EUDI registration certificate in ItemsRequest.requestInfo (euWrprc) and the over-asking model
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-public:$version" else project(":lib-trust-eudi-wrp-public"))
 
                 // DI dependencies for impl classes in this module
                 implementation(libs.bundles.app.platform.di)

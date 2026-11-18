@@ -39,6 +39,8 @@ import com.sphereon.core.api.session.CommandLifecycleInterceptor
 import com.sphereon.core.api.session.CommandLifecycleInterceptorChain
 import com.sphereon.core.api.session.EmptyInterceptorChain
 import com.sphereon.crypto.kms.rest.api.command.GetCertificateReferenceServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateFromCsrServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ListCertificateReferencesServiceCommand
@@ -158,6 +160,8 @@ class CertificateIssuanceCommandRouteTest {
             registerCommand = unused(RegisterCertificateReferenceServiceCommand::class.java),
             listCertificateReferencesCommand = unused(ListCertificateReferencesServiceCommand::class.java),
             getCertificateReferenceCommand = unused(GetCertificateReferenceServiceCommand::class.java),
+            revokeCertificateCommand = unused(RevokeCertificateServiceCommand::class.java),
+            getCertificateRevocationListCommand = unused(GetCertificateRevocationListServiceCommand::class.java),
         )
 
     private fun catalog(adapter: CertificatesHttpAdapter) =

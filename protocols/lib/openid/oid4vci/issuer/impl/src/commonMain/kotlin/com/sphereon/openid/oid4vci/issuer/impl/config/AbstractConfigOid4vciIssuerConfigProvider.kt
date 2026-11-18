@@ -248,6 +248,25 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
      * A key that does not resolve yields null, so the metadata is served unsigned and a JWT request
      * is refused. Nothing is generated and no configured alias stands in.
      */
+    /** `<namespace>.signed-metadata.access-certificate`: the metadata signing certificate is a WRPAC. */
+    override val signedMetadataAccessCertificate: Boolean
+        get() = namespaceProperty("signed-metadata.access-certificate")?.trim()?.toBoolean() ?: false
+
+    /** `<namespace>.signed-metadata.eudi-profile`: ETSI TS 119 472-3 signed metadata with access and registration certificate. */
+    override val eudiProfile: Boolean
+        get() = namespaceProperty("signed-metadata.eudi-profile")?.trim()?.toBoolean() ?: false
+
+    /**
+     * `<namespace>.signed-metadata.registration-certificates`: comma-separated registration certificates for
+     * `issuer_info`, each a compact `rc-wrp+jwt` or the base64url of a JWT or CWT.
+     */
+    override suspend fun registrationCertificates(): List<String> =
+        namespaceProperty("signed-metadata.registration-certificates")
+            ?.split(',', '\n', ' ')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+
     override suspend fun signingKey(): ManagedIdentifierOptsOrResult? {
         val enabled = namespaceProperty("signed-metadata.enabled")?.toBoolean() ?: false
         if (!enabled) return null

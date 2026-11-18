@@ -49,6 +49,9 @@ kotlin {
                 api(projects.libOpenidOid4vciHolderPublic)
                 api(projects.libOpenidOid4vciCommonImpl)
 
+                // EUDI issuer access certificate and issuer_info registration certificates in signed metadata
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
+
                 // Holder signing goes through HolderCredentialProofSigner (wallet adapts WSCA).
                 // This module must never depend on wallet-owned WSCA modules or resolve managed KMS keys.
 
@@ -76,6 +79,7 @@ kotlin {
                 implementation(sphereonlib.org.jetbrains.kotlin.test)
                 implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.test)
                 implementation(sphereonlib.io.ktor.client.mock)
+                implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-test:$version" else project(":lib-core-test"))
             }
         }
     }

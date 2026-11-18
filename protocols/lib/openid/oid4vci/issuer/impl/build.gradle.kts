@@ -105,6 +105,10 @@ kotlin {
                 // (OID4VCI 1.0 §7.2 — KeyAttestationVerifier)
                 implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-x509:$version" else project(":lib-trust-x509"))
 
+                // EUDI access certificate (metadata signing) and registration certificates (issuer_info)
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-public:$version" else project(":lib-trust-eudi-wrp-public"))
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
+
                 // Konform for validation
                 api(sphereonlib.io.konform.konform)
 

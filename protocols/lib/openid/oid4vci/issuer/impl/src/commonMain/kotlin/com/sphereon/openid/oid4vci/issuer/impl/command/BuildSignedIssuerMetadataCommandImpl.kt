@@ -91,8 +91,10 @@ class BuildSignedIssuerMetadataCommandImpl(
                 options {
                     protectedHeader {
                         typ("openidvci-issuer-metadata+jwt")
+                        applied.x5c?.takeIf { it.isNotEmpty() }?.let { x5c(*it.toTypedArray()) }
                     }
                     noIssPayloadUpdate()
+                    if (!applied.x5c.isNullOrEmpty()) noIdentifierInHeader()
                 }
             }
 

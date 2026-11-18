@@ -114,6 +114,8 @@ class ResolveIssuerMetadataCommandImpl(
                     signedMetadataVerifier
                         .verifyAndExtract(bodyText, issuerUrl)
                         .getOrElse { return Err(it) }
+                        // Keep the verified JWS so a wallet can read its signer chain and issuer_info evidence.
+                        .let { it.copy(signedMetadata = it.signedMetadata ?: bodyText) }
                 } else {
                     val unsignedMetadata =
                         try {
@@ -133,7 +135,7 @@ class ResolveIssuerMetadataCommandImpl(
                                 issuerUrl,
                             )
                         if (signedResult.isOk) {
-                            return Ok(signedResult.value)
+                            return Ok(signedResult.value.copy(signedMetadata = signedResult.value.signedMetadata ?: unsignedMetadata.signedMetadata))
                         }
                         // The issuer published signed_metadata — that is a commitment to signing.
                         // If verification fails, this is an error, not a fallback scenario.

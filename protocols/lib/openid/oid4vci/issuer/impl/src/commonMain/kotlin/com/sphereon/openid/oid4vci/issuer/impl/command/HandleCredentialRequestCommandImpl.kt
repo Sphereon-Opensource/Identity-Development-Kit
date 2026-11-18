@@ -905,7 +905,10 @@ class HandleCredentialRequestCommandImpl(
             if (governed) {
                 val ownerClaims =
                     iaeGrantClaims(owner, tenantId, issuerInstanceId, configId, tokenContext, mergedAttributes)
-                        .getOrElse { return Err(it) }
+                        .getOrElse { refusal ->
+                            failRefusedIaeIssuance(sessionStore, session?.sessionId, refusal)
+                            return Err(refusal)
+                        }
                 mergedAttributes.putAll(ownerClaims)
             }
         }

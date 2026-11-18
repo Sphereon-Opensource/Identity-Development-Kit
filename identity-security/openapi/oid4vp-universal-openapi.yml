@@ -220,6 +220,13 @@ components:
           type: string
           format: date-time
           description: Exact immutable verifier template revision resolved by the governed template executor.
+        intended_use_id:
+          type: string
+          description: |
+            Registered intended use (ETSI TS 119 475 `intended_use_id`) whose registration certificate the verifier
+            presents in `verifier_info`. The request is refused when that certificate does not cover the DCQL query.
+            Absent, the verifier picks a configured registration certificate that covers the query. A verification
+            template pins it through its request defaults.
         operation_id:
           type: string
           description: Stable durable operation identity. Requires configured persistent tenant storage. Cannot be combined with correlation_id or state; matching retries return the original request.

@@ -256,6 +256,19 @@ class MemoryKeyStoreService(
             this.certificates[alias] = certificates[0]
         }
         certificateChains[alias] = certificates
+        // The chain of an existing key replaces the x5c it carries, as the file-backed stores do, so readers of the
+        // key (x5c-based signing) see the new chain.
+        val existing = this.keys[alias]
+        if (existing != null && certificates.isNotEmpty()) {
+            val x5c = certificates.map { it.derToBase64() }.toTypedArray()
+            val jwkKeyInfo = CoseJoseKeyMappingService.toResolvedJwkKeyInfo(existing)
+            this.keys[alias] =
+                ManagedKeyInfo(
+                    providerId = existing.providerId,
+                    alias = alias,
+                    resolvedKeyInfo = jwkKeyInfo.copy(key = jwkKeyInfo.key.copy(x5c = x5c), x5c = x5c, noCache = existing.noCache),
+                )
+        }
     }
 
     override suspend fun listCertificateChainAliases(): Array<String> = withStorage { certificateChains.keys.toTypedArray() }

@@ -2,6 +2,7 @@ package com.sphereon.crypto.kms.rest.server.command
 
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
+import com.sphereon.crypto.core.kms.command.StoreKeyCertificateChainCommand
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GenerateKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GetKeyServiceCommand
@@ -13,6 +14,8 @@ import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceServiceComma
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GetCertificateReferenceServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ListCertificateReferencesServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListServiceCommand
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.IntoMap
@@ -21,6 +24,10 @@ import dev.zacsweers.metro.StringKey
 
 @ContributesTo(SessionScope::class)
 interface KmsCommandDescriptors {
+    @Provides @IntoMap
+    @StringKey(StoreKeyCertificateChainCommand.COMMAND_ID)
+    fun storeKeyCertificateChain(impl: StoreKeyCertificateChainCommandImpl): ServiceCommand<*, *, *> = impl
+
     @Provides @IntoMap
     @StringKey(GetKeyServiceCommand.COMMAND_ID)
     fun getKeyService(impl: GetKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
@@ -64,4 +71,12 @@ interface KmsCommandDescriptors {
     @Provides @IntoMap
     @StringKey(GetCertificateReferenceServiceCommand.COMMAND_ID)
     fun getCertificateReferenceService(impl: GetCertificateReferenceServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(RevokeCertificateServiceCommand.COMMAND_ID)
+    fun revokeCertificateService(impl: RevokeCertificateServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(GetCertificateRevocationListServiceCommand.COMMAND_ID)
+    fun getCertificateRevocationListService(impl: GetCertificateRevocationListServiceCommandImpl): ServiceCommand<*, *, *> = impl
 }

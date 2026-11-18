@@ -32,6 +32,8 @@ import com.sphereon.mdoc.data.device.DeviceResponse
 import com.sphereon.mdoc.data.device.DocRequest
 import com.sphereon.mdoc.data.device.Document
 import com.sphereon.mdoc.data.device.MacKeys
+import com.sphereon.mdoc.data.device.euWrprc
+import com.sphereon.mdoc.data.device.toWrpRequestedCredential
 import com.sphereon.mdoc.engagement.EngagementInstance
 import com.sphereon.mdoc.transfer.reader.SessionTranscript
 import com.sphereon.mdoc.transport.IncomingDataChannel
@@ -242,6 +244,23 @@ interface TransferManager :
         docRequest: DocRequest,
         requireReaderAuthentication: Boolean = false,
     ): VerifySignatureResultType<CoseKeyType>
+
+    /**
+     * Validates `readerAuth` like [validateReaderAuthentication] and returns, for the wallet's EUDI relying-party checks,
+     * the reader certificate chain (access certificate first), the `requestInfo.euWrprc` registration certificate and
+     * the requested items as a [com.sphereon.trust.eudi.wrp.WrpRequestedCredential]. Trust is not evaluated here.
+     */
+    @JsExportIgnoreCompat
+    suspend fun evaluateReaderAuthentication(
+        docRequest: DocRequest,
+        requireReaderAuthentication: Boolean = true,
+    ): MdocReaderAuthenticationEvidence =
+        MdocReaderAuthenticationEvidence(
+            signature = validateReaderAuthentication(docRequest, requireReaderAuthentication),
+            readerCertificateChain = docRequest.readerCertificateChain(),
+            euWrprc = docRequest.itemsRequest.euWrprc,
+            requestedCredential = docRequest.itemsRequest.toWrpRequestedCredential(),
+        )
 
     /**
      * Signs a single document with the session transcript automatically bound from the TransferManager context.

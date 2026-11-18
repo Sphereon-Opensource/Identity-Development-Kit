@@ -29,7 +29,14 @@ import com.sphereon.openid.oid4vp.common.ClientIdValidationError
 import com.sphereon.openid.oid4vp.common.ClientMetadata
 import com.sphereon.openid.oid4vp.common.ParsedTransactionDataEntry
 import com.sphereon.openid.oid4vp.common.VerifierAttestation
+import com.sphereon.openid.oid4vp.common.toWrpRequestedCredentials
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificate
+import com.sphereon.trust.eudi.wrp.WrpProfileIssue
+import com.sphereon.trust.eudi.wrp.WrpRegisteredCredential
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificate
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificateFormat
+import com.sphereon.trust.eudi.wrp.WrpRequestedCredential
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
@@ -88,7 +95,53 @@ data class ResolvedOid4vpRequest(
      * `expected_origins`.
      */
     val interactiveAuthorizationEndpoint: String? = null,
+    /**
+     * Registration certificates (ETSI TS 119 475) from the `verifier_info` elements with format `registration_cert`
+     * (TS 119 472-2 RO-13..16), decoded but neither signature- nor trust-verified. Elements of other formats stay in
+     * [verifierAttestations] only.
+     */
+    @JsExportIgnoreCompat
+    val registrationCertificates: List<Oid4vpRegistrationCertificate> = emptyList(),
+    /**
+     * The access certificate view (ETSI TS 119 411-8) of the request-object signing leaf, present when the client was
+     * authenticated with `x509_hash` or `x509_san_dns`. Its chain is not trust-evaluated here; see
+     * [VerifierInfo.requestObjectCertificateChain] for the chain to evaluate.
+     */
+    @Transient
+    @JsExportIgnoreCompat
+    val accessCertificate: WrpAccessCertificate? = null,
+    /** Access certificate profile findings for [accessCertificate] (empty when it meets the profile or is absent). */
+    @JsExportIgnoreCompat
+    val accessCertificateProfileIssues: List<WrpProfileIssue> = emptyList(),
 )
+
+/**
+ * A registration certificate received in `verifier_info`.
+ *
+ * @property data the `data` member exactly as received (base64url of the serialization, or a compact JWT).
+ * @property format JWT (`rc-wrp+jwt`) or CWT (`rc-wrp+cwt`), null when [data] could not be decoded.
+ * @property payload the decoded claims, null when [data] could not be decoded. Not verified.
+ * @property signerChain the `x5c` / `x5chain` certificates (base64 DER, leaf first) for trust evaluation.
+ * @property decodeError why [data] could not be decoded.
+ */
+@Serializable
+data class Oid4vpRegistrationCertificate(
+    val data: String,
+    val format: WrpRegistrationCertificateFormat? = null,
+    val payload: WrpRegistrationCertificate? = null,
+    val signerChain: List<String> = emptyList(),
+    val decodeError: String? = null,
+) {
+    /** The credentials and claims the relying party registered for this intended use. */
+    val registeredCredentials: List<WrpRegisteredCredential>
+        get() = WrpRegisteredCredential.fromAll(payload?.credentials)
+}
+
+/**
+ * What the request may make the wallet disclose, for an over-asking comparison with
+ * [Oid4vpRegistrationCertificate.registeredCredentials]. Same mapping the verifier applies before sending the request.
+ */
+fun ResolvedOid4vpRequest.requestedCredentials(): List<WrpRequestedCredential> = dcqlQuery?.toWrpRequestedCredentials().orEmpty()
 
 /**
  * Information about a verified client (verifier) identity.

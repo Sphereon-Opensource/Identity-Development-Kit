@@ -125,4 +125,26 @@ object X509ExtensionOids {
 
     /** OID for CA Issuers Access Method (1.3.6.1.5.5.7.48.2) */
     const val CA_ISSUERS = "1.3.6.1.5.5.7.48.2"
+
+    /** OID for the OCSP Access Method (1.3.6.1.5.5.7.48.1) */
+    const val OCSP = "1.3.6.1.5.5.7.48.1"
+
+    /** OID for the CPS pointer policy qualifier (1.3.6.1.5.5.7.2.1) */
+    const val CPS_QUALIFIER = "1.3.6.1.5.5.7.2.1"
+
+    /** OID for the PKCS#9 extensionRequest CSR attribute (1.2.840.113549.1.9.14) */
+    const val EXTENSION_REQUEST = "1.2.840.113549.1.9.14"
+}
+
+/**
+ * Extended key usage purposes from RFC 5280 section 4.2.1.12 and RFC 6960.
+ */
+object X509ExtendedKeyUsageOids {
+    const val ANY_EXTENDED_KEY_USAGE = "2.5.29.37.0"
+    const val SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
+    const val CLIENT_AUTH = "1.3.6.1.5.5.7.3.2"
+    const val CODE_SIGNING = "1.3.6.1.5.5.7.3.3"
+    const val EMAIL_PROTECTION = "1.3.6.1.5.5.7.3.4"
+    const val TIME_STAMPING = "1.3.6.1.5.5.7.3.8"
+    const val OCSP_SIGNING = "1.3.6.1.5.5.7.3.9"
 }

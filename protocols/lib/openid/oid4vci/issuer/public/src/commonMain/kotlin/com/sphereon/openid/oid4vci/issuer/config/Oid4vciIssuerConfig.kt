@@ -138,6 +138,30 @@ interface Oid4vciIssuerConfigProvider {
     suspend fun signingKey(): ManagedIdentifierOptsOrResult? = null
 
     /**
+     * Whether the metadata signing certificate is the issuer's wallet-relying party access certificate
+     * (ETSI TS 119 472-3 ISS-MDATA-4.2.1-02). The signed metadata then carries the certificate and its path, without
+     * the trust anchor, in `x5c` (ISS-MDATA-ACC_CERT-4.2.2-01..03) and the leaf is checked against the access
+     * certificate profile. Implied by [eudiProfile].
+     */
+    val signedMetadataAccessCertificate: Boolean
+        get() = false
+
+    /**
+     * The EUDI issuer profile (ETSI TS 119 472-3 as amended by CIR (EU) 2026/1731): metadata is served signed with the
+     * access certificate and `issuer_info` carries a registration certificate whose `provides_attestations` covers
+     * every offered credential configuration. Metadata that cannot meet it is refused.
+     */
+    val eudiProfile: Boolean
+        get() = false
+
+    /**
+     * The issuer's registration certificates (ETSI TS 119 475) published in `issuer_info`: a compact `rc-wrp+jwt` or the
+     * base64url of a JWT or CWT.
+     */
+    @JsExportIgnoreCompat
+    suspend fun registrationCertificates(): List<String> = emptyList()
+
+    /**
      * OID4VCI 1.1 top-level credential response encryption metadata.
      *
      * Declares what encryption algorithms the issuer supports for encrypting credential responses.

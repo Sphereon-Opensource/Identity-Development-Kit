@@ -495,6 +495,8 @@ class CreateAuthRequestServiceCommandImpl(
                 transactionData = input.transactionData,
                 operationFingerprint = operationFingerprint,
                 templateRevision = input.templateRevision,
+                // An explicit intended use wins over the one the stored query pins.
+                intendedUseId = input.intendedUseId?.takeIf { it.isNotBlank() } ?: resolvedQuery?.intendedUseId,
             )
 
         val created =

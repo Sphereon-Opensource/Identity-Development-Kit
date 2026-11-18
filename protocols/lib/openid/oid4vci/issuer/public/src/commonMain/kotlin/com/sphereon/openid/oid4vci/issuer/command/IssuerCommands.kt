@@ -275,6 +275,12 @@ data class BuildSignedIssuerMetadataArgs(
     val metadata: CredentialIssuerMetadata,
     val signingKey: ManagedIdentifierOptsOrResult,
     val identifierMode: JwsIdentifierMode = JwsIdentifierMode.AUTO,
+    /**
+     * Explicit `x5c` for the protected header (base64 DER, signing certificate first, trust anchor excluded), as
+     * ETSI TS 119 472-3 ISS-MDATA-ACC_CERT-4.2.2-01..03 requires for an access certificate. When set it replaces the
+     * identifier-derived header key material.
+     */
+    val x5c: List<String>? = null,
 )
 
 @JsExportCompat

@@ -10,6 +10,8 @@ package com.sphereon.crypto.kms.rest.server.adapter
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.crypto.kms.rest.api.command.GetCertificateReferenceServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ListCertificateReferencesServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceServiceCommand
 import com.sphereon.crypto.kms.rest.api.generated.models.CertificateChainResponse
@@ -53,6 +55,8 @@ class CertificateChainStoreConflictTest {
             registerCommand = unused(RegisterCertificateReferenceServiceCommand::class.java),
             listCertificateReferencesCommand = unused(ListCertificateReferencesServiceCommand::class.java),
             getCertificateReferenceCommand = unused(GetCertificateReferenceServiceCommand::class.java),
+            revokeCertificateCommand = unused(RevokeCertificateServiceCommand::class.java),
+            getCertificateRevocationListCommand = unused(GetCertificateRevocationListServiceCommand::class.java),
         )
 
     private fun request() =

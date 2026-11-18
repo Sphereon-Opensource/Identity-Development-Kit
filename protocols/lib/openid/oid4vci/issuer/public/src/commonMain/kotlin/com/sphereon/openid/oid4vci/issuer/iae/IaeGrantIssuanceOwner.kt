@@ -44,5 +44,10 @@ interface IaeGrantIssuanceOwner {
      */
     suspend fun governs(tenantId: String, issuerInstanceId: String, credentialConfigurationId: String): IdkResult<Boolean, IdkError>
 
+    /**
+     * The claims of the grant. A refusal with category [com.sphereon.core.api.error.ErrorCategory.FORBIDDEN] is final
+     * for the grant, such as a credential that already completed its allowed grants: the issuer then stores the
+     * offer-bound issuance session as failed.
+     */
     suspend fun resolveOrCreate(request: IaeGrantIssuanceRequest): IdkResult<IaeGrantIssuance, IdkError>
 }

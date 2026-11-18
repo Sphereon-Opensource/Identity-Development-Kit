@@ -20,6 +20,7 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
@@ -51,6 +52,9 @@ import com.sphereon.openid.oid4vci.issuer.config.NoOpVctTypeMetadataProvider
 import com.sphereon.openid.oid4vci.issuer.config.VctTypeMetadataProvider
 import com.sphereon.data.store.credential.design.PublishedVctReader
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerKeyIdResolver
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerRelyingPartyCertificateErrors
+import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerRelyingPartyCertificates
+import com.sphereon.openid.oid4vci.common.withIssuerInfo
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestConfigProvider
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -256,6 +260,8 @@ class GetIssuerMetadataEndpointCommandImpl(
         endpoint = GetIssuerMetadataEndpointCommand.descriptorFor(configProvider),
     ),
     GetIssuerMetadataEndpointCommand {
+    private val relyingPartyCertificates = IssuerRelyingPartyCertificates()
+
     /** The advertised hosted type ids this tenant actually serves; other `vct`s keep their own origin. */
     private suspend fun servedVctIds(metadata: CredentialIssuerMetadata): Set<String> {
         val candidates = metadata.credentialConfigurationsSupported.values.mapNotNull { it.vct?.hostedVctId() }.toSet()
@@ -350,13 +356,44 @@ class GetIssuerMetadataEndpointCommandImpl(
                 }
 
         val signingKey = configProvider.signingKey()
+        val eudiProfile = configProvider.eudiProfile
+        if (eudiProfile && signingKey == null) {
+            return Err(
+                IdkError.fromString(
+                    code = IssuerRelyingPartyCertificateErrors.EUDI_PROFILE,
+                    message = "The EUDI profile requires signed issuer metadata (TS 119 472-3 ISS-MDATA-4.2.1-01); configure a metadata signing key.",
+                    category = ErrorCategory.PRECONDITION_FAILED,
+                ),
+            )
+        }
+
+        // ETSI TS 119 472-3: the metadata signing certificate is the issuer's access certificate (sent in x5c without
+        // the trust anchor) and issuer_info carries the registration certificate.
+        val accessCertificateChain =
+            if (signingKey != null && (eudiProfile || configProvider.signedMetadataAccessCertificate)) {
+                val storedChain = signingKeyChain(signingKey).getOrElse { return Err(it) }
+                relyingPartyCertificates.accessCertificateChain(storedChain, eudiProfile).getOrElse { return Err(it) }
+            } else {
+                null
+            }
+        val issuerInfo =
+            relyingPartyCertificates
+                .issuerInfo(
+                    configured = configProvider.registrationCertificates(),
+                    configurations = metadata.credentialConfigurationsSupported,
+                    accessCertificate = accessCertificateChain?.accessCertificate,
+                    eudiProfile = eudiProfile,
+                ).getOrElse { return Err(it) }
+        issuerInfo.warnings.forEach { log.warn("Issuer metadata: $it") }
+        val publishedMetadata = if (issuerInfo.elements.isEmpty()) metadata else metadata.withIssuerInfo(issuerInfo.elements)
 
         if (wantsJwt && signingKey != null) {
             return buildSignedMetadataCommand
                 .execute(
                     BuildSignedIssuerMetadataArgs(
-                        metadata = metadata,
+                        metadata = publishedMetadata,
                         signingKey = signingKey,
+                        x5c = accessCertificateChain?.x5c,
                     ),
                 ).map { jwt ->
                     GenericHttpResponse(statusCode = 200, headers = JWT_HEADERS, body = jwt.jwt)
@@ -368,16 +405,41 @@ class GetIssuerMetadataEndpointCommandImpl(
             return buildSignedMetadataCommand
                 .execute(
                     BuildSignedIssuerMetadataArgs(
-                        metadata = metadata,
+                        metadata = publishedMetadata,
                         signingKey = signingKey,
+                        x5c = accessCertificateChain?.x5c,
                     ),
                 ).map { jwt ->
-                    val enriched = metadata.copy(signedMetadata = jwt.jwt)
+                    val enriched = publishedMetadata.copy(signedMetadata = jwt.jwt)
                     jsonResponse(200, protocolJson.encodeToString(enriched))
                 }
         }
 
-        return Ok(jsonResponse(200, protocolJson.encodeToString(metadata)))
+        return Ok(jsonResponse(200, protocolJson.encodeToString(publishedMetadata)))
+    }
+
+    /** The stored certificate chain (base64 DER, leaf first) of the metadata signing key. */
+    private suspend fun signingKeyChain(signingKey: ManagedIdentifierOptsOrResult): IdkResult<List<String>, IdkError> {
+        val resolved: ManagedIdentifierOptsOrResult =
+            if (signingKey is ManagedIdentifierOpts && signingKey !is ManagedIdentifierResult<*>) {
+                multiManagedIdentifierService
+                    .resolve(signingKey)
+                    .getOrElse { return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Failed to resolve the metadata signing key: ${it.message}")) }
+            } else {
+                signingKey
+            }
+        val jwk = tryManagedIdentifierToJwk(resolved).getOrElse { return Err(it) }.identifier as? Jwk
+        val chain = jwk?.x5c?.toList().orEmpty()
+        if (chain.isEmpty()) {
+            return Err(
+                IdkError.fromString(
+                    code = IssuerRelyingPartyCertificateErrors.ACCESS_CERTIFICATE,
+                    message = "The metadata signing key has no certificate chain; an access certificate is required.",
+                    category = ErrorCategory.PRECONDITION_FAILED,
+                ),
+            )
+        }
+        return Ok(chain)
     }
 
     /**

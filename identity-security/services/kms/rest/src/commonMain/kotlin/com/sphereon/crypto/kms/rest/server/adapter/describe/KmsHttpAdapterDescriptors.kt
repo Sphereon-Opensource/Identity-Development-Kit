@@ -443,6 +443,23 @@ class CertificatesHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvider 
                         commandId = "kms.certificate-chains.delete",
                         handlerCommandId = "kms.certificate-chains.delete",
                     ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/certificate-authorities/{caAlias}/revocations",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "revokeCertificate",
+                        commandId = "kms.certificate-authorities.revoke",
+                        handlerCommandId = "kms.certificate-authorities.revoke",
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.GET,
+                        pathPattern = "/certificate-authorities/{caAlias}/crl",
+                        produces = setOf(MediaType.Custom("application/pkix-crl")),
+                        operationId = "getCertificateRevocationList",
+                        commandId = "kms.certificate-authorities.crl",
+                        handlerCommandId = "kms.certificate-authorities.crl",
+                    ),
                 ),
         )
 }

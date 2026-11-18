@@ -73,6 +73,8 @@ object X500AttributeTypeOids {
 
     const val PSEUDONYM = "2.5.4.65" // pseudonym
 
+    const val ORGANIZATION_IDENTIFIER = "2.5.4.97" // organizationIdentifier (X.520, EN 319 412-1)
+
     // --- From RFC 4519 (pilot attribute types arc: 0.9.2342.19200300.100.1) ---
     const val UID = "0.9.2342.19200300.100.1.1" // userId (often 'userid' or 'uid')
     const val DC = "0.9.2342.19200300.100.1.25" // domainComponent

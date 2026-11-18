@@ -64,6 +64,8 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-holder-impl:$version" else project(":lib-openid-oid4vp-holder-impl"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-common-public:$version" else project(":lib-openid-oid4vp-common-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-openid-oid4vp-dcql:$version" else project(":lib-openid-oid4vp-dcql"))
+                // Over-asking evaluation of the request against the verifier's registration certificates.
+                implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
                 // SD-JWT codec (parse/serialize) reused by SecureComponentOid4vpSdJwtHolderBindingProvider
                 // to pre-sign the RFC 9901 Key Binding JWT through Wsca instead of the generic
                 // holder's KMS-managed-identifier path.

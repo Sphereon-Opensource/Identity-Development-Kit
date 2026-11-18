@@ -153,6 +153,8 @@ dependencies {
         api("com.sphereon.idk:lib-trust-core-impl:$version")
         api("com.sphereon.idk:lib-trust-etsi-entities-public:$version")
         api("com.sphereon.idk:lib-trust-etsi:$version")
+        api("com.sphereon.idk:lib-trust-eudi-wrp-public:$version")
+        api("com.sphereon.idk:lib-trust-eudi-wrp-impl:$version")
         api("com.sphereon.idk:lib-trust-x509:$version")
         api("com.sphereon.idk:lib-trust-did:$version")
         api("com.sphereon.idk:lib-trust-oidfed:$version")

@@ -182,6 +182,12 @@ data class CreateAuthorizationRequestArgs(
      */
     val transactionData: List<String>? = null,
     val iaeChallengeEndpoint: String? = null,
+    /**
+     * Pins the registration certificate presented in `verifier_info` to the one registered for this intended use
+     * (its `intended_use_id`). The request is refused when that certificate does not cover the DCQL query. Null lets
+     * the verifier pick the configured registration certificate whose `credentials` cover the query.
+     */
+    val intendedUseId: String? = null,
 )
 
 /**

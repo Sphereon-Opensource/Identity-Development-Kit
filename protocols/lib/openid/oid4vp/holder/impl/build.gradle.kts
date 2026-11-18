@@ -38,6 +38,9 @@ kotlin {
                 api(projects.libOpenidOid4vpCommonImpl)
                 api(projects.libOpenidOid4vpDcql)
 
+                // EUDI registration certificates in verifier_info and the access certificate view of x509 clients
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
+
                 // SD-JWT presentation (Key Binding JWT production for dc+sd-jwt holder binding)
                 api(projects.libSdjwtPublic)
 

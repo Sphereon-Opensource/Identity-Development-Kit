@@ -115,6 +115,9 @@ kotlin {
                 implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-kms-provider-software:$version" else project(":lib-crypto-kms-provider-software"))
                 implementation(sphereonlib.io.mockk.mockk)
                 implementation(sphereonlib.io.ktor.client.mock)
+                // BouncyCastle: independent X.509 parser that cross-checks issued certificates and CRLs.
+                implementation(sphereonlib.org.bouncycastle.bcprov.jdk18on)
+                implementation(sphereonlib.org.bouncycastle.bcpkix.jdk18on)
                 // nimbus-jose-jwt: independent JOSE library used by JweCrossStackInteropTest to
                 // prove IDK-emitted JWEs decrypt under a third-party stack and vice versa.
                 // RFC 7516 wire-format compatibility is the contract every JOSE library must

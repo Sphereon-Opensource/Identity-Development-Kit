@@ -104,6 +104,34 @@ interface RequestObjectSigningConfig {
      */
     suspend fun resolveSignerBinding(scheme: ClientIdScheme? = null): VerifierSignerBinding? = null
 
+    /**
+     * The EUDI relying-party profile (ETSI TS 119 472-2 as amended by CIR (EU) 2026/1731, HAIP 1.0): request objects
+     * use the `x509_hash` Client Identifier Prefix whose leaf is the verifier's access certificate (RO-23), are signed
+     * with ES256 on P-256, and always carry a registration certificate in `verifier_info` (RO-13). A request that cannot
+     * meet the profile is refused when it is created.
+     *
+     * Default: false.
+     */
+    val eudiProfile: Boolean get() = false
+
+    /**
+     * Whether the request-object signing certificate is a wallet-relying party access certificate (ETSI TS 119 411-8).
+     * When true, the leaf of the signing chain is checked against the access certificate profile before a request is
+     * created. Implied by [eudiProfile].
+     *
+     * Default: false.
+     */
+    val accessCertificate: Boolean get() = false
+
+    /**
+     * The registration certificates (ETSI TS 119 475) this verifier presents, as configured: a compact JWT
+     * (`rc-wrp+jwt`), or the base64url encoding of a JWT or CWT (`rc-wrp+cwt`). Each certificate is keyed by its own
+     * `intended_use_id`; per request the verifier presents the one whose `credentials` cover the DCQL query.
+     *
+     * Default: none.
+     */
+    suspend fun registrationCertificates(): List<String> = emptyList()
+
     companion object {
         /**
          * Creates a disabled signing config that returns request objects as plain JSON.

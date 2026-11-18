@@ -59,6 +59,9 @@ kotlin {
                 // DCQL module (for scope-to-DCQL resolution per OpenID4VP 1.0 Section 5.5)
                 api(projects.libOpenidOid4vpDcql)
 
+                // EUDI wallet-relying party certificates (verifier_info registration_cert, over-asking model)
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-public:$version" else project(":lib-trust-eudi-wrp-public"))
+
                 // Serialization
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
 

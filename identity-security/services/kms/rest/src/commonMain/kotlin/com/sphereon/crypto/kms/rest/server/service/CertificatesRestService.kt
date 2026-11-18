@@ -23,6 +23,10 @@ import com.sphereon.crypto.kms.rest.api.command.CertificateReferencesResponse
 import com.sphereon.crypto.certificate.persistence.CertificateReferenceKind
 import com.sphereon.crypto.certificate.persistence.CertificateReferenceSource
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceInput
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateInput
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListInput
+import com.sphereon.crypto.kms.rest.api.command.CertificateRevocationListOutput
+import com.sphereon.crypto.kms.rest.api.generated.models.CertificateRevocationResponse
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -44,6 +48,10 @@ interface CertificatesRestService {
     suspend fun issueCertificate(request: IssueCertificateRequest): CertificateResponse
 
     suspend fun issueCertificateFromCsr(request: IssueCertificateFromCsrRequest): CertificateResponse
+
+    suspend fun revokeCertificate(input: RevokeCertificateInput): CertificateRevocationResponse
+
+    suspend fun getCertificateRevocationList(input: GetCertificateRevocationListInput): CertificateRevocationListOutput
 
     suspend fun listTrustedCertificateAliases(providerId: String? = null): CertificateAliasesResponse
 

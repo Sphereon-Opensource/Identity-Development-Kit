@@ -106,6 +106,10 @@ kotlin {
                 // (`trust.anchors.x509.*` config keys). Same loader X509TrustValidationService uses.
                 implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-x509:$version" else project(":lib-trust-x509"))
 
+                // EUDI access / registration certificates: verifier_info registration_cert selection, WRPAC profile
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-public:$version" else project(":lib-trust-eudi-wrp-public"))
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
+
                 // Serialization
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
 

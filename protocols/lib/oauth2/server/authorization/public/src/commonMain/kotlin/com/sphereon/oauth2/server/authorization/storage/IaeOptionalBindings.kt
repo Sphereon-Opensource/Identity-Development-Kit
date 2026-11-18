@@ -5,6 +5,7 @@
 package com.sphereon.oauth2.server.authorization.storage
 
 import com.sphereon.di.session.SessionScope
+import com.sphereon.oauth2.server.authorization.command.IaeFollowUpAdmission
 import com.sphereon.oauth2.server.authorization.command.IaeInitialChallengeVerifier
 import com.sphereon.oauth2.server.authorization.command.IaeIntrospectionGrantAuthorizer
 import dev.zacsweers.metro.ContributesTo
@@ -30,4 +31,7 @@ interface IaeOptionalBindings {
 
     @OptionalBinding
     val optionalIaeIntrospectionGrantAuthorizer: IaeIntrospectionGrantAuthorizer? get() = null
+
+    @OptionalBinding
+    val optionalIaeFollowUpAdmission: IaeFollowUpAdmission? get() = null
 }

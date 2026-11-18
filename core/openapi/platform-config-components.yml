@@ -4744,6 +4744,33 @@ components:
           type: boolean
           nullable: true
           description: Enables signed issuer metadata when an opaque KMS resource handle is configured.
+        signedMetadataAccessCertificate:
+          type: boolean
+          nullable: true
+          description: >-
+            The metadata signing certificate is the issuer's wallet-relying party
+            access certificate (ETSI TS 119 472-3 ISS-MDATA-4.2.1-02). Signed metadata
+            then carries it and its path, without the trust anchor, in `x5c`, and the
+            certificate is checked against the access certificate profile.
+        eudiProfile:
+          type: boolean
+          nullable: true
+          description: >-
+            Applies the EUDI issuer profile (ETSI TS 119 472-3 as amended by CIR (EU)
+            2026/1731): metadata is signed with the access certificate (ES256) and
+            `issuer_info` carries a registration certificate whose
+            `provides_attestations` covers every offered credential configuration.
+            Metadata that cannot meet the profile is refused.
+        registrationCertificates:
+          type: array
+          nullable: true
+          description: >-
+            Registration certificates (ETSI TS 119 475) published as `issuer_info`
+            elements with format `registration_cert`, each a compact `rc-wrp+jwt` or
+            the base64url encoding of a JWT or CWT.
+          items:
+            type: string
+            minLength: 1
         kmsResourceHandle:
           type: string
           nullable: true
@@ -4773,6 +4800,12 @@ components:
           $ref: '#/components/schemas/StringConfigField'
         signedMetadataEnabled:
           $ref: '#/components/schemas/BooleanConfigField'
+        signedMetadataAccessCertificate:
+          $ref: '#/components/schemas/BooleanConfigField'
+        eudiProfile:
+          $ref: '#/components/schemas/BooleanConfigField'
+        registrationCertificates:
+          $ref: '#/components/schemas/StringListConfigField'
         kmsResourceHandle:
           $ref: '#/components/schemas/StringConfigField'
         kmsKeyAlias:
@@ -6187,6 +6220,36 @@ components:
           nullable: true
           description: Verification method fragment used to build the method id when applicable.
           example: request-object
+        eudiProfile:
+          type: boolean
+          nullable: true
+          description: >-
+            Applies the EUDI relying-party profile (ETSI TS 119 472-2 as amended by
+            CIR (EU) 2026/1731, HAIP 1.0): request objects use the `x509_hash`
+            Client Identifier Prefix whose leaf certificate is the verifier's access
+            certificate, are signed with ES256 on P-256, and always carry a
+            registration certificate in `verifier_info`. Requires `mode`
+            `x509_hash`; a request that cannot meet the profile is refused.
+        accessCertificate:
+          type: boolean
+          nullable: true
+          description: >-
+            The request-object signing certificate is a wallet-relying party access
+            certificate (ETSI TS 119 411-8). Its leaf is checked against the access
+            certificate profile before a request is created. Implied by `eudiProfile`.
+        registrationCertificates:
+          type: array
+          nullable: true
+          description: >-
+            Registration certificates (ETSI TS 119 475) the verifier presents, each a
+            compact `rc-wrp+jwt` or the base64url encoding of a JWT or CWT. Per
+            request the verifier presents, as a `verifier_info` element with format
+            `registration_cert`, the certificate whose `credentials` cover the DCQL
+            query (or the one of the intended use the request pins), and refuses a
+            query no certificate covers.
+          items:
+            type: string
+            minLength: 1
         federationEntityIdentifier:
           type: string
           format: uri
@@ -6234,6 +6297,12 @@ components:
           $ref: '#/components/schemas/StringConfigField'
         verificationMethodFragment:
           $ref: '#/components/schemas/StringConfigField'
+        eudiProfile:
+          $ref: '#/components/schemas/BooleanConfigField'
+        accessCertificate:
+          $ref: '#/components/schemas/BooleanConfigField'
+        registrationCertificates:
+          $ref: '#/components/schemas/StringListConfigField'
         federationEntityIdentifier:
           $ref: '#/components/schemas/StringConfigField'
       example:

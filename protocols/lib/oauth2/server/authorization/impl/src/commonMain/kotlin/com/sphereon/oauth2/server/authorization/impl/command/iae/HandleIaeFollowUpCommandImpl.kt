@@ -22,6 +22,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.random.SecureRandom
 import com.sphereon.core.api.session.AppCommandInvoker
@@ -39,6 +40,7 @@ import kotlinx.serialization.json.JsonElement
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.server.authorization.command.HandleIaeFollowUpArgs
 import com.sphereon.oauth2.server.authorization.command.HandleIaeFollowUpCommand
+import com.sphereon.oauth2.server.authorization.command.IaeFollowUpAdmission
 import com.sphereon.oauth2.common.command.VerifyDpopProofCommand
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.model.VerifyDpopProofOptions
@@ -80,7 +82,9 @@ import dev.zacsweers.metro.ExposeImplBinding
  *
  * 4. Derives the End-User from the verified presentations through the [IaeSubjectResolver]
  *    ([CredentialIaeSubjectResolver] unless a deployment binds its own). No End-User, no code.
- * 5. Issues an ordinary authorization code (FiPA Section 5.2.1) and stores it only through the
+ * 5. Asks the [IaeFollowUpAdmission], when the deployment binds one, whether the verified credentials may complete this
+ *    authorization; a FORBIDDEN refusal is `access_denied` with the refusal's message, any other error yields no code.
+ * 6. Issues an ordinary authorization code (FiPA Section 5.2.1) and stores it only through the
  *    [IaeAtomicAuthorizationCodeExchange], which consumes the challenge in the same transaction, so a
  *    challenge yields at most one code and the token endpoint redeems it like any other.
  *
@@ -106,6 +110,7 @@ class HandleIaeFollowUpCommandImpl(
     private val secureRandom: SecureRandom,
     private val configProvider: OAuth2ServersConfigProvider,
     private val verifyDpopProof: VerifyDpopProofCommand,
+    private val followUpAdmission: IaeFollowUpAdmission? = null,
 ) : TypedServiceCommandAdapter<HandleIaeFollowUpArgs, IaeResult, IdkError>(
         commandId = HandleIaeFollowUpCommand.COMMAND_ID,
         execution = execution,
@@ -268,6 +273,26 @@ class HandleIaeFollowUpCommandImpl(
                 .resolve(session, credentials)
                 .getOrElse { return Err(it) }
                 ?: return accessDenied("The presentation does not identify the End-User")
+
+        // The deployment may refuse the presented credentials before any code exists, for instance a credential that
+        // already completed the grants it allows. A FORBIDDEN refusal is the wallet's answer; anything else fails closed.
+        val credentialDigest = iaeCredentialDigest(credentials)
+        followUpAdmission?.let { admission ->
+            val tenantId = execution.tenantId.takeUnless(String::isBlank) ?: return accessDenied("IA requires a resolved tenant")
+            val admitted =
+                admission.admit(
+                    tenantId = tenantId,
+                    authorizationServerId = pin.authorizationServerId,
+                    credentialConfigurationId = pin.credentialConfigurationId,
+                    issuerState = session.issuerState,
+                    credentialDigest = credentialDigest,
+                )
+            if (admitted.isErr) {
+                val refusal = admitted.error
+                if (refusal.category != ErrorCategory.FORBIDDEN) return Err(refusal)
+                return accessDenied(refusal.message.defaultMessage)
+            }
+        }
 
         val now = Clock.System.now()
         val lifetime = configProvider.serverConfig.authorizationCodeLifetimeSeconds.seconds

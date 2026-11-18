@@ -896,6 +896,10 @@ data class WalletCredentialSelectionRequest(
      */
     val purpose: WalletRegisteredPurpose? = null,
     val credentialSets: List<WalletCredentialSetRequirement> = emptyList(),
+    /** The wallet provider's over-asking policy applied to this request; null when no registration was evaluated. */
+    val overAskingPolicy: WalletOverAskingPolicy? = null,
+    /** True when requirements were narrowed to what the relying party registered. */
+    val registeredSubsetApplied: Boolean = false,
 )
 
 @Serializable
@@ -932,6 +936,8 @@ data class WalletCredentialRequirement(
     val candidateDisclosures: List<WalletCandidateDisclosure> = emptyList(),
     /** The DCQL request names only OpenID Federation authorities; this is not a trust outcome. */
     val requiresFederationAuthority: Boolean = false,
+    /** Over-asking result against the relying party's registration; null when none was evaluated. */
+    val registration: WalletRequirementRegistration? = null,
 )
 
 @Serializable

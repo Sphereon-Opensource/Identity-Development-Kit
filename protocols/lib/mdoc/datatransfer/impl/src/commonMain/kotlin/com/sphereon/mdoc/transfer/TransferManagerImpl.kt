@@ -17,6 +17,10 @@
 
 package com.sphereon.mdoc.transfer
 
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificateCodec
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpRegistrationCertificateCodec
 import com.sphereon.cbor.CborEncodedItem
 import com.sphereon.cbor.CborEncoder
 import com.sphereon.core.api.IdkResult
@@ -87,6 +91,8 @@ class TransferManagerImpl(
     private val deviceRequestCborCodec: DeviceRequestCborCodec,
     private val deviceResponseCborCodec: DeviceResponseCborCodec,
     private val coseCryptoService: CoseCryptoService,
+    private val registrationCertificateCodec: WrpRegistrationCertificateCodec = DefaultWrpRegistrationCertificateCodec(),
+    private val accessCertificateParser: WrpAccessCertificateParser = DefaultWrpAccessCertificateParser(),
 ) : TransferManager,
     MdocRetrievalEvent.Dispatcher {
     // Debug logger for ISO 18013-5 debugging - wraps the session log service
@@ -353,6 +359,20 @@ class TransferManagerImpl(
             docRequest = docRequest,
             expectedSessionTranscript = sessionTranscript.value,
             requireReaderAuthentication = requireReaderAuthentication,
+        )
+    }
+
+    override suspend fun evaluateReaderAuthentication(
+        docRequest: DocRequest,
+        requireReaderAuthentication: Boolean,
+    ): MdocReaderAuthenticationEvidence {
+        log.info("$logId: Evaluating reader authentication and relying-party certificates")
+        return readerAuthenticationValidator.evaluate(
+            docRequest = docRequest,
+            expectedSessionTranscript = sessionTranscript.value,
+            requireReaderAuthentication = requireReaderAuthentication,
+            registrationCertificateCodec = registrationCertificateCodec,
+            accessCertificateParser = accessCertificateParser,
         )
     }
 

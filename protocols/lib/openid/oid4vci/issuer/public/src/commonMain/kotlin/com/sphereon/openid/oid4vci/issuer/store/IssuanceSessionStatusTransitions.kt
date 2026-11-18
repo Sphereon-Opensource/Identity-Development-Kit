@@ -1,0 +1,44 @@
+/*
+ * © 2026 Sphereon International B.V.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.sphereon.openid.oid4vci.issuer.store
+
+import com.sphereon.core.api.Err
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+
+/**
+ * Whether [status] ends the issuance: a credential was issued or deferred, the session completed, expired or failed.
+ * A final status is never replaced by a status transition outside the credential request itself.
+ */
+fun IssuanceSessionStatus.isFinal(): Boolean = ordinal >= IssuanceSessionStatus.CREDENTIAL_ISSUED.ordinal
+
+/**
+ * Moves the issuance session [sessionId] forward to [status] when it is still before [status] and not final. A session
+ * is never moved backwards, and a final status ([isFinal]) is never overwritten, so a session that already failed,
+ * expired or issued its credential keeps that status.
+ *
+ * Returns the stored session when it moved, null when the session does not exist or did not move.
+ */
+suspend fun CredentialIssuanceSessionStore.advanceStatus(
+    sessionId: String,
+    status: IssuanceSessionStatus,
+): IdkResult<IssuanceSession?, IdkError> {
+    val current = get(sessionId).let { if (it.isErr) return Err(it.error) else it.value } ?: return Ok(null)
+    if (current.status.isFinal() || current.status.ordinal >= status.ordinal) return Ok(null)
+    return update(current.copy(status = status)).let { if (it.isErr) Err(it.error) else Ok(it.value) }
+}

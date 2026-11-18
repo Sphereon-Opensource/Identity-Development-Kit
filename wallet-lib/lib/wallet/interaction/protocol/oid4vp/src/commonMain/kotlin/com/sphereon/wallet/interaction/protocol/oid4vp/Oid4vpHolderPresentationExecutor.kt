@@ -156,7 +156,7 @@ class Oid4vpHolderPresentationExecutor(
                 }
         val resolved = holder.resolveAuthorizationRequest(request).getOrElse {
             return prepareFailed(WalletInteractionFailureCodes.OID4VP_REQUEST_RESOLVE_FAILED, "wallet.interaction.error.oid4vp_request_resolve_failed", it)
-        }
+        }.withRegisteredSubset(decodeRegisteredSubset(privateValues[REGISTERED_SUBSET_PRIVATE_KEY]))
         val selectedCredentials =
             try {
                 selectedCredentialResolver.resolveSelectedCredentials(
@@ -365,7 +365,8 @@ class Oid4vpHolderPresentationExecutor(
                     parsed.value
                 }
 
-        val resolved = holder.resolveAuthorizationRequest(request)
+        // A DISCLOSE_REGISTERED_SUBSET decision narrowed the request to what the verifier registered.
+        val resolved = holder.resolveAuthorizationRequest(request).map { it.withRegisteredSubset(decodeRegisteredSubset(privateValues[REGISTERED_SUBSET_PRIVATE_KEY])) }
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VP_REQUEST_RESOLVE_FAILED, "wallet.interaction.error.oid4vp_request_resolve_failed", resolved.error)
         }

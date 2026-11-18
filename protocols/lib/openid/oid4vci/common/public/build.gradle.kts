@@ -58,6 +58,9 @@ kotlin {
                 // OAuth2 common (AuthorizationServerMetadata, GrantType, TokenResponse)
                 api(projects.libOauth2CommonPublic)
 
+                // EUDI registration certificates in issuer_info (ETSI TS 119 472-3)
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-public:$version" else project(":lib-trust-eudi-wrp-public"))
+
                 // Serialization
                 api(sphereonlib.org.jetbrains.kotlinx.serialization.json)
 

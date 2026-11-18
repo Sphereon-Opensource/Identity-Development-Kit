@@ -114,6 +114,26 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider @JvmOverloads construc
             configService.getProperty("$signingNamespace.signing.expiration.seconds", Long::class)
                 ?: DEFAULT_EXPIRATION_SECONDS
 
+    /** `${signingNamespace}.signing.eudi-profile`: x509_hash with the access certificate, ES256, registration certificate. */
+    override val eudiProfile: Boolean
+        get() = configService.getProperty("$signingNamespace.signing.eudi-profile", Boolean::class) ?: false
+
+    /** `${signingNamespace}.signing.access-certificate`: the signing certificate is a WRPAC (ETSI TS 119 411-8). */
+    override val accessCertificate: Boolean
+        get() = configService.getProperty("$signingNamespace.signing.access-certificate", Boolean::class) ?: false
+
+    /**
+     * `${signingNamespace}.signing.registration-certificates`: comma-separated registration certificates, each a compact
+     * `rc-wrp+jwt` or the base64url of a JWT or CWT. Neither form contains a comma.
+     */
+    override suspend fun registrationCertificates(): List<String> =
+        configService
+            .getPropertyAsString("$signingNamespace.signing.registration-certificates")
+            ?.split(',', '\n', ' ')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+
     /**
      * Resolve the request-object signing key.
      *

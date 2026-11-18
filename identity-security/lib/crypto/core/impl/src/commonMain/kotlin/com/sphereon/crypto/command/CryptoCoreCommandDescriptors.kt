@@ -18,6 +18,7 @@ package com.sphereon.crypto.command
 
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
+import com.sphereon.crypto.core.kms.command.CreateKeyCertificateSigningRequestCommand
 import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
 import com.sphereon.crypto.core.kms.command.DecryptCommand
 import com.sphereon.crypto.core.kms.command.DeleteKeyCommand
@@ -57,6 +58,7 @@ import com.sphereon.crypto.jose.jws.command.PrepareJwsCommand
 import com.sphereon.crypto.jose.jws.command.PrepareJwsCommandImpl
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommandImpl
+import com.sphereon.crypto.kms.command.CreateKeyCertificateSigningRequestCommandImpl
 import com.sphereon.crypto.kms.command.CreateRawSignatureCommandImpl
 import com.sphereon.crypto.kms.command.DecryptCommandImpl
 import com.sphereon.crypto.kms.command.DeleteKeyCommandImpl
@@ -88,6 +90,10 @@ interface CryptoCoreCommandDescriptors {
     @Provides @IntoMap
     @StringKey(CreateRawSignatureCommand.COMMAND_ID)
     fun createRawSignature(impl: CreateRawSignatureCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(CreateKeyCertificateSigningRequestCommand.COMMAND_ID)
+    fun createKeyCertificateSigningRequest(impl: CreateKeyCertificateSigningRequestCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides @IntoMap
     @StringKey(VerifyRawSignatureCommand.COMMAND_ID)

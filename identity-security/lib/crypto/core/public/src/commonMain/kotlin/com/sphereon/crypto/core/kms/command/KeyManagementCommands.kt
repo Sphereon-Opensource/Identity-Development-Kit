@@ -28,6 +28,7 @@ import com.sphereon.crypto.core.ResolvedKeyInfoType
 import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.ManagedKeyPair
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.crypto.core.generic.X509DistinguishedNameElements
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.x509.Certificate
 import kotlinx.serialization.Serializable
@@ -377,6 +378,95 @@ interface StoreKeyCommand : ServiceCommand<StoreKeyArgs, StoreKeyResult, IdkErro
 
     companion object {
         const val COMMAND_ID = "kms.key.store"
+    }
+}
+
+// ============================================================================
+// StoreKeyCertificateChain Command
+// ============================================================================
+
+/**
+ * Arguments for storing the X.509 certificate chain of an existing key.
+ *
+ * The key keeps its private material; only the chain is stored beside it, so key reads and signatures carry it as
+ * `x5c`. The command runs where the key lives, so a caller in another process reaches the KMS that holds the key.
+ *
+ * @property alias The alias of the existing key
+ * @property providerId The KMS provider holding the key; null selects the default provider
+ * @property certificates The chain ordered from leaf to root, each a base64 encoded DER certificate
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("StoreKeyCertificateChainArgs", exact = true)
+@Serializable
+data class StoreKeyCertificateChainArgs(
+    val alias: String,
+    val providerId: String? = null,
+    val certificates: List<String>,
+)
+
+/**
+ * Result of storing a key certificate chain.
+ *
+ * @property certificates The stored chain, base64 encoded DER, leaf first
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("StoreKeyCertificateChainResult", exact = true)
+@Serializable
+data class StoreKeyCertificateChainResult(
+    val certificates: List<String>,
+)
+
+/** Command interface for storing the certificate chain of an existing key in the KMS that holds it. */
+interface StoreKeyCertificateChainCommand : ServiceCommand<StoreKeyCertificateChainArgs, StoreKeyCertificateChainResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.key.store-certificate-chain"
+    }
+}
+
+// ============================================================================
+// CreateKeyCertificateSigningRequest Command
+// ============================================================================
+
+/**
+ * Arguments for creating a PKCS#10 certificate signing request for an existing key.
+ *
+ * The request is signed with the key itself, so it proves possession of the private key to the certificate
+ * authority. The command runs where the key lives, so a caller in another process reaches the KMS that holds it.
+ *
+ * @property alias The alias of the existing key
+ * @property providerId The KMS provider holding the key; null selects the default provider
+ * @property subject The subject distinguished name of the request
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CreateKeyCertificateSigningRequestArgs", exact = true)
+@Serializable
+data class CreateKeyCertificateSigningRequestArgs(
+    val alias: String,
+    val providerId: String? = null,
+    val subject: X509DistinguishedNameElements,
+)
+
+/**
+ * Result of creating a certificate signing request.
+ *
+ * @property csr The DER encoded request, base64 encoded
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CreateKeyCertificateSigningRequestResult", exact = true)
+@Serializable
+data class CreateKeyCertificateSigningRequestResult(
+    val csr: String,
+)
+
+/** Command interface for creating a certificate signing request for an existing key in the KMS that holds it. */
+interface CreateKeyCertificateSigningRequestCommand :
+    ServiceCommand<CreateKeyCertificateSigningRequestArgs, CreateKeyCertificateSigningRequestResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.key.create-csr"
     }
 }
 

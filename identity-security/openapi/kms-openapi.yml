@@ -688,6 +688,8 @@ paths:
                   keyType: "EC"
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -723,6 +725,8 @@ paths:
                   keyType: "EC"
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -1023,6 +1027,89 @@ paths:
       responses:
         '204':
           description: Certificate chain deleted.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /certificate-authorities/{caAlias}/revocations:
+    parameters:
+      - $ref: '#/components/parameters/CertificateAuthorityAlias'
+      - name: providerId
+        in: query
+        required: false
+        schema:
+          type: string
+        description: KMS provider of the CA key. The default provider is used when omitted.
+    post:
+      tags: [ Certificates ]
+      summary: Revoke a certificate issued by a CA key
+      description: >-
+        Revokes a certificate that the CA key identified by caAlias issued through
+        /certificates/issue or /certificates/issue-from-csr. The certificate is listed on every CRL
+        the CA signs afterwards. A certificate on hold (certificateHold) can be revoked again with a
+        final reason; any other repeated revocation returns 409.
+      operationId: revokeCertificate
+      requestBody:
+        $ref: '#/components/requestBodies/RevokeCertificateRequest'
+      responses:
+        '200':
+          description: The certificate is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CertificateRevocationResponse'
+              example:
+                serialNumber: "3f2a9c41d0e5b7a8c6f1e2d3b4a59687a8b9c0d1"
+                reason: "keyCompromise"
+                revocationTime: "2026-11-15T10:00:00Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /certificate-authorities/{caAlias}/crl:
+    parameters:
+      - $ref: '#/components/parameters/CertificateAuthorityAlias'
+      - name: providerId
+        in: query
+        required: false
+        schema:
+          type: string
+        description: KMS provider of the CA key. The default provider is used when omitted.
+      - name: validitySeconds
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 60
+          default: 604800
+        description: Time between thisUpdate and nextUpdate of a newly signed CRL.
+    get:
+      tags: [ Certificates ]
+      summary: Get the current CRL of a CA key
+      description: >-
+        Returns the current X.509 v2 CRL of the CA key in DER. The CRL is signed by the CA key
+        through its KMS provider and carries the CRL number and authority key identifier
+        extensions; revoked entries carry a reason code unless the reason is unspecified. A stored
+        CRL is reused while it lists the current revocations and is in the first half of its
+        validity; otherwise a new CRL with the next CRL number is signed.
+      operationId: getCertificateRevocationList
+      responses:
+        '200':
+          description: DER encoded CRL.
+          content:
+            application/pkix-crl:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -1444,6 +1531,15 @@ components:
       description: KMS key assignment id.
       style: simple
       example: "assignment-001"
+    CertificateAuthorityAlias:
+      name: caAlias
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Alias of the CA key in the KMS provider that issued the certificates.
+      style: simple
+      example: "issuing-ca-key"
   examples:
     GenerateSigningKeyRequest:
       summary: Generate a tenant signing key
@@ -1881,6 +1977,18 @@ components:
             serialNumber: 44
             notBefore: "2026-06-12T00:00:00"
             notAfter: "2027-06-12T00:00:00"
+
+    RevokeCertificateRequest:
+      description: Request body for revoking a certificate.
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RevokeCertificateRequest'
+          example:
+            serialNumber: "3f2a9c41d0e5b7a8c6f1e2d3b4a59687a8b9c0d1"
+            reason: "keyCompromise"
+            invalidityDate: "2026-11-14T08:00:00Z"
 
     StoreCertificateRequest:
       description: Request body for storing a trusted certificate.
@@ -3106,10 +3214,11 @@ components:
 
     CertificateSigningRequest:
       type: object
-      description: CSR input used when issuing a certificate from a previously generated CSR.
+      description: >-
+        PKCS#10 certificate signing request. Only der is used for issuance: the subject name and
+        public key are read from it and its signature is verified. The other fields are kept for
+        compatibility with CSRs generated by /certificates/csr and are ignored.
       required:
-        - commonName
-        - serialNumber
         - der
       properties:
         commonName:
@@ -3136,20 +3245,182 @@ components:
           description: DER-encoded CSR, base64-encoded.
           example: "ZXhhbXBsZS1jc3ItZGVyLWJ5dGVz"
 
+    X509NameAttribute:
+      type: object
+      description: >-
+        One attribute of a distinguished name; each attribute becomes its own relative
+        distinguished name, in list order.
+      required:
+        - type
+        - value
+      properties:
+        type:
+          type: string
+          description: >-
+            Dotted attribute type OID or a short name: CN, C, O, OU, L, ST, STREET, serialNumber,
+            givenName, surname, organizationIdentifier, title, pseudonym, emailAddress, DC, UID.
+          example: "organizationIdentifier"
+        value:
+          type: string
+          example: "VATNL-123456789B01"
+        encoding:
+          type: string
+          enum: [ utf8, printable, ia5 ]
+          description: >-
+            ASN.1 string type. Defaults to printable for countryName, serialNumber and dnQualifier,
+            ia5 for emailAddress and domainComponent, and utf8 otherwise.
+
+    X509GeneralName:
+      type: object
+      description: A GeneralName for the subjectAlternativeName extension.
+      required:
+        - type
+        - value
+      properties:
+        type:
+          type: string
+          enum: [ dns, uri, email, ip, otherName, registeredId ]
+        value:
+          type: string
+          description: The name; an IPv4 or IPv6 address for ip, a dotted OID for registeredId.
+          example: "https://rp.example.com"
+        otherNameTypeId:
+          type: string
+          description: >-
+            Type-id OID of an otherName, for example 2.5.4.20 (telephoneNumber). Required for
+            otherName.
+          example: "2.5.4.20"
+        otherNameEncoding:
+          type: string
+          enum: [ utf8, printable, ia5 ]
+          default: utf8
+          description: ASN.1 string type of the explicitly tagged otherName value.
+
+    X509CertificatePolicy:
+      type: object
+      description: A certificate policy with optional CPS pointer qualifiers.
+      required:
+        - policyId
+      properties:
+        policyId:
+          type: string
+          example: "1.3.6.1.4.1.99999.1.1"
+        cpsUris:
+          type: array
+          items:
+            type: string
+          example: [ "https://ca.example.com/cps" ]
+
+    X509BasicConstraints:
+      type: object
+      description: Basic constraints of the issued certificate.
+      required:
+        - ca
+      properties:
+        ca:
+          type: boolean
+        pathLength:
+          type: integer
+          minimum: 0
+          description: Path length constraint; only allowed when ca is true.
+        critical:
+          type: boolean
+          default: true
+
+    X509RawExtension:
+      type: object
+      description: A raw X.509 extension; value is the DER encoding placed in extnValue.
+      required:
+        - oid
+        - value
+      properties:
+        oid:
+          type: string
+          example: "1.3.6.1.5.5.7.1.3"
+        critical:
+          type: boolean
+          default: false
+        value:
+          type: string
+          format: byte
+          description: DER encoded extension value, base64-encoded.
+
+    CertificateIssuanceProfile:
+      type: object
+      description: >-
+        Extensions of the issued certificate. The subject key identifier and the authority key
+        identifier are always added. Each extension OID may appear once across the generated and the
+        raw extensions.
+      properties:
+        basicConstraints:
+          $ref: '#/components/schemas/X509BasicConstraints'
+        keyUsage:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [ digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment, keyAgreement, keyCertSign, cRLSign, encipherOnly, decipherOnly ]
+        keyUsageCritical:
+          type: boolean
+          default: true
+        extendedKeyUsages:
+          type: array
+          description: Extended key usage purpose OIDs.
+          items:
+            type: string
+          example: [ "1.3.6.1.5.5.7.3.2" ]
+        extendedKeyUsageCritical:
+          type: boolean
+          default: false
+        subjectAlternativeNames:
+          type: array
+          items:
+            $ref: '#/components/schemas/X509GeneralName'
+        certificatePolicies:
+          type: array
+          items:
+            $ref: '#/components/schemas/X509CertificatePolicy'
+        crlDistributionPointUris:
+          type: array
+          description: URIs for the cRLDistributionPoints extension, one distribution point each.
+          items:
+            type: string
+        caIssuersUris:
+          type: array
+          description: caIssuers URIs for the authorityInfoAccess extension.
+          items:
+            type: string
+        ocspUris:
+          type: array
+          description: OCSP URIs for the authorityInfoAccess extension.
+          items:
+            type: string
+        extensions:
+          type: array
+          items:
+            $ref: '#/components/schemas/X509RawExtension'
+
     IssueCertificateRequest:
       type: object
-      description: Request to issue a certificate directly from issuer and subject key information.
+      description: >-
+        Request to issue a certificate for a public key. The issuer name is taken from
+        issuerCertificate, then issuer, then the certificate chain of the issuer key in the KMS. A
+        certificate whose subject key is the issuer key is self-signed. Every issued certificate is
+        recorded for the CA key, so it can be revoked and listed on the CA's CRL.
       required:
         - issuerKeyInfo
-        - issuer
         - subjectKeyInfo
-        - subject
-        - serialNumber
       properties:
         issuerKeyInfo:
           $ref: '#/components/schemas/KeyInfo'
         issuer:
           $ref: '#/components/schemas/X509DistinguishedName'
+        issuerCertificate:
+          type: string
+          format: byte
+          description: >-
+            DER certificate of the issuer key, base64-encoded. Its subject becomes the issuer name and
+            its subject key identifier the authority key identifier.
         subjectKeyInfo:
           $ref: '#/components/schemas/ResolvedKeyInfo'
         certificateAuthorityPathLengthConstraint:
@@ -3159,58 +3430,100 @@ components:
             When present, issue this certificate as a certificate authority with the supplied
             path-length constraint. The issuer and subject must identify the same persisted
             managed key; the response is a self-signed CA certificate. The issuer's private key
-            is used only through its configured KMS provider.
+            is used only through its configured KMS provider. Cannot be combined with
+            profile.basicConstraints.
         keyUsage:
           type: array
           uniqueItems: true
           description: >
             Optional key usage values for a non-CA certificate. CA certificates automatically
             include keyCertSign and cRLSign. keyCertSign and cRLSign cannot be requested for
-            non-CA certificates.
+            non-CA certificates. Cannot be combined with profile.keyUsage.
           items:
             type: string
             enum: [digitalSignature, keyCertSign, cRLSign]
         subject:
           $ref: '#/components/schemas/X509DistinguishedName'
+        subjectAttributes:
+          type: array
+          description: >-
+            Ordered subject name attributes. When present they form the complete subject name and
+            subject is ignored. Either subject or subjectAttributes is required.
+          items:
+            $ref: '#/components/schemas/X509NameAttribute'
+        profile:
+          $ref: '#/components/schemas/CertificateIssuanceProfile'
         serialNumber:
           type: integer
           format: int32
+          description: >-
+            Explicit positive serial number. When omitted a random 20 octet serial number is
+            allocated. A serial number the CA already used is a conflict.
           example: 43
         notBefore:
           type: string
-          description: Certificate validity start as an ISO local date-time.
+          description: >-
+            Certificate validity start as an RFC 3339 instant or an ISO local date-time in UTC.
+            Defaults to now.
           example: "2026-06-12T00:00:00"
         notAfter:
           type: string
-          description: Certificate validity end as an ISO local date-time.
+          description: >-
+            Certificate validity end as an RFC 3339 instant or an ISO local date-time in UTC.
+            Defaults to 365 days from now.
           example: "2027-06-12T00:00:00"
 
     IssueCertificateFromCsrRequest:
       type: object
-      description: Request to issue a certificate using a CSR and issuer key.
+      description: >-
+        Request to issue a certificate from a PKCS#10 CSR. The CSR signature is verified, and the
+        subject and public key are taken from the CSR. Extensions requested in the CSR are ignored
+        unless allowAllCsrExtensions is true or their OID is listed in allowedCsrExtensions; the
+        profile always wins for an OID it sets.
       required:
         - issuerKeyInfo
-        - issuer
-        - subjectKeyInfo
         - csr
       properties:
         issuerKeyInfo:
           $ref: '#/components/schemas/KeyInfo'
         issuer:
           $ref: '#/components/schemas/X509DistinguishedName'
+        issuerCertificate:
+          type: string
+          format: byte
+          description: DER certificate of the issuer key, base64-encoded.
         subjectKeyInfo:
           $ref: '#/components/schemas/ResolvedKeyInfo'
         csr:
           $ref: '#/components/schemas/CertificateSigningRequest'
+        subjectAttributes:
+          type: array
+          description: Ordered subject name attributes that replace the CSR subject.
+          items:
+            $ref: '#/components/schemas/X509NameAttribute'
+        profile:
+          $ref: '#/components/schemas/CertificateIssuanceProfile'
+        allowedCsrExtensions:
+          type: array
+          description: OIDs of CSR-requested extensions that may be copied into the certificate.
+          items:
+            type: string
+        allowAllCsrExtensions:
+          type: boolean
+          default: false
+          description: Copy every CSR-requested extension that the profile does not set.
         serialNumber:
           type: integer
           format: int32
+          description: Explicit positive serial number. When omitted a random 20 octet serial number is allocated.
           example: 44
         notBefore:
           type: string
+          description: RFC 3339 instant or ISO local date-time in UTC. Defaults to now.
           example: "2026-06-12T00:00:00"
         notAfter:
           type: string
+          description: RFC 3339 instant or ISO local date-time in UTC. Defaults to 365 days from now.
           example: "2027-06-12T00:00:00"
 
     CertificateResponse:
@@ -3226,6 +3539,55 @@ components:
           description: DER-encoded certificate, base64-encoded on the wire.
         keyInfo:
           $ref: '#/components/schemas/ResolvedKeyInfo'
+        serialNumber:
+          type: string
+          description: Serial number of the issued certificate as lowercase hex.
+          example: "3f2a9c41d0e5b7a8c6f1e2d3b4a59687a8b9c0d1"
+
+    RevokeCertificateRequest:
+      type: object
+      description: Revocation of a certificate issued by the CA key.
+      required:
+        - serialNumber
+      properties:
+        serialNumber:
+          type: string
+          description: Serial number as hex; an optional 0x prefix and colon separators are accepted.
+          example: "3f2a9c41d0e5b7a8c6f1e2d3b4a59687a8b9c0d1"
+        reason:
+          type: string
+          enum: [ unspecified, keyCompromise, cACompromise, affiliationChanged, superseded, cessationOfOperation, certificateHold, privilegeWithdrawn, aACompromise ]
+          default: unspecified
+          description: RFC 5280 CRL reason. unspecified is not written as a reasonCode entry extension.
+        revocationTime:
+          type: string
+          description: RFC 3339 revocation time. Defaults to now.
+          example: "2026-11-15T10:00:00Z"
+        invalidityDate:
+          type: string
+          description: RFC 3339 time from which the certificate is known or suspected to be invalid.
+          example: "2026-11-14T08:00:00Z"
+
+    CertificateRevocationResponse:
+      type: object
+      description: The revocation as recorded for the CA.
+      required:
+        - serialNumber
+        - reason
+        - revocationTime
+      properties:
+        serialNumber:
+          type: string
+          example: "3f2a9c41d0e5b7a8c6f1e2d3b4a59687a8b9c0d1"
+        reason:
+          type: string
+          example: "keyCompromise"
+        revocationTime:
+          type: string
+          example: "2026-11-15T10:00:00Z"
+        invalidityDate:
+          type: string
+          example: "2026-11-14T08:00:00Z"
 
     StoreCertificateRequest:
       type: object

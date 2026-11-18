@@ -210,6 +210,15 @@ data class CreateAuthorizationRequestInput(
     val operationId: String? = null,
     @SerialName("template_revision")
     val templateRevision: String? = null,
+    /**
+     * Registered intended use (ETSI TS 119 475 `intended_use_id`) whose registration certificate the verifier presents
+     * in `verifier_info`; the request is refused when that certificate does not cover the DCQL query. Null lets the
+     * verifier pick a configured registration certificate that covers the query, or the one the stored query pins
+     * ([com.sphereon.openid.oid4vp.dcql.store.ResolvedDcqlQuery.intendedUseId]). A verification template pins it
+     * through its request defaults.
+     */
+    @SerialName("intended_use_id")
+    val intendedUseId: String? = null,
 )
 
 /**

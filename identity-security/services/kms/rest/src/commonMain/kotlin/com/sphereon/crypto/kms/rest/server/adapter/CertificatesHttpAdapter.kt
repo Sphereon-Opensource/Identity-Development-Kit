@@ -31,6 +31,13 @@ import com.sphereon.crypto.kms.rest.api.command.ListCertificateReferencesInput
 import com.sphereon.crypto.kms.rest.api.command.ListCertificateReferencesServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceInput
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListInput
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.PkixCrlMediaType
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateInput
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateServiceCommand
+import com.sphereon.crypto.kms.rest.api.generated.models.RevokeCertificateRequest
+import com.sphereon.crypto.core.kms.IssuedCertificateStoreErrorCodes
 import com.sphereon.crypto.kms.rest.api.generated.models.CertificateBytesResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.CertificateChainResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.CertificateResponse
@@ -66,9 +73,13 @@ class CertificatesHttpAdapter(
     private val registerCommand: RegisterCertificateReferenceServiceCommand,
     private val listCertificateReferencesCommand: ListCertificateReferencesServiceCommand,
     private val getCertificateReferenceCommand: GetCertificateReferenceServiceCommand,
+    private val revokeCertificateCommand: RevokeCertificateServiceCommand,
+    private val getCertificateRevocationListCommand: GetCertificateRevocationListServiceCommand,
 ) : RoutedHttpAdapter() {
     companion object {
         const val ID = "KMS-CERTIFICATES"
+        private const val REVOCATIONS_PATH = "/certificate-authorities/{caAlias}/revocations"
+        private const val CRL_PATH = "/certificate-authorities/{caAlias}/crl"
     }
 
     override val id: String = ID
@@ -164,6 +175,19 @@ class CertificatesHttpAdapter(
                 operationId("deleteCertificateChain")
                 handlerCommandId("kms.certificate-chains.delete")
                 handle { req -> handleDeleteCertificateChain(req) }
+            }
+            post(REVOCATIONS_PATH) {
+                operationId("revokeCertificate")
+                handlerCommandId(RevokeCertificateServiceCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleRevokeCertificate(req) }
+            }
+            get(CRL_PATH) {
+                operationId("getCertificateRevocationList")
+                handlerCommandId(GetCertificateRevocationListServiceCommand.COMMAND_ID)
+                produces(PkixCrlMediaType)
+                handle { req -> handleGetCertificateRevocationList(req) }
             }
         }
 
@@ -301,6 +325,59 @@ class CertificatesHttpAdapter(
         }
     }
 
+    private suspend fun handleRevokeCertificate(request: GenericHttpRequest): GenericHttpResponse {
+        val req = request.withExtractedParams(REVOCATIONS_PATH)
+        val caAlias = req.pathParams["caAlias"] ?: return errorResponse(400, "Missing path parameter: caAlias")
+        val body = req.body ?: return errorResponse(400, "Missing request body")
+        val revocation =
+            try {
+                json.decodeFromString<RevokeCertificateRequest>(body)
+            } catch (expected: Exception) {
+                return errorResponse(400, "Invalid request body: ${expected.message}")
+            }
+        val input =
+            RevokeCertificateInput(
+                caAlias = caAlias,
+                providerId = req.queryParams["providerId"],
+                serialNumber = revocation.serialNumber,
+                reason = revocation.reason?.value,
+                revocationTime = revocation.revocationTime,
+                invalidityDate = revocation.invalidityDate,
+            )
+        return try {
+            val output = revokeCertificateCommand.execute(input).getOrElse { error ->
+                return errorResponse(
+                    certificateReferenceRegistrationHttpStatus(error),
+                    error.message.defaultMessage?.takeIf { it.isNotBlank() } ?: "Certificate revocation failed",
+                )
+            }
+            jsonResponse(200, json.encodeToString(output))
+        } catch (expected: Exception) {
+            certificateReferenceErrorResponse(expected)
+        }
+    }
+
+    private suspend fun handleGetCertificateRevocationList(request: GenericHttpRequest): GenericHttpResponse {
+        val req = request.withExtractedParams(CRL_PATH)
+        val caAlias = req.pathParams["caAlias"] ?: return errorResponse(400, "Missing path parameter: caAlias")
+        val validitySeconds =
+            req.queryParams["validitySeconds"]?.let {
+                it.toLongOrNull() ?: return errorResponse(400, "validitySeconds must be an integer")
+            }
+        val input = GetCertificateRevocationListInput(caAlias, req.queryParams["providerId"], validitySeconds)
+        return try {
+            val output = getCertificateRevocationListCommand.execute(input).getOrElse { error ->
+                return errorResponse(
+                    certificateReferenceRegistrationHttpStatus(error),
+                    error.message.defaultMessage?.takeIf { it.isNotBlank() } ?: "CRL generation failed",
+                )
+            }
+            ResponseBuilder.bytesResponse(output.crl.value, PkixCrlMediaType.value, cacheControl = "no-cache")
+        } catch (expected: Exception) {
+            certificateReferenceErrorResponse(expected)
+        }
+    }
+
     private suspend inline fun <reified T, reified O> handleBody(
         request: GenericHttpRequest,
         crossinline handler: suspend (T) -> O,
@@ -362,6 +439,8 @@ internal fun certificateReferenceRegistrationHttpStatus(error: IdkError): Int =
         CertificateReferenceStoreErrorCodes.STORE_UNAVAILABLE,
         "KMS_PROVIDER_CERTIFICATE_REFERENCE_UNSUPPORTED",
         "KMS_PROVIDER_CERTIFICATE_IDENTITY_MISMATCH",
+        IssuedCertificateStoreErrorCodes.SERIAL_CONFLICT,
+        IssuedCertificateStoreErrorCodes.ALREADY_REVOKED,
         -> 409
         else -> 500
     }

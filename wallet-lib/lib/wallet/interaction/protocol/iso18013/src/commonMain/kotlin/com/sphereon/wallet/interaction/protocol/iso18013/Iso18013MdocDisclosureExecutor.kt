@@ -32,10 +32,22 @@ import com.sphereon.mdoc.transfer.DocumentRequestSingleDocumentSelector
 import com.sphereon.mdoc.transfer.RequestDocumentsSelector
 import com.sphereon.mdoc.transfer.RequestResponseProcessor
 import com.sphereon.mdoc.transfer.TransferManager
+import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.trust.eudi.wrp.WrpOverAskingEvaluator
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpOverAskingEvaluator
+import com.sphereon.wallet.interaction.WalletCounterpartyRole
+import com.sphereon.wallet.interaction.WalletCounterpartySummary
+import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
 import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.WalletProtocol
+import com.sphereon.wallet.interaction.WalletRegistrationAssessment
+import com.sphereon.wallet.interaction.WalletRegistrationDecision
+import com.sphereon.wallet.interaction.WalletRelyingPartyCertificates
+import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
 import kotlinx.coroutines.CancellationException
+import kotlin.time.Clock
 
 fun interface Iso18013DocumentProviderResolver {
     suspend fun resolve(
@@ -51,6 +63,10 @@ class Iso18013MdocDisclosureExecutor(
     private val deviceResponseCborCodec: DeviceResponseCborCodec? = null,
     private val zkProofProviders: List<ZkProofProvider> = emptyList(),
     private val documentResponseEncryptionProviders: List<DocumentResponseEncryptionProvider> = emptyList(),
+    /** The wallet provider's policy for readers that over-ask or present no valid registration certificate. */
+    private val relyingPartyPolicy: WalletRelyingPartyPolicy = WalletRelyingPartyPolicy.default,
+    private val overAskingEvaluator: WrpOverAskingEvaluator = DefaultWrpOverAskingEvaluator(),
+    private val clock: Clock = Clock.System,
 ) : Iso18013DisclosureExecutor {
     override suspend fun sendDeviceResponse(
         context: WalletInteractionContext,
@@ -91,6 +107,7 @@ class Iso18013MdocDisclosureExecutor(
                     }
             val transfer = engagement.start()
             val deviceRequest = transfer.receiveDeviceRequest()
+            registrationRefusal(context, state, transfer, deviceRequest)?.let { return it }
             val effectiveDocumentProvider = documentProviderResolver?.resolve(context, state) ?: documentProvider
             if (effectiveDocumentProvider != null) {
                 transfer.registerIso18013SigningResponseProcessor(
@@ -112,6 +129,66 @@ class Iso18013MdocDisclosureExecutor(
                 retryable = true,
             )
         }
+    }
+
+    /**
+     * Evaluates each document request's reader access certificate and `euWrprc` registration certificate (ETSI TS 119
+     * 472-2 ISO/IEC 18013-REQ-08) through the wallet's trust resolver and refuses the response when the wallet
+     * provider's policy says so: over-asking under [com.sphereon.wallet.interaction.WalletOverAskingPolicy.REJECT],
+     * or a missing or invalid registration certificate where one is mandatory. The registered subset cannot be applied
+     * to a device request that was already consented to, so that policy refuses over-asking as well.
+     */
+    private suspend fun registrationRefusal(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        transfer: TransferManager,
+        deviceRequest: DeviceRequest,
+    ): Iso18013DisclosureExecutionResult.Failed? {
+        val reader = state.counterparty ?: WalletCounterpartySummary(role = WalletCounterpartyRole.MDOC_READER, identifier = "mdoc-reader")
+        // Only a reader acting in the EUDI Wallet ecosystem is assessed; without any relying-party certificate it is not.
+        for (docRequest in deviceRequest.effectiveDocRequests()) {
+            val evidence = transfer.evaluateReaderAuthentication(docRequest, requireReaderAuthentication = false)
+            val authenticated = !evidence.signature.error && evidence.readerCertificateChain.isNotEmpty()
+            val certificates =
+                WalletRelyingPartyCertificates(
+                    accessCertificateChain = if (authenticated) evidence.readerCertificateChain else emptyList(),
+                    registrationCertificates = listOfNotNull(evidence.euWrprc?.takeIf { it.isNotEmpty() }?.encodeToBase64Url()),
+                )
+            if (certificates.isEmpty) continue
+            val trust =
+                context.trustResolver.resolve(
+                    WalletCounterpartyTrustRequest(
+                        counterparty = reader,
+                        protocol = WalletProtocol.ISO18013,
+                        relyingPartyCertificates = certificates.takeUnless { it.isEmpty },
+                    ),
+                )
+            val requested = evidence.requestedCredential
+            val assessment =
+                WalletRegistrationAssessment.assess(
+                    trust.relyingParty,
+                    mapOf((requested.id ?: requested.doctype ?: docRequest.itemsRequest.docType.toString()) to requested),
+                    overAskingEvaluator,
+                )
+            when (assessment.decide(relyingPartyPolicy, clock.now())) {
+                WalletRegistrationDecision.REJECT_REGISTRATION_REQUIRED ->
+                    return failed(
+                        code = WalletInteractionFailureCodes.ISO18013_REGISTRATION_CERTIFICATE_REQUIRED,
+                        messageKey = "wallet.interaction.error.registration_certificate_required",
+                    )
+                WalletRegistrationDecision.REJECT_OVER_ASKING,
+                WalletRegistrationDecision.DISCLOSE_REGISTERED_SUBSET,
+                ->
+                    return failed(
+                        code = WalletInteractionFailureCodes.ISO18013_READER_OVER_ASKING,
+                        messageKey = "wallet.interaction.error.reader_over_asking",
+                    )
+                WalletRegistrationDecision.WARN_AND_APPROVE,
+                WalletRegistrationDecision.PROCEED,
+                -> Unit
+            }
+        }
+        return null
     }
 
     private fun failed(

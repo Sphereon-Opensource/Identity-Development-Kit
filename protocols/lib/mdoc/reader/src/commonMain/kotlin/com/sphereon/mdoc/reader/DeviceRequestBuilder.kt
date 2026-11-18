@@ -27,6 +27,7 @@ import com.sphereon.mdoc.data.device.IntentToRetain
 import com.sphereon.mdoc.data.device.MacKeys
 import com.sphereon.mdoc.data.device.NameSpace
 import com.sphereon.mdoc.data.device.ReaderAuthAll
+import com.sphereon.mdoc.data.device.withEuWrprc
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -145,6 +146,23 @@ class DeviceRequestBuilder {
         }
 
         docRequests.add(builder.build())
+    }
+
+    /**
+     * Adds a DocRequest whose `ItemsRequest.requestInfo` carries the relying party's registration certificate under
+     * `euWrprc` (ETSI TS 119 472-2 ISO/IEC 18013-REQ-04..07 as amended by CIR (EU) 2026/1731). Sign it with
+     * [ReaderAuthenticationSigner] once the session transcript is known.
+     *
+     * @param registrationCertificate the serialized registration certificate (a CWT).
+     */
+    fun addDocRequest(
+        docType: String,
+        nameSpaces: Map<String, Map<String, Boolean>>,
+        registrationCertificate: ByteArray,
+    ) = apply {
+        addDocRequest(docType, nameSpaces)
+        val added = docRequests.removeAt(docRequests.lastIndex)
+        docRequests.add(DocRequest(itemsRequest = added.itemsRequest.withEuWrprc(registrationCertificate), readerAuth = added.readerAuth))
     }
 
     /**

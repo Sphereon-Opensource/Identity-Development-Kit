@@ -47,6 +47,8 @@ kotlin {
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-mdoc-core-public:$version" else project(":lib-mdoc-core-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-mdoc-datatransfer-public:$version" else project(":lib-mdoc-datatransfer-public"))
                 api(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-statuslist-public:$version" else project(":lib-statuslist-public"))
+                // Over-asking evaluation of a reader's request against its registration certificate.
+                implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
                 implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.core)
             }
         }

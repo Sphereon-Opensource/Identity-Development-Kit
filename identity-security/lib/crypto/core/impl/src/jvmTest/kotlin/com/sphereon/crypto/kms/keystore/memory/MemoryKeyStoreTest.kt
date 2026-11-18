@@ -174,6 +174,39 @@ class MemoryKeyStoreTest {
         }
 
     @Test
+    fun storingACertificateChainForAnExistingKeyReplacesItsX5c() =
+        runTest {
+            val keyInfo = keyManagerService.generateKey(alg = SignatureAlgorithm.ECDSA_SHA256).joseToManagedKeyInfo(KeyVisibility.PRIVATE)
+            val alias = "test-key-later-chain"
+            memoryKeyStore.storeKey(keyInfo, "test-provider", alias, null)
+            fun certificate(fingerPrint: String, last: Byte) =
+                com.sphereon.crypto.core.x509.Certificate(
+                    der = byteArrayOf(0x30, 0x82.toByte(), 0x01, last),
+                    fingerPrint = fingerPrint,
+                    serialNumber = "9",
+                    issuerDN = "CN=Test Root",
+                    subjectDN = "CN=$fingerPrint",
+                    notBefore = kotlin.time.Instant.parse("2024-01-01T00:00:00Z"),
+                    notAfter = kotlin.time.Instant.parse("2025-12-31T23:59:59Z"),
+                )
+            val chain = arrayOf(certificate("LEAF", 0x03), certificate("ROOT", 0x04))
+
+            memoryKeyStore.storeCertificateChain(alias, chain, null)
+
+            val retrieved = memoryKeyStore.getKey(KeyInfo<Jwk>(alias = alias, keyVisibility = KeyVisibility.PRIVATE))
+            val jwk = retrieved.key as Jwk
+            assertEquals(chain.map { it.derToBase64() }, jwk.x5c?.toList())
+            assertEquals(chain.map { it.derToBase64() }, retrieved.x5c?.toList())
+            assertNotNull(jwk.d, "Attaching a chain must keep the private key material")
+
+            // A later chain (a renewed certificate) replaces it.
+            val renewed = arrayOf(certificate("RENEWED", 0x05), chain[1])
+            memoryKeyStore.storeCertificateChain(alias, renewed, null)
+            val again = memoryKeyStore.getKey(KeyInfo<Jwk>(alias = alias, keyVisibility = KeyVisibility.PRIVATE)).key as Jwk
+            assertEquals(renewed.map { it.derToBase64() }, again.x5c?.toList())
+        }
+
+    @Test
     fun listKeysShouldReturnStoredKeys() =
         runTest {
             val keyPair1 = keyManagerService.generateKey(alg = SignatureAlgorithm.ECDSA_SHA256)

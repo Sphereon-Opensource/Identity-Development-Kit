@@ -65,6 +65,12 @@ import com.sphereon.wallet.interaction.validateFor
 import com.sphereon.wallet.interaction.WalletTrustStatus
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
 import com.sphereon.wallet.interaction.classifiedWalletInteractionError
+import com.sphereon.wallet.interaction.WalletRegistrationAssessment
+import com.sphereon.wallet.interaction.WalletRegistrationDecision
+import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
+import com.sphereon.wallet.interaction.withRegistration
+import com.sphereon.trust.eudi.wrp.WrpOverAskingEvaluator
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpOverAskingEvaluator
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -87,6 +93,10 @@ class Oid4vpWalletInteractionProtocolAdapter(
     private val walletConfigProvider: Oid4vpWalletConfigProvider = Oid4vpWalletConfigProvider.none,
     private val attendedAuthorizationRegistry: WalletAttendedAuthorizationRegistry = WalletAttendedAuthorizationRegistry.none,
     priority: Int = 90,
+    /** The wallet provider's policy for over-asking and missing registration certificates. */
+    private val relyingPartyPolicy: WalletRelyingPartyPolicy = WalletRelyingPartyPolicy.default,
+    private val overAskingEvaluator: WrpOverAskingEvaluator = DefaultWrpOverAskingEvaluator(),
+    private val clock: Clock = Clock.System,
 ) : WalletInteractionProtocolAdapter {
     override val capability: WalletProtocolCapability =
         WalletProtocolCapability(
@@ -372,6 +382,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                         counterparty = verifier,
                         protocol = WalletProtocol.OID4VP,
                         clientAuthentication = clientAuthentication,
+                        relyingPartyCertificates = resolved?.relyingPartyCertificates(),
                     ),
                 ).let { trust -> trust.copy(policyAction = context.trustPolicy.evaluate(trust).action) }
                 .copy(counterparty = verifier, clientAuthentication = clientAuthentication)
@@ -441,16 +452,85 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     )
             return WalletInteractionSession(context.sessionId, state)
         }
+        // EUDI registration: compare the request with the accepted registration certificates and apply the wallet
+        // provider's policy. Only a verifier acting in the EUDI Wallet ecosystem is assessed; any other verifier
+        // (DIIP, OpenID Federation, a plain X.509 client identifier) keeps its existing flow.
+        val assessment =
+            resolved
+                ?.let { WalletRegistrationAssessment.assess(trust.relyingParty, it.requestedCredentialsByRequirement(), overAskingEvaluator) }
+                ?.takeIf { it.eudiContext }
+        var decision =
+            assessment?.takeIf { requirements.requirements.isNotEmpty() }?.decide(relyingPartyPolicy, clock.now())
+                ?: WalletRegistrationDecision.PROCEED
+        var assessedRequirements = requirements
+        if (assessment != null) {
+            val subset = decision == WalletRegistrationDecision.DISCLOSE_REGISTERED_SUBSET
+            assessedRequirements = requirements.withRegistration(assessment, relyingPartyPolicy.overAsking, registeredSubset = subset)
+            if (subset) {
+                val registeredSubset = registeredSubsetOf(assessment)
+                val narrowed = runCatching { requireNotNull(resolved).withRegisteredSubset(registeredSubset) }.getOrNull()
+                if (narrowed == null || assessedRequirements.requirements.isEmpty()) {
+                    decision = WalletRegistrationDecision.REJECT_OVER_ASKING
+                } else {
+                    context.storePrivate(mapOf(REGISTERED_SUBSET_PRIVATE_KEY to encodeRegisteredSubset(registeredSubset)))
+                }
+            }
+        }
+        if (decision == WalletRegistrationDecision.REJECT_OVER_ASKING || decision == WalletRegistrationDecision.REJECT_REGISTRATION_REQUIRED) {
+            val overAsking = decision == WalletRegistrationDecision.REJECT_OVER_ASKING
+            val state =
+                context
+                    .baseState(
+                        status = WalletInteractionStatus.Failed,
+                        flowKind = WalletInteractionFlowKind.CredentialPresent,
+                        protocol = WalletProtocol.OID4VP,
+                        adapterId = capability.adapterId,
+                        entryPoint = entryPoint,
+                    ).copy(
+                        activity = activity,
+                        counterparty = verifier,
+                        counterpartyEncounter = encounter,
+                        trust = trust,
+                        credentialSelection = assessedRequirements,
+                        disclosure = WalletDisclosureSummary(verifier = verifier, requestedClaims = requestedClaims),
+                        terminal = true,
+                        error =
+                            classifiedWalletInteractionError(
+                                code =
+                                    if (overAsking) {
+                                        WalletInteractionFailureCodes.OID4VP_VERIFIER_OVER_ASKING
+                                    } else {
+                                        WalletInteractionFailureCodes.OID4VP_REGISTRATION_CERTIFICATE_REQUIRED
+                                    },
+                                messageKey =
+                                    if (overAsking) {
+                                        "wallet.interaction.error.verifier_over_asking"
+                                    } else {
+                                        "wallet.interaction.error.registration_certificate_required"
+                                    },
+                                arguments =
+                                    mapOf(
+                                        "policy" to relyingPartyPolicy.overAsking.name,
+                                        "registrationInvalid" to (assessment?.registrationInvalid == true).toString(),
+                                    ),
+                            ),
+                    )
+            return WalletInteractionSession(context.sessionId, state)
+        }
+        val registrationReview = decision == WalletRegistrationDecision.WARN_AND_APPROVE
+        val assessedClaims =
+            assessedRequirements.requirements.flatMap { requirement -> requirement.requiredClaimPaths.map { WalletClaimDescriptor(path = it) } }
         val reviewStatus =
             if (encounter.organizationCreated) {
                 WalletInteractionStatus.CounterpartyNotice
-            } else if (encounter.firstInteraction ||
+            } else if (registrationReview ||
+                encounter.firstInteraction ||
                 trust.policyAction == WalletTrustPolicyAction.WARN ||
                 trust.policyAction == WalletTrustPolicyAction.ASK_USER ||
                 trust.policyAction == WalletTrustPolicyAction.FIRST_CONTACT_PROMPT
             ) {
                 WalletInteractionStatus.TrustReview
-            } else if (requirements.requirements.isEmpty()) {
+            } else if (assessedRequirements.requirements.isEmpty()) {
                 WalletInteractionStatus.DisclosureConsent
             } else {
                 WalletInteractionStatus.CredentialSelection
@@ -468,8 +548,8 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     counterparty = verifier,
                     counterpartyEncounter = encounter,
                     trust = trust,
-                    credentialSelection = requirements,
-                    disclosure = WalletDisclosureSummary(verifier = verifier, requestedClaims = requestedClaims),
+                    credentialSelection = assessedRequirements,
+                    disclosure = WalletDisclosureSummary(verifier = verifier, requestedClaims = assessedClaims),
                 )
         return WalletInteractionSession(context.sessionId, state)
     }
@@ -1061,6 +1141,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
             mdocHolderSigningProvider: Oid4vpMdocHolderSigningProvider? = null,
             credentialClaimValuesResolver: WalletCredentialClaimValuesResolver? = null,
             authorityMatcher: Oid4vpCredentialAuthorityMatcher? = null,
+            relyingPartyPolicy: WalletRelyingPartyPolicy = WalletRelyingPartyPolicy.default,
         ): Oid4vpWalletInteractionProtocolAdapter {
             val resolver =
                 WalletStoreOid4vpCredentialResolver(
@@ -1089,6 +1170,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                 walletConfigProvider = walletConfigProvider,
                 attendedAuthorizationRegistry = attendedAuthorizationRegistry,
                 priority = priority,
+                relyingPartyPolicy = relyingPartyPolicy,
             )
         }
     }

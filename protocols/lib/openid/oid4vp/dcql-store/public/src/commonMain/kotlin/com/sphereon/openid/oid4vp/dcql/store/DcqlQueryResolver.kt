@@ -71,4 +71,9 @@ data class ResolvedDcqlQuery(
     val dcqlQuery: DcqlQuery,
     val dcqlQueryId: String,
     val version: Int? = null,
+    /**
+     * Registered intended use (ETSI TS 119 475 `intended_use_id`) a resolver pins to this query, so requests built from
+     * it present that registration certificate. Null when the store pins none; a request may still name one.
+     */
+    val intendedUseId: String? = null,
 )

@@ -12,7 +12,6 @@ package com.sphereon.crypto.kms.rest.server.service
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.NotFoundException
-import com.sphereon.core.compat.LocalDateTimeKMP
 import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.crypto.core.ResolvedKeyInfoType
@@ -21,6 +20,21 @@ import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.generic.CertificateSigningRequest
 import com.sphereon.crypto.core.generic.X509DistinguishedNameElements
 import com.sphereon.crypto.core.kms.CertificateService
+import com.sphereon.crypto.core.kms.IssuedCertificateStoreErrorCodes
+import com.sphereon.crypto.core.kms.X509CertificateIssuanceRequest
+import com.sphereon.crypto.core.kms.X509CrlRequest
+import com.sphereon.crypto.core.kms.X509CsrIssuanceRequest
+import com.sphereon.crypto.core.kms.X509IssuerSpec
+import com.sphereon.crypto.core.kms.X509RevocationRequest
+import com.sphereon.crypto.core.ResolvedKeyInfo
+import com.sphereon.crypto.core.interop.getPublicKeyJwk
+import com.sphereon.crypto.core.x509.CrlReason
+import com.sphereon.crypto.core.x509.CsrExtensionMode
+import com.sphereon.crypto.core.x509.X509NameEncoder
+import com.sphereon.crypto.kms.rest.api.command.CertificateRevocationListOutput
+import com.sphereon.crypto.kms.rest.api.command.GetCertificateRevocationListInput
+import com.sphereon.crypto.kms.rest.api.command.RevokeCertificateInput
+import com.sphereon.crypto.kms.rest.api.generated.models.CertificateRevocationResponse
 import com.sphereon.crypto.core.kms.CertificateStoreService
 import com.sphereon.crypto.core.kms.HasKeyStoreService
 import com.sphereon.crypto.core.kms.KeyManagerService
@@ -59,17 +73,12 @@ import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
-import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atTime
-import kotlinx.datetime.plus
-import kotlinx.datetime.toLocalDateTime
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
-import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 @Inject
 @SingleIn(SessionScope::class)
@@ -119,14 +128,31 @@ class CertificatesRestServiceImpl(
     override suspend fun issueCertificate(request: IssueCertificateRequest): CertificateResponse {
         val issuerKeyInfo = request.issuerKeyInfo.toSdk() as KeyInfoType<KeyType>
         val subjectKeyInfo = request.subjectKeyInfo.toSdk() as ResolvedKeyInfoType<KeyType>
-        val extensions =
+        val profile = CertificateIssuanceRequestMapper.profile(request.profile)
+        val legacyCa = request.certificateAuthorityPathLengthConstraint != null
+        val legacyKeyUsage = request.keyUsage?.isNotEmpty() == true
+        require(!legacyCa || profile.basicConstraints == null) {
+            "certificateAuthorityPathLengthConstraint cannot be combined with profile.basicConstraints"
+        }
+        require(!(legacyCa || legacyKeyUsage) || profile.keyUsage.isEmpty()) {
+            "keyUsage and certificateAuthorityPathLengthConstraint cannot be combined with profile.keyUsage"
+        }
+        val legacyExtensions =
             CertificateIssuanceExtensions.create(
                 certificateAuthorityPathLengthConstraint = request.certificateAuthorityPathLengthConstraint,
                 keyUsage = request.keyUsage?.map { it.value },
             )
-        if (request.certificateAuthorityPathLengthConstraint != null) {
-            require(request.issuer.toSdk() == request.subject.toSdk()) {
-                "A self-signed certificate authority must use the same issuer and subject name"
+        val subject =
+            CertificateIssuanceRequestMapper.nameAttributes(request.subjectAttributes)
+                ?: request.subject?.toSdk()?.let { X509NameEncoder.fromDistinguishedNameElements(it) }
+                ?: throw IllegalArgumentException("subject or subjectAttributes is required")
+        if (legacyCa) {
+            val issuerName = request.issuer?.toSdk()
+            val subjectName = request.subject?.toSdk()
+            if (issuerName != null && subjectName != null && request.subjectAttributes.isNullOrEmpty()) {
+                require(issuerName == subjectName) {
+                    "A self-signed certificate authority must use the same issuer and subject name"
+                }
             }
             require(
                 issuerKeyInfo.providerId == subjectKeyInfo.providerId && issuerKeyInfo.alias == subjectKeyInfo.alias,
@@ -134,25 +160,72 @@ class CertificatesRestServiceImpl(
                 "A self-signed certificate authority must use the same managed issuer and subject key"
             }
             requireManagedSubjectKey(subjectKeyInfo)
-        } else if (request.keyUsage?.isNotEmpty() == true) {
+        } else if (legacyKeyUsage || profile.basicConstraints?.ca == true) {
             requireManagedSubjectKey(subjectKeyInfo)
         }
-        val result =
-            certificateIssuanceExecutor.issue(
-                CertificateIssuanceRequest(
-                    issuerKeyInfo = issuerKeyInfo,
-                    issuer = request.issuer.toSdk(),
-                    subjectKeyInfo = subjectKeyInfo,
-                    subject = request.subject.toSdk(),
-                    serialNumber = request.serialNumber,
-                    extensions = extensions,
-                    notBefore = request.notBefore?.let { LocalDateTimeKMP.fromString(it) } ?: LocalDateTimeKMP.now(),
-                    notAfter = request.notAfter?.let { LocalDateTimeKMP.fromString(it) } ?: defaultNotAfter(),
-                ),
-            )
+        val issued =
+            certificateIssuanceExecutor
+                .issue(
+                    X509CertificateIssuanceRequest(
+                        issuer =
+                            X509IssuerSpec(
+                                keyInfo = issuerKeyInfo,
+                                certificate = request.issuerCertificate?.let { certificateFromDer(it.value) },
+                                name = request.issuer?.toSdk(),
+                                selfSigned = legacyCa,
+                            ),
+                        subjectPublicKey = subjectKeyInfo,
+                        subject = subject,
+                        notBefore = CertificateIssuanceRequestMapper.notBefore(request.notBefore),
+                        notAfter = CertificateIssuanceRequestMapper.notAfter(request.notAfter),
+                        profile = profile.copy(extensions = legacyExtensions + profile.extensions),
+                        serialNumber = CertificateIssuanceRequestMapper.serialNumber(request.serialNumber),
+                    ),
+                ).getOrThrowIssuance()
         return CertificateResponse(
-            certificate = Base64ByteArray(result.certificate.der),
-            keyInfo = result.keyInfo.toRest(),
+            certificate = Base64ByteArray(issued.certificate.der),
+            keyInfo = issued.certificate.amendJwkKeyInfo(subjectKeyInfo).toRest(),
+            serialNumber = issued.serialNumberHex,
+        )
+    }
+
+    override suspend fun revokeCertificate(input: RevokeCertificateInput): CertificateRevocationResponse {
+        val record =
+            certificateIssuanceExecutor
+                .revoke(
+                    X509RevocationRequest(
+                        issuerKeyInfo = KeyInfo<KeyType>(providerId = input.providerId, alias = input.caAlias),
+                        serialNumberHex = input.serialNumber,
+                        reason = input.reason?.let { CrlReason.fromValue(it) } ?: CrlReason.UNSPECIFIED,
+                        revocationTime = input.revocationTime?.let(CertificateIssuanceRequestMapper::instant),
+                        invalidityDate = input.invalidityDate?.let(CertificateIssuanceRequestMapper::instant),
+                    ),
+                ).getOrThrowIssuance()
+        val revocation = requireNotNull(record.revocation)
+        return CertificateRevocationResponse(
+            serialNumber = record.serialNumberHex,
+            reason = revocation.reason.value,
+            revocationTime = revocation.revokedAt.toString(),
+            invalidityDate = revocation.invalidityDate?.toString(),
+        )
+    }
+
+    override suspend fun getCertificateRevocationList(input: GetCertificateRevocationListInput): CertificateRevocationListOutput {
+        val validitySeconds = input.validitySeconds ?: DEFAULT_CRL_VALIDITY_SECONDS
+        require(validitySeconds >= MIN_CRL_VALIDITY_SECONDS) { "validitySeconds must be at least $MIN_CRL_VALIDITY_SECONDS" }
+        val crl =
+            certificateIssuanceExecutor
+                .currentCrl(
+                    X509CrlRequest(
+                        issuer = X509IssuerSpec(keyInfo = KeyInfo<KeyType>(providerId = input.providerId, alias = input.caAlias)),
+                        validity = validitySeconds.seconds,
+                    ),
+                ).getOrThrowIssuance()
+        return CertificateRevocationListOutput(
+            crl = Base64ByteArray(crl.der),
+            crlNumber = crl.crlNumber,
+            thisUpdate = crl.thisUpdate.toString(),
+            nextUpdate = crl.nextUpdate.toString(),
         )
     }
 
@@ -176,24 +249,57 @@ class CertificatesRestServiceImpl(
     }
 
     override suspend fun issueCertificateFromCsr(request: IssueCertificateFromCsrRequest): CertificateResponse {
-        val csr = request.csr.toSdk()
-        val result =
-            certificateIssuanceExecutor.issueFromCsr(
-                CertificateCsrIssuanceRequest(
-                    issuerKeyInfo = request.issuerKeyInfo.toSdk() as KeyInfoType<KeyType>,
-                    issuer = request.issuer.toSdk(),
-                    subjectKeyInfo = request.subjectKeyInfo.toSdk() as ResolvedKeyInfoType<KeyType>,
-                    csr = csr,
-                    serialNumber = request.serialNumber ?: csr.serialNumber,
-                    notBefore = request.notBefore?.let { LocalDateTimeKMP.fromString(it) } ?: LocalDateTimeKMP.now(),
-                    notAfter = request.notAfter?.let { LocalDateTimeKMP.fromString(it) } ?: defaultNotAfter(),
-                ),
-            )
+        val subjectKeyInfo = request.subjectKeyInfo?.toSdk() as ResolvedKeyInfoType<KeyType>?
+        val allowed = request.allowedCsrExtensions?.toSet().orEmpty()
+        val issued =
+            certificateIssuanceExecutor
+                .issueFromCsr(
+                    X509CsrIssuanceRequest(
+                        issuer =
+                            X509IssuerSpec(
+                                keyInfo = request.issuerKeyInfo.toSdk() as KeyInfoType<KeyType>,
+                                certificate = request.issuerCertificate?.let { certificateFromDer(it.value) },
+                                name = request.issuer?.toSdk(),
+                            ),
+                        csrDer = request.csr.der.value,
+                        notBefore = CertificateIssuanceRequestMapper.notBefore(request.notBefore),
+                        notAfter = CertificateIssuanceRequestMapper.notAfter(request.notAfter),
+                        profile = CertificateIssuanceRequestMapper.profile(request.profile),
+                        subject = CertificateIssuanceRequestMapper.nameAttributes(request.subjectAttributes),
+                        csrExtensionMode =
+                            when {
+                                request.allowAllCsrExtensions == true -> CsrExtensionMode.ALLOW_ALL
+                                allowed.isNotEmpty() -> CsrExtensionMode.ALLOW_LISTED
+                                else -> CsrExtensionMode.IGNORE
+                            },
+                        allowedCsrExtensionOids = allowed,
+                        serialNumber = CertificateIssuanceRequestMapper.serialNumber(request.serialNumber),
+                        expectedSubjectPublicKey = subjectKeyInfo,
+                    ),
+                ).getOrThrowIssuance()
+        val keyInfo: ResolvedKeyInfoType<KeyType> =
+            subjectKeyInfo ?: ResolvedKeyInfo(key = issued.certificate.getPublicKeyJwk())
         return CertificateResponse(
-            certificate = Base64ByteArray(result.certificate.der),
-            keyInfo = result.keyInfo.toRest(),
+            certificate = Base64ByteArray(issued.certificate.der),
+            keyInfo = issued.certificate.amendJwkKeyInfo(keyInfo).toRest(),
+            serialNumber = issued.serialNumberHex,
         )
     }
+
+    /** Certificate authority errors carry messages written by the CA, never provider text. */
+    private fun <T> IdkResult<T, IdkError>.getOrThrowIssuance(): T =
+        getOrElse { error ->
+            if (error.code == "ILLEGAL_ARGUMENT_ERROR") throw IllegalArgumentException(error.message.defaultMessage)
+            throw CertificateReferenceResolutionException(
+                code = error.code,
+                message =
+                    if (error.code in AUTHORED_ISSUANCE_ERROR_CODES) {
+                        error.message.defaultMessage
+                    } else {
+                        "The certificate authority operation failed"
+                    },
+            )
+        }
 
     override suspend fun listTrustedCertificateAliases(providerId: String?): CertificateAliasesResponse {
         val referenceAliases = certificateReferenceRegistrar
@@ -469,30 +575,6 @@ class CertificatesRestServiceImpl(
             serialNumber = serialNumber,
         )
 
-    private fun com.sphereon.crypto.kms.rest.api.generated.models.CertificateSigningRequest.toSdk(): CertificateSigningRequest =
-        CertificateSigningRequest(
-            commonName = commonName,
-            organization = organization,
-            organizationalUnit = organizationalUnit,
-            locality = locality,
-            state = state,
-            country = country,
-            email = email,
-            serialNumber = serialNumber,
-            der = der.value,
-        )
-
-    private fun defaultNotAfter(): LocalDateTimeKMP =
-        LocalDateTimeKMP.fromString(
-            Clock.System
-                .now()
-                .toLocalDateTime(TimeZone.UTC)
-                .date
-                .plus(365, DateTimeUnit.DAY)
-                .atTime(0, 0)
-                .toString(),
-        )
-
     private fun <T> IdkResult<T, IdkError>.getOrThrowReference(): T =
         getOrElse { error ->
             throw CertificateReferenceResolutionException(
@@ -571,6 +653,17 @@ class CertificatesRestServiceImpl(
 }
 
 internal const val INVALID_CERTIFICATE_CHAIN = "KMS_CERTIFICATE_CHAIN_INVALID"
+
+private const val DEFAULT_CRL_VALIDITY_SECONDS = 604_800L
+private const val MIN_CRL_VALIDITY_SECONDS = 60L
+
+private val AUTHORED_ISSUANCE_ERROR_CODES: Set<String> =
+    setOf(
+        "NOT_FOUND_ERROR",
+        "KMS_PROVIDER_NOT_FOUND",
+        IssuedCertificateStoreErrorCodes.SERIAL_CONFLICT,
+        IssuedCertificateStoreErrorCodes.ALREADY_REVOKED,
+    )
 
 private val AUTHORED_REGISTRATION_ERROR_CODES: Set<String> =
     setOf(

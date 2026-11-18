@@ -60,6 +60,8 @@ kotlin {
                 api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-public:$version" else project(":lib-crypto-core-public"))
                 api(projects.libMdocCorePublic)
                 implementation(projects.libMdocCoreImpl)
+                // EUDI registration certificate (euWrprc) and access certificate view of the reader x5chain
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-trust-eudi-wrp-impl:$version" else project(":lib-trust-eudi-wrp-impl"))
 
                 implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.core)
                 implementation(sphereonlib.org.jetbrains.kotlinx.serialization.cbor)
@@ -85,6 +87,8 @@ kotlin {
         val commonTest by getting {
             dependencies {
                 implementation(kotlin("test"))
+                // ReaderAuthenticationSigner for the readerAuth / euWrprc round trip
+                implementation(projects.libMdocReader)
                 implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-cbor-impl:$version" else project(":lib-cbor-impl"))
                 implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-default:$version" else project(":lib-core-api-default"))
                 implementation(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-link-http-client-impl:$version" else project(":lib-data-link-http-client-impl"))

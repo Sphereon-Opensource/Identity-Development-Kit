@@ -47,7 +47,19 @@ import com.sphereon.openid.oid4vp.common.ResolveScopeCommand
 import com.sphereon.openid.oid4vp.common.ValidateClientIdArgs
 import com.sphereon.openid.oid4vp.common.ValidateClientIdCommand
 import com.sphereon.openid.oid4vp.common.VerifierAttestation
+import com.sphereon.openid.oid4vp.common.asStringOrNull
+import com.sphereon.openid.oid4vp.common.registrationCertificateEntries
 import com.sphereon.openid.oid4vp.common.verifierInfo
+import com.sphereon.openid.oid4vp.holder.Oid4vpRegistrationCertificate
+import com.sphereon.core.api.encodeToBase64
+import com.sphereon.crypto.core.x509.certificateFromBase64Der
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificate
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.WrpProfileIssue
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificateCodec
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpRegistrationCertificateCodec
+import kotlin.time.Clock
 import com.sphereon.openid.oid4vp.dcql.DcqlError
 import com.sphereon.openid.oid4vp.dcql.DcqlClaimQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
@@ -86,6 +98,8 @@ class ResolveAuthorizationRequestCommandImpl(
     private val parseTransactionDataCommand: ParseTransactionDataCommand,
     private val resolveScopeCommand: ResolveScopeCommand? = null,
     execution: SessionExecution,
+    private val registrationCertificateCodec: WrpRegistrationCertificateCodec = DefaultWrpRegistrationCertificateCodec(),
+    private val accessCertificateParser: WrpAccessCertificateParser = DefaultWrpAccessCertificateParser(),
 ) : TypedServiceCommandAdapter<AuthorizationRequest, ResolvedOid4vpRequest, IdkError>(
         commandId = ResolveAuthorizationRequestCommand.COMMAND_ID,
         execution = execution,
@@ -401,7 +415,18 @@ class ResolveAuthorizationRequestCommandImpl(
                     if (jarUsed && clientIdValid && x509ClientIdentifier) jarX5c.orEmpty() else emptyList(),
             )
 
-        // 8. Build resolved request
+        // 8. EUDI relying-party certificates: the registration certificates of verifier_info and the access
+        // certificate view of the request-object signing leaf. Decoded only; trust is the wallet's evaluation.
+        val registrationCertificates = decodeRegistrationCertificates(verifierAttestations)
+        val accessCertificateLeaf =
+            if (verifierInfoResult.clientIdScheme == ClientIdScheme.X509_HASH || verifierInfoResult.clientIdScheme == ClientIdScheme.X509_SAN_DNS) {
+                verifierInfoResult.requestObjectCertificateChain.firstOrNull()
+            } else {
+                null
+            }
+        val accessCertificate = accessCertificateLeaf?.let { parseAccessCertificate(it) }
+
+        // 9. Build resolved request
         return Ok(
             ResolvedOid4vpRequest(
                 request = processedArgs,
@@ -415,9 +440,51 @@ class ResolveAuthorizationRequestCommandImpl(
                 },
                 transactionData = transactionData,
                 verifierAttestations = verifierAttestations,
+                registrationCertificates = registrationCertificates,
+                accessCertificate = accessCertificate?.first,
+                accessCertificateProfileIssues = accessCertificate?.second.orEmpty(),
             ),
         )
     }
+
+    /** Decodes every `registration_cert` element; one that cannot be decoded is kept with its error. */
+    private fun decodeRegistrationCertificates(attestations: List<VerifierAttestation>?): List<Oid4vpRegistrationCertificate> =
+        attestations.orEmpty().registrationCertificateEntries().map { entry ->
+            val data =
+                entry.data.asStringOrNull()
+                    ?: return@map Oid4vpRegistrationCertificate(data = entry.data.toString(), decodeError = "registration_cert data is not a string")
+            val decoded =
+                registrationCertificateCodec
+                    .fromInfoData(data)
+                    .flatMap { registrationCertificateCodec.decode(it) }
+            if (decoded.isErr) {
+                log.debug("verifier_info registration_cert could not be decoded: ${decoded.error.message.defaultMessage}")
+                Oid4vpRegistrationCertificate(data = data, decodeError = decoded.error.message.defaultMessage)
+            } else {
+                val value = decoded.value
+                Oid4vpRegistrationCertificate(
+                    data = data,
+                    format = value.format,
+                    payload = value.payload,
+                    signerChain = value.chain.map { it.der.encodeToBase64() },
+                )
+            }
+        }
+
+    /** Parses the request-object signing leaf (base64 DER) as an access certificate with its profile findings. */
+    private fun parseAccessCertificate(leafBase64: String): Pair<WrpAccessCertificate, List<WrpProfileIssue>>? =
+        try {
+            val leaf = certificateFromBase64Der(leafBase64)
+            val parsed = accessCertificateParser.parse(leaf)
+            if (parsed.isErr) {
+                null
+            } else {
+                parsed.value to accessCertificateParser.validateProfile(leaf, Clock.System.now())
+            }
+        } catch (expected: Exception) {
+            log.debug("Request-object signing certificate is not readable as an access certificate: ${expected.message}")
+            null
+        }
 
 }
 

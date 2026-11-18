@@ -51,6 +51,7 @@ import com.sphereon.wallet.interaction.WalletSecurityOperation
 import com.sphereon.wallet.interaction.WalletSecurityGrantValidation
 import com.sphereon.wallet.interaction.validateFor
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
+import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
 import com.sphereon.wallet.interaction.admitForIssuer
@@ -73,6 +74,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
     private val issuanceExecutor: Oid4vciIssuanceExecutor,
     private val attendedAuthorizationRegistry: WalletAttendedAuthorizationRegistry = WalletAttendedAuthorizationRegistry.none,
     priority: Int = 100,
+    /** Decides whether a missing or invalid issuer registration certificate warns or refuses the offer. */
+    private val relyingPartyPolicy: WalletRelyingPartyPolicy = WalletRelyingPartyPolicy.default,
+    private val clock: Clock = Clock.System,
 ) : WalletInteractionProtocolAdapter {
     override val capability: WalletProtocolCapability =
         WalletProtocolCapability(
@@ -177,9 +181,43 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     WalletCounterpartyTrustRequest(
                         counterparty = summary.issuer,
                         protocol = WalletProtocol.OID4VCI,
+                        relyingPartyCertificates = resolved?.issuerMetadata?.relyingPartyCertificates(),
                     ),
                 ).let { trust -> trust.copy(policyAction = context.trustPolicy.evaluate(trust).action) }
                 .copy(counterparty = summary.issuer)
+        // Issuance checks (ETSI TS 119 472-3): an accepted issuer registration certificate must list the offered types.
+        // Before the registration certificate becomes mandatory a gap only warns, unless the policy makes it a hard stop.
+        // Only an issuer acting in the EUDI Wallet ecosystem is checked; any other issuer keeps its existing flow.
+        val offeredConfigurations =
+            resolved?.issuerMetadata?.credentialConfigurationsSupported.orEmpty().filterKeys { it in summary.credentialConfigurationIds }
+        val registrationOutcome =
+            trust.relyingParty
+                ?.takeIf { it.eudiContext }
+                ?.let { issuerRegistrationOutcome(it, offeredConfigurations, relyingPartyPolicy, clock.now()) }
+        if (registrationOutcome == Oid4vciIssuerRegistrationOutcome.REFUSE) {
+            val state =
+                context
+                    .baseState(
+                        status = WalletInteractionStatus.Failed,
+                        flowKind = WalletInteractionFlowKind.CredentialReceive,
+                        protocol = WalletProtocol.OID4VCI,
+                        adapterId = capability.adapterId,
+                        entryPoint = entryPoint,
+                    ).copy(
+                        counterparty = summary.issuer,
+                        counterpartyEncounter = encounter,
+                        trust = trust,
+                        credentialOffer = summary,
+                        terminal = true,
+                        error =
+                            classifiedWalletInteractionError(
+                                code = WalletInteractionFailureCodes.OID4VCI_ISSUER_REGISTRATION_REQUIRED,
+                                messageKey = "wallet.interaction.error.issuer_registration_required",
+                            ),
+                    )
+            return WalletInteractionSession(context.sessionId, state)
+        }
+        val registrationWarning = registrationOutcome == Oid4vciIssuerRegistrationOutcome.WARN
         val issuerAuthentication = context.resolveIssuerAuthentication(summary.issuer, trust.issuerAuthentication)
         val resolvedTrust = trust.copy(issuerAuthentication = issuerAuthentication)
         if (!encounter.organizationCreated && resolvedTrust.policyAction == WalletTrustPolicyAction.BLOCK) {
@@ -209,7 +247,8 @@ class Oid4vciWalletInteractionProtocolAdapter(
         val status =
             when {
                 encounter.organizationCreated -> WalletInteractionStatus.CounterpartyNotice
-                encounter.firstInteraction ||
+                registrationWarning ||
+                    encounter.firstInteraction ||
                     resolvedTrust.policyAction == WalletTrustPolicyAction.WARN ||
                     resolvedTrust.policyAction == WalletTrustPolicyAction.ASK_USER ||
                     resolvedTrust.policyAction == WalletTrustPolicyAction.FIRST_CONTACT_PROMPT -> WalletInteractionStatus.TrustReview

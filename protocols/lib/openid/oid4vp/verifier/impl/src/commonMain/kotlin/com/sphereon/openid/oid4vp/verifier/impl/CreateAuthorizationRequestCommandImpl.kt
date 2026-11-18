@@ -21,6 +21,7 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.events.EventTypes
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
@@ -42,6 +43,13 @@ import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
 import com.sphereon.openid.oid4vp.verifier.model.Oid4vpSessionIdentity
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
+import com.sphereon.openid.oid4vp.verifier.requesturi.VerifierSignerBinding
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.WrpOverAskingEvaluator
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificateCodec
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpOverAskingEvaluator
+import com.sphereon.trust.eudi.wrp.impl.DefaultWrpRegistrationCertificateCodec
 import com.sphereon.openid.oid4vp.verifier.store.AuthorizationSessionStore
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -79,6 +87,9 @@ class CreateAuthorizationRequestCommandImpl(
     private val parseTransactionDataCommand: ParseTransactionDataCommand,
     private val requestObjectSigningConfig: RequestObjectSigningConfig,
     private val eventService: SessionEventService? = null,
+    private val registrationCertificateCodec: WrpRegistrationCertificateCodec = DefaultWrpRegistrationCertificateCodec(),
+    private val overAskingEvaluator: WrpOverAskingEvaluator = DefaultWrpOverAskingEvaluator(),
+    private val accessCertificateParser: WrpAccessCertificateParser = DefaultWrpAccessCertificateParser(),
 ) : TypedServiceCommandAdapter<CreateAuthorizationRequestArgs, CreatedAuthorizationRequest, IdkError>(
         commandId = CreateAuthorizationRequestCommand.COMMAND_ID,
         execution = execution,
@@ -145,10 +156,16 @@ class CreateAuthorizationRequestCommandImpl(
         //
         // No fallback: if signing is enabled and binding resolution fails, we surface
         // the error rather than emitting a request the wallet will reject.
+        val eudiProfile = requestObjectSigningConfig.eudiProfile
+        if (eudiProfile && !requestObjectSigningConfig.enabled) {
+            return profileViolation("The EUDI profile requires signed request objects; enable request-object signing.")
+        }
         val processedArgs =
             if (requestObjectSigningConfig.enabled && !rawArgs.clientId.isOid4vpPrefixedClientId()) {
                 val binding =
-                    requestObjectSigningConfig.resolveSignerBinding()
+                    // The EUDI profile always uses x509_hash with the access certificate (TS 119 472-2
+                    // OIDFVP-HAIP-COMMON-REQ-01 and RO-23 as amended by CIR (EU) 2026/1731).
+                    requestObjectSigningConfig.resolveSignerBinding(if (eudiProfile) ClientIdScheme.X509_HASH else null)
                         ?: return Err(
                             IdkError.UNKNOWN_ERROR(
                                 message =
@@ -195,6 +212,8 @@ class CreateAuthorizationRequestCommandImpl(
                 }
             }
         }
+        // Registration certificate for verifier_info (TS 119 472-2 RO-13..16) and the access certificate checks.
+        val selectedRegistrationCertificate = relyingPartyCertificates(processedArgs).getOrElse { return Err(it) }
 
         // Serialize DCQL query to JsonObject
         val dcqlQueryJson =
@@ -288,6 +307,9 @@ class CreateAuthorizationRequestCommandImpl(
                     }
                 }
 
+                // verifier_info with the registration certificate covering this query (OID4VP 1.0 §5.1).
+                selectedRegistrationCertificate?.let { verifierInfo(listOf(it.verifierInfo)) }
+
                 // Client metadata (embedded or by reference) per OID4VP §11.1.
                 processedArgs.clientMetadata?.let { clientMetadata(it) }
                 processedArgs.clientMetadataUri?.let { clientMetadataUri(it) }
@@ -360,6 +382,61 @@ class CreateAuthorizationRequestCommandImpl(
             ),
         )
     }
+
+    /**
+     * Picks the registration certificate for this request and, for the EUDI profile or an access-certificate signing
+     * key, checks the request-object signing certificate. Returns null when the verifier presents no registration
+     * certificate.
+     */
+    private suspend fun relyingPartyCertificates(args: CreateAuthorizationRequestArgs): IdkResult<SelectedRegistrationCertificate?, IdkError> {
+        val selector = VerifierRegistrationCertificateSelector(registrationCertificateCodec, overAskingEvaluator, accessCertificateParser)
+        val eudiProfile = requestObjectSigningConfig.eudiProfile
+        val selected =
+            selector
+                .select(requestObjectSigningConfig.registrationCertificates(), args.dcqlQuery, args.intendedUseId)
+                .getOrElse { return Err(it) }
+        if (eudiProfile && selected == null) {
+            return Err(
+                IdkError.fromString(
+                    code = VerifierRegistrationCertificateErrors.MISSING,
+                    message = "The EUDI profile requires a registration certificate in verifier_info; none is configured.",
+                    category = ErrorCategory.PRECONDITION_FAILED,
+                ),
+            )
+        }
+        if (!eudiProfile && !requestObjectSigningConfig.accessCertificate) return Ok(selected)
+        if (!requestObjectSigningConfig.enabled) return Ok(selected)
+
+        val scheme = ClientIdScheme.fromClientId(args.clientId)
+        if (eudiProfile && scheme != ClientIdScheme.X509_HASH) {
+            return profileViolation("The EUDI profile requires the x509_hash Client Identifier Prefix, got '${args.clientId}'")
+        }
+        val chain =
+            when (val binding = requestObjectSigningConfig.resolveSignerBinding(scheme)) {
+                is VerifierSignerBinding.X509Hash -> binding.certificateChain
+                is VerifierSignerBinding.X509SanDns -> binding.certificateChain
+                else -> return profileViolation("An access certificate requires an X.509 Client Identifier Prefix, got '${args.clientId}'")
+            }
+        if (eudiProfile) selector.requireEs256(chain).getOrElse { return Err(it) }
+        val accessCertificate = selector.requireAccessCertificate(chain).getOrElse { return Err(it) }
+        if (selected != null && !selector.subjectMatches(accessCertificate, selected.certificate.payload)) {
+            val message =
+                "The registration certificate sub '${selected.certificate.payload.sub}' does not name the access certificate " +
+                    "subject '${accessCertificate.identifier?.raw}' (TS 119 475 GEN-5.2.4-02)"
+            if (eudiProfile) return profileViolation(message)
+            log.warn(message)
+        }
+        return Ok(selected)
+    }
+
+    private fun <T> profileViolation(message: String): IdkResult<T, IdkError> =
+        Err(
+            IdkError.fromString(
+                code = VerifierRegistrationCertificateErrors.EUDI_PROFILE,
+                message = message,
+                category = ErrorCategory.PRECONDITION_FAILED,
+            ),
+        )
 
     /**
      * Validate CreateAuthorizationRequestArgs

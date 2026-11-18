@@ -3,11 +3,15 @@ package com.sphereon.openid.oid4vci.issuer.impl.command
 
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedTokenContext
 import com.sphereon.openid.oid4vci.issuer.iae.IaeGrantIssuance
 import com.sphereon.openid.oid4vci.issuer.iae.IaeGrantIssuanceOwner
 import com.sphereon.openid.oid4vci.issuer.iae.IaeGrantIssuanceRequest
+import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
@@ -64,5 +68,67 @@ class IaeGrantIssuanceClaimsTest {
         runTest {
             val injected = mapOf("amount" to JsonPrimitive(5000))
             assertTrue(iaeGrantClaims(RecordingOwner(), "tenant", "issuer", "gift", token(), injected).isErr)
+        }
+
+    private class MapSessionStore(vararg sessions: IssuanceSession) : CredentialIssuanceSessionStore {
+        val sessions = sessions.associateBy { it.sessionId }.toMutableMap()
+        var updates = 0
+
+        override suspend fun create(session: IssuanceSession): IdkResult<IssuanceSession, IdkError> = Ok(session.also { sessions[it.sessionId] = it })
+
+        override suspend fun get(sessionId: String): IdkResult<IssuanceSession?, IdkError> = Ok(sessions[sessionId])
+
+        override suspend fun getByIssuerState(state: String): IdkResult<IssuanceSession?, IdkError> = Ok(sessions.values.firstOrNull { it.issuerState == state })
+
+        override suspend fun findByCredentialConfigurationId(configId: String): IdkResult<IssuanceSession?, IdkError> = Ok(null)
+
+        override suspend fun update(session: IssuanceSession): IdkResult<IssuanceSession, IdkError> {
+            updates++
+            sessions[session.sessionId] = session
+            return Ok(session)
+        }
+    }
+
+    private fun offerSession(status: IssuanceSessionStatus) =
+        IssuanceSession(
+            sessionId = "offer-session",
+            instanceId = "issuer",
+            issuerId = "issuer",
+            credentialConfigurationIds = listOf("gift"),
+            issuerState = "offer-state",
+            status = status,
+            createdAt = 0,
+            expiresAt = Long.MAX_VALUE,
+        )
+
+    private val limitReached =
+        IdkError.fromString(message = "The presented credential already completed the allowed number of grants", code = "iae_grant_limit_reached", category = ErrorCategory.FORBIDDEN)
+
+    @Test
+    fun aFinalOwnerRefusalStoresTheOfferSessionAsFailed() =
+        runTest {
+            val store = MapSessionStore(offerSession(IssuanceSessionStatus.CREDENTIAL_REQUESTED))
+            failRefusedIaeIssuance(store, "offer-session", limitReached)
+            assertEquals(IssuanceSessionStatus.FAILED, store.sessions.getValue("offer-session").status)
+        }
+
+    @Test
+    fun anotherErrorOrAFinalSessionLeavesTheStatusAlone() =
+        runTest {
+            val requested = MapSessionStore(offerSession(IssuanceSessionStatus.CREDENTIAL_REQUESTED))
+            failRefusedIaeIssuance(requested, "offer-session", IdkError.fromString(message = "storage down", code = "iae_grant_storage_failure"))
+            assertEquals(IssuanceSessionStatus.CREDENTIAL_REQUESTED, requested.sessions.getValue("offer-session").status)
+
+            for (final in listOf(IssuanceSessionStatus.CREDENTIAL_ISSUED, IssuanceSessionStatus.DEFERRED, IssuanceSessionStatus.EXPIRED, IssuanceSessionStatus.FAILED)) {
+                val store = MapSessionStore(offerSession(final))
+                failRefusedIaeIssuance(store, "offer-session", limitReached)
+                assertEquals(final, store.sessions.getValue("offer-session").status)
+                assertEquals(0, store.updates)
+            }
+
+            // A wallet-initiated request has no offer session to fail.
+            val none = MapSessionStore()
+            failRefusedIaeIssuance(none, null, limitReached)
+            assertEquals(0, none.updates)
         }
 }

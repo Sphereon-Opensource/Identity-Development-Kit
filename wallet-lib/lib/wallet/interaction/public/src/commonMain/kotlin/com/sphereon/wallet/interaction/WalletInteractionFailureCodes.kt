@@ -20,6 +20,7 @@ object WalletInteractionFailureCodes {
 
     const val OID4VCI_OFFER_PARSE_FAILED: String = "oid4vci.offer_parse_failed"
     const val OID4VCI_ISSUER_BLOCKED: String = "oid4vci.issuer_blocked"
+    const val OID4VCI_ISSUER_REGISTRATION_REQUIRED: String = "oid4vci.issuer_registration_required"
     const val OID4VCI_WALLET_INITIATED_INPUT_INVALID: String = "oid4vci.wallet_initiated_input_invalid"
     const val OID4VCI_REFRESH_CREDENTIAL_RECORD_ID_MISSING: String = "oid4vci.refresh_credential_record_id_missing"
     const val OID4VCI_REFRESH_UNEXPECTED_RESULT: String = "oid4vci.refresh_unexpected_result"
@@ -112,6 +113,8 @@ object WalletInteractionFailureCodes {
 
     const val OID4VP_REQUEST_RESOLVE_FAILED: String = "oid4vp.request_resolve_failed"
     const val OID4VP_VERIFIER_BLOCKED: String = "oid4vp.verifier_blocked"
+    const val OID4VP_VERIFIER_OVER_ASKING: String = "oid4vp.verifier_over_asking"
+    const val OID4VP_REGISTRATION_CERTIFICATE_REQUIRED: String = "oid4vp.registration_certificate_required"
     const val OID4VP_COUNTERPARTY_RESOLUTION_REQUIRED: String = "oid4vp.counterparty_resolution_required"
     const val OID4VP_SECURITY_GRANT_REF_INVALID: String = "oid4vp.security_grant_ref_invalid"
     const val OID4VP_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED: String = "oid4vp.action_counterparty_resolution_not_allowed"
@@ -147,6 +150,8 @@ object WalletInteractionFailureCodes {
     const val ISO18013_TRANSPORT_UNAVAILABLE: String = "iso18013.transport_unavailable"
     const val ISO18013_ENGAGEMENT_FAILED: String = "iso18013.engagement_failed"
     const val ISO18013_READER_BLOCKED: String = "iso18013.reader_blocked"
+    const val ISO18013_READER_OVER_ASKING: String = "iso18013.reader_over_asking"
+    const val ISO18013_REGISTRATION_CERTIFICATE_REQUIRED: String = "iso18013.registration_certificate_required"
     const val ISO18013_SECURITY_GRANT_REF_INVALID: String = "iso18013.security_grant_ref_invalid"
     const val ISO18013_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED: String = "iso18013.action_counterparty_resolution_not_allowed"
     const val ISO18013_SECURITY_DENIED: String = "iso18013.security_denied"
@@ -175,6 +180,7 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.REVISION_CONFLICT to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VCI_OFFER_PARSE_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_ISSUER_BLOCKED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.OID4VCI_ISSUER_REGISTRATION_REQUIRED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_WALLET_INITIATED_INPUT_INVALID to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_REFRESH_CREDENTIAL_RECORD_ID_MISSING to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_REFRESH_UNEXPECTED_RESULT to WalletFailureDisposition.TERMINAL,
@@ -261,6 +267,8 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_STATE_MISMATCH to WalletFailureDisposition.REPEATABLE,
         WalletInteractionFailureCodes.OID4VP_REQUEST_RESOLVE_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_VERIFIER_BLOCKED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.OID4VP_VERIFIER_OVER_ASKING to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.OID4VP_REGISTRATION_CERTIFICATE_REQUIRED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_COUNTERPARTY_RESOLUTION_REQUIRED to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VP_SECURITY_GRANT_REF_INVALID to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VP_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED to WalletFailureDisposition.RESUMABLE,
@@ -294,6 +302,8 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.ISO18013_TRANSPORT_UNAVAILABLE to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.ISO18013_ENGAGEMENT_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.ISO18013_READER_BLOCKED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.ISO18013_READER_OVER_ASKING to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.ISO18013_REGISTRATION_CERTIFICATE_REQUIRED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.ISO18013_SECURITY_GRANT_REF_INVALID to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.ISO18013_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.ISO18013_SECURITY_DENIED to WalletFailureDisposition.TERMINAL,

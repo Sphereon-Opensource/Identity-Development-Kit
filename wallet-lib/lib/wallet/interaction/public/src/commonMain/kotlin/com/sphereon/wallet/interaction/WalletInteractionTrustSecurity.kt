@@ -178,6 +178,8 @@ data class WalletCounterpartyTrustRequest(
      * Empty when the counterparty is not identified by a seal certificate.
      */
     val certificateChain: List<String> = emptyList(),
+    /** EUDI access and registration certificates the counterparty presented, for evaluation; null when none. */
+    val relyingPartyCertificates: WalletRelyingPartyCertificates? = null,
 )
 
 /**
@@ -342,6 +344,8 @@ data class WalletCounterpartyTrustSummary(
     val issuerAuthentication: WalletIssuerAuthenticationResult? = null,
     /** The authenticated client identity the evaluation used, including a request object `x5c` chain. */
     val clientAuthentication: WalletCounterpartyClientAuthentication? = null,
+    /** Evaluated EUDI access and registration certificates; additive to the other trust evidence. */
+    val relyingParty: WalletRelyingPartyEvidence? = null,
 )
 
 @Serializable

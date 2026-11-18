@@ -26,6 +26,13 @@ import com.sphereon.mdoc.ReaderAuthenticationCborCodec
 import com.sphereon.mdoc.SessionTranscriptCborCodec
 import com.sphereon.mdoc.data.device.DeviceItemsRequest
 import com.sphereon.mdoc.data.device.DocRequest
+import com.sphereon.mdoc.data.device.euWrprc
+import com.sphereon.mdoc.data.device.toWrpRequestedCredential
+import com.sphereon.crypto.core.cose.CoseSign1
+import com.sphereon.crypto.core.x509.certificateFromBase64Der
+import com.sphereon.trust.eudi.wrp.WrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.WrpRegistrationCertificateCodec
+import kotlin.time.Clock
 import com.sphereon.mdoc.transfer.reader.ReaderAuthentication
 import com.sphereon.mdoc.transfer.reader.SessionTranscript
 
@@ -53,9 +60,13 @@ internal class ReaderAuthenticationValidator(
             )
         }
 
-        val payload =
+        // ISO/IEC 18013-5 9.1.4: readerAuth carries ReaderAuthenticationBytes as detached content. Rebuild it from the
+        // active session transcript and the received ItemsRequest bytes; that binds both by construction.
+        val attachedPayload =
             readerAuth.payload?.value
-                ?: return failure("Reader authentication payload is missing")
+                ?: return verifyDetached(docRequest, expectedSessionTranscript)
+
+        val payload = attachedPayload
 
         val decodedReaderAuthentication =
             readerAuthenticationCborCodec
@@ -75,6 +86,36 @@ internal class ReaderAuthenticationValidator(
             return failure("Reader authentication items request does not match the requested items")
         }
 
+        return verifySignature(readerAuth)
+    }
+
+    private suspend fun verifyDetached(
+        docRequest: DocRequest,
+        expectedSessionTranscript: CborEncodedItem<SessionTranscript>,
+    ): VerifySignatureResultType<CoseKeyType> {
+        val readerAuth = docRequest.readerAuth ?: return failure("No reader authentication found in request")
+        val itemsRequestBytes =
+            docRequest.itemsRequest.original
+                ?: return failure("Reader authentication payload is missing and the received ItemsRequest bytes are unknown")
+        val reconstructed =
+            readerAuthenticationCborCodec
+                .encode(
+                    ReaderAuthentication(
+                        sessionTranscript = expectedSessionTranscript.data(),
+                        itemsRequestBytes = CborEncodedItem(itemsRequestBytes, docRequest.itemsRequest),
+                    ),
+                ).getOrElse { error ->
+                    return failure(
+                        message = "Failed to rebuild the reader authentication payload: ${error.message.defaultMessage}",
+                        detailMessage = error.message.defaultMessage,
+                    )
+                }
+        // Same tag-24 wrapping the reader applied with withEncodePayloadAsDataItem(true) before signing.
+        val reattached = readerAuth.copy(payload = CborEncodedItem(reconstructed, reconstructed).value.toBstr())
+        return verifySignature(reattached)
+    }
+
+    private suspend fun verifySignature(readerAuth: CoseSign1<*>): VerifySignatureResultType<CoseKeyType> {
         val verifyResult =
             try {
                 coseCryptoService.verify1(
@@ -102,6 +143,36 @@ internal class ReaderAuthenticationValidator(
             detailMessage = verifyResult.detailMessage,
             name = READER_AUTHENTICATION_NAME,
             keyInfo = verifyResult.keyInfo,
+        )
+    }
+
+    /**
+     * [validate] plus the EUDI relying-party evidence of [docRequest]: reader certificate chain, access certificate
+     * view, `requestInfo.euWrprc` registration certificate and the requested items. Nothing is trust-evaluated.
+     */
+    suspend fun evaluate(
+        docRequest: DocRequest,
+        expectedSessionTranscript: CborEncodedItem<SessionTranscript>?,
+        requireReaderAuthentication: Boolean,
+        registrationCertificateCodec: WrpRegistrationCertificateCodec,
+        accessCertificateParser: WrpAccessCertificateParser,
+    ): MdocReaderAuthenticationEvidence {
+        val signature = validate(docRequest, expectedSessionTranscript, requireReaderAuthentication)
+        val chain = docRequest.readerCertificateChain()
+        val leaf = chain.firstOrNull()?.let { runCatching { certificateFromBase64Der(it) }.getOrNull() }
+        val accessCertificate = leaf?.let { accessCertificateParser.parse(it) }?.takeIf { it.isOk }?.value
+        val profileIssues = if (leaf != null && accessCertificate != null) accessCertificateParser.validateProfile(leaf, Clock.System.now()) else emptyList()
+        val euWrprc = docRequest.itemsRequest.euWrprc
+        val decoded = euWrprc?.let { bytes -> registrationCertificateCodec.fromMdocRequestInfo(bytes).flatMap { registrationCertificateCodec.decode(it) } }
+        return MdocReaderAuthenticationEvidence(
+            signature = signature,
+            readerCertificateChain = chain,
+            euWrprc = euWrprc,
+            requestedCredential = docRequest.itemsRequest.toWrpRequestedCredential(),
+            accessCertificate = accessCertificate,
+            accessCertificateProfileIssues = profileIssues,
+            registrationCertificate = decoded?.takeIf { it.isOk }?.value,
+            registrationCertificateError = decoded?.takeIf { it.isErr }?.error?.message?.defaultMessage,
         )
     }
 
