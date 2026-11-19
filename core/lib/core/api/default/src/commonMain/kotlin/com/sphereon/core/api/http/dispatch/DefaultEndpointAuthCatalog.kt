@@ -47,7 +47,7 @@ import dev.zacsweers.metro.binding
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class, binding = binding<EndpointAuthCatalog>())
 class DefaultEndpointAuthCatalog(
-    descriptorProviders: Set<HttpAdapterDescriptorProvider>,
+    private val descriptorProviders: Set<HttpAdapterDescriptorProvider>,
     private val httpConfig: UniversalHttpConfig,
 ) : EndpointAuthCatalog,
     HasOrder {
@@ -57,14 +57,18 @@ class DefaultEndpointAuthCatalog(
         val tenantPathPolicy: TenantPathPolicy,
     )
 
-    private val publicRoutes: List<PublicRoute> =
+    private val publicRoutes: List<PublicRoute> = routesWhere { it == EndpointAuthPolicy.PUBLIC }
+
+    private val protectedRoutes: List<PublicRoute> = routesWhere { it != EndpointAuthPolicy.PUBLIC }
+
+    private fun routesWhere(policy: (EndpointAuthPolicy) -> Boolean): List<PublicRoute> =
         descriptorProviders
             .filter { httpConfig.isAdapterEnabled(it.id) }
             .flatMap { provider ->
                 val desc = provider.describe()
                 val mount = httpConfig.resolveMount(desc.id, desc.mount)
                 desc.endpoints
-                    .filter { it.authPolicy == EndpointAuthPolicy.PUBLIC }
+                    .filter { policy(it.authPolicy) }
                     .flatMap { endpoint ->
                         endpoint.pathPatterns.map { pattern ->
                             PublicRoute(
@@ -81,11 +85,19 @@ class DefaultEndpointAuthCatalog(
     override fun isPublic(
         method: String,
         resolvedPath: String,
-    ): Boolean =
-        publicRoutes.any { route ->
-            route.method.equals(method, ignoreCase = true) &&
+    ): Boolean {
+        val sameMethod = { route: PublicRoute -> route.method.equals(method, ignoreCase = true) }
+        // A public pattern that matches the path as written always wins.
+        if (publicRoutes.any { sameMethod(it) && it.pattern.matches(resolvedPath) }) return true
+        // A protected endpoint that owns the path as written is never opened by a public pattern that
+        // only matches after a tenant segment is peeled off: "/server/info" is the protected endpoint,
+        // not tenant "server" asking for the public "/{id}".
+        if (protectedRoutes.any { sameMethod(it) && it.pattern.matches(resolvedPath) }) return false
+        return publicRoutes.any { route ->
+            sameMethod(route) &&
                 candidatePaths(resolvedPath, route.tenantPathPolicy).any { route.pattern.matches(it) }
         }
+    }
 
     /**
      * Candidate paths to test against a route's (slug-stripped) pattern: the path as-is

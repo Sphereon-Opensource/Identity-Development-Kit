@@ -151,4 +151,43 @@ class DefaultEndpointAuthCatalogTest {
         // And the non-slugged form still matches.
         assertTrue(cat.isPublic("GET", "/oid4vp/request-uri/123"))
     }
+
+    @Test
+    fun protectedEndpointIsNotOpenedByAPeeledPublicPattern() {
+        val cat =
+            catalog(
+                HttpAdapterDescription(
+                    id = "issuer",
+                    mount =
+                        HttpAdapterMount(
+                            serverPrefix = "",
+                            adapterBasePath = "",
+                            tenantPathPolicy = TenantPathPolicy.LeadingSlug(maxDepth = 1),
+                        ),
+                    endpoints =
+                        listOf(
+                            HttpEndpointDescriptor(
+                                method = HttpMethod.GET,
+                                pathPattern = "/{issuerId}",
+                                authPolicy = EndpointAuthPolicy.PUBLIC,
+                            ),
+                        ),
+                ),
+                HttpAdapterDescription(
+                    id = "server",
+                    mount = HttpAdapterMount(serverPrefix = "", adapterBasePath = ""),
+                    endpoints =
+                        listOf(
+                            HttpEndpointDescriptor(method = HttpMethod.GET, pathPattern = "/server/info"),
+                            HttpEndpointDescriptor(method = HttpMethod.GET, pathPattern = "/items/{id}"),
+                        ),
+                ),
+            )
+        // The protected endpoint owns its own path; peeling "server" as a tenant must not open it.
+        assertFalse(cat.isPublic("GET", "/server/info"))
+        assertFalse(cat.isPublic("GET", "/items/42"))
+        // The public pattern still works as written and under a tenant segment.
+        assertTrue(cat.isPublic("GET", "/issuer-1"))
+        assertTrue(cat.isPublic("GET", "/acme/issuer-1"))
+    }
 }
