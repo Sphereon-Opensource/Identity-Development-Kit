@@ -682,6 +682,72 @@ internal fun loginSessionCookieHeader(
 }
 
 /**
+ * Cookie name carrying the opaque, long-lived browser device id. Minted on the first successful
+ * sign-in from a browser profile and reported to the login session listener so a deployment can
+ * keep a per-account list of devices. Carries no authority: it never authenticates anything.
+ */
+internal const val OIDC_DEVICE_COOKIE_NAME: String = "oidc_device_id"
+
+/** Random bytes in a device id: 128 bits from the CSPRNG. */
+internal const val OIDC_DEVICE_ID_BYTES: Int = 16
+
+/** Length of [OIDC_DEVICE_ID_BYTES] encoded as unpadded base64url. */
+private const val OIDC_DEVICE_ID_LENGTH: Int = 22
+
+/** 400 days, the cap browsers apply to cookie lifetimes. */
+internal const val OIDC_DEVICE_COOKIE_MAX_AGE_SECONDS: Long = 34_560_000L
+
+/**
+ * Read the `oidc_device_id` cookie value from a `Cookie` header. Returns `null` when the cookie
+ * is absent or its value is not exactly a 128-bit unpadded base64url id, so a malformed or
+ * tampered value is replaced by a freshly minted one instead of being passed on.
+ */
+internal fun GenericHttpRequest.deviceIdCookieValue(): String? {
+    val header = headers["cookie"] ?: headers["Cookie"] ?: return null
+    return header
+        .splitToSequence(';')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .mapNotNull { entry ->
+            val eq = entry.indexOf('=')
+            if (eq <= 0) {
+                null
+            } else {
+                val name = entry.substring(0, eq).trim()
+                val value = entry.substring(eq + 1).trim()
+                if (name == OIDC_DEVICE_COOKIE_NAME) value else null
+            }
+        }.firstOrNull()
+        ?.takeIf(::isValidDeviceId)
+}
+
+/** True when [value] has the exact shape of a minted device id (22 base64url characters). */
+internal fun isValidDeviceId(value: String): Boolean =
+    value.length == OIDC_DEVICE_ID_LENGTH &&
+        value.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
+
+/**
+ * Build the `Set-Cookie` header value for the `oidc_device_id` cookie: host-bound, `Path=/`,
+ * `HttpOnly`, `SameSite=Lax`, `Max-Age` of 400 days, and `Secure` when the resolved scheme is HTTPS.
+ */
+internal fun deviceIdCookieHeader(
+    deviceId: String,
+    secure: Boolean,
+): String {
+    require(isValidDeviceId(deviceId)) { "Device id must be a 128-bit unpadded base64url value" }
+    val attrs =
+        buildList {
+            add("$OIDC_DEVICE_COOKIE_NAME=$deviceId")
+            add("Path=/")
+            add("HttpOnly")
+            add("SameSite=Lax")
+            if (secure) add("Secure")
+            add("Max-Age=$OIDC_DEVICE_COOKIE_MAX_AGE_SECONDS")
+        }
+    return attrs.joinToString("; ")
+}
+
+/**
  * Cookie name carrying the per-render `tab_id` used as the cookie-bound half of the login
  * form's CSRF defense. Set on `GET /login`, read on `POST /login`. Path is scoped to
  * `/login` so it's not exposed to the rest of the AS surface, and the cookie is scrubbed

@@ -11,6 +11,7 @@ import com.sphereon.catalog.client.IssuerBindingLookup
 import com.sphereon.catalog.client.IssuerBindingQuery
 import com.sphereon.catalog.client.IssuerBindingSnapshot
 import com.sphereon.catalog.model.AttestationCatalog
+import com.sphereon.catalog.model.AttestationFormatIdentifier
 import com.sphereon.catalog.model.AttestationSchemaRecord
 import com.sphereon.catalog.model.AttestationTypeKey
 import com.sphereon.catalog.model.AttestationTypeKeyKind
@@ -69,6 +70,7 @@ class CatalogTypeViewAssembler(
                 ?: issuerBindings.card?.displayName
                 ?: sdJwt?.obj.string("title")
                 ?: mdoc?.obj.string("title")
+                ?: w3cTypeName(record)?.let(::readableTypeName)
                 ?: readableTypeName(typeKey.value)
         val description =
             display.string("description")
@@ -111,6 +113,18 @@ class CatalogTypeViewAssembler(
             if (!docType.isNullOrBlank()) return AttestationTypeKey(AttestationTypeKeyKind.DOCTYPE, docType)
             return CatalogTypeKeys.of(record)
         }
+
+        /**
+         * The most specific `type` of a W3C VCDM entry: the last value of its OpenID4VCI `credential_definition` that
+         * is not the base `VerifiableCredential`. Null for an entry without a W3C format document.
+         */
+        private fun w3cTypeName(record: AttestationSchemaRecord): String? =
+            record.documents
+                .asSequence()
+                .filter { it.kind == CatalogDocumentKind.FORMAT && AttestationFormatIdentifier.isW3c(it.formatIdentifier.orEmpty()) }
+                .map { FormatDocumentValidator.credentialDefinitionTypes(it.bytes) }
+                .firstOrNull { it.isNotEmpty() }
+                ?.let { types -> types.lastOrNull { it != "VerifiableCredential" } ?: types.last() }
 
         private fun formatBytes(
             record: AttestationSchemaRecord,

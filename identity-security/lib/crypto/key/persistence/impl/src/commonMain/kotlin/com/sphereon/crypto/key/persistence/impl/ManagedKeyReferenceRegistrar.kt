@@ -27,6 +27,9 @@ import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.ManagedKeyInfoType
 import com.sphereon.crypto.core.ResourceControlMode
 import com.sphereon.crypto.key.persistence.ManagedKeyAuthorityRegistration
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingErrorCodes
+import com.sphereon.crypto.core.KeyBindingRules
 import com.sphereon.crypto.key.persistence.KeyReferenceRecord
 import com.sphereon.crypto.key.persistence.KeyReferenceHistoryCapability
 import com.sphereon.crypto.key.persistence.KeyReferenceStore
@@ -69,7 +72,10 @@ class ManagedKeyReferenceRegistrar(
      * Index a managed key (created or stored via the platform) in the reference store.
      * Silently skips if no persistence is available.
      */
-    suspend fun indexManagedKey(key: ManagedKeyInfoType<*>): IdkResult<KeyReferenceRecord?, IdkError> {
+    suspend fun indexManagedKey(
+        key: ManagedKeyInfoType<*>,
+        bindings: List<KeyBinding> = emptyList(),
+    ): IdkResult<KeyReferenceRecord?, IdkError> {
         if (!keyReferenceStore.isAvailable) {
             return Ok(null)
         }
@@ -78,6 +84,7 @@ class ManagedKeyReferenceRegistrar(
                 key = key,
                 tenantId = tenantId,
                 principalId = principalId,
+                bindings = bindings,
             )
         return keyReferenceStore.upsert(record).map { it }
     }
@@ -98,7 +105,9 @@ class ManagedKeyReferenceRegistrar(
         keyVisibility: com.sphereon.crypto.core.KeyVisibility? = null,
         keyEncoding: com.sphereon.crypto.core.KeyEncoding? = null,
         publicKeyJwk: String? = null,
+        bindings: List<KeyBinding> = emptyList(),
     ): IdkResult<KeyReferenceRecord, IdkError> {
+        KeyBindingRules.conflict(bindings)?.let { reason -> return Err(bindingConflict(reason)) }
         if (!keyReferenceStore.isAvailable) {
             return Err(
                 IdkError.UNKNOWN_ERROR(message = "No key reference store available. Add a persistence module (SQLite, PostgreSQL, or MySQL) to the classpath."),
@@ -124,7 +133,13 @@ class ManagedKeyReferenceRegistrar(
             if (existing.controlMode != ResourceControlMode.EXTERNALLY_MANAGED) return Err(registrationConflict(ALREADY_PLATFORM_MANAGED))
             if (kid != null && existing.kid != kid) return Err(registrationConflict(DIFFERENT_KEY_ID))
             if (publicKeyJwk != null && existing.publicKeyJwk != publicKeyJwk) return Err(registrationConflict(DIFFERENT_KEY_MATERIAL))
-            return Ok(existing)
+            // Bindings are not ownership: a repeated registration adds the ones the key lacks, so a
+            // requested binding is never dropped silently.
+            var current = existing
+            for (binding in bindings) {
+                current = keyReferenceStore.addBinding(tenantId, existing.id, binding).getOrElse { error -> return Err(error) }
+            }
+            return Ok(current)
         }
 
         if (kid != null) {
@@ -162,6 +177,7 @@ class ManagedKeyReferenceRegistrar(
                 updatedById = principalId,
                 deletedAt = null,
                 deletedById = null,
+                bindings = bindings,
             )
         val persisted = keyReferenceStore.upsert(record)
         if (persisted.isErr) return persisted
@@ -192,6 +208,54 @@ class ManagedKeyReferenceRegistrar(
             else -> Ok(false)
         }
     }
+
+    /**
+     * Bind a known key, addressed by alias or kid, to a protocol role and owning resource.
+     * The key, its ownership and its provider resource are not touched.
+     */
+    suspend fun addBinding(
+        aliasOrKid: String,
+        providerId: String?,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> {
+        val reference = findActiveReference(aliasOrKid, providerId).getOrElse { error -> return Err(error) }
+        return keyReferenceStore.addBinding(tenantId, reference.id, binding)
+    }
+
+    /** Remove one binding from a known key, addressed by alias or kid. The key stays. */
+    suspend fun removeBinding(
+        aliasOrKid: String,
+        providerId: String?,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> {
+        val reference = findActiveReference(aliasOrKid, providerId).getOrElse { error -> return Err(error) }
+        return keyReferenceStore.removeBinding(tenantId, reference.id, binding)
+    }
+
+    private suspend fun findActiveReference(
+        aliasOrKid: String,
+        providerId: String?,
+    ): IdkResult<KeyReferenceRecord, IdkError> {
+        if (!keyReferenceStore.isAvailable) {
+            return Err(
+                IdkError.fromString(
+                    code = KeyBindingErrorCodes.UNSUPPORTED,
+                    message = "Key bindings need a key reference store. Add a persistence module to the classpath.",
+                ),
+            )
+        }
+        val reference =
+            keyReferenceStore.findByAlias(tenantId, aliasOrKid, providerId).getOrElse { error -> return Err(error) }
+                ?: keyReferenceStore.findByKid(tenantId, aliasOrKid, providerId).getOrElse { error -> return Err(error) }
+        return if (reference != null) {
+            Ok(reference)
+        } else {
+            Err(IdkError.fromString(code = KeyBindingErrorCodes.KEY_NOT_FOUND, message = "No key reference matches '$aliasOrKid'"))
+        }
+    }
+
+    private fun bindingConflict(message: String): IdkError =
+        IdkError.fromString(code = KeyBindingErrorCodes.CONFLICT, message = message)
 
     private fun registrationConflict(message: String): IdkError =
         IdkError.fromString(code = KeyReferenceStoreErrorCodes.EXTERNAL_KEY_REGISTRATION_CONFLICT, message = message)

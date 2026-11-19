@@ -169,6 +169,21 @@ class InMemoryOidcLoginSessionStoreTest {
             assertEquals("bob", survivor.sub)
         }
 
+    @Test
+    fun findAllForUserListsOnlyTheLiveSessionsOfTheSubject() =
+        runTest {
+            val clock = MutableClock(Instant.fromEpochSeconds(1_700_000_000))
+            val store = InMemoryOidcLoginSessionStore(clock)
+            assertTrue(store.create(newSession("a", clock.now(), sub = "alice")).isOk)
+            assertTrue(store.create(newSession("b", clock.now(), sub = "alice", idleTtl = 60.seconds)).isOk)
+            assertTrue(store.create(newSession("c", clock.now(), sub = "bob")).isOk)
+
+            assertEquals(setOf("a", "b"), store.findAllForUser("alice").value.map { it.sessionId }.toSet())
+
+            clock.advance(61.seconds)
+            assertEquals(listOf("a"), store.findAllForUser("alice").value.map { it.sessionId })
+        }
+
     private fun newSession(
         id: String,
         now: Instant,

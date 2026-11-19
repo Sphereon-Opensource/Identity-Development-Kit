@@ -772,7 +772,7 @@ class LinkSchemaCommandImpl(
         if (existing != null) return listExistingLink(existing, input)
         val snapshot =
             linkedTypeSource.resolve(input.designId, input.vctId).getOrElse { return Err(it) }
-        val resolvedUris =
+        val namedUris =
             input.schemaURIs.ifEmpty {
                 buildList {
                     snapshot?.schemaURIs?.let { addAll(it) }
@@ -782,7 +782,23 @@ class LinkSchemaCommandImpl(
                     }
                 }
             }
+        val schemaId = newId()
+        // A W3C VCDM type (1.1 or 2.0) is its OpenID4VCI credential_definition, not a URI. The linked type or the
+        // request supplies that definition; it is stored as the format document of every W3C format the link lists,
+        // and such a format without a schema URI of its own is listed under the URL that serves that document.
+        val w3c =
+            w3cTypeDefinitions(
+                formats = input.supportedFormats,
+                namedUris = namedUris,
+                documents = mergeDocuments(snapshot?.documents.orEmpty(), input.documents),
+                credentialDefinition = snapshot?.credentialDefinition,
+                hostedFormatUri = { format -> hostedFormatUri(publicOrigin(execution), catalog.slug, schemaId, format) },
+            )
+        val resolvedUris = namedUris + w3c.schemaURIs
         if (resolvedUris.isEmpty()) {
+            if (snapshot?.credentialDefinition != null) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "supportedFormats must name the W3C format of the linked type"))
+            }
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "schemaURIs, vct, doctype, vctId, or designId is required"))
         }
         // A vct must be an absolute URI. A hosted type resolved as `/public/schema/vct/{id}` (or sent
@@ -791,10 +807,11 @@ class LinkSchemaCommandImpl(
         val formats = input.supportedFormats.ifEmpty { schemaUris.map { it.formatIdentifier }.distinct() }
         // Supplied documents (a rulebook, a format document) replace the resolved type's document of
         // the same kind and format; the resolved type metadata is kept for the rest.
-        val documents = withTypeIdentityFormats(schemaUris, mergeDocuments(snapshot?.documents.orEmpty(), input.documents))
+        val documents = withTypeIdentityFormats(schemaUris, w3c.documents)
+        FormatDocumentValidator.validateW3cTypeDefinitions(documents).getOrElse { return Err(it) }
         val schema =
             SchemaMeta(
-                id = newId(),
+                id = schemaId,
                 version = input.version,
                 rulebookURI = input.rulebookURI ?: "about:blank",
                 trustedAuthorities = input.trustedAuthorities,

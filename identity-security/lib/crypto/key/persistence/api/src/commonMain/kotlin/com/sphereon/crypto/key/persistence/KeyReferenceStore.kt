@@ -21,6 +21,8 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingErrorCodes
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
 
 enum class KeyReferenceHistoryCapability {
@@ -44,6 +46,14 @@ private fun <T> unsupportedHistoryResult(): IdkResult<T, IdkError> =
         IdkError.fromString(
             code = KeyReferenceStoreErrorCodes.DURABLE_HISTORY_UNSUPPORTED,
             message = "This key reference store does not provide durable ownership history",
+        ),
+    )
+
+private fun <T> unsupportedBindingResult(): IdkResult<T, IdkError> =
+    Err(
+        IdkError.fromString(
+            code = KeyBindingErrorCodes.UNSUPPORTED,
+            message = "This key reference store does not persist key bindings",
         ),
     )
 
@@ -177,7 +187,35 @@ interface KeyReferenceStore {
         providerId: String? = null,
     ): IdkResult<KeyReferenceRecord?, IdkError> = unsupportedHistoryResult()
 
-    /** List all key references for a tenant, optionally filtered. */
+    /**
+     * Bind an active key reference to a protocol role and owning resource. Adding a binding the key
+     * already has returns the key unchanged. A binding that
+     * [com.sphereon.crypto.core.KeyBindingRules] rejects returns
+     * [KeyBindingErrorCodes.CONFLICT]; an unknown or deleted key returns
+     * [KeyBindingErrorCodes.KEY_NOT_FOUND]. The check and the insert run in one transaction.
+     * Binding never changes the key, its ownership or its provider resource.
+     */
+    suspend fun addBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> = unsupportedBindingResult()
+
+    /**
+     * Remove one binding from an active key reference and return the key. Removing a binding the key
+     * does not have returns the key unchanged. The key itself is never deleted by this call.
+     */
+    suspend fun removeBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> = unsupportedBindingResult()
+
+    /**
+     * List all key references for a tenant, optionally filtered. Every returned record carries its
+     * bindings, and the binding criteria of [filter] are applied by the store, so a caller that
+     * passes a scope never receives a key outside it.
+     */
     suspend fun findAll(
         tenantId: String,
         filter: ManagedKeyReferenceFilter? = null,

@@ -30,11 +30,23 @@ import com.sphereon.core.api.http.response.jsonResponse
 import com.sphereon.core.api.http.response.noContentResponse
 import com.sphereon.core.api.http.response.ResponseBuilder
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.KeyBindingErrorCodes
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.key.persistence.KeyReferenceResolutionException
 import com.sphereon.crypto.key.persistence.KeyReferenceStoreErrorCodes
+import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
+import com.sphereon.crypto.kms.rest.api.command.BindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.ListKeysInput
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.server.command.bindingCriteria
+import com.sphereon.crypto.kms.rest.server.command.generateKeyWithBinding
+import com.sphereon.crypto.kms.rest.server.command.keyBindingErrorMessage
+import com.sphereon.crypto.kms.rest.server.command.keyBindingHttpStatus
 import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceInput
 import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceResponse
 import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceServiceCommand
@@ -56,6 +68,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.json.Json
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBinding as KeyBindingRest
 import com.sphereon.crypto.kms.rest.api.generated.models.KeyOperations as KeyOperationsRest
 import dev.zacsweers.metro.ExposeImplBinding
 
@@ -69,6 +82,8 @@ import dev.zacsweers.metro.ExposeImplBinding
  * - POST /keys/import - Import externally supplied key material
  * - POST /keys/register - Register an existing provider key for platform use
  * - DELETE /keys/{aliasOrKid} - Delete a key
+ * - POST /keys/{aliasOrKid}/bindings - Bind a key to a protocol role
+ * - DELETE /keys/{aliasOrKid}/bindings - Remove a binding from a key
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -78,6 +93,9 @@ import dev.zacsweers.metro.ExposeImplBinding
 class KeysHttpAdapter(
     private val kmsService: KmsRestService,
     private val registerCommand: RegisterKeyReferenceServiceCommand,
+    private val registrar: ManagedKeyReferenceRegistrar,
+    private val bindCommand: BindKeyServiceCommand,
+    private val unbindCommand: UnbindKeyServiceCommand,
 ) : RoutedHttpAdapter() {
     companion object {
         const val ID = "KMS-KEYS"
@@ -133,6 +151,19 @@ class KeysHttpAdapter(
                 handlerCommandId("kms.keys.delete")
                 handle { req -> handleDeleteKey(req) }
             }
+            post("/{aliasOrKid}/bindings") {
+                operationId("bindKey")
+                handlerCommandId(BindKeyServiceCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleBindKey(req) }
+            }
+            delete("/{aliasOrKid}/bindings") {
+                operationId("unbindKey")
+                handlerCommandId(UnbindKeyServiceCommand.COMMAND_ID)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleUnbindKey(req) }
+            }
         }
 
     /**
@@ -180,14 +211,93 @@ class KeysHttpAdapter(
     }
 
     private suspend fun handleListKeys(request: GenericHttpRequest): GenericHttpResponse {
-        val providerId = request.queryParams["providerId"]
+        val bound =
+            when (val value = request.queryParams["bound"]) {
+                null -> null
+                "true" -> true
+                "false" -> false
+                else -> return errorResponse(400, "Invalid query parameter bound: $value")
+            }
+        val input =
+            ListKeysInput(
+                providerId = request.queryParams["providerId"],
+                bindingScope = request.queryParams["bindingScope"],
+                bindingResourceId = request.queryParams["bindingResourceId"],
+                bound = bound,
+            )
+        val criteria =
+            input.bindingCriteria().getOrElse { error ->
+                return errorResponse(keyBindingHttpStatus(error), keyBindingErrorMessage(error))
+            }
         val keyInfos =
             try {
-                kmsService.listKeys(providerId).map { it.toRest() }.toTypedArray()
+                kmsService
+                    .listKeysByBinding(
+                        providerId = input.providerId,
+                        bindingScope = criteria.scope,
+                        bindingResourceId = criteria.resourceId,
+                        bound = criteria.bound,
+                    ).map { it.toRest() }
+                    .toTypedArray()
             } catch (expected: Exception) {
                 return errorResponse(expected)
             }
         return jsonResponse(200, json.encodeToString(ListKeysResponse(keyInfos = keyInfos)))
+    }
+
+    private suspend fun handleBindKey(request: GenericHttpRequest): GenericHttpResponse {
+        val req = request.withExtractedParams("/keys/{aliasOrKid}/bindings")
+        val aliasOrKid =
+            req.pathParams["aliasOrKid"]
+                ?: return errorResponse(400, "Missing path parameter: aliasOrKid")
+        val body =
+            req.body
+                ?: return errorResponse(400, "Missing request body")
+        val binding =
+            try {
+                json.decodeFromString<KeyBindingRest>(body)
+            } catch (expected: Exception) {
+                return errorResponse(400, "Invalid request body: ${expected.message}")
+            }
+        val input =
+            BindKeyInput(
+                aliasOrKid = aliasOrKid,
+                providerId = req.queryParams["providerId"],
+                scope = binding.scope.toSdk(),
+                resourceId = binding.resourceId,
+                purpose = binding.purpose,
+            )
+        val response =
+            bindCommand.execute(input).getOrElse { error ->
+                return errorResponse(keyBindingHttpStatus(error), keyBindingErrorMessage(error))
+            }
+        return jsonResponse(200, json.encodeToString(response))
+    }
+
+    private suspend fun handleUnbindKey(request: GenericHttpRequest): GenericHttpResponse {
+        val req = request.withExtractedParams("/keys/{aliasOrKid}/bindings")
+        val aliasOrKid =
+            req.pathParams["aliasOrKid"]
+                ?: return errorResponse(400, "Missing path parameter: aliasOrKid")
+        val scopeValue =
+            req.queryParams["scope"]
+                ?: return errorResponse(400, "Missing query parameter: scope")
+        val scope =
+            KeyBindingScope.fromValueOrNull(scopeValue)
+                ?: return errorResponse(400, "Unknown scope: $scopeValue")
+        val input =
+            UnbindKeyInput(
+                aliasOrKid = aliasOrKid,
+                providerId = req.queryParams["providerId"],
+                scope = scope,
+                resourceId = req.queryParams["resourceId"],
+                purpose = req.queryParams["purpose"],
+            )
+        val response =
+            unbindCommand.execute(input).getOrElse { error ->
+                return errorResponse(keyBindingHttpStatus(error), keyBindingErrorMessage(error))
+            }
+        return jsonResponse(200, json.encodeToString(response))
     }
 
     private suspend fun handleImportKey(request: GenericHttpRequest): GenericHttpResponse {
@@ -229,21 +339,27 @@ class KeysHttpAdapter(
                 return errorResponse(400, "Invalid request body: ${expected.message}")
             }
 
-        val keyPair =
+        val generated =
             try {
-                kmsService.generateKey(
-                    alias = generateRequest.alias,
-                    use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
-                    keyOperations =
-                        generateRequest.keyOperations
-                            ?.map<KeyOperationsRest, KeyOperations> {
-                                KeyOperations.fromValue(it.value)
-                            }?.toTypedArray(),
-                    alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
-                    providerId = generateRequest.providerId,
-                )
+                generateKeyWithBinding(registrar, generateRequest.binding) {
+                    kmsService.generateKey(
+                        alias = generateRequest.alias,
+                        use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
+                        keyOperations =
+                            generateRequest.keyOperations
+                                ?.map<KeyOperationsRest, KeyOperations> {
+                                    KeyOperations.fromValue(it.value)
+                                }?.toTypedArray(),
+                        alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
+                        providerId = generateRequest.providerId,
+                    )
+                }
             } catch (expected: Exception) {
                 return errorResponse(expected)
+            }
+        val keyPair =
+            generated.getOrElse { error ->
+                return errorResponse(keyBindingHttpStatus(error), keyBindingErrorMessage(error))
             }
         return createdResponse(
             "/keys/${keyPair.alias}",
@@ -309,6 +425,7 @@ internal fun registrationHttpStatus(error: IdkError): Int =
         "KMS_EXTERNAL_KEY_IDENTITY_MISMATCH",
         "KMS_EXTERNAL_KEY_REGISTRATION_CONFLICT",
         KeyReferenceStoreErrorCodes.DURABLE_HISTORY_UNSUPPORTED,
+        KeyBindingErrorCodes.CONFLICT,
         -> 409
         else -> 500
     }
@@ -333,6 +450,7 @@ internal fun registrationErrorMessage(error: IdkError): String =
         "KMS_LOGICAL_PROVIDER_ID_REQUIRED",
         "KMS_EXTERNAL_KEY_UNSUPPORTED",
         "KMS_EXTERNAL_KEY_REGISTRATION_CONFLICT",
+        KeyBindingErrorCodes.CONFLICT,
         -> error.message.defaultMessage?.takeIf { it.isNotBlank() } ?: KEY_REGISTRATION_FAILED
         else -> KEY_REGISTRATION_FAILED
     }

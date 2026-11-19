@@ -184,6 +184,11 @@ class SqliteCatalogStore(
             exists
         }
 
+    override suspend fun listImportedCatalogIds(tenantId: String): IdkResult<Set<String>, IdkError> =
+        runQuery("list imported catalog ids") {
+            database.catalogQueries.listImportedCatalogIds(tenantId).executeAsList().toSet()
+        }
+
     override suspend fun listPublishedVerificationSchemas(tenantId: String,): IdkResult<List<AttestationSchemaRecord>, IdkError> =
         runQuery("list published verification schemas") {
             database.catalogQueries.listPublishedVerificationSchemas(tenantId, Clock.System.now().toEpochMilliseconds()).executeAsList().map { row ->

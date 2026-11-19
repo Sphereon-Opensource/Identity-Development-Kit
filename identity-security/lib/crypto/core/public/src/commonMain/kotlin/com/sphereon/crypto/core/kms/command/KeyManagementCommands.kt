@@ -50,6 +50,8 @@ import kotlin.native.ObjCName
  * @property alg The signature algorithm to use
  * @property keyVisibility The visibility of the key (PUBLIC or PRIVATE)
  * @property walletUnitId Optional authoritative wallet secure-component owner binding
+ * @property binding Optional binding of the new key to the protocol role and resource it is
+ *   created for. A key generated without one is a general tenant key.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("GenerateKeyArgs", exact = true)
@@ -66,6 +68,7 @@ GenerateKeyArgs
         val alg: SignatureAlgorithm? = null,
         val keyVisibility: KeyVisibility? = KeyVisibility.PUBLIC,
         val walletUnitId: String? = null,
+        val binding: com.sphereon.crypto.core.KeyBinding? = null,
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) {
@@ -105,6 +108,9 @@ GenerateKeyArgs
             if (walletUnitId != other.walletUnitId) {
                 return false
             }
+            if (binding != other.binding) {
+                return false
+            }
 
             return true
         }
@@ -117,6 +123,7 @@ GenerateKeyArgs
             result = 31 * result + (alg?.hashCode() ?: 0)
             result = 31 * result + (keyVisibility?.hashCode() ?: 0)
             result = 31 * result + (walletUnitId?.hashCode() ?: 0)
+            result = 31 * result + (binding?.hashCode() ?: 0)
             return result
         }
     }

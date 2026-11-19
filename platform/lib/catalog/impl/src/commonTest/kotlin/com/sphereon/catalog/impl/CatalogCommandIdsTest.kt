@@ -17,6 +17,8 @@ import com.sphereon.catalog.command.GetCatalogTypeViewCommand
 import com.sphereon.catalog.command.GetSchemaCommand
 import com.sphereon.catalog.command.GetSchemaFormatCommand
 import com.sphereon.catalog.command.GetSchemaRulebookCommand
+import com.sphereon.catalog.command.GetWalletCatalogSourcesCommand
+import com.sphereon.catalog.command.PutWalletCatalogSourcesCommand
 import com.sphereon.catalog.command.ImportRemoteCatalogCommand
 import com.sphereon.catalog.command.ImportRulebooksCommand
 import com.sphereon.catalog.command.LinkSchemaCommand
@@ -54,6 +56,8 @@ class CatalogCommandIdsTest {
                 ImportRulebooksCommand.COMMAND_ID,
                 ResolveAttestationTypeCommand.COMMAND_ID,
                 EvaluateCatalogVerificationCommand.COMMAND_ID,
+                GetWalletCatalogSourcesCommand.COMMAND_ID,
+                PutWalletCatalogSourcesCommand.COMMAND_ID,
             )
         ids.forEach { id ->
             assertEquals(2, id.count { it == '.' }, id)

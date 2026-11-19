@@ -43,6 +43,10 @@ object Ts11SchemaMetaDocument {
             "jwt_vc_json",
             "jwt_vc_json-ld",
             "ldp_vc",
+            "vc",
+            "vc+jwt",
+            "vc+sd-jwt",
+            "vc+cose",
         )
 
     val frameworkTypes = setOf("aki", "etsi_tl", "openid_federation")

@@ -255,6 +255,12 @@ data class AuthenticatedUser(
      * credential. These are never accepted from browser input.
      */
     val roles: List<String> = emptyList(),
+    /**
+     * Opaque reference to the credential that authenticated the user, for example a passkey
+     * credential id. Set only by the authentication provider after it verified the credential;
+     * null when the provider does not expose one. Never taken from unverified browser input.
+     */
+    val credentialReference: String? = null,
 )
 
 /**

@@ -17,12 +17,14 @@ import com.sphereon.catalog.command.GetCatalogTypeViewCommand
 import com.sphereon.catalog.command.GetSchemaCommand
 import com.sphereon.catalog.command.GetSchemaFormatCommand
 import com.sphereon.catalog.command.GetSchemaRulebookCommand
+import com.sphereon.catalog.command.GetWalletCatalogSourcesCommand
 import com.sphereon.catalog.command.ImportRemoteCatalogCommand
 import com.sphereon.catalog.command.ImportRulebooksCommand
 import com.sphereon.catalog.command.LinkSchemaCommand
 import com.sphereon.catalog.command.ListCatalogsCommand
 import com.sphereon.catalog.command.ListSchemasCommand
 import com.sphereon.catalog.command.PublishCatalogCommand
+import com.sphereon.catalog.command.PutWalletCatalogSourcesCommand
 import com.sphereon.catalog.command.ResolveAttestationTypeCommand
 import com.sphereon.catalog.command.UpdateCatalogCommand
 import com.sphereon.catalog.command.UpdateSchemaCommand
@@ -110,4 +112,12 @@ interface CatalogCommandDescriptors {
     @Provides @IntoMap
     @StringKey(EvaluateCatalogVerificationCommand.COMMAND_ID)
     fun evaluate(impl: EvaluateCatalogVerificationCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(GetWalletCatalogSourcesCommand.COMMAND_ID)
+    fun getWalletCatalogSources(impl: GetWalletCatalogSourcesCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(PutWalletCatalogSourcesCommand.COMMAND_ID)
+    fun putWalletCatalogSources(impl: PutWalletCatalogSourcesCommandImpl): ServiceCommand<*, *, *> = impl
 }

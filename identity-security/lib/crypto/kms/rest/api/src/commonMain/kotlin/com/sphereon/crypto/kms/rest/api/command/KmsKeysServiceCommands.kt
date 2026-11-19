@@ -24,8 +24,11 @@ import com.sphereon.core.api.model.Origin
 import com.sphereon.core.api.service.ActionType
 import com.sphereon.core.api.service.PublicApiCommand
 import com.sphereon.core.api.service.ServiceCommand
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.ResourceControlMode
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyGlobal
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBindingsResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.GetKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
@@ -54,13 +57,24 @@ data class GetKeyInput(
 /**
  * Input for the ListKeys service command.
  *
+ * The binding criteria are applied by the server, so a caller that passes a scope never receives
+ * a key outside it.
+ *
  * @property providerId Optional provider ID to filter keys
+ * @property bindingScope Keep only keys bound to this protocol role, as its wire value (for example
+ *   `credential_issuer`). An unknown value is rejected as an illegal argument.
+ * @property bindingResourceId Keep only keys bound to this owning resource. Requires [bindingScope];
+ *   without it the request is rejected as an illegal argument.
+ * @property bound `false` keeps only general tenant keys (no binding), `true` only bound keys.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("ListKeysInput", exact = true)
 @Serializable
 data class ListKeysInput(
     val providerId: String? = null,
+    val bindingScope: String? = null,
+    val bindingResourceId: String? = null,
+    val bound: Boolean? = null,
 )
 
 /**
@@ -97,6 +111,8 @@ data class DeleteKeyOutput(
  * @property providerId The provider that holds the key
  * @property alias Alias to register the key under
  * @property kid Optional kid for the key
+ * @property binding Optional binding of the registered key to the protocol role it is registered
+ *   for. Without it the key is registered as a general tenant key.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("RegisterKeyReferenceInput", exact = true)
@@ -105,6 +121,51 @@ data class RegisterKeyReferenceInput(
     val providerId: String,
     val alias: String,
     val kid: String? = null,
+    val binding: KeyBinding? = null,
+)
+
+/**
+ * Input for the BindKey service command: binds a known key to a protocol role and, optionally,
+ * to the resource that owns it.
+ *
+ * @property aliasOrKid Alias or kid of the key
+ * @property providerId Optional provider ID to restrict the lookup to a single provider
+ * @property scope The protocol role
+ * @property resourceId The owning resource within the scope, or null for the scope as a whole.
+ *   Never blank.
+ * @property purpose What the key does for that resource. Never blank.
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("BindKeyInput", exact = true)
+@Serializable
+data class BindKeyInput(
+    val aliasOrKid: String,
+    val providerId: String? = null,
+    val scope: KeyBindingScope,
+    val resourceId: String? = null,
+    val purpose: String? = null,
+)
+
+/**
+ * Input for the UnbindKey service command: removes one binding from a known key. The binding is
+ * named by [scope], [resourceId] and [purpose], which must match it exactly. The key itself is
+ * never deleted.
+ *
+ * @property aliasOrKid Alias or kid of the key
+ * @property providerId Optional provider ID to restrict the lookup to a single provider
+ * @property scope The protocol role of the binding to remove
+ * @property resourceId The owning resource of the binding to remove, when it has one
+ * @property purpose The purpose of the binding to remove, when it has one
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("UnbindKeyInput", exact = true)
+@Serializable
+data class UnbindKeyInput(
+    val aliasOrKid: String,
+    val providerId: String? = null,
+    val scope: KeyBindingScope,
+    val resourceId: String? = null,
+    val purpose: String? = null,
 )
 
 /**
@@ -310,5 +371,67 @@ interface RegisterKeyReferenceServiceCommand :
 
     override val commandId: String get() = COMMAND_ID
     override val actionType: ActionType get() = ActionType.CREATE
+    override val httpEndpoint: HttpEndpointDescriptor get() = ENDPOINT
+}
+
+/**
+ * Service command for binding a key to a protocol role and, optionally, its owning resource.
+ * Adding a binding the key already has changes nothing. Binding never changes the key material,
+ * the provider resource or the ownership of the key.
+ *
+ * POST /keys/{aliasOrKid}/bindings
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("BindKeyServiceCommand", exact = true)
+interface BindKeyServiceCommand :
+    ServiceCommand<BindKeyInput, KeyBindingsResponse, IdkError>,
+    PublicApiCommand {
+    companion object {
+        const val COMMAND_ID = "kms.keys.bind"
+        val ENDPOINT =
+            HttpEndpointDescriptor(
+                method = HttpMethod.POST,
+                pathPattern = "/keys/{aliasOrKid}/bindings",
+                consumes = setOf(MediaType.ApplicationJson),
+                produces = setOf(MediaType.ApplicationJson),
+                commandId = COMMAND_ID,
+                handlerCommandId = COMMAND_ID,
+                tags = setOf("Keys"),
+                summary = "Bind a key to a protocol role",
+            )
+    }
+
+    override val commandId: String get() = COMMAND_ID
+    override val actionType: ActionType get() = ActionType.UPDATE
+    override val httpEndpoint: HttpEndpointDescriptor get() = ENDPOINT
+}
+
+/**
+ * Service command for removing one binding from a key. The key itself is never deleted; a key
+ * left without bindings is a general tenant key again.
+ *
+ * DELETE /keys/{aliasOrKid}/bindings
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("UnbindKeyServiceCommand", exact = true)
+interface UnbindKeyServiceCommand :
+    ServiceCommand<UnbindKeyInput, KeyBindingsResponse, IdkError>,
+    PublicApiCommand {
+    companion object {
+        const val COMMAND_ID = "kms.keys.unbind"
+        val ENDPOINT =
+            HttpEndpointDescriptor(
+                method = HttpMethod.DELETE,
+                pathPattern = "/keys/{aliasOrKid}/bindings",
+                produces = setOf(MediaType.ApplicationJson),
+                commandId = COMMAND_ID,
+                handlerCommandId = COMMAND_ID,
+                tags = setOf("Keys"),
+                summary = "Remove a binding from a key",
+            )
+    }
+
+    override val commandId: String get() = COMMAND_ID
+    override val actionType: ActionType get() = ActionType.UPDATE
     override val httpEndpoint: HttpEndpointDescriptor get() = ENDPOINT
 }

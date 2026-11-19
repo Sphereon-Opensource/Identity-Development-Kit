@@ -1,0 +1,17 @@
+CREATE TABLE key_reference_binding (
+    key_reference_id TEXT NOT NULL REFERENCES key_reference(id) ON DELETE CASCADE,
+    binding_key TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource_id TEXT,
+    purpose TEXT,
+    created_at TEXT NOT NULL,
+    created_by_id TEXT,
+    PRIMARY KEY (key_reference_id, binding_key),
+    CHECK (length(scope) BETWEEN 1 AND 64),
+    CHECK (resource_id IS NULL OR length(resource_id) BETWEEN 1 AND 255),
+    CHECK (purpose IS NULL OR length(purpose) BETWEEN 1 AND 255)
+);
+
+CREATE INDEX idx_key_ref_binding_scope
+    ON key_reference_binding(tenant_id, scope, resource_id);

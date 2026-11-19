@@ -319,6 +319,104 @@ class CatalogCommandPathTest {
             assertTrue(fetched.isErr)
         }
 
+    /**
+     * A W3C VCDM credential (here an Open Badge issued as VCDM 2.0 `vc`) has no VCT or doctype. Its type is the
+     * OpenID4VCI credential_definition of the linked design, stored as the format document and served under the
+     * schema URI of the entry.
+     */
+    @Test
+    fun linkListsAW3cDesignByItsCredentialDefinitionForEveryNamedFormat() =
+        runTest {
+            val env = Env()
+            val created = env.createCatalog.execute(CreateCatalogArgs("badges", "Badges")).value
+            val linked =
+                env.link.execute(
+                    LinkSchemaArgs(
+                        catalogId = created.id,
+                        designId = "open-badge-design",
+                        version = "1.0.0",
+                        attestationLoS = "iso_18045_high",
+                        bindingType = "key",
+                        supportedFormats = listOf("vc", "jwt_vc_json"),
+                        documents =
+                            listOf(
+                                AttestationSchemaDocument(
+                                    kind = CatalogDocumentKind.RULEBOOK,
+                                    mediaType = "text/markdown",
+                                    bytes = "# rulebook".encodeToByteArray(),
+                                ),
+                            ),
+                        listing = CatalogListingWindow.open(Clock.System.now() - 1.days),
+                    ),
+                )
+            assertTrue(linked.isOk, linked.toString())
+            assertEquals(listOf("vc", "jwt_vc_json"), linked.value.supportedFormats)
+            assertEquals(
+                listOf(
+                    "vc" to "/public/catalogs/badges/api/v1/schemas/${linked.value.id}/formats/vc",
+                    "jwt_vc_json" to "/public/catalogs/badges/api/v1/schemas/${linked.value.id}/formats/jwt_vc_json",
+                ),
+                linked.value.schemaURIs.map { it.formatIdentifier to it.uri },
+            )
+            val record = env.store.listSchemas(TestSessionExecution.tenantId, created.id).value.single()
+            val formats = record.documents.filter { it.kind == CatalogDocumentKind.FORMAT }
+            assertEquals(listOf("vc", "jwt_vc_json"), formats.map { it.formatIdentifier })
+            formats.forEach {
+                assertEquals(
+                    listOf("VerifiableCredential", "OpenBadgeCredential"),
+                    FormatDocumentValidator.credentialDefinitionTypes(it.bytes),
+                )
+            }
+        }
+
+    @Test
+    fun linkOfAW3cDesignWithoutANamedFormatIsRefused() =
+        runTest {
+            val env = Env()
+            val created = env.createCatalog.execute(CreateCatalogArgs("badges-none", "Badges")).value
+            val linked =
+                env.link.execute(
+                    LinkSchemaArgs(
+                        catalogId = created.id,
+                        designId = "open-badge-design",
+                        version = "1.0.0",
+                        attestationLoS = "iso_18045_high",
+                        bindingType = "key",
+                        supportedFormats = emptyList(),
+                    ),
+                )
+            assertTrue(linked.isErr)
+            assertEquals("ILLEGAL_ARGUMENT_ERROR", linked.error.code)
+        }
+
+    @Test
+    fun linkOfAW3cTypeWithoutACredentialDefinitionIsRefused() =
+        runTest {
+            val env = Env()
+            val created = env.createCatalog.execute(CreateCatalogArgs("badges-bare", "Badges")).value
+            val linked =
+                env.link.execute(
+                    LinkSchemaArgs(
+                        catalogId = created.id,
+                        version = "1.0.0",
+                        attestationLoS = "iso_18045_high",
+                        bindingType = "key",
+                        supportedFormats = listOf("vc+jwt"),
+                        documents =
+                            listOf(
+                                AttestationSchemaDocument(
+                                    kind = CatalogDocumentKind.FORMAT,
+                                    formatIdentifier = "vc+jwt",
+                                    mediaType = "application/json",
+                                    bytes = """{"type":["OpenBadgeCredential"]}""".encodeToByteArray(),
+                                ),
+                            ),
+                    ),
+                )
+            assertTrue(linked.isErr)
+            assertEquals("ILLEGAL_ARGUMENT_ERROR", linked.error.code)
+        }
+
     @Test
     fun linkFillsHostedVctFromVctId() =
         runTest {
@@ -1192,7 +1290,15 @@ class CatalogCommandPathTest {
         override suspend fun resolve(
             designId: String?,
             vctId: String?
-        ) = if (vctId == "EuPidMeta") {
+        ) = if (designId == "open-badge-design") {
+            // A W3C design names its type, not its wire format.
+            Ok(
+                LinkedTypeSnapshot(
+                    credentialDefinition =
+                        """{"@context":["https://www.w3.org/ns/credentials/v2","https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"],"type":["VerifiableCredential","OpenBadgeCredential"]}""",
+                ),
+            )
+        } else if (vctId == "EuPidMeta") {
             Ok(
                 LinkedTypeSnapshot(
                     vct = "https://acme.example/public/schema/vct/EuPid",

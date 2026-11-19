@@ -19,7 +19,10 @@ package com.sphereon.crypto.kms.rest.api.facade
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceFacade
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyOutput
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBindingsResponse
 import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyGlobal
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyResponse
@@ -113,11 +116,45 @@ interface KmsKeysServiceFacade : ServiceFacade {
      * @param providerId The provider that holds the key
      * @param alias Alias to register the key under
      * @param kid Optional kid for the key
+     * @param binding Optional binding of the key to the protocol role it is registered for
      * @return Registration result
      */
     suspend fun registerKeyReference(
         providerId: String,
         alias: String,
         kid: String? = null,
+        binding: KeyBinding? = null,
     ): IdkResult<RegisterKeyReferenceResponse, IdkError>
+
+    /**
+     * Lists keys by binding. The criteria are applied by the server.
+     *
+     * @param bindingScope Keep only keys bound to this protocol role
+     * @param bindingResourceId Keep only keys bound to this owning resource; requires [bindingScope]
+     * @param bound `false` keeps only general tenant keys, `true` only bound keys
+     * @param providerId Optional provider ID to filter keys
+     */
+    suspend fun listKeysByBinding(
+        bindingScope: KeyBindingScope?,
+        bindingResourceId: String? = null,
+        bound: Boolean? = null,
+        providerId: String? = null,
+    ): IdkResult<ListKeysResponse, IdkError>
+
+    /**
+     * Binds a key to a protocol role and, optionally, its owning resource. Adding a binding the key
+     * already has changes nothing.
+     */
+    suspend fun bindKey(
+        aliasOrKid: String,
+        binding: KeyBinding,
+        providerId: String? = null,
+    ): IdkResult<KeyBindingsResponse, IdkError>
+
+    /** Removes one binding from a key. The key itself is never deleted. */
+    suspend fun unbindKey(
+        aliasOrKid: String,
+        binding: KeyBinding,
+        providerId: String? = null,
+    ): IdkResult<KeyBindingsResponse, IdkError>
 }

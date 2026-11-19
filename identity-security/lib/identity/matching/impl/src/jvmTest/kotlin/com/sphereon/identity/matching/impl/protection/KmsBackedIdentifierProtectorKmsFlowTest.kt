@@ -665,6 +665,7 @@ private class InMemoryAesGcmKms(
         alg: SignatureAlgorithm?,
         keyVisibility: KeyVisibility?,
         walletUnitId: String?,
+        binding: com.sphereon.crypto.core.KeyBinding?,
     ): IdkResult<GenerateKeyResult, IdkError> {
         val keyPair = generateKey(providerId, alias, use, keyOperations, alg, keyVisibility)
         val reference = keyPair.joseToManagedKeyInfo(keyVisibility ?: KeyVisibility.PRIVATE).toKeyReference()

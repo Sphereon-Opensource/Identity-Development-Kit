@@ -11,6 +11,7 @@ import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
 import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
+import com.sphereon.crypto.kms.rest.server.unusedRegistrar
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
@@ -20,7 +21,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
     @Test
     fun deleteThatRemovedNothingIsNotFound() =
         runTest {
-            val response = ProvidersHttpAdapter(providersService(deleted = false), unusedPresentation()).handleResolvedRequest(request(), route())
+            val response = ProvidersHttpAdapter(providersService(deleted = false), unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
 
             assertEquals(404, response.statusCode)
         }
@@ -28,7 +29,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
     @Test
     fun deleteThatRemovedTheKeyIsNoContent() =
         runTest {
-            val response = ProvidersHttpAdapter(providersService(deleted = true), unusedPresentation()).handleResolvedRequest(request(), route())
+            val response = ProvidersHttpAdapter(providersService(deleted = true), unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
 
             assertEquals(204, response.statusCode)
         }

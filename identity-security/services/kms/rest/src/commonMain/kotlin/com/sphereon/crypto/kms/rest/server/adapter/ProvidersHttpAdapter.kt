@@ -31,6 +31,10 @@ import com.sphereon.core.api.http.response.noContentResponse
 import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwkUse
+import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
+import com.sphereon.crypto.kms.rest.server.command.generateKeyWithBinding
+import com.sphereon.crypto.kms.rest.server.command.keyBindingErrorMessage
+import com.sphereon.crypto.kms.rest.server.command.keyBindingHttpStatus
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKey
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.GetKeyResponse
@@ -77,6 +81,7 @@ import dev.zacsweers.metro.ExposeImplBinding
 class ProvidersHttpAdapter(
     private val providersService: ProvidersRestService,
     private val presentation: KeyProviderPresentationSource,
+    private val registrar: ManagedKeyReferenceRegistrar,
 ) : RoutedHttpAdapter() {
     companion object {
         const val ID = "KMS-PROVIDERS"
@@ -259,21 +264,27 @@ class ProvidersHttpAdapter(
                 return errorResponse(400, "Invalid request body: ${expected.message}")
             }
 
-        val keyPair =
+        val generated =
             try {
-                providersService.providerGenerateKey(
-                    alias = generateRequest.alias,
-                    providerId = providerId,
-                    use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
-                    keyOperations =
-                        generateRequest.keyOperations
-                            ?.map<KeyOperationsRest, KeyOperations> {
-                                KeyOperations.fromValue(it.value)
-                            }?.toTypedArray(),
-                    alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
-                )
+                generateKeyWithBinding(registrar, generateRequest.binding) {
+                    providersService.providerGenerateKey(
+                        alias = generateRequest.alias,
+                        providerId = providerId,
+                        use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
+                        keyOperations =
+                            generateRequest.keyOperations
+                                ?.map<KeyOperationsRest, KeyOperations> {
+                                    KeyOperations.fromValue(it.value)
+                                }?.toTypedArray(),
+                        alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
+                    )
+                }
             } catch (expected: Exception) {
                 return errorResponse(expected)
+            }
+        val keyPair =
+            generated.getOrElse { error ->
+                return errorResponse(keyBindingHttpStatus(error), keyBindingErrorMessage(error))
             }
         return createdResponse(
             "/providers/$providerId/keys/${keyPair.alias}",

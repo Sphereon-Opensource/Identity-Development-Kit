@@ -100,6 +100,11 @@ kotlin {
                 // Ktor HttpClient for raw HTTP tests (controller/adapter integration tests)
                 implementation(sphereonlib.io.ktor.client.cio)
                 implementation(sphereonlib.io.ktor.client.content.negotiation)
+                // Real SQLite key reference store for key binding tests
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-key-persistence-sqlite:$version" else project(":lib-crypto-key-persistence-sqlite"))
+                implementation(sphereonlib.app.cash.sqldelight.jdbc.driver)
+                implementation(sphereonlib.org.xerial.sqlite.jdbc)
+                implementation(sphereonlib.com.zaxxer.hikaricp)
             }
         }
     }

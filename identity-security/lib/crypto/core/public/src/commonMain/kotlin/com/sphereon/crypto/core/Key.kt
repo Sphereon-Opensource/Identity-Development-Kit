@@ -568,6 +568,8 @@ ManagedKeyReference
         override val keyEncoding: KeyEncoding? = null,
         override val controlMode: ResourceControlMode = ResourceControlMode.PLATFORM_MANAGED,
         val walletUnitId: String? = null,
+        /** The protocol roles this key is bound to. Empty for a general tenant key. */
+        val bindings: List<KeyBinding> = emptyList(),
     ) : ManagedKeyReferenceType {
         @Transient
         override val key: Nothing? = null

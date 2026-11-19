@@ -308,5 +308,6 @@ private class FailingGenerateKeyManagerService(
         alg: SignatureAlgorithm?,
         keyVisibility: KeyVisibility?,
         walletUnitId: String?,
+        binding: com.sphereon.crypto.core.KeyBinding?,
     ): IdkResult<GenerateKeyResult, IdkError> = Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "simulated KMS outage for test"))
 }

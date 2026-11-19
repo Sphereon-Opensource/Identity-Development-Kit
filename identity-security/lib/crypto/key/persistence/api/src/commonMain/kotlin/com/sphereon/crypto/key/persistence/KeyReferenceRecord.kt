@@ -18,6 +18,7 @@
 package com.sphereon.crypto.key.persistence
 
 import com.sphereon.core.api.model.Origin
+import com.sphereon.crypto.core.KeyBinding
 import com.sphereon.crypto.core.KeyEncoding
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.ManagedKeyInfoType
@@ -73,6 +74,12 @@ data class KeyReferenceRecord(
     val controlMode: ResourceControlMode = ResourceControlMode.PLATFORM_MANAGED,
     /** Authoritative wallet secure-component owner for wallet-held keys. */
     val walletUnitId: String? = null,
+    /**
+     * The protocol roles this key is bound to. Empty for a general tenant key. On insert a store
+     * persists these with the row; on update it adds the ones the row does not have yet and never
+     * removes any. Use [KeyReferenceStore.removeBinding] to remove one.
+     */
+    val bindings: List<KeyBinding> = emptyList(),
 ) {
     companion object {
         /**
@@ -93,6 +100,7 @@ data class KeyReferenceRecord(
             origin: Origin = Origin.MANAGED,
             principalId: String? = null,
             walletUnitId: String? = null,
+            bindings: List<KeyBinding> = emptyList(),
         ): KeyReferenceRecord {
             val now = Clock.System.now()
             return KeyReferenceRecord(
@@ -115,6 +123,7 @@ data class KeyReferenceRecord(
                 updatedAt = now,
                 updatedById = principalId,
                 walletUnitId = walletUnitId,
+                bindings = bindings,
             )
         }
 
@@ -136,4 +145,5 @@ fun KeyReferenceRecord.toKeyReference(): ManagedKeyReference =
         keyVisibility = keyVisibility,
         keyEncoding = keyEncoding,
         walletUnitId = walletUnitId,
+        bindings = bindings,
     )

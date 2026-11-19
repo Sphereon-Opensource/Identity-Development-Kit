@@ -111,6 +111,23 @@ class KeysHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvider {
                         commandId = "kms.keys.delete",
                         handlerCommandId = "kms.keys.delete",
                     ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/keys/{aliasOrKid}/bindings",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "bindKey",
+                        commandId = "kms.keys.bind",
+                        handlerCommandId = "kms.keys.bind",
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.DELETE,
+                        pathPattern = "/keys/{aliasOrKid}/bindings",
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "unbindKey",
+                        commandId = "kms.keys.unbind",
+                        handlerCommandId = "kms.keys.unbind",
+                    ),
                 ),
         )
 }

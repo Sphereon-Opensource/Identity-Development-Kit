@@ -60,6 +60,11 @@ kotlin {
             dependencies {
                 implementation(sphereonlib.org.jetbrains.kotlin.test.junit5)
                 implementation(sphereonlib.io.mockk.mockk)
+                // Real SQLite key reference store for key binding tests
+                implementation(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-key-persistence-sqlite:$version" else project(":lib-crypto-key-persistence-sqlite"))
+                implementation(sphereonlib.app.cash.sqldelight.jdbc.driver)
+                implementation(sphereonlib.org.xerial.sqlite.jdbc)
+                implementation(sphereonlib.com.zaxxer.hikaricp)
             }
         }
     }

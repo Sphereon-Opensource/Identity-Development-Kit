@@ -17,12 +17,14 @@ import com.sphereon.catalog.command.GetCatalogTypeViewCommand
 import com.sphereon.catalog.command.GetSchemaCommand
 import com.sphereon.catalog.command.GetSchemaFormatCommand
 import com.sphereon.catalog.command.GetSchemaRulebookCommand
+import com.sphereon.catalog.command.GetWalletCatalogSourcesCommand
 import com.sphereon.catalog.command.ImportRemoteCatalogCommand
 import com.sphereon.catalog.command.ImportRulebooksCommand
 import com.sphereon.catalog.command.LinkSchemaCommand
 import com.sphereon.catalog.command.ListCatalogsCommand
 import com.sphereon.catalog.command.ListSchemasCommand
 import com.sphereon.catalog.command.PublishCatalogCommand
+import com.sphereon.catalog.command.PutWalletCatalogSourcesCommand
 import com.sphereon.catalog.command.ResolveAttestationTypeCommand
 import com.sphereon.catalog.command.UpdateCatalogCommand
 import com.sphereon.catalog.command.UpdateSchemaCommand
@@ -89,4 +91,12 @@ interface CatalogCommandBindings {
 
     @Provides
     fun evaluate(registry: SessionScopedCommandRegistry): EvaluateCatalogVerificationCommand = registry.get(EvaluateCatalogVerificationCommand.COMMAND_ID) as EvaluateCatalogVerificationCommand
+
+    @Provides
+    fun getWalletSources(registry: SessionScopedCommandRegistry): GetWalletCatalogSourcesCommand =
+        registry.get(GetWalletCatalogSourcesCommand.COMMAND_ID) as GetWalletCatalogSourcesCommand
+
+    @Provides
+    fun putWalletSources(registry: SessionScopedCommandRegistry): PutWalletCatalogSourcesCommand =
+        registry.get(PutWalletCatalogSourcesCommand.COMMAND_ID) as PutWalletCatalogSourcesCommand
 }

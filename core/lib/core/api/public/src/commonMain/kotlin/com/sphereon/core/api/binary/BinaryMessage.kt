@@ -140,6 +140,9 @@ data class BinaryRequest(
  * @property contentType Content-Type header value
  * @property headers All response headers
  * @property body The response body
+ * @property multiValueHeaders Headers that must travel as separate field lines, such as several
+ *   `Set-Cookie` values. Folding them into [headers] would change their meaning, so they are kept
+ *   apart, mirroring [GenericHttpResponse.multiValueHeaders].
  */
 @JsExportCompat
 data class BinaryResponse(
@@ -147,6 +150,7 @@ data class BinaryResponse(
     val contentType: String,
     val headers: Map<String, String> = emptyMap(),
     val body: StreamingBody = StreamingBody.Empty,
+    val multiValueHeaders: Map<String, List<String>> = emptyMap(),
 ) {
     /**
      * Whether this response indicates success (2xx status code).
@@ -176,6 +180,7 @@ data class BinaryResponse(
             statusCode = statusCode,
             headers = headers + ("Content-Type" to contentType),
             bodyContent = body.toGenericHttpBody(),
+            multiValueHeaders = multiValueHeaders,
         )
 
     companion object {
@@ -253,6 +258,7 @@ data class BinaryResponse(
                 contentType = response.contentType ?: CONTENT_TYPE_JSON,
                 headers = response.headers,
                 body = StreamingBody.fromGenericHttpBody(response.bodyContent),
+                multiValueHeaders = response.multiValueHeaders,
             )
     }
 }

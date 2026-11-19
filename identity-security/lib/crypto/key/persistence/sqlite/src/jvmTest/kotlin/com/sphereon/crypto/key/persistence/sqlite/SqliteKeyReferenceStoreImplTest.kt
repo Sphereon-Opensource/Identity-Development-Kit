@@ -20,6 +20,9 @@ package com.sphereon.crypto.key.persistence.sqlite
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.asJdbcDriver
 import com.sphereon.core.api.model.Origin
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingErrorCodes
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
 import com.sphereon.crypto.core.ResourceControlMode
 import com.sphereon.crypto.key.persistence.KeyReferenceRecord
@@ -423,29 +426,38 @@ class SqliteKeyReferenceStoreImplTest {
     @Test
     fun everySupportedMigrationStartConvergesWithFreshSchema() =
         runTest {
+            val tables = listOf("key_reference", "key_reference_binding")
             val freshShape = withIsolatedSqliteDatabase("fresh") { source, isolatedDriver ->
                 KeyReferenceDatabaseSqlite.Schema.create(isolatedDriver)
-                keyReferenceSchemaShape(source)
+                tables.map { keyReferenceSchemaShape(source, it) }
             }
 
-            listOf(0L, 1L).forEach { startVersion ->
+            // Version 5 is the schema before key bindings: its upgrade must add the binding table
+            // and leave existing rows as general tenant keys.
+            listOf(0L, 1L, 5L).forEach { startVersion ->
                 val upgradedShape = withIsolatedSqliteDatabase("upgrade_$startVersion") { source, isolatedDriver ->
-                    if (startVersion == 1L) {
-                        KeyReferenceDatabaseSqlite.Schema.migrate(isolatedDriver, oldVersion = 0, newVersion = 1)
-                        insertLegacyRow(isolatedDriver, "legacy-v1")
+                    if (startVersion > 0L) {
+                        KeyReferenceDatabaseSqlite.Schema.migrate(isolatedDriver, oldVersion = 0, newVersion = startVersion)
+                        insertLegacyRow(isolatedDriver, "legacy-v$startVersion")
                     }
                     KeyReferenceDatabaseSqlite.Schema.migrate(
                         isolatedDriver,
                         oldVersion = startVersion,
                         newVersion = KeyReferenceDatabaseSqlite.Schema.version,
                     )
-                    if (startVersion == 1L) {
+                    if (startVersion > 0L) {
                         assertEquals(
                             "platform_managed",
-                            scalar(source, "SELECT control_mode FROM key_reference WHERE id = 'legacy-v1'"),
+                            scalar(source, "SELECT control_mode FROM key_reference WHERE id = 'legacy-v$startVersion'"),
                         )
+                        val upgraded = SqliteKeyReferenceStoreImpl(KeyReferenceDatabaseSqlite(isolatedDriver))
+                        val legacy = upgraded.findById("legacy-tenant", "legacy-v$startVersion").value
+                        assertNotNull(legacy)
+                        assertTrue(legacy.bindings.isEmpty())
+                        val bound = upgraded.addBinding("legacy-tenant", "legacy-v$startVersion", issuerBinding)
+                        assertEquals(listOf(issuerBinding), bound.value.bindings)
                     }
-                    keyReferenceSchemaShape(source)
+                    tables.map { keyReferenceSchemaShape(source, it) }
                 }
 
                 assertEquals(
@@ -484,7 +496,7 @@ class SqliteKeyReferenceStoreImplTest {
         )
     }
 
-    private fun <T> withIsolatedSqliteDatabase(
+    private inline fun <T> withIsolatedSqliteDatabase(
         label: String,
         block: (HikariDataSource, SqlDriver) -> T,
     ): T {
@@ -497,10 +509,13 @@ class SqliteKeyReferenceStoreImplTest {
         }
     }
 
-    private fun keyReferenceSchemaShape(source: HikariDataSource): SqliteSchemaShape =
+    private fun keyReferenceSchemaShape(
+        source: HikariDataSource,
+        table: String = "key_reference",
+    ): SqliteSchemaShape =
         source.connection.use { connection ->
             val columns = connection.createStatement().use { statement ->
-                statement.executeQuery("PRAGMA table_xinfo(key_reference)").use { resultSet ->
+                statement.executeQuery("PRAGMA table_xinfo($table)").use { resultSet ->
                     buildList {
                         while (resultSet.next()) {
                             add(
@@ -525,7 +540,7 @@ class SqliteKeyReferenceStoreImplTest {
                 val partial: Boolean,
             )
             val headers = connection.createStatement().use { statement ->
-                statement.executeQuery("PRAGMA index_list(key_reference)").use { resultSet ->
+                statement.executeQuery("PRAGMA index_list($table)").use { resultSet ->
                     buildList {
                         while (resultSet.next()) {
                             add(
@@ -579,7 +594,10 @@ class SqliteKeyReferenceStoreImplTest {
             SqliteSchemaShape(columns = columns, indexes = indexes.sortedBy { it.name })
         }
 
-    private fun normalizeSql(value: String?): String? = value?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()
+    // Fresh schemas use CREATE ... IF NOT EXISTS while migrations do not; the clause has no effect
+    // on the resulting object, so it is not part of the compared shape.
+    private fun normalizeSql(value: String?): String? =
+        value?.trim()?.replace(Regex("\\s+"), " ")?.lowercase()?.replace(" if not exists ", " ")
 
     private data class SqliteSchemaShape(
         val columns: List<SqliteColumnShape>,
@@ -970,5 +988,184 @@ class SqliteKeyReferenceStoreImplTest {
             val differentProvider = testRecord(tenantId = tenantId, alias = "dupok-1", providerId = "prov-B", kid = "dupok-kid-b")
             val result = store.save(differentProvider)
             assertTrue(result.isOk)
+        }
+
+    // -- key bindings --
+
+    private val issuerBinding = KeyBinding(KeyBindingScope.CREDENTIAL_ISSUER, "issuer-main", "metadata-signing")
+    private val statusListBinding = KeyBinding(KeyBindingScope.CREDENTIAL_ISSUER, "issuer-main", "status-list-signing")
+    private val verifierBinding = KeyBinding(KeyBindingScope.VERIFIER, "verifier-main", "request-object-signing")
+    private val federationBinding = KeyBinding(KeyBindingScope.OPENID_FEDERATION, "https://entity.example")
+
+    private fun bindingTenant(): String = "binding-tenant-${Uuid.random()}"
+
+    @Test
+    fun saveRoundTripsBindingsThroughEveryFinder() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "bound-1", kid = "bound-kid-1").copy(bindings = listOf(issuerBinding, verifierBinding))
+            assertTrue(store.save(record).isOk)
+
+            val expected = listOf(issuerBinding, verifierBinding).sortedBy { it.identity() }
+            assertEquals(expected, store.findById(tenantId, record.id).value!!.bindings.sortedBy { it.identity() })
+            assertEquals(expected, store.findByAlias(tenantId, "bound-1", record.providerId).value!!.bindings.sortedBy { it.identity() })
+            assertEquals(expected, store.findByKid(tenantId, "bound-kid-1", null).value!!.bindings.sortedBy { it.identity() })
+            assertEquals(expected, store.findAllActiveByAlias(tenantId, "bound-1", null).value.single().bindings.sortedBy { it.identity() })
+            assertEquals(expected, store.findAll(tenantId).value.single().bindings.sortedBy { it.identity() })
+        }
+
+    @Test
+    fun saveWithConflictingBindingsLeavesNoRow() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "conflict-save").copy(bindings = listOf(verifierBinding, federationBinding))
+
+            val result = store.save(record)
+
+            assertTrue(result.isErr)
+            assertEquals(KeyBindingErrorCodes.CONFLICT, result.error.code)
+            assertNull(store.findByAlias(tenantId, "conflict-save", record.providerId).value)
+        }
+
+    @Test
+    fun upsertInsertsBindingsAndAddsMissingOnesWithoutRemovingAny() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "upsert-bound").copy(bindings = listOf(issuerBinding))
+            assertTrue(store.upsert(record).isOk)
+
+            val updated = store.upsert(record.copy(id = Uuid.random().toString(), bindings = listOf(statusListBinding)))
+
+            assertTrue(updated.isOk)
+            assertEquals(record.id, updated.value.id)
+            val expected = listOf(issuerBinding, statusListBinding).sortedBy { it.identity() }
+            assertEquals(expected, updated.value.bindings.sortedBy { it.identity() })
+            assertEquals(expected, store.findById(tenantId, record.id).value!!.bindings.sortedBy { it.identity() })
+
+            val withoutBindings = store.upsert(record.copy(bindings = emptyList()))
+            assertEquals(expected, withoutBindings.value.bindings.sortedBy { it.identity() })
+        }
+
+    @Test
+    fun upsertWithAConflictingBindingChangesNothing() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "upsert-conflict", kid = "upsert-conflict-kid").copy(bindings = listOf(federationBinding))
+            assertTrue(store.upsert(record).isOk)
+
+            val result = store.upsert(record.copy(kid = "changed-kid", bindings = listOf(verifierBinding)))
+
+            assertTrue(result.isErr)
+            assertEquals(KeyBindingErrorCodes.CONFLICT, result.error.code)
+            val persisted = store.findById(tenantId, record.id).value!!
+            assertEquals("upsert-conflict-kid", persisted.kid)
+            assertEquals(listOf(federationBinding), persisted.bindings)
+        }
+
+    @Test
+    fun addBindingIsIdempotent() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "add-idempotent")
+            assertTrue(store.save(record).isOk)
+
+            val first = store.addBinding(tenantId, record.id, verifierBinding)
+            val second = store.addBinding(tenantId, record.id, verifierBinding.copy())
+
+            assertEquals(listOf(verifierBinding), first.value.bindings)
+            assertEquals(listOf(verifierBinding), second.value.bindings)
+            assertEquals(1L, scalar("SELECT count(*) FROM key_reference_binding WHERE key_reference_id = '${record.id}'")?.toLong())
+        }
+
+    @Test
+    fun addBindingRejectsFederationExclusivityBothWays() =
+        runTest {
+            val tenantId = bindingTenant()
+            val federationKey = testRecord(tenantId = tenantId, alias = "fed-key", kid = "fed-kid")
+            val issuerKey = testRecord(tenantId = tenantId, alias = "issuer-key", kid = "issuer-kid")
+            assertTrue(store.save(federationKey).isOk)
+            assertTrue(store.save(issuerKey).isOk)
+            assertTrue(store.addBinding(tenantId, federationKey.id, federationBinding).isOk)
+            assertTrue(store.addBinding(tenantId, issuerKey.id, issuerBinding).isOk)
+
+            val ontoFederation = store.addBinding(tenantId, federationKey.id, issuerBinding)
+            val federationOntoBound = store.addBinding(tenantId, issuerKey.id, federationBinding)
+
+            assertEquals(KeyBindingErrorCodes.CONFLICT, ontoFederation.error.code)
+            assertEquals(KeyBindingErrorCodes.CONFLICT, federationOntoBound.error.code)
+            assertEquals(listOf(federationBinding), store.findById(tenantId, federationKey.id).value!!.bindings)
+            assertEquals(listOf(issuerBinding), store.findById(tenantId, issuerKey.id).value!!.bindings)
+        }
+
+    @Test
+    fun addAndRemoveBindingOnAnUnknownOrForeignKeyIsKeyNotFound() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "foreign-key")
+            assertTrue(store.save(record).isOk)
+
+            assertEquals(KeyBindingErrorCodes.KEY_NOT_FOUND, store.addBinding(tenantId, "missing-id", verifierBinding).error.code)
+            assertEquals(KeyBindingErrorCodes.KEY_NOT_FOUND, store.addBinding("other-tenant", record.id, verifierBinding).error.code)
+            assertEquals(KeyBindingErrorCodes.KEY_NOT_FOUND, store.removeBinding(tenantId, "missing-id", verifierBinding).error.code)
+        }
+
+    @Test
+    fun removeBindingRemovesOnlyThatBindingAndKeepsTheKey() =
+        runTest {
+            val tenantId = bindingTenant()
+            val record = testRecord(tenantId = tenantId, alias = "remove-binding").copy(bindings = listOf(issuerBinding, statusListBinding))
+            assertTrue(store.save(record).isOk)
+
+            val removed = store.removeBinding(tenantId, record.id, issuerBinding)
+            val absent = store.removeBinding(tenantId, record.id, verifierBinding)
+
+            assertEquals(listOf(statusListBinding), removed.value.bindings)
+            assertEquals(listOf(statusListBinding), absent.value.bindings)
+            assertTrue(store.removeBinding(tenantId, record.id, statusListBinding).value.bindings.isEmpty())
+            assertNotNull(store.findById(tenantId, record.id).value)
+            assertTrue(store.addBinding(tenantId, record.id, federationBinding).isOk)
+        }
+
+    @Test
+    fun findAllAppliesEveryBindingCriterion() =
+        runTest {
+            val tenantId = bindingTenant()
+            val general = testRecord(tenantId = tenantId, alias = "general", kid = "general-kid")
+            val issuer = testRecord(tenantId = tenantId, alias = "issuer", kid = "issuer-kid").copy(bindings = listOf(issuerBinding))
+            val otherIssuer =
+                testRecord(tenantId = tenantId, alias = "other-issuer", kid = "other-issuer-kid")
+                    .copy(bindings = listOf(KeyBinding(KeyBindingScope.CREDENTIAL_ISSUER, "issuer-other")))
+            val verifier = testRecord(tenantId = tenantId, alias = "verifier", kid = "verifier-kid").copy(bindings = listOf(verifierBinding))
+            listOf(general, issuer, otherIssuer, verifier).forEach { assertTrue(store.save(it).isOk) }
+
+            suspend fun aliases(filter: ManagedKeyReferenceFilter?) = store.findAll(tenantId, filter).value.map { it.alias }.toSet()
+
+            assertEquals(setOf("general", "issuer", "other-issuer", "verifier"), aliases(null))
+            assertEquals(setOf("issuer", "other-issuer"), aliases(ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.CREDENTIAL_ISSUER)))
+            assertEquals(
+                setOf("issuer"),
+                aliases(ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.CREDENTIAL_ISSUER, bindingResourceId = "issuer-main")),
+            )
+            assertEquals(setOf("general"), aliases(ManagedKeyReferenceFilter(bound = false)))
+            assertEquals(setOf("issuer", "other-issuer", "verifier"), aliases(ManagedKeyReferenceFilter(bound = true)))
+            assertEquals(emptySet(), aliases(ManagedKeyReferenceFilter(bindingResourceId = "issuer-main")))
+            assertEquals(emptySet(), aliases(ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.WALLET)))
+            assertEquals(
+                setOf("verifier"),
+                aliases(ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.VERIFIER, providerId = verifier.providerId)),
+            )
+            assertEquals(emptySet(), aliases(ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.VERIFIER, alias = "issuer")))
+        }
+
+    @Test
+    fun bindingsAreTenantScoped() =
+        runTest {
+            val tenantId = bindingTenant()
+            val otherTenant = bindingTenant()
+            assertTrue(store.save(testRecord(tenantId = tenantId, alias = "scoped").copy(bindings = listOf(verifierBinding))).isOk)
+            assertTrue(store.save(testRecord(tenantId = otherTenant, alias = "scoped")).isOk)
+
+            assertTrue(store.findAll(otherTenant, ManagedKeyReferenceFilter(bindingScope = KeyBindingScope.VERIFIER)).value.isEmpty())
+            assertTrue(store.findAll(otherTenant).value.single().bindings.isEmpty())
         }
 }

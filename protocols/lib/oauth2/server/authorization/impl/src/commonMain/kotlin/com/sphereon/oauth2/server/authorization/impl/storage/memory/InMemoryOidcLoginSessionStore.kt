@@ -127,5 +127,11 @@ class InMemoryOidcLoginSessionStore(
         return Ok(Unit)
     }
 
+    override suspend fun findAllForUser(sub: String): IdkResult<List<OidcLoginSession>, OidcLoginSessionStoreError> {
+        val now = clock.now()
+        val active = mutex.withLock { sessions.values.filter { it.sub == sub && !it.isExpired(now) } }
+        return Ok(active)
+    }
+
     private fun OidcLoginSession.isExpired(now: Instant): Boolean = now >= absoluteExpiresAt || now >= idleExpiresAt
 }

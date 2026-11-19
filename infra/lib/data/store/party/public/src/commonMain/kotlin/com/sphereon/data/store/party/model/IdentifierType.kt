@@ -89,6 +89,13 @@ value class IdentifierType(
         val EMAIL = IdentifierType("email")
         val PHONE = IdentifierType("phone")
         val PASSKEY_CREDENTIAL_ID = IdentifierType("passkey_credential_id")
+
+        /**
+         * A device the identity signed in from: a browser recognised by its device cookie or an
+         * installed app instance. The lookup value is a keyed digest of the device secret, never
+         * the secret itself.
+         */
+        val DEVICE = IdentifierType("device")
         val DOMAIN = IdentifierType("domain")
         val URL = IdentifierType("url")
         val WEBSITE = IdentifierType("website")

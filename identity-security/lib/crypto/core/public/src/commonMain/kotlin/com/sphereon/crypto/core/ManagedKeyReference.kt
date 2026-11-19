@@ -26,6 +26,11 @@ import kotlin.jvm.JvmOverloads
 
 /**
  * Filter criteria for querying managed key references.
+ *
+ * @property bindingScope Keep only keys bound to this scope.
+ * @property bindingResourceId Keep only keys bound to this owning resource. Applies together with
+ *   [bindingScope] only.
+ * @property bound `false` keeps only general tenant keys (no binding), `true` only bound keys.
  */
 @Serializable
 @JsExportCompat
@@ -38,6 +43,9 @@ ManagedKeyReferenceFilter
         val kid: String? = null,
         val origin: Origin? = null,
         val keyType: KeyTypeMapping? = null,
+        val bindingScope: KeyBindingScope? = null,
+        val bindingResourceId: String? = null,
+        val bound: Boolean? = null,
     )
 
 /**

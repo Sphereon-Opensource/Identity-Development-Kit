@@ -39,6 +39,10 @@ import com.sphereon.oauth2.server.authorization.provider.LogoutPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.LogoutPageResponse
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
+import com.sphereon.oauth2.server.authorization.impl.storage.NoOpLoginSessionListener
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
+import kotlin.time.Instant
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -96,6 +100,7 @@ class HandleEndSessionRequestCommandImplTest {
                     logoutPageRenderer = NoOpLogoutPageRenderer(),
                     createLogoutTokenCommand = StubCreateLogoutTokenCommand(),
                     sendBackChannelLogoutCommand = StubSendBackChannelLogoutCommand(),
+                    loginSessionListener = NoOpLoginSessionListener(),
                 )
             val result =
                 command.execute(
@@ -115,6 +120,73 @@ class HandleEndSessionRequestCommandImplTest {
             val after = store.findById("sess-1")
             assertTrue(after.isOk)
             assertEquals(null, after.value)
+        }
+
+    @Test
+    fun revokedSessionIsReportedToListenerAndListenerFailureDoesNotBreakLogout() =
+        runTest {
+            for (throwing in listOf(false, true)) {
+                val store = InMemoryOidcLoginSessionStore(Clock.System)
+                val now = Clock.System.now()
+                store.create(
+                    OidcLoginSession(
+                        sessionId = "sess-listener",
+                        sub = "alice",
+                        authTime = now,
+                        authMethod = AuthenticationMethod.PASSWORD,
+                        createdAt = now,
+                        absoluteExpiresAt = now + 30.minutes,
+                        idleExpiresAt = now + 30.minutes,
+                    ),
+                )
+                val ended = mutableListOf<String>()
+                val listener =
+                    object : LoginSessionListener {
+                        override suspend fun onLoginSessionCreated(
+                            session: OidcLoginSession,
+                            context: LoginSessionContext,
+                        ) = Unit
+
+                        override suspend fun onLoginSessionTouched(
+                            sessionId: String,
+                            at: Instant,
+                        ) = Unit
+
+                        override suspend fun onLoginSessionEnded(sessionId: String) {
+                            ended += sessionId
+                            if (throwing) throw IllegalStateException("listener down")
+                        }
+                    }
+                val client =
+                    ClientRegistration(
+                        clientId = "client-x",
+                        grantTypes = listOf(GrantType.AUTHORIZATION_CODE),
+                        postLogoutRedirectUris = listOf("https://rp.example/post-logout"),
+                    )
+                val command =
+                    HandleEndSessionRequestCommandImpl(
+                        execution = ctx.execution,
+                        loginSessionStore = store,
+                        clientRegistry = SingleClientRegistry(client),
+                        logoutPageRenderer = NoOpLogoutPageRenderer(),
+                        createLogoutTokenCommand = StubCreateLogoutTokenCommand(),
+                        sendBackChannelLogoutCommand = StubSendBackChannelLogoutCommand(),
+                        loginSessionListener = listener,
+                    )
+                val result =
+                    command.execute(
+                        HandleEndSessionRequestArgs(
+                            clientId = "client-x",
+                            postLogoutRedirectUri = "https://rp.example/post-logout",
+                            currentLoginSessionId = "sess-listener",
+                            baseUrl = baseUrl,
+                        ),
+                    )
+                assertTrue(result.isOk, "logout must succeed even when the listener throws=$throwing")
+                assertTrue(result.value is LogoutOutcome.Redirect)
+                assertEquals(listOf("sess-listener"), ended)
+                assertEquals(null, store.findById("sess-listener").value)
+            }
         }
 
     @Test
@@ -147,6 +219,7 @@ class HandleEndSessionRequestCommandImplTest {
                     logoutPageRenderer = NoOpLogoutPageRenderer(),
                     createLogoutTokenCommand = StubCreateLogoutTokenCommand(),
                     sendBackChannelLogoutCommand = StubSendBackChannelLogoutCommand(),
+                    loginSessionListener = NoOpLoginSessionListener(),
                 )
             val result =
                 command.execute(
@@ -194,6 +267,7 @@ class HandleEndSessionRequestCommandImplTest {
                     logoutPageRenderer = CapturingLogoutPageRenderer(capturedCtx),
                     createLogoutTokenCommand = StubCreateLogoutTokenCommand(),
                     sendBackChannelLogoutCommand = StubSendBackChannelLogoutCommand(),
+                    loginSessionListener = NoOpLoginSessionListener(),
                 )
             val result =
                 command.execute(
@@ -248,6 +322,7 @@ class HandleEndSessionRequestCommandImplTest {
                     logoutPageRenderer = NoOpLogoutPageRenderer(),
                     createLogoutTokenCommand = RecordingCreateLogoutTokenCommand(capturedCreate),
                     sendBackChannelLogoutCommand = RecordingSendBackChannelLogoutCommand(capturedSend),
+                    loginSessionListener = NoOpLoginSessionListener(),
                 )
             val result =
                 command.execute(
@@ -297,6 +372,7 @@ class HandleEndSessionRequestCommandImplTest {
                     logoutPageRenderer = NoOpLogoutPageRenderer(),
                     createLogoutTokenCommand = StubCreateLogoutTokenCommand(),
                     sendBackChannelLogoutCommand = StubSendBackChannelLogoutCommand(),
+                    loginSessionListener = NoOpLoginSessionListener(),
                 )
 
             val hint =

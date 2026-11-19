@@ -3,7 +3,9 @@ package com.sphereon.crypto.kms.rest.server.command
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.crypto.core.kms.command.StoreKeyCertificateChainCommand
+import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GenerateKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GetKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ImportKeyServiceCommand
@@ -59,6 +61,14 @@ interface KmsCommandDescriptors {
     @Provides @IntoMap
     @StringKey(RegisterKeyReferenceServiceCommand.COMMAND_ID)
     fun registerKeyReferenceService(impl: RegisterKeyReferenceServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(BindKeyServiceCommand.COMMAND_ID)
+    fun bindKeyService(impl: BindKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(UnbindKeyServiceCommand.COMMAND_ID)
+    fun unbindKeyService(impl: UnbindKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides @IntoMap
     @StringKey(RegisterCertificateReferenceServiceCommand.COMMAND_ID)

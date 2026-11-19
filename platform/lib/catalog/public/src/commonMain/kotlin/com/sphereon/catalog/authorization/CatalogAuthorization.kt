@@ -21,6 +21,12 @@ object CatalogPermissionIds {
     const val PUBLISH: String = "catalog.publish"
 }
 
+/** Resource ids of catalog writes that target no single catalog or catalogue. */
+object CatalogResourceIds {
+    /** The tenant's wallet catalog selection: which catalogs the wallets of the tenant get. */
+    const val WALLET_SOURCES: String = "wallet-sources"
+}
+
 /**
  * Permission boundary of the catalog write commands. A host binds an implementation backed by its policy engine;
  * without one the default refuses every write. Reads are never routed through it.
@@ -44,4 +50,18 @@ object DenyAllCatalogAuthorization : CatalogAuthorization {
         permission: String,
         resourceId: String?,
     ): IdkResult<Unit, IdkError> = Err(IdkError.FORBIDDEN_ERROR(message = "Catalog authorization is not configured"))
+}
+
+/**
+ * A grant a host adds beside its policy boundary, decided from facts the host owns and the policy input does not carry
+ * (a membership role held in one of the host's own stores, for one). A [CatalogAuthorization] asks it only after its
+ * policy refused, and only for the permissions in [CatalogPermissionIds]. An implementation answers true only for a
+ * caller it has established itself; a lookup that cannot run is false, never a grant.
+ */
+fun interface CatalogDelegatedAuthority {
+    suspend fun grants(
+        execution: SessionExecution,
+        permission: String,
+        resourceId: String?,
+    ): Boolean
 }

@@ -18,7 +18,9 @@ package com.sphereon.crypto.kms.rest.server.command.describe
 
 import com.sphereon.core.api.service.ServiceCommandGroupDescription
 import com.sphereon.core.api.service.ServiceCommandGroupDescriptorProvider
+import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GenerateKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GetKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ImportKeyServiceCommand
@@ -60,6 +62,8 @@ class KmsKeysServiceCommandGroupDescriptorProvider : ServiceCommandGroupDescript
                     GenerateKeyServiceCommand.COMMAND_ID,
                     DeleteKeyServiceCommand.COMMAND_ID,
                     RegisterKeyReferenceServiceCommand.COMMAND_ID,
+                    BindKeyServiceCommand.COMMAND_ID,
+                    UnbindKeyServiceCommand.COMMAND_ID,
                 ),
         )
 

@@ -22,7 +22,12 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.model.Origin
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingErrorCodes
+import com.sphereon.crypto.core.KeyBindingRules
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.KeyEncoding
+import com.sphereon.crypto.core.matchesBindings
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
 import com.sphereon.crypto.core.ResourceControlMode
@@ -66,6 +71,8 @@ class SqliteKeyReferenceStoreImpl(
             try {
                 insertRecord(record)
                 Ok(record)
+            } catch (expected: KeyBindingConflictException) {
+                Err(IdkError.fromString(code = KeyBindingErrorCodes.CONFLICT, message = expected.message.orEmpty()))
             } catch (expected: Exception) {
                 Err(IdkError.UNKNOWN_ERROR(message = "Failed to save key reference: ${expected.message}", exception = expected))
             }
@@ -74,46 +81,61 @@ class SqliteKeyReferenceStoreImpl(
     override suspend fun upsert(record: KeyReferenceRecord): IdkResult<KeyReferenceRecord, IdkError> =
         withContext(IO) {
             try {
-                val existing =
-                    queries
-                        .findByAlias(
-                            tenantId = record.tenantId,
-                            alias = record.alias,
-                            providerId = record.providerId,
-                        ).executeAsOneOrNull()
-
-                if (existing != null) {
-                    require(!(record.origin == com.sphereon.core.api.model.Origin.EXTERNAL &&
-                        record.controlMode == ResourceControlMode.PLATFORM_MANAGED &&
-                        record.keyVisibility == com.sphereon.crypto.core.KeyVisibility.PUBLIC) || existing.id == record.id) {
-                        "Public import cannot replace an existing key reference"
-                    }
-
-                    queries.updateRecord(
-                        id = existing.id,
-                        kid = record.kid,
-                        origin = record.origin.name.lowercase(),
-                        controlMode = record.controlMode.toStorageValue(),
-                        keyType = record.keyType?.let { it::class.simpleName },
-                        signatureAlgorithm = record.signatureAlgorithm?.let { it::class.simpleName },
-                        keyVisibility = record.keyVisibility?.name,
-                        keyEncoding = record.keyEncoding?.name,
-                        publicKeyJwk = record.publicKeyJwk,
-                        updatedAt = record.updatedAt.toString(),
-                        updatedById = record.updatedById,
-                    )
-                    // Ownership is immutable in the SQL upsert. Return the authoritative owner
-                    // rather than echoing caller input, so callers cannot mistake a rejected
-                    // relabel attempt for a successful ownership change.
-                    Ok(record.copy(id = existing.id, walletUnitId = existing.wallet_unit_id))
-                } else {
-                    insertRecord(record)
-                    Ok(record)
-                }
+                // No surrounding transaction: two writers that both read first would deadlock on
+                // SQLite's lock upgrade instead of meeting the unique index. Binding conflicts are
+                // checked before anything is written instead, so a rejected binding changes nothing.
+                upsertRecord(record)
             } catch (expected: Exception) {
                 Err(upsertError(expected))
             }
         }
+
+    private fun upsertRecord(record: KeyReferenceRecord): IdkResult<KeyReferenceRecord, IdkError> {
+        val existing =
+            queries
+                .findByAlias(
+                    tenantId = record.tenantId,
+                    alias = record.alias,
+                    providerId = record.providerId,
+                ).executeAsOneOrNull()
+
+        return if (existing != null) {
+            require(!(record.origin == com.sphereon.core.api.model.Origin.EXTERNAL &&
+                record.controlMode == ResourceControlMode.PLATFORM_MANAGED &&
+                record.keyVisibility == com.sphereon.crypto.core.KeyVisibility.PUBLIC) || existing.id == record.id) {
+                "Public import cannot replace an existing key reference"
+            }
+            requireNoBindingConflict(loadBindings(existing.id), record.bindings)
+
+            queries.updateRecord(
+                id = existing.id,
+                kid = record.kid,
+                origin = record.origin.name.lowercase(),
+                controlMode = record.controlMode.toStorageValue(),
+                keyType = record.keyType?.let { it::class.simpleName },
+                signatureAlgorithm = record.signatureAlgorithm?.let { it::class.simpleName },
+                keyVisibility = record.keyVisibility?.name,
+                keyEncoding = record.keyEncoding?.name,
+                publicKeyJwk = record.publicKeyJwk,
+                updatedAt = record.updatedAt.toString(),
+                updatedById = record.updatedById,
+            )
+            // Ownership is immutable in the SQL upsert. Return the authoritative owner
+            // rather than echoing caller input, so callers cannot mistake a rejected
+            // relabel attempt for a successful ownership change.
+            insertBindings(existing.id, existing.tenant_id, record.bindings, record.updatedAt.toString(), record.updatedById)
+            Ok(
+                record.copy(
+                    id = existing.id,
+                    walletUnitId = existing.wallet_unit_id,
+                    bindings = loadBindings(existing.id),
+                ),
+            )
+        } else {
+            insertRecord(record)
+            Ok(record)
+        }
+    }
 
     override suspend fun findById(
         tenantId: String,
@@ -258,7 +280,13 @@ class SqliteKeyReferenceStoreImpl(
                     } else {
                         queries.findAll(tenantId = tenantId).executeAsList()
                     }
-                Ok(rows.map { it.toKeyReferenceRecord() })
+                val bindings =
+                    queries
+                        .findBindingsByTenant(tenantId)
+                        .executeAsList()
+                        .groupBy({ it.key_reference_id }) { it.toKeyBinding() }
+                val records = rows.map { it.toKeyReferenceRecord(bindings[it.id].orEmpty()) }
+                Ok(if (filter != null) records.filter { filter.matchesBindings(it.bindings) } else records)
             } catch (expected: Exception) {
                 Err(IdkError.UNKNOWN_ERROR(message = "Failed to list key references: ${expected.message}", exception = expected))
             }
@@ -333,6 +361,7 @@ class SqliteKeyReferenceStoreImpl(
         }
 
     private fun insertRecord(record: KeyReferenceRecord) {
+        requireNoBindingConflict(emptyList(), record.bindings)
         queries.insertRecord(
             id = record.id,
             tenantId = record.tenantId,
@@ -352,7 +381,103 @@ class SqliteKeyReferenceStoreImpl(
             updatedAt = record.updatedAt.toString(),
             updatedById = record.updatedById,
         )
+        insertBindings(record.id, record.tenantId, record.bindings, record.createdAt.toString(), record.createdById)
     }
+
+    /** Throws [KeyBindingConflictException] when [candidates] cannot all join [current]. */
+    private fun requireNoBindingConflict(
+        current: List<KeyBinding>,
+        candidates: List<KeyBinding>,
+    ) {
+        KeyBindingRules.conflict(current + candidates)?.let { reason -> throw KeyBindingConflictException(reason) }
+    }
+
+    /**
+     * Adds the bindings the key does not have yet, after checking each against the ones it has.
+     * Throws [KeyBindingConflictException] when a binding is not allowed; callers run this inside
+     * their own error handling.
+     */
+    private fun insertBindings(
+        keyReferenceId: String,
+        tenantId: String,
+        bindings: List<KeyBinding>,
+        createdAt: String,
+        createdById: String?,
+    ) {
+        if (bindings.isEmpty()) return
+        val current = loadBindings(keyReferenceId).toMutableList()
+        for (binding in bindings) {
+            KeyBindingRules.conflict(current, binding)?.let { reason -> throw KeyBindingConflictException(reason) }
+            queries.insertBinding(
+                keyReferenceId = keyReferenceId,
+                bindingKey = binding.identity(),
+                tenantId = tenantId,
+                scope = binding.scope.value,
+                resourceId = binding.resourceId,
+                purpose = binding.purpose,
+                createdAt = createdAt,
+                createdById = createdById,
+            )
+            if (current.none { it.identity() == binding.identity() }) current += binding
+        }
+    }
+
+    private fun loadBindings(keyReferenceId: String): List<KeyBinding> =
+        queries.findBindingsByKeyReference(keyReferenceId).executeAsList().map { it.toKeyBinding() }
+
+    private fun Key_reference_binding.toKeyBinding(): KeyBinding =
+        KeyBinding(scope = KeyBindingScope.fromValue(scope), resourceId = resource_id, purpose = purpose)
+
+    override suspend fun addBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> =
+        withContext(IO) {
+            try {
+                val record =
+                    database.transactionWithResult {
+                        val row =
+                            queries.findById(tenantId = tenantId, id = keyReferenceId).executeAsOneOrNull()
+                                ?: return@transactionWithResult null
+                        val now =
+                            kotlin.time.Clock.System
+                                .now()
+                                .toString()
+                        insertBindings(row.id, row.tenant_id, listOf(binding), now, null)
+                        row.toKeyReferenceRecord()
+                    }
+                if (record != null) Ok(record) else Err(bindingKeyNotFound())
+            } catch (expected: KeyBindingConflictException) {
+                Err(IdkError.fromString(code = KeyBindingErrorCodes.CONFLICT, message = expected.message.orEmpty()))
+            } catch (expected: Exception) {
+                Err(IdkError.UNKNOWN_ERROR(message = "Failed to bind key reference: ${expected.message}", exception = expected))
+            }
+        }
+
+    override suspend fun removeBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> =
+        withContext(IO) {
+            try {
+                val record =
+                    database.transactionWithResult {
+                        val row =
+                            queries.findById(tenantId = tenantId, id = keyReferenceId).executeAsOneOrNull()
+                                ?: return@transactionWithResult null
+                        queries.deleteBinding(keyReferenceId = row.id, bindingKey = binding.identity())
+                        row.toKeyReferenceRecord()
+                    }
+                if (record != null) Ok(record) else Err(bindingKeyNotFound())
+            } catch (expected: Exception) {
+                Err(IdkError.UNKNOWN_ERROR(message = "Failed to unbind key reference: ${expected.message}", exception = expected))
+            }
+        }
+
+    private fun bindingKeyNotFound(): IdkError =
+        IdkError.fromString(code = KeyBindingErrorCodes.KEY_NOT_FOUND, message = "No active key reference matches the request")
 
     private suspend fun queryMany(
         description: String,
@@ -367,6 +492,9 @@ class SqliteKeyReferenceStoreImpl(
         }
 
     private fun upsertError(expected: Exception): IdkError {
+        if (expected is KeyBindingConflictException) {
+            return IdkError.fromString(code = KeyBindingErrorCodes.CONFLICT, message = expected.message.orEmpty())
+        }
         val message = generateSequence<Throwable>(expected) { it.cause }.joinToString(" ") { it.message.orEmpty() }
         val isKeyIdentityConflict =
             message.contains("UNIQUE constraint failed", ignoreCase = true) &&
@@ -507,7 +635,7 @@ class SqliteKeyReferenceStoreImpl(
      * it will surface as `Err` on read. Accepted: incorrect data is worse than visible
      * incompatibility, and forward-compat is better addressed by schema/migration discipline.
      */
-    private fun Key_reference.toKeyReferenceRecord(): KeyReferenceRecord =
+    private fun Key_reference.toKeyReferenceRecord(bindings: List<KeyBinding> = loadBindings(id)): KeyReferenceRecord =
         KeyReferenceRecord(
             id = id,
             tenantId = tenant_id,
@@ -528,6 +656,7 @@ class SqliteKeyReferenceStoreImpl(
             updatedById = updated_by_id,
             deletedAt = deleted_at?.let { Instant.parse(it) },
             deletedById = deleted_by_id,
+            bindings = bindings,
         )
 
     private fun ResourceControlMode.toStorageValue(): String =
@@ -543,6 +672,10 @@ class SqliteKeyReferenceStoreImpl(
             else -> throw IllegalArgumentException("Unknown key reference control_mode: $this")
         }
 }
+
+private class KeyBindingConflictException(
+    message: String,
+) : Exception(message)
 
 private enum class ManagedPublicationWrite {
     Created,

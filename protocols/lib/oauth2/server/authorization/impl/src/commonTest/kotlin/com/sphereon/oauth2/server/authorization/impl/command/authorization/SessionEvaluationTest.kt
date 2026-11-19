@@ -27,6 +27,7 @@ import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.common.config.LoginInteraction
 import com.sphereon.oauth2.common.config.LoginPageConfig
+import com.sphereon.oauth2.common.config.SessionConfig
 import com.sphereon.oauth2.common.model.OAuth2ResponseMode
 import com.sphereon.oauth2.common.model.ResponseType
 import com.sphereon.oauth2.server.authorization.command.AuthorizationErrorResponseData
@@ -67,6 +68,8 @@ import com.sphereon.oauth2.server.authorization.routing.AuthenticationRouteDecis
 import com.sphereon.oauth2.server.authorization.routing.AuthenticationRouteRequest
 import com.sphereon.oauth2.server.authorization.service.AuthorizationServerService
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionIdProvider
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
@@ -203,6 +206,25 @@ class SessionEvaluationTest {
         }
 
     @Test
+    fun reusedLoginSessionIsTouchedAndReported() =
+        runTest {
+            val session = newLoginSession()
+            val outcome = runOnce(prompt = "none", session = session, route = AuthenticationRoute.LOCAL_LOGIN)
+            assertIs<AuthorizationRequestOutcome.WalletCompleted>(outcome)
+            assertEquals(listOf(session.sessionId to SessionConfig().idleTtlSeconds), storeTouches)
+            assertEquals(listOf(session.sessionId), listenerTouches)
+        }
+
+    @Test
+    fun forcedReauthDoesNotTouchTheLoginSession() =
+        runTest {
+            val outcome = runOnce(prompt = "login", session = newLoginSession(), route = AuthenticationRoute.LOCAL_LOGIN)
+            assertIs<AuthorizationRequestOutcome.NeedsLogin>(outcome)
+            assertTrue(storeTouches.isEmpty())
+            assertTrue(listenerTouches.isEmpty())
+        }
+
+    @Test
     fun loginSessionAuthorizationClaimsSurviveUnavailableUserInfo() =
         runTest {
             val roles = JsonArray(listOf(JsonPrimitive("tenant-admin")))
@@ -306,6 +328,8 @@ class SessionEvaluationTest {
 
     private var capturedCodeArgs: CreateAuthorizationCodeArgs? = null
     private var capturedAuthenticationHint: AuthenticationHint? = null
+    private val storeTouches = mutableListOf<Pair<String, Int>>()
+    private val listenerTouches = mutableListOf<String>()
 
     /**
      * Drive the command once with the given evaluation inputs. Returns the raw outcome so
@@ -323,6 +347,8 @@ class SessionEvaluationTest {
     ): AuthorizationRequestOutcome {
         capturedCodeArgs = null
         capturedAuthenticationHint = null
+        storeTouches.clear()
+        listenerTouches.clear()
         val parsed =
             AuthorizationRequestData(
                 clientId = clientId,
@@ -370,7 +396,10 @@ class SessionEvaluationTest {
                     id: String,
                     now: Instant,
                     ttl: Int
-                ) = Ok(null)
+                ): IdkResult<OidcLoginSession?, OidcLoginSessionStoreError> {
+                    storeTouches += id to ttl
+                    return Ok(session?.takeIf { it.sessionId == id })
+                }
 
                 override suspend fun recordRpParticipation(
                     sessionId: String,
@@ -410,6 +439,22 @@ class SessionEvaluationTest {
                 clock = FixedClock(NOW),
                 credentialIssuerAudienceResolver = com.sphereon.oauth2.server.authorization.impl.provider.NoCredentialIssuerAudienceResolver(),
                 unregisteredClientAdmissionRule = Oid4vciUnregisteredWalletAdmissionRule(),
+                loginSessionListener =
+                    object : LoginSessionListener {
+                        override suspend fun onLoginSessionCreated(
+                            session: OidcLoginSession,
+                            context: LoginSessionContext,
+                        ) = Unit
+
+                        override suspend fun onLoginSessionTouched(
+                            sessionId: String,
+                            at: Instant,
+                        ) {
+                            listenerTouches += sessionId
+                        }
+
+                        override suspend fun onLoginSessionEnded(sessionId: String) = Unit
+                    },
             )
         val result =
             command.execute(

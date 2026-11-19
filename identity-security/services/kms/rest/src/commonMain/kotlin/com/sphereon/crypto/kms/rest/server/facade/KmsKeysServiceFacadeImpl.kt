@@ -18,6 +18,13 @@ package com.sphereon.crypto.kms.rest.server.facade
 
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingScope
+import com.sphereon.crypto.kms.rest.api.command.BindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBindingsResponse
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyInput
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyOutput
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
@@ -60,6 +67,8 @@ class KmsKeysServiceFacadeImpl(
     private val generateKeyCommand: GenerateKeyServiceCommand,
     private val deleteKeyCommand: DeleteKeyServiceCommand,
     private val registerKeyReferenceCommand: RegisterKeyReferenceServiceCommand,
+    private val bindKeyCommand: BindKeyServiceCommand,
+    private val unbindKeyCommand: UnbindKeyServiceCommand,
 ) : KmsKeysServiceFacade {
     override suspend fun getKey(
         aliasOrKid: String,
@@ -81,9 +90,55 @@ class KmsKeysServiceFacadeImpl(
         providerId: String,
         alias: String,
         kid: String?,
+        binding: KeyBinding?,
     ): IdkResult<RegisterKeyReferenceResponse, IdkError> =
         registerKeyReferenceCommand.execute(
-            RegisterKeyReferenceInput(providerId = providerId, alias = alias, kid = kid),
+            RegisterKeyReferenceInput(providerId = providerId, alias = alias, kid = kid, binding = binding),
+        )
+
+    override suspend fun listKeysByBinding(
+        bindingScope: KeyBindingScope?,
+        bindingResourceId: String?,
+        bound: Boolean?,
+        providerId: String?,
+    ): IdkResult<ListKeysResponse, IdkError> =
+        listKeysCommand.execute(
+            ListKeysInput(
+                providerId = providerId,
+                bindingScope = bindingScope?.value,
+                bindingResourceId = bindingResourceId,
+                bound = bound,
+            ),
+        )
+
+    override suspend fun bindKey(
+        aliasOrKid: String,
+        binding: KeyBinding,
+        providerId: String?,
+    ): IdkResult<KeyBindingsResponse, IdkError> =
+        bindKeyCommand.execute(
+            BindKeyInput(
+                aliasOrKid = aliasOrKid,
+                providerId = providerId,
+                scope = binding.scope,
+                resourceId = binding.resourceId,
+                purpose = binding.purpose,
+            ),
+        )
+
+    override suspend fun unbindKey(
+        aliasOrKid: String,
+        binding: KeyBinding,
+        providerId: String?,
+    ): IdkResult<KeyBindingsResponse, IdkError> =
+        unbindKeyCommand.execute(
+            UnbindKeyInput(
+                aliasOrKid = aliasOrKid,
+                providerId = providerId,
+                scope = binding.scope,
+                resourceId = binding.resourceId,
+                purpose = binding.purpose,
+            ),
         )
 
     /**

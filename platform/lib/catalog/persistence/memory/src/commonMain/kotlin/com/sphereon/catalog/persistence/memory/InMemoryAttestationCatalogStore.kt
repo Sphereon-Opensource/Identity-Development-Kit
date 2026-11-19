@@ -12,6 +12,7 @@ package com.sphereon.catalog.persistence.memory
 import com.sphereon.catalog.model.AttestationCatalog
 import com.sphereon.catalog.model.AttestationCatalogStatus
 import com.sphereon.catalog.model.AttestationSchemaRecord
+import com.sphereon.catalog.model.CatalogSchemaProvenance
 import com.sphereon.catalog.store.AttestationCatalogStore
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
@@ -103,6 +104,17 @@ class InMemoryAttestationCatalogStore : AttestationCatalogStore {
     ): IdkResult<Boolean, IdkError> =
         mutex.withLock {
             Ok(schemas.remove(Triple(tenantId, catalogId, schemaId)) != null)
+        }
+
+    override suspend fun listImportedCatalogIds(tenantId: String): IdkResult<Set<String>, IdkError> =
+        mutex.withLock {
+            Ok(
+                schemas.entries
+                    .filter { it.key.first == tenantId }
+                    .groupBy({ it.key.second }, { it.value.provenance })
+                    .filterValues { provenances -> provenances.all { it == CatalogSchemaProvenance.IMPORTED } }
+                    .keys,
+            )
         }
 
     override suspend fun listPublishedVerificationSchemas(tenantId: String,): IdkResult<List<AttestationSchemaRecord>, IdkError> =

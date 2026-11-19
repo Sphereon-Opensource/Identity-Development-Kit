@@ -904,6 +904,7 @@ open class KeyManagerServiceImpl
             alg: SignatureAlgorithm?,
             keyVisibility: KeyVisibility?,
             walletUnitId: String?,
+            binding: com.sphereon.crypto.core.KeyBinding?,
         ): IdkResult<GenerateKeyResult, IdkError> {
             val command =
                 generateKeyCommand
@@ -921,6 +922,7 @@ open class KeyManagerServiceImpl
                     alg = alg,
                     keyVisibility = keyVisibility,
                     walletUnitId = walletUnitId,
+                    binding = binding,
                 )
             return command.execute(args)
         }

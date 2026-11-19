@@ -50,6 +50,8 @@ import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionIdProvider
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
+import com.sphereon.oauth2.server.authorization.impl.storage.NoOpLoginSessionListener
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.provider.UnregisteredClientAdmissionRule
@@ -57,6 +59,7 @@ import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
@@ -93,6 +96,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
     private val clock: Clock,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
+    private val loginSessionListener: LoginSessionListener,
 ) : TypedServiceCommandAdapter<HandleAuthorizeRequestArgs, AuthorizationRequestOutcome, IdkError>(
         commandId = COMMAND_ID,
         execution = execution,
@@ -119,6 +123,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         clock: Clock,
         credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
         unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
+        loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
     ) : this(
         execution = execution,
         authorizationServerService = authorizationServerService,
@@ -133,6 +138,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         clock = clock,
         credentialIssuerAudienceResolver = credentialIssuerAudienceResolver,
         unregisteredClientAdmissionRule = unregisteredClientAdmissionRule,
+        loginSessionListener = loginSessionListener,
     )
 
     override val commandId: String get() = COMMAND_ID
@@ -707,7 +713,32 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                 ),
             )
         }
+        extendReusedLoginSession(oidcSession.sessionId)
         return Ok(AuthorizationRequestOutcome.WalletCompleted(authorizationResponseData = responseResult.value))
+    }
+
+    /**
+     * The browser reused [sessionId] for a new authorization: extend its idle lifetime
+     * ([com.sphereon.oauth2.common.config.SessionConfig.idleTtlSeconds] caps inactivity between
+     * authorization requests) and report the activity. Neither a store nor a listener failure
+     * fails the authorization that already succeeded.
+     */
+    private suspend fun extendReusedLoginSession(sessionId: String) {
+        try {
+            val now = clock.now()
+            val touched = loginSessionStore.touch(sessionId, now, serversConfigProvider.serverConfig.session.idleTtlSeconds)
+            if (touched.isErr) {
+                execution.log.warn("OIDC login session idle extension failed: ${touched.error.message.defaultMessage}")
+                return
+            }
+            if (touched.value != null) loginSessionListener.onLoginSessionTouched(sessionId, now)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            execution.log.warn(
+                "LoginSessionListener.onLoginSessionTouched failed: ${failure::class.simpleName}: ${failure.message}",
+            )
+        }
     }
 
     /**

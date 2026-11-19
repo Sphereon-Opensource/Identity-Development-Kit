@@ -31,6 +31,11 @@ import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.key.persistence.KeyReferenceResolutionException
 import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
+import com.sphereon.crypto.kms.rest.api.command.BindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyInput
+import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBindingsResponse
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyInput
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyOutput
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
@@ -156,10 +161,20 @@ class ListKeysServiceCommandImpl(
         applyDuring: (ListKeysInput) -> ListKeysInput,
     ): IdkResult<ListKeysResponse, IdkError> {
         val input = applyDuring(args)
+        val criteria = input.bindingCriteria().getOrElse { error -> return Err(error) }
 
         val keyInfos =
             try {
-                kmsService.listKeys(input.providerId).map { it.toRest() }.toTypedArray()
+                kmsService
+                    .listKeysByBinding(
+                        providerId = input.providerId,
+                        bindingScope = criteria.scope,
+                        bindingResourceId = criteria.resourceId,
+                        bound = criteria.bound,
+                    ).map { it.toRest() }
+                    .toTypedArray()
+            } catch (expected: IllegalArgumentException) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = expected.message ?: "Invalid key listing criteria", throwable = expected))
             } catch (expected: Exception) {
                 return Err(
                     IdkError.UNKNOWN_ERROR(
@@ -233,6 +248,7 @@ class ImportKeyServiceCommandImpl(
 class GenerateKeyServiceCommandImpl(
     execution: SessionExecution,
     private val kmsService: KmsRestService,
+    private val registrar: ManagedKeyReferenceRegistrar,
 ) : TypedServiceCommandAdapter<GenerateKeyGlobal, GenerateKeyResponse, IdkError>(
         commandId = GenerateKeyServiceCommand.COMMAND_ID,
         execution = execution,
@@ -250,17 +266,19 @@ class GenerateKeyServiceCommandImpl(
 
         val keyPair =
             try {
-                kmsService.generateKey(
-                    alias = generateRequest.alias,
-                    use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
-                    keyOperations =
-                        generateRequest.keyOperations
-                            ?.map<KeyOperationsRest, KeyOperations> {
-                                KeyOperations.fromValue(it.value)
-                            }?.toTypedArray(),
-                    alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
-                    providerId = generateRequest.providerId,
-                )
+                generateKeyWithBinding(registrar, generateRequest.binding) {
+                    kmsService.generateKey(
+                        alias = generateRequest.alias,
+                        use = generateRequest.use?.let { JwkUse.valueOf(it.value) },
+                        keyOperations =
+                            generateRequest.keyOperations
+                                ?.map<KeyOperationsRest, KeyOperations> {
+                                    KeyOperations.fromValue(it.value)
+                                }?.toTypedArray(),
+                        alg = generateRequest.alg?.let { SignatureAlgorithm.fromValue(it.value) },
+                        providerId = generateRequest.providerId,
+                    )
+                }.getOrElse { error -> return Err(error) }
             } catch (expected: Exception) {
                 return Err(
                     IdkError.UNKNOWN_ERROR(
@@ -375,6 +393,7 @@ class RegisterKeyReferenceServiceCommandImpl(
                 keyVisibility = resolvedKey.keyVisibility,
                 keyEncoding = resolvedKey.keyEncoding,
                 publicKeyJwk = publicKeyJwk,
+                bindings = listOfNotNull(input.binding),
             )
 
         val record = result.getOrElse { error -> return Err(error) }
@@ -391,6 +410,82 @@ class RegisterKeyReferenceServiceCommandImpl(
                 controlMode = record.controlMode,
             ),
         )
+    }
+}
+
+// ========== BindKey Service Command Implementation ==========
+
+/**
+ * LOCAL implementation of [BindKeyServiceCommand].
+ *
+ * POST /keys/{aliasOrKid}/bindings
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ContributesBinding(SessionScope::class, binding = binding<BindKeyServiceCommand>())
+@ExposeImplBinding
+class BindKeyServiceCommandImpl(
+    execution: SessionExecution,
+    private val registrar: ManagedKeyReferenceRegistrar,
+) : TypedServiceCommandAdapter<BindKeyInput, KeyBindingsResponse, IdkError>(
+        commandId = BindKeyServiceCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<BindKeyInput>(),
+        outputTypeToken = typeToken<KeyBindingsResponse>(),
+    ),
+    BindKeyServiceCommand {
+    override val commandId = BindKeyServiceCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: BindKeyInput,
+        applyDuring: (BindKeyInput) -> BindKeyInput,
+    ): IdkResult<KeyBindingsResponse, IdkError> {
+        val input = applyDuring(args)
+        if (input.aliasOrKid.isBlank()) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "aliasOrKid must not be blank"))
+        }
+        val binding = keyBindingOf(input.scope, input.resourceId, input.purpose).getOrElse { error -> return Err(error) }
+        return registrar
+            .addBinding(input.aliasOrKid, input.providerId, binding)
+            .map { it.toKeyBindingsResponse() }
+    }
+}
+
+// ========== UnbindKey Service Command Implementation ==========
+
+/**
+ * LOCAL implementation of [UnbindKeyServiceCommand].
+ *
+ * DELETE /keys/{aliasOrKid}/bindings
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ContributesBinding(SessionScope::class, binding = binding<UnbindKeyServiceCommand>())
+@ExposeImplBinding
+class UnbindKeyServiceCommandImpl(
+    execution: SessionExecution,
+    private val registrar: ManagedKeyReferenceRegistrar,
+) : TypedServiceCommandAdapter<UnbindKeyInput, KeyBindingsResponse, IdkError>(
+        commandId = UnbindKeyServiceCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<UnbindKeyInput>(),
+        outputTypeToken = typeToken<KeyBindingsResponse>(),
+    ),
+    UnbindKeyServiceCommand {
+    override val commandId = UnbindKeyServiceCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: UnbindKeyInput,
+        applyDuring: (UnbindKeyInput) -> UnbindKeyInput,
+    ): IdkResult<KeyBindingsResponse, IdkError> {
+        val input = applyDuring(args)
+        if (input.aliasOrKid.isBlank()) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "aliasOrKid must not be blank"))
+        }
+        val binding = keyBindingOf(input.scope, input.resourceId, input.purpose).getOrElse { error -> return Err(error) }
+        return registrar
+            .removeBinding(input.aliasOrKid, input.providerId, binding)
+            .map { it.toKeyBindingsResponse() }
     }
 }
 

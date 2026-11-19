@@ -39,7 +39,9 @@ import com.sphereon.oauth2.server.authorization.provider.LogoutPageRenderer
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
 import dev.zacsweers.metro.ContributesBinding
+import kotlin.coroutines.cancellation.CancellationException
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
@@ -73,6 +75,7 @@ class HandleEndSessionRequestCommandImpl(
     private val logoutPageRenderer: LogoutPageRenderer,
     private val createLogoutTokenCommand: CreateLogoutTokenCommand,
     private val sendBackChannelLogoutCommand: SendBackChannelLogoutCommand,
+    private val loginSessionListener: LoginSessionListener,
 ) : TypedServiceCommandAdapter<HandleEndSessionRequestArgs, LogoutOutcome, IdkError>(
         commandId = HandleEndSessionRequestCommand.COMMAND_ID,
         execution = execution,
@@ -161,6 +164,8 @@ class HandleEndSessionRequestCommandImpl(
                     "RP-Initiated Logout: failed to revoke OidcLoginSession '$resolvedSessionId': " +
                         revoked.error.message.defaultMessage,
                 )
+            } else if (session != null) {
+                notifyLoginSessionEnded(session.sessionId)
             }
         }
 
@@ -225,6 +230,20 @@ class HandleEndSessionRequestCommandImpl(
                 baseUri
             }
         return FrontChannelLogoutIframe(clientId = client.clientId, iframeUrl = url)
+    }
+
+    /** A listener failure is logged and never fails the logout. */
+    private suspend fun notifyLoginSessionEnded(sessionId: String) {
+        try {
+            loginSessionListener.onLoginSessionEnded(sessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            execution.log.warn(
+                "LoginSessionListener.onLoginSessionEnded failed for login session " +
+                    "'$sessionId': ${failure::class.simpleName}: ${failure.message}",
+            )
+        }
     }
 
     private suspend fun sendBackChannelLogout(

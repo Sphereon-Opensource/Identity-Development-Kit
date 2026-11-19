@@ -40,6 +40,14 @@ import com.sphereon.oauth2.server.authorization.impl.http.effectiveScheme
 import com.sphereon.oauth2.server.authorization.impl.http.loginCsrfCookieValue
 import com.sphereon.oauth2.server.authorization.impl.http.loginCsrfCookiePath
 import com.sphereon.oauth2.server.authorization.impl.http.loginSessionCookieHeader
+import com.sphereon.oauth2.server.authorization.impl.http.OIDC_DEVICE_ID_BYTES
+import com.sphereon.oauth2.server.authorization.impl.http.deviceIdCookieHeader
+import com.sphereon.oauth2.server.authorization.impl.http.deviceIdCookieValue
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
+import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.core.api.random.NextBytesArgs
+import kotlin.coroutines.cancellation.CancellationException
 import com.sphereon.oauth2.server.authorization.impl.http.oauth2ErrorResponse
 import com.sphereon.oauth2.server.authorization.impl.http.parseFormBody
 import com.sphereon.oauth2.server.authorization.impl.http.withSecurityHeaders
@@ -71,7 +79,9 @@ import kotlin.time.Duration.Companion.seconds
  * `session_id` / `return_url` from an `application/x-www-form-urlencoded` body, calls
  * [UserAuthenticationProvider.authenticateUserWithCredentials], and on success mints an
  * [OidcLoginSession] keyed by a CSPRNG-generated id, persists it through [OidcLoginSessionStore],
- * sets the `oidc_login_sid` cookie, and 302-redirects to the supplied `return_url` (typically
+ * reports it to the [LoginSessionListener] together with the browser's `oidc_device_id` (minted
+ * and set as a cookie on the first sign-in from that browser), sets the `oidc_login_sid` cookie,
+ * and 302-redirects to the supplied `return_url` (typically
  * `/authorize/callback?session_id=<original-pending-session>`). On invalid credentials it
  * 302-redirects back to `/login?session_id=...&return_url=...&error=invalid_credentials` so the
  * renderer can display the error without a stack frame leak.
@@ -95,6 +105,7 @@ class LoginSubmitHttpEndpointCommandImpl(
     private val auditEmitter: OAuth2AuditEmitter,
     private val csrfTokenizer: LoginCsrfTokenizer,
     private val baseUrlResolver: OAuth2ServerBaseUrlResolver,
+    private val loginSessionListener: LoginSessionListener,
 ) : HttpEndpointCommandAdapter(
         id = LoginSubmitHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -299,11 +310,32 @@ class LoginSubmitHttpEndpointCommandImpl(
                     "login_session_id" to loginSessionId,
                 ),
         )
+        val presentedDeviceId = request.deviceIdCookieValue()
+        val deviceId = presentedDeviceId ?: mintDeviceId()
+        notifyLoginSessionCreated(
+            session = stored.value,
+            context =
+                LoginSessionContext(
+                    userAgent = request.headerValue("User-Agent"),
+                    // The request model exposes no transport-verified client address, and
+                    // forwarding headers are client-controlled without a trusted-proxy policy.
+                    remoteAddress = null,
+                    deviceId = deviceId,
+                    newDevice = presentedDeviceId == null,
+                    applicationId = applicationId,
+                    credentialReference = authenticatedUser.credentialReference,
+                ),
+        )
         val secure = request.effectiveScheme(configProvider) == "https"
         // The `oidc_login_csrf` cookie is `Path=/login` and gets overwritten on the next
-        // GET /login (which always sets a fresh tab_id), so we don't explicitly scrub it
-        // here — the GenericHttpResponse map carries one Set-Cookie value and we use it
-        // for the longer-lived oidc_login_sid.
+        // GET /login (which always sets a fresh tab_id), so it is not scrubbed here. Cookies
+        // travel as separate Set-Cookie field lines through multiValueHeaders; a comma-folded
+        // single header would change browser semantics.
+        val cookies =
+            buildList {
+                add(loginSessionCookieHeader(loginSessionId, secure))
+                if (presentedDeviceId == null) add(deviceIdCookieHeader(deviceId, secure))
+            }
         return Ok(
             GenericHttpResponse(
                 statusCode = 302,
@@ -311,12 +343,43 @@ class LoginSubmitHttpEndpointCommandImpl(
                     mapOf(
                         "Location" to returnUrl,
                         "Cache-Control" to "no-store",
-                        "Set-Cookie" to loginSessionCookieHeader(loginSessionId, secure),
                     ),
                 body = "",
+                multiValueHeaders = mapOf("Set-Cookie" to cookies),
             ).withSecurityHeaders(ResponseCategory.REST),
         )
     }
+
+    private suspend fun mintDeviceId(): String {
+        val bytes = secureRandom.nextBytes(NextBytesArgs(length = OIDC_DEVICE_ID_BYTES))
+        if (!bytes.isOk) {
+            error("Device id generation failed: ${bytes.error.message.defaultMessage}")
+        }
+        return bytes.value.bytes.encodeToBase64Url()
+    }
+
+    /** A listener failure is logged and never fails the sign-in. */
+    private suspend fun notifyLoginSessionCreated(
+        session: OidcLoginSession,
+        context: LoginSessionContext,
+    ) {
+        try {
+            loginSessionListener.onLoginSessionCreated(session, context)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            execution.log.warn(
+                "LoginSessionListener.onLoginSessionCreated failed for login session " +
+                    "'${session.sessionId}': ${failure::class.simpleName}: ${failure.message}",
+            )
+        }
+    }
+
+    private fun GenericHttpRequest.headerValue(name: String): String? =
+        headers.entries
+            .firstOrNull { it.key.equals(name, ignoreCase = true) }
+            ?.value
+            ?.takeIf(String::isNotBlank)
 
     private fun credentialsFromForm(
         form: Map<String, List<String>>,

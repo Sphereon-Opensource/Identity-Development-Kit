@@ -386,6 +386,46 @@ components:
         - externally_managed
       example: externally_managed
 
+    KeyBindingScope:
+      type: string
+      description: >-
+        The protocol role a key is bound to. A key bound to `openid_federation` is a Federation
+        Entity Key: it signs federation statements only and carries no other binding.
+      enum:
+        - authorization_server
+        - credential_issuer
+        - verifier
+        - wallet
+        - openid_federation
+      example: credential_issuer
+
+    KeyBinding:
+      type: object
+      description: >-
+        Binds a key to a protocol role and, when known, to the resource that owns it. Bindings are
+        optional: a key without any binding is a general tenant key. A binding says what a key is
+        used for. It does not change where the key lives, who controls its lifecycle or what
+        deleting it does.
+      required:
+        - scope
+      properties:
+        scope:
+          $ref: '#/components/schemas/KeyBindingScope'
+        resourceId:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: >-
+            The owning resource within the scope: the authorization server, issuer, verifier, wallet
+            unit or federation entity identifier. Omit to bind the key to the scope as a whole.
+          example: "issuer-main"
+        purpose:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: What the key does for that resource. Set by the path that created the key.
+          example: "issuer-metadata-signing"
+
     CertificateReferenceKind:
       type: string
       description: Kind of certificate reference registered in the tenant's KMS.
@@ -655,6 +695,12 @@ components:
           $ref: '#/components/schemas/KeyType'
         keyEncoding:
           $ref: '#/components/schemas/KeyEncoding'
+        bindings:
+          type: array
+          description: >-
+            The protocol roles this key is bound to. Empty or absent for a general tenant key.
+          items:
+            $ref: '#/components/schemas/KeyBinding'
         opts:
           type: object
           description: Additional configuration options as key-value pairs.

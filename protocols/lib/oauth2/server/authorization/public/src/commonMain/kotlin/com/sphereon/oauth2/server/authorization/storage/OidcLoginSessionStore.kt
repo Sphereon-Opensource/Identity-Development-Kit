@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.server.authorization.storage
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
@@ -121,6 +122,16 @@ interface OidcLoginSessionStore {
      * administrative kill-all paths. Idempotent.
      */
     suspend fun revokeAllForUser(sub: String): IdkResult<Unit, OidcLoginSessionStoreError>
+
+    /**
+     * Active (unexpired) sessions whose [OidcLoginSession.sub] matches, for administrative paths
+     * that end a single session of a user without holding its cookie. A store that cannot list
+     * fails with [OidcLoginSessionStoreError.StorageFailure] rather than reporting no sessions.
+     */
+    suspend fun findAllForUser(sub: String): IdkResult<List<OidcLoginSession>, OidcLoginSessionStoreError> =
+        Err(
+            OidcLoginSessionStoreError.StorageFailure("This login session store cannot list the sessions of a user"),
+        )
 }
 
 /**

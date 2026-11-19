@@ -57,5 +57,12 @@ interface AttestationCatalogStore {
         schemaId: String,
     ): IdkResult<Boolean, IdkError>
 
+    /**
+     * The ids of the tenant's catalogs that hold at least one type and whose every type has provenance
+     * [com.sphereon.catalog.model.CatalogSchemaProvenance.IMPORTED]. Answered from the type records' provenance
+     * alone: no schema body or document is loaded.
+     */
+    suspend fun listImportedCatalogIds(tenantId: String): IdkResult<Set<String>, IdkError>
+
     suspend fun listPublishedVerificationSchemas(tenantId: String): IdkResult<List<AttestationSchemaRecord>, IdkError>
 }

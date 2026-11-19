@@ -211,6 +211,18 @@ class SelectingKeyReferenceStore(
         filter: ManagedKeyReferenceFilter?,
     ): IdkResult<List<KeyReferenceRecord>, IdkError> = delegate.findAll(tenantId, filter)
 
+    override suspend fun addBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: com.sphereon.crypto.core.KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> = delegate.addBinding(tenantId, keyReferenceId, binding)
+
+    override suspend fun removeBinding(
+        tenantId: String,
+        keyReferenceId: String,
+        binding: com.sphereon.crypto.core.KeyBinding,
+    ): IdkResult<KeyReferenceRecord, IdkError> = delegate.removeBinding(tenantId, keyReferenceId, binding)
+
     override suspend fun delete(
         tenantId: String,
         alias: String,

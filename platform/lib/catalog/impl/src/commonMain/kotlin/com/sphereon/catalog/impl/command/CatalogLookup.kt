@@ -10,6 +10,7 @@ package com.sphereon.catalog.impl.command
 import com.sphereon.catalog.impl.FormatDocumentValidator
 import com.sphereon.catalog.model.AttestationCatalog
 import com.sphereon.catalog.model.AttestationCatalogStatus
+import com.sphereon.catalog.model.AttestationFormatIdentifier
 import com.sphereon.catalog.model.AttestationSchemaDocument
 import com.sphereon.catalog.model.AttestationSchemaRecord
 import com.sphereon.catalog.model.CatalogDocumentKind
@@ -22,8 +23,10 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 internal suspend fun AttestationCatalogStore.requireCatalog(
     tenantId: String,
@@ -130,6 +133,52 @@ internal fun absoluteVctSchemaUris(
 }
 
 /** [supplied] documents replace the stored document of the same kind and format; the rest are kept. */
+/** The documents of a link and the schema URIs added for its W3C formats. */
+internal class W3cTypeDefinitions(
+    val documents: List<AttestationSchemaDocument>,
+    val schemaURIs: List<SchemaUriRef>,
+)
+
+/**
+ * Completes a link for its W3C VCDM formats (1.1 and 2.0). The type of such a credential is its OpenID4VCI
+ * `credential_definition` (`@context` and `type`), which is stored as the FORMAT document of the format.
+ *
+ * For every W3C format in [formats] without a FORMAT document in [documents], [credentialDefinition] (the definition of
+ * the linked type, a JSON object) becomes that document. A W3C format that then has a document but no entry in
+ * [namedUris] gets the schema URI [hostedFormatUri] returns, the URL the catalog serves the definition under.
+ */
+internal fun w3cTypeDefinitions(
+    formats: List<String>,
+    namedUris: List<SchemaUriRef>,
+    documents: List<AttestationSchemaDocument>,
+    credentialDefinition: String?,
+    hostedFormatUri: (String) -> String,
+): W3cTypeDefinitions {
+    val w3cFormats = formats.filter { AttestationFormatIdentifier.isW3c(it) }.distinct()
+    val definition =
+        credentialDefinition
+            ?.let { runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull() }
+    val added =
+        w3cFormats.mapNotNull { format ->
+            if (definition == null) return@mapNotNull null
+            if (documents.any { it.kind == CatalogDocumentKind.FORMAT && it.formatIdentifier == format }) return@mapNotNull null
+            AttestationSchemaDocument(
+                kind = CatalogDocumentKind.FORMAT,
+                formatIdentifier = format,
+                mediaType = "application/json",
+                bytes = JsonObject(mapOf("credential_definition" to definition)).toString().encodeToByteArray(),
+            )
+        }
+    val all = documents + added
+    val uris =
+        w3cFormats.mapNotNull { format ->
+            if (namedUris.any { it.formatIdentifier == format }) return@mapNotNull null
+            if (all.none { it.kind == CatalogDocumentKind.FORMAT && it.formatIdentifier == format }) return@mapNotNull null
+            SchemaUriRef(format, hostedFormatUri(format))
+        }
+    return W3cTypeDefinitions(all, uris)
+}
+
 internal fun mergeDocuments(
     current: List<AttestationSchemaDocument>,
     supplied: List<AttestationSchemaDocument>,

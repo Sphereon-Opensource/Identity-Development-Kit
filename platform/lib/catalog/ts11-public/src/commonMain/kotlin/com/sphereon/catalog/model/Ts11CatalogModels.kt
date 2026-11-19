@@ -45,15 +45,19 @@ enum class AttestationLevelOfSurety {
 enum class AttestationBindingType { claim, key, biometric, none }
 
 /**
- * The format identifiers the TS11 attestation catalogue data model enumerates. They are the OpenID4VCI 1.0 identifiers,
- * so the W3C ones are bound to VCDM 1.1: [JWT_VC_JSON], [JWT_VC_JSON_LD] and [LDP_VC]. The VCDM 2.0 identifiers
- * (`vc`, `vc+jwt`, `vc+cose`) are not part of the TS11 schema and are deliberately not listed here; adding them is a
- * change to that schema, not to this enum.
+ * The credential formats a catalogue lists. The first five are the identifiers the TS11 attestation catalogue data
+ * model enumerates; they are the OpenID4VCI 1.0 identifiers, so its W3C ones are bound to VCDM 1.1: [JWT_VC_JSON],
+ * [JWT_VC_JSON_LD] and [LDP_VC]. A catalogue also lists W3C VCDM 2.0 credentials, which TS11 does not enumerate. They
+ * carry the media-type identifiers OpenID4VCI recommends for new profiles: [VC] (Data Integrity), [VC_JWT],
+ * [VC_SD_JWT] and [VC_COSE]. `vc+sd-jwt` is a VCDM 2.0 document secured with SD-JWT and is not `dc+sd-jwt`.
  */
 @JsExportCompat
 @Serializable
 enum class AttestationFormatIdentifier {
-    DC_SD_JWT, MSO_MDOC, JWT_VC_JSON, JWT_VC_JSON_LD, LDP_VC;
+    DC_SD_JWT, MSO_MDOC, JWT_VC_JSON, JWT_VC_JSON_LD, LDP_VC, VC, VC_JWT, VC_SD_JWT, VC_COSE;
+
+    /** A W3C Verifiable Credentials Data Model format (1.1 or 2.0), whose type is an OpenID4VCI `credential_definition`. */
+    val isW3c: Boolean get() = this != DC_SD_JWT && this != MSO_MDOC
 
     fun toWire(): String = when (this) {
         DC_SD_JWT -> "dc+sd-jwt"
@@ -61,10 +65,17 @@ enum class AttestationFormatIdentifier {
         JWT_VC_JSON -> "jwt_vc_json"
         JWT_VC_JSON_LD -> "jwt_vc_json-ld"
         LDP_VC -> "ldp_vc"
+        VC -> "vc"
+        VC_JWT -> "vc+jwt"
+        VC_SD_JWT -> "vc+sd-jwt"
+        VC_COSE -> "vc+cose"
     }
 
     companion object {
         fun fromWire(value: String): AttestationFormatIdentifier? = entries.firstOrNull { it.toWire() == value }
+
+        /** Whether [value] names a W3C VCDM format (1.1 or 2.0). */
+        fun isW3c(value: String): Boolean = fromWire(value)?.isW3c == true
     }
 }
 

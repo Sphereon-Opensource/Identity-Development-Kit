@@ -97,7 +97,9 @@ class GenerateKeyCommandImpl(
             // Repeating the write under the provider id the returned key reports is what produced a
             // second row for one key whenever that provider answers to more than one id.
             if (!provider.maintainsKeyReferenceIndex) {
-                indexGeneratedKey(keyPair, appliedArgs.walletUnitId)
+                indexGeneratedKey(keyPair, appliedArgs.walletUnitId, appliedArgs.binding)
+            } else {
+                appliedArgs.binding?.let { bindSelfIndexedKey(keyPair, it) }
             }
             GenerateKeyResult(
                 keyPair = keyPair,
@@ -109,6 +111,7 @@ class GenerateKeyCommandImpl(
                         signatureAlgorithm = appliedArgs.alg,
                         keyVisibility = appliedArgs.keyVisibility,
                         walletUnitId = appliedArgs.walletUnitId,
+                        bindings = listOfNotNull(appliedArgs.binding),
                     ),
             ).asOkResult()
         } catch (expected: Exception) {
@@ -119,10 +122,43 @@ class GenerateKeyCommandImpl(
 
     override suspend fun supports(args: Any): Boolean = args is GenerateKeyArgs
 
+    /**
+     * A provider that writes its own index row does not know the binding, so it is added to that
+     * row afterwards. The row can live under the provider's internal address, so the alias is tried
+     * with the reported provider id first and then on its own. A key whose binding could not be
+     * recorded stays a general tenant key, which is the narrower visibility.
+     */
+    private suspend fun bindSelfIndexedKey(
+        keyPair: com.sphereon.crypto.core.generic.ManagedKeyPair,
+        binding: com.sphereon.crypto.core.KeyBinding,
+    ) {
+        if (!keyReferenceStore.isAvailable) {
+            return
+        }
+        try {
+            val tenantId = execution.sessionContext.context.tenant.tenantId
+            val alias = keyPair.alias ?: return
+            val reference =
+                keyReferenceStore.findByAlias(tenantId, alias, keyPair.providerId).getOrElse { null }
+                    ?: keyReferenceStore.findByAlias(tenantId, alias, null).getOrElse { null }
+            if (reference == null) {
+                log.warn("Generated key '$alias' has no reference row to bind to ${binding.scope.value}")
+                return
+            }
+            val bound = keyReferenceStore.addBinding(tenantId, reference.id, binding)
+            if (bound.isErr) {
+                log.warn("Failed to bind generated key '$alias' to ${binding.scope.value}: ${bound.error.code}")
+            }
+        } catch (expected: Exception) {
+            log.warn("Failed to bind generated key to ${binding.scope.value}: ${expected.message}")
+        }
+    }
+
     /** Index the generated key in the reference store. Silently skips if persistence is unavailable. */
     private suspend fun indexGeneratedKey(
         keyPair: com.sphereon.crypto.core.generic.ManagedKeyPair,
         walletUnitId: String?,
+        binding: com.sphereon.crypto.core.KeyBinding?,
     ) {
         if (!keyReferenceStore.isAvailable) {
             return
@@ -134,6 +170,7 @@ class GenerateKeyCommandImpl(
                     managedKeyInfo,
                     tenantId = execution.sessionContext.context.tenant.tenantId,
                     walletUnitId = walletUnitId,
+                    bindings = listOfNotNull(binding),
                 )
             keyReferenceStore.upsert(record)
         } catch (expected: Exception) {

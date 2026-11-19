@@ -17,6 +17,12 @@ data class LinkedTypeSnapshot(
     val doctype: String? = null,
     val schemaURIs: List<SchemaUriRef> = emptyList(),
     val documents: List<AttestationSchemaDocument> = emptyList(),
+    /**
+     * For a W3C VCDM type (1.1 or 2.0): its OpenID4VCI `credential_definition` as a JSON object (`@context` and
+     * `type`). The linked type does not fix the wire format; the link names the formats and the catalog stores this
+     * definition as the format document of each of them.
+     */
+    val credentialDefinition: String? = null,
 )
 
 interface CatalogLinkedTypeSource {

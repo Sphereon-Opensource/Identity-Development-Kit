@@ -7,6 +7,7 @@
 
 package com.sphereon.catalog.impl
 
+import com.sphereon.catalog.model.AttestationFormatIdentifier
 import com.sphereon.catalog.model.AttestationSchemaDocument
 import com.sphereon.catalog.model.CatalogDocumentKind
 import com.sphereon.core.api.Err
@@ -16,6 +17,7 @@ import com.sphereon.core.api.error.IdkError
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -63,6 +65,20 @@ object FormatDocumentValidator {
 
     fun isJsonObject(bytes: ByteArray): Boolean = parseObject(bytes) != null
 
+    /**
+     * The `type` values of the OpenID4VCI `credential_definition` a W3C format document carries, in document order.
+     * Empty when the document has no such definition.
+     */
+    fun credentialDefinitionTypes(bytes: ByteArray): List<String> =
+        runCatching {
+            parseObject(bytes)
+                ?.get("credential_definition")
+                ?.jsonObject
+                ?.get("type")
+                ?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        }.getOrNull().orEmpty()
+
     fun validate(
         formatIdentifier: String,
         bytes: ByteArray,
@@ -92,8 +108,10 @@ object FormatDocumentValidator {
                 }
             }
 
-            // The TS11 W3C identifiers are the OpenID4VCI 1.0 ones, bound to VCDM 1.1. VCDM 2.0 (`vc`, `vc+jwt`) is not a TS11 format.
-            "jwt_vc_json", "jwt_vc_json-ld", "ldp_vc" -> {
+            // W3C VCDM 1.1 (the TS11 identifiers) and VCDM 2.0. A type linked here carries its OpenID4VCI
+            // `credential_definition` (see [validateW3cTypeDefinition]); a catalogue imported from another party may
+            // publish a different JSON document for the format, so any JSON object is accepted for listing.
+            "jwt_vc_json", "jwt_vc_json-ld", "ldp_vc", "vc", "vc+jwt", "vc+sd-jwt", "vc+cose" -> {
                 if (isJsonObject(bytes)) {
                     Ok(Unit)
                 } else {
@@ -109,6 +127,25 @@ object FormatDocumentValidator {
                 Ok(Unit)
             }
         }
+
+    /**
+     * A W3C VCDM type linked in this catalog is identified by its OpenID4VCI `credential_definition`: the format
+     * document of every W3C format among [documents] must carry one with at least one `type`.
+     */
+    fun validateW3cTypeDefinitions(documents: List<AttestationSchemaDocument>): IdkResult<Unit, IdkError> {
+        documents
+            .filter { it.kind == CatalogDocumentKind.FORMAT && AttestationFormatIdentifier.isW3c(it.formatIdentifier.orEmpty()) }
+            .forEach { document ->
+                if (credentialDefinitionTypes(document.bytes).isEmpty()) {
+                    return Err(
+                        IdkError.ILLEGAL_ARGUMENT_ERROR(
+                            message = "${document.formatIdentifier} format document must carry a credential_definition with a type array",
+                        ),
+                    )
+                }
+            }
+        return Ok(Unit)
+    }
 
     fun validateListedFormats(
         supportedFormats: List<String>,

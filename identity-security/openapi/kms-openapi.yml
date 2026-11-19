@@ -1264,6 +1264,10 @@ paths:
         Only metadata is returned (alias, kid, algorithm, type); private key material is
         never included. Pass the optional `providerId` query parameter to restrict the
         listing to a single provider. Results are scoped to the calling tenant only.
+        Each key lists its `bindings`. Pass `bindingScope` to keep only the keys of one
+        protocol role, add `bindingResourceId` to keep only the keys of one owning resource,
+        or pass `bound=false` to keep only general tenant keys. The filter is applied by the
+        server, so a caller that passes a scope never receives a key outside it.
       operationId: listKeys
       parameters:
         - name: providerId
@@ -1273,6 +1277,28 @@ paths:
             type: string
           description: Optional provider ID to filter keys by provider.
           example: "testsoftware"
+        - name: bindingScope
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/KeyBindingScope'
+          description: Keep only keys bound to this protocol role.
+        - name: bindingResourceId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Keep only keys bound to this owning resource. Requires `bindingScope`; without it the
+            request is rejected.
+          example: "issuer-main"
+        - name: bound
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: >-
+            `false` keeps only general tenant keys (no binding), `true` only bound keys.
       responses:
         '200':
           description: A list of all managed keys
@@ -1289,6 +1315,12 @@ paths:
                     keyVisibility: "PUBLIC"
                     keyEncoding: "JOSE"
                     keyType: "EC"
+                    bindings:
+                      - scope: credential_issuer
+                        resourceId: "issuer-main"
+                        purpose: "issuer-metadata-signing"
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '500':
           $ref: '#/components/responses/InternalServerError'
     post:
@@ -1489,6 +1521,96 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /keys/{aliasOrKid}/bindings:
+    parameters:
+      - $ref: '#/components/parameters/AliasOrKid'
+      - name: providerId
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Optional provider ID to restrict the lookup to a single provider.
+        example: "testsoftware"
+    post:
+      tags: [ KMS ]
+      summary: Bind a key to a protocol role
+      description: >
+        Binds the key identified by `aliasOrKid` to a protocol role and, optionally, to the
+        resource that owns it. Binding is optional and additive: a key may carry several
+        bindings, and adding one it already has changes nothing and returns 200. A key bound to
+        `openid_federation` is the exception. It carries exactly one binding, so binding it to
+        anything else, or binding a key that already has a binding to `openid_federation`,
+        returns 409. Binding never changes the key material, the provider resource or the
+        ownership of the key.
+      operationId: bindKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeyBinding'
+            example:
+              scope: verifier
+              resourceId: "verifier-main"
+              purpose: "request-object-signing"
+      responses:
+        '200':
+          description: The key with its bindings after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyBindingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [ KMS ]
+      summary: Remove a binding from a key
+      description: >
+        Removes one binding from the key identified by `aliasOrKid`. The binding is named by the
+        `scope`, `resourceId` and `purpose` query parameters, which must match the binding
+        exactly. Removing a binding the key does not have changes nothing and returns 200. The key
+        itself, its material and its provider resource are never deleted by this operation; a key
+        left without bindings is a general tenant key again.
+      operationId: unbindKey
+      parameters:
+        - name: scope
+          in: query
+          required: true
+          schema:
+            $ref: '#/components/schemas/KeyBindingScope'
+          description: The protocol role of the binding to remove.
+        - name: resourceId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: The owning resource of the binding to remove, when it has one.
+        - name: purpose
+          in: query
+          required: false
+          schema:
+            type: string
+          description: The purpose of the binding to remove, when it has one.
+      responses:
+        '200':
+          description: The key with its bindings after the change
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeyBindingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -3676,6 +3798,12 @@ components:
             $ref: '#/components/schemas/KeyOperations'
         alg:
           $ref: '#/components/schemas/SignatureAlgorithm'
+        binding:
+          allOf:
+            - $ref: '#/components/schemas/KeyBinding'
+          description: >-
+            Optional binding of the new key to the protocol role and resource it is generated
+            for. Without it the key is a general tenant key.
 
     JoseKeyPair:
       $ref: './kms-components.yml#/components/schemas/JoseKeyPair'
@@ -3693,6 +3821,34 @@ components:
       $ref: './kms-components.yml#/components/schemas/Origin'
     ResourceControlMode:
       $ref: './kms-components.yml#/components/schemas/ResourceControlMode'
+    KeyBindingScope:
+      $ref: './kms-components.yml#/components/schemas/KeyBindingScope'
+    KeyBinding:
+      $ref: './kms-components.yml#/components/schemas/KeyBinding'
+    KeyBindingsResponse:
+      description: A key reference with the bindings it carries.
+      type: object
+      required:
+        - alias
+        - providerId
+        - bindings
+      properties:
+        alias:
+          type: string
+          description: The alias of the key.
+          example: "my-signing-key"
+        providerId:
+          type: string
+          description: The provider that holds the key.
+          example: "testsoftware"
+        kid:
+          type: string
+          description: The key identifier, when known.
+        bindings:
+          type: array
+          description: The bindings of the key after the change. Empty for a general tenant key.
+          items:
+            $ref: '#/components/schemas/KeyBinding'
     CertificateReferenceKind:
       $ref: './kms-components.yml#/components/schemas/CertificateReferenceKind'
     CertificateReferenceSource:
@@ -3794,6 +3950,12 @@ components:
           type: string
           description: Optional kid for the key.
           example: "did:example:123#key-1"
+        binding:
+          allOf:
+            - $ref: '#/components/schemas/KeyBinding'
+          description: >-
+            Optional binding of the registered key to the protocol role it is registered for.
+            Without it the key is registered as a general tenant key.
 
     RegisterKeyReferenceResponse:
       description: Response body for a registered key reference.

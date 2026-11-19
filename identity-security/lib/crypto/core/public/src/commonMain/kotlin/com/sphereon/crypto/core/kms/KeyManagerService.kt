@@ -373,6 +373,7 @@ interface KeyManagerService :
      * @param alg The signature algorithm to use
      * @param keyVisibility The visibility of the key
      * @param walletUnitId Optional authoritative wallet secure-component owner binding
+     * @param binding Optional binding of the new key to the protocol role and resource it is created for
      * @return IdkResult containing GenerateKeyResult or IdkError
      */
 
@@ -384,6 +385,7 @@ interface KeyManagerService :
         alg: SignatureAlgorithm? = null,
         keyVisibility: KeyVisibility? = KeyVisibility.PUBLIC,
         walletUnitId: String? = null,
+        binding: com.sphereon.crypto.core.KeyBinding? = null,
     ): IdkResult<GenerateKeyResult, IdkError>
 
     /**

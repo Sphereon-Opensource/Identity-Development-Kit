@@ -428,6 +428,7 @@ class TestKmsMock : KeyManagerService {
         alg: SignatureAlgorithm?,
         keyVisibility: KeyVisibility?,
         walletUnitId: String?,
+        binding: com.sphereon.crypto.core.KeyBinding?,
     ): IdkResult<GenerateKeyResult, IdkError> = Ok(GenerateKeyResult(generateKey(providerId, alias, use, keyOperations, alg, keyVisibility)))
 
     override suspend fun listKeysResult(providerId: String?): IdkResult<ListKeysResult, IdkError> {

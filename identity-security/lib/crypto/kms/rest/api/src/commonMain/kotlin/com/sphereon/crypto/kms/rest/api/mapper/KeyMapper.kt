@@ -19,6 +19,8 @@ package com.sphereon.crypto.kms.rest.api.mapper
 
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.core.api.model.Origin
+import com.sphereon.crypto.core.KeyBinding
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.KeyEncoding
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
@@ -62,6 +64,8 @@ import com.sphereon.crypto.kms.rest.api.generated.models.JoseKeyPair as JoseKeyP
 import com.sphereon.crypto.kms.rest.api.generated.models.Jwk as JwkRest
 import com.sphereon.crypto.kms.rest.api.generated.models.JwkKeyType as JwkKeyTypeRest
 import com.sphereon.crypto.kms.rest.api.generated.models.JwkUse as JwkUseRest
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBinding as KeyBindingRest
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyBindingScope as KeyBindingScopeRest
 import com.sphereon.crypto.kms.rest.api.generated.models.KeyEncoding as KeyEncodingRest
 import com.sphereon.crypto.kms.rest.api.generated.models.KeyInfo as KeyInfoRest
 import com.sphereon.crypto.kms.rest.api.generated.models.KeyOperations as KeyOperationsRest
@@ -103,6 +107,32 @@ fun ResourceControlMode.toRest(): ResourceControlModeRest =
 
 fun ResourceControlModeRest.toSdk(): ResourceControlMode =
     ResourceControlMode.valueOf(value.uppercase())
+
+fun KeyBindingScope.toRest(): KeyBindingScopeRest =
+    KeyBindingScopeRest.decode(value)
+        ?: error("Unknown key binding scope: $value")
+
+fun KeyBindingScopeRest.toSdk(): KeyBindingScope = KeyBindingScope.fromValue(value)
+
+fun KeyBinding.toRest(): KeyBindingRest =
+    KeyBindingRest(
+        scope = scope.toRest(),
+        resourceId = resourceId,
+        purpose = purpose,
+    )
+
+/**
+ * Maps a wire binding to the SDK model. A blank `resourceId` or `purpose` is rejected with an
+ * [IllegalArgumentException], which callers report as an illegal argument.
+ */
+fun KeyBindingRest.toSdk(): KeyBinding =
+    KeyBinding(
+        scope = scope.toSdk(),
+        resourceId = resourceId,
+        purpose = purpose,
+    )
+
+fun List<KeyBinding>.toRest(): Array<KeyBindingRest> = map { it.toRest() }.toTypedArray()
 
 fun JwkType.toRest(): JwkRest =
     JwkRest(
@@ -270,6 +300,7 @@ fun ManagedKeyInfoType<*>.toRest(reference: ManagedKeyReference?): ManagedKeyInf
         controlMode = reference?.takeIf { it.origin != null }?.controlMode?.toRest(),
         keyType = this.keyType?.let { KeyTypeRest.valueOf(it.jose.value.uppercase()) },
         keyEncoding = this.keyEncoding?.let { KeyEncodingRest.valueOf(it.name.uppercase()) },
+        bindings = reference?.bindings?.toRest(),
         opts = this.opts,
     )
 
@@ -362,6 +393,7 @@ fun ManagedKeyReference.toRest(): KeyInfoRest =
         controlMode = controlMode.toRest(),
         keyType = keyType?.let { KeyTypeRest.valueOf(it.jose.value.uppercase()) },
         keyEncoding = keyEncoding?.let { KeyEncodingRest.valueOf(it.name.uppercase()) },
+        bindings = bindings.toRest(),
         opts = null,
     )
 
@@ -411,6 +443,7 @@ fun ListKeysResponseRest.toSdkReferences(): Array<ManagedKeyReference> =
                     keyInfo.keyEncoding
                         ?.let { runCatching { KeyEncoding.valueOf(it.value.uppercase()) }.getOrNull() },
                 controlMode = keyInfo.controlMode?.toSdk() ?: ResourceControlMode.PLATFORM_MANAGED,
+                bindings = keyInfo.bindings?.map { it.toSdk() }.orEmpty(),
             )
         }.toTypedArray()
 

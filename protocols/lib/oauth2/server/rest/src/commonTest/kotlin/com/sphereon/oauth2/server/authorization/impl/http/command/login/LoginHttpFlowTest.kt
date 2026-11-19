@@ -62,6 +62,9 @@ import com.sphereon.oauth2.server.authorization.routing.AuthenticationRoute
 import com.sphereon.oauth2.server.authorization.routing.AuthenticationRouteDecision
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
+import com.sphereon.oauth2.server.authorization.impl.storage.NoOpLoginSessionListener
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
+import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
 import dev.zacsweers.metro.Provider
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStoreError
@@ -170,6 +173,7 @@ class LoginHttpFlowTest {
         seedPendingSession: Boolean = true,
         applicationId: String? = "app-1",
         baseUrlResolver: OAuth2ServerBaseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
+        loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
     ): Pair<LoginSubmitHttpEndpointCommandImpl, InMemoryLoginSessionStore> {
         val pendingStore = InMemoryPendingAuthorizationSessionStore()
         if (seedPendingSession) {
@@ -188,6 +192,7 @@ class LoginHttpFlowTest {
                 auditEmitter = auditEmitter,
                 csrfTokenizer = csrfTokenizer,
                 baseUrlResolver = baseUrlResolver,
+                loginSessionListener = loginSessionListener,
             )
         return command to store
     }
@@ -387,7 +392,7 @@ class LoginHttpFlowTest {
             val location = r.headers["Location"]
             assertNotNull(location)
             assertTrue(location.contains("/authorize/callback"), "Must redirect to authorization callback")
-            val cookie = r.headers["Set-Cookie"]
+            val cookie = r.multiValueHeaders["Set-Cookie"]?.firstOrNull { it.startsWith("oidc_login_sid=") }
             assertNotNull(cookie)
             assertTrue(cookie.contains("oidc_login_sid=login-sid-1"), "Cookie must carry the new session id")
             assertTrue(cookie.contains("HttpOnly"), "Cookie must be HttpOnly")
@@ -494,7 +499,7 @@ class LoginHttpFlowTest {
             assertTrue(response.isOk)
             val r = response.value
             assertEquals(302, r.statusCode)
-            assertTrue(r.headers["Set-Cookie"]?.contains("oidc_login_sid=login-sid-1") == true)
+            assertTrue(r.multiValueHeaders["Set-Cookie"].orEmpty().any { it.startsWith("oidc_login_sid=login-sid-1") })
             val stored = store.loaded("login-sid-1")
             assertNotNull(stored, "OidcLoginSession must be persisted")
             assertEquals("alice", stored.sub)
@@ -502,6 +507,142 @@ class LoginHttpFlowTest {
             assertEquals(AuthAssuranceLevel.AAL2.acr, stored.acr)
             assertEquals(listOf(Amr.WEBAUTHN), stored.amr)
         }
+
+    private fun submitRequest(
+        body: String,
+        cookie: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): GenericHttpRequest =
+        GenericHttpRequest(
+            method = "POST",
+            path = "/login",
+            headers =
+                mapOf(
+                    "Content-Type" to "application/x-www-form-urlencoded",
+                    "Cookie" to cookie,
+                    "X-Forwarded-Proto" to "https",
+                ) + extraHeaders,
+            bodySupplier = { body },
+        )
+
+    @Test
+    fun firstSignInSetsSessionAndDeviceCookiesAsSeparateValues() =
+        runTest {
+            val listener = RecordingLoginSessionListener()
+            val (command, store) = newSubmitCommand(loginSessionListener = listener)
+            val (body, csrfCookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val response = command.execute(submitRequest(body, csrfCookie, mapOf("User-Agent" to "TestBrowser/1.0")))
+
+            assertTrue(response.isOk)
+            val r = response.value
+            assertEquals(302, r.statusCode)
+            assertNull(r.headers["Set-Cookie"], "Cookies must not be folded into the single-value header map")
+            val cookies = r.multiValueHeaders["Set-Cookie"]
+            assertNotNull(cookies)
+            assertEquals(2, cookies.size, "Session and device cookies must be two separate Set-Cookie values")
+            assertEquals("oidc_login_sid=login-sid-1; Path=/; HttpOnly; SameSite=Lax; Secure", cookies[0])
+            // FixedSecureRandom yields zero bytes: 16 zero bytes encode to 22 'A' characters.
+            assertEquals(
+                "oidc_device_id=$ZERO_DEVICE_ID; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=34560000",
+                cookies[1],
+            )
+
+            val created = listener.created.single()
+            assertEquals(store.loaded("login-sid-1"), created.first)
+            assertEquals("alice", created.first.sub)
+            val context = created.second
+            assertEquals("TestBrowser/1.0", context.userAgent)
+            assertNull(context.remoteAddress)
+            assertEquals(ZERO_DEVICE_ID, context.deviceId)
+            assertTrue(context.newDevice)
+            assertEquals("app-1", context.applicationId)
+            assertNull(context.credentialReference)
+        }
+
+    @Test
+    fun knownDeviceCookieIsReusedAndNotSetAgain() =
+        runTest {
+            val listener = RecordingLoginSessionListener()
+            val (command, _) = newSubmitCommand(loginSessionListener = listener)
+            val (body, csrfCookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val knownDevice = "Dev1Dev1Dev1Dev1Dev1A_"
+            val response = command.execute(submitRequest(body, "$csrfCookie; oidc_device_id=$knownDevice"))
+
+            assertTrue(response.isOk)
+            val cookies = response.value.multiValueHeaders["Set-Cookie"].orEmpty()
+            assertEquals(1, cookies.size, "A valid device cookie must not be set again")
+            assertTrue(cookies.single().startsWith("oidc_login_sid=login-sid-1"))
+            val context = listener.created.single().second
+            assertEquals(knownDevice, context.deviceId)
+            assertEquals(false, context.newDevice)
+        }
+
+    @Test
+    fun malformedDeviceCookieIsReplacedByANewDevice() =
+        runTest {
+            val listener = RecordingLoginSessionListener()
+            val (command, _) = newSubmitCommand(loginSessionListener = listener)
+            val (body, csrfCookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val response = command.execute(submitRequest(body, "$csrfCookie; oidc_device_id=not*a*device*id"))
+
+            assertTrue(response.isOk)
+            val cookies = response.value.multiValueHeaders["Set-Cookie"].orEmpty()
+            assertEquals(2, cookies.size)
+            assertTrue(cookies[1].startsWith("oidc_device_id=$ZERO_DEVICE_ID;"))
+            val context = listener.created.single().second
+            assertEquals(ZERO_DEVICE_ID, context.deviceId)
+            assertTrue(context.newDevice)
+        }
+
+    @Test
+    fun throwingLoginSessionListenerDoesNotBreakSignIn() =
+        runTest {
+            val listener = RecordingLoginSessionListener(failure = IllegalStateException("listener down"))
+            val (command, store) = newSubmitCommand(loginSessionListener = listener)
+            val (body, csrfCookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val response = command.execute(submitRequest(body, csrfCookie))
+
+            assertTrue(response.isOk)
+            assertEquals(302, response.value.statusCode)
+            assertEquals(2, response.value.multiValueHeaders["Set-Cookie"].orEmpty().size)
+            assertNotNull(store.loaded("login-sid-1"), "The session must stay persisted when the listener fails")
+            assertEquals(1, listener.created.size)
+        }
+
+    @Test
+    fun webAuthnSignInReportsProviderCredentialReference() =
+        runTest {
+            val listener = RecordingLoginSessionListener()
+            val provider = StubUserAuthProvider(validPair = "alice" to "wonderland", validPasskeyCredentialId = "credential-1")
+            val (command, _) = newSubmitCommand(userAuthProvider = provider, loginSessionListener = listener)
+            val (body, csrfCookie) = csrfWebAuthnFormAndCookie("sess-1", "credential-1")
+            val response = command.execute(submitRequest(body, csrfCookie))
+
+            assertTrue(response.isOk)
+            assertEquals(302, response.value.statusCode)
+            assertEquals("credential-1", listener.created.single().second.credentialReference)
+        }
+
+    private class RecordingLoginSessionListener(
+        private val failure: Exception? = null,
+    ) : LoginSessionListener {
+        val created = mutableListOf<Pair<OidcLoginSession, LoginSessionContext>>()
+
+        override suspend fun onLoginSessionCreated(
+            session: OidcLoginSession,
+            context: LoginSessionContext,
+        ) {
+            created += session to context
+            failure?.let { throw it }
+        }
+
+        override suspend fun onLoginSessionTouched(
+            sessionId: String,
+            at: kotlin.time.Instant,
+        ) = Unit
+
+        override suspend fun onLoginSessionEnded(sessionId: String) = Unit
+    }
 
     @Test
     fun loginWebAuthnAssertionBeginUsesIdentityScopedChallengeProvider() =
@@ -1424,6 +1565,7 @@ class LoginHttpFlowTest {
                             authenticationMethod = AuthenticationMethod.WEBAUTHN,
                             acr = AuthAssuranceLevel.AAL2.acr,
                             amr = listOf(Amr.WEBAUTHN),
+                            credentialReference = webAuthn.credentialId,
                         ),
                     )
                 } else {
@@ -1555,6 +1697,9 @@ class LoginHttpFlowTest {
  * regardless of the request `Host`.
  */
 private const val TRUSTED_BASE: String = "https://as.test"
+
+/** Device id minted from 16 zero bytes, what [LoginHttpFlowTest]'s fixed random source yields. */
+private const val ZERO_DEVICE_ID: String = "AAAAAAAAAAAAAAAAAAAAAA"
 
 private object NoopListEnabledFederationProvidersCommand :
     com.sphereon.oauth2.server.authorization.command.federation.ListEnabledFederationProvidersCommand {

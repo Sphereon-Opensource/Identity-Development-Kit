@@ -1,7 +1,10 @@
 package com.sphereon.crypto.kms.rest.server.service
 
 import com.sphereon.core.api.error.NotFoundException
+import com.sphereon.crypto.core.KeyBindingScope
 import com.sphereon.crypto.core.KeyInfo
+import com.sphereon.crypto.core.hasBindingCriteria
+import com.sphereon.crypto.core.matchesBindings
 import com.sphereon.crypto.core.ManagedKeyInfoType
 import com.sphereon.crypto.core.ManagedKeyReference
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
@@ -63,17 +66,41 @@ class KmsRestServiceImpl(
 
     override suspend fun listKeys(providerId: String?): Array<ManagedKeyReference> {
         if (providerId != null) {
-            // Validate the provider exists before filtering
-            runCatching { kms.getProviderById(providerId) }.getOrElse { exception ->
-                when (exception) {
-                    is PKIException -> throw NotFoundException(resource = providerId)
-                    else -> throw exception
-                }
-            }
+            requireProvider(providerId)
             return kms.listKeys(ManagedKeyReferenceFilter(providerId = providerId))
         }
 
         return kms.listKeys()
+    }
+
+    /**
+     * Pushes the binding criteria down to the key reference store and filters the result once
+     * more here. The second pass is what keeps the provider iterating mode closed: its references
+     * carry no bindings, so a scope filter matches none of them.
+     */
+    override suspend fun listKeysByBinding(
+        providerId: String?,
+        bindingScope: KeyBindingScope?,
+        bindingResourceId: String?,
+        bound: Boolean?,
+    ): Array<ManagedKeyReference> {
+        val filter = keyBindingFilter(providerId, bindingScope, bindingResourceId, bound)
+        if (!filter.hasBindingCriteria) return listKeys(providerId)
+        providerId?.let { requireProvider(it) }
+        return kms
+            .listKeys(filter)
+            .filter { filter.matchesBindings(it.bindings) }
+            .toTypedArray()
+    }
+
+    /** Validates that the provider exists before filtering on it. */
+    private suspend fun requireProvider(providerId: String) {
+        runCatching { kms.getProviderById(providerId) }.getOrElse { exception ->
+            when (exception) {
+                is PKIException -> throw NotFoundException(resource = providerId)
+                else -> throw exception
+            }
+        }
     }
 
     override suspend fun storeKey(

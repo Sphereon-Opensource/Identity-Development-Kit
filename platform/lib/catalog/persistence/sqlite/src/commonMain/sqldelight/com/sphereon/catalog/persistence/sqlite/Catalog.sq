@@ -68,6 +68,15 @@ SELECT * FROM attestation_schema WHERE tenant_id = :tenantId AND catalog_id = :c
 listSchemas:
 SELECT * FROM attestation_schema WHERE tenant_id = :tenantId AND catalog_id = :catalogId;
 
+-- Catalogs whose every type was imported: reads only the key and provenance columns.
+listImportedCatalogIds:
+SELECT DISTINCT s.catalog_id FROM attestation_schema s
+WHERE s.tenant_id = :tenantId
+  AND NOT EXISTS (
+    SELECT 1 FROM attestation_schema o
+    WHERE o.tenant_id = s.tenant_id AND o.catalog_id = s.catalog_id AND o.provenance <> 'IMPORTED'
+  );
+
 upsertSchema:
 INSERT OR REPLACE INTO attestation_schema(
     tenant_id, catalog_id, schema_id, schema_json, provenance, listed_from, listed_until, linked_design_id, linked_vct_id, created_at, updated_at

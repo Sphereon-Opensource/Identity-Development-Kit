@@ -60,6 +60,27 @@ CREATE TABLE IF NOT EXISTS managed_key_reference_publication (
     CHECK (length(public_key_thumbprint) = 43 AND public_key_thumbprint NOT GLOB '*[^A-Za-z0-9_-]*')
 );
 
+-- Optional bindings of a key to a protocol role and its owning resource. A key without a row here
+-- is a general tenant key. binding_key is the deterministic identity of (scope, resource, purpose),
+-- which makes adding a binding idempotent.
+CREATE TABLE IF NOT EXISTS key_reference_binding (
+    key_reference_id TEXT NOT NULL REFERENCES key_reference(id) ON DELETE CASCADE,
+    binding_key TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    resource_id TEXT,
+    purpose TEXT,
+    created_at TEXT NOT NULL,
+    created_by_id TEXT,
+    PRIMARY KEY (key_reference_id, binding_key),
+    CHECK (length(scope) BETWEEN 1 AND 64),
+    CHECK (resource_id IS NULL OR length(resource_id) BETWEEN 1 AND 255),
+    CHECK (purpose IS NULL OR length(purpose) BETWEEN 1 AND 255)
+);
+
+CREATE INDEX IF NOT EXISTS idx_key_ref_binding_scope
+    ON key_reference_binding(tenant_id, scope, resource_id);
+
 -- =====================
 -- Queries
 -- =====================
@@ -203,3 +224,24 @@ UPDATE key_reference SET
     deleted_by_id = :deletedById
 WHERE tenant_id = :tenantId AND kid = :kid AND deleted_at IS NULL
   AND (:providerId IS NULL OR provider_id = :providerId);
+
+findBindingsByKeyReference:
+SELECT * FROM key_reference_binding
+WHERE key_reference_id = :keyReferenceId
+ORDER BY created_at ASC, binding_key ASC;
+
+findBindingsByTenant:
+SELECT * FROM key_reference_binding
+WHERE tenant_id = :tenantId
+ORDER BY created_at ASC, binding_key ASC;
+
+insertBinding:
+INSERT OR IGNORE INTO key_reference_binding(
+    key_reference_id, binding_key, tenant_id, scope, resource_id, purpose, created_at, created_by_id
+) VALUES (
+    :keyReferenceId, :bindingKey, :tenantId, :scope, :resourceId, :purpose, :createdAt, :createdById
+);
+
+deleteBinding:
+DELETE FROM key_reference_binding
+WHERE key_reference_id = :keyReferenceId AND binding_key = :bindingKey;
