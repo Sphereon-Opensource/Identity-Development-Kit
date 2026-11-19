@@ -39,12 +39,14 @@ import com.sphereon.oauth2.server.authorization.impl.http.loginCsrfCookiePath
 import com.sphereon.oauth2.server.authorization.impl.http.oauth2ErrorResponse
 import com.sphereon.oauth2.server.authorization.impl.http.withSecurityHeaders
 import com.sphereon.oauth2.server.authorization.provider.AcceptLanguageNegotiation
+import com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod
 import com.sphereon.oauth2.server.authorization.provider.FederationLoginOption
 import com.sphereon.oauth2.server.authorization.provider.LoginCsrfTokenizer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageContext
 import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeProvider
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeSnapshot
+import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -75,6 +77,7 @@ class LoginPageHttpEndpointCommandImpl(
     private val baseUrlResolver: OAuth2ServerBaseUrlResolver,
     private val csrfTokenizer: LoginCsrfTokenizer,
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
+    private val userAuthProvider: UserAuthenticationProvider,
     // Theming is strictly optional: assemblies without a [LoginPageThemeProvider] (platform
     // theme adapter) render the neutral default page.
     private val themeProvider: Provider<LoginPageThemeProvider>? = null,
@@ -88,6 +91,19 @@ class LoginPageHttpEndpointCommandImpl(
         Json {
             prettyPrint = false
             ignoreUnknownKeys = true
+        }
+
+    /**
+     * Whether the provider accepts a password at all. A deployment may turn passwords off (per tenant,
+     * for example); the page then offers no password form. A provider that cannot answer keeps the form.
+     */
+    private suspend fun passwordSignInAvailable(): Boolean =
+        try {
+            userAuthProvider.isAuthenticationMethodAvailable(AuthenticationMethod.PASSWORD).getOrNull() ?: true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            true
         }
 
     override suspend fun doExecute(
@@ -161,7 +177,7 @@ class LoginPageHttpEndpointCommandImpl(
                 notice = configProvider.serverConfig.loginNotice,
                 federationOptions = federationOptions,
                 formActionBase = trustedBase,
-                showPasswordForm = routeDecision.localLoginAllowed,
+                showPasswordForm = routeDecision.localLoginAllowed && passwordSignInAvailable(),
                 showWebAuthn = configProvider.serverConfig.webAuthn.enabled,
                 showWallet = loginConfig.showWallet && !loginConfig.walletAuthorizationUrl.isNullOrBlank(),
                 walletAuthorizationUrl = loginConfig.walletAuthorizationUrl,

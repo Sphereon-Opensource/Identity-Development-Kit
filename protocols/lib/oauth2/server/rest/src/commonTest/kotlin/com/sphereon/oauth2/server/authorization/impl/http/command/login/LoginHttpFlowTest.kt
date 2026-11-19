@@ -120,6 +120,7 @@ class LoginHttpFlowTest {
             baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
             csrfTokenizer = tokenizer,
             pendingAuthorizationSessionStore = pendingStore,
+            userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
         )
 
     // Command wired with a config provider whose default server carries a fixed `issuer`, so the
@@ -146,6 +147,7 @@ class LoginHttpFlowTest {
             baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
             csrfTokenizer = csrfTokenizer,
             pendingAuthorizationSessionStore = pagePendingStore(),
+            userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
         )
 
     private fun pagePendingStore(): PendingAuthorizationSessionStore =
@@ -1342,6 +1344,7 @@ class LoginHttpFlowTest {
                     baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
                     csrfTokenizer = csrfTokenizer,
                     pendingAuthorizationSessionStore = pagePendingStore(),
+                    userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
                     themeProvider = Provider { themeProvider },
                 )
             val response = command.execute(loginPageRequest("sess-1"))
@@ -1387,6 +1390,7 @@ class LoginHttpFlowTest {
             baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
             csrfTokenizer = csrfTokenizer,
             pendingAuthorizationSessionStore = pagePendingStore(),
+            userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
             themeProvider = Provider { themeProvider },
         )
 

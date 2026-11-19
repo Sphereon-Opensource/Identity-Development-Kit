@@ -639,8 +639,24 @@ internal const val OIDC_LOGIN_COOKIE_NAME: String = "oidc_login_sid"
  * URL-decode beyond simple split semantics: the session id is generated as URL-safe base64 by
  * the AS, so no encoding is applied on write either.
  */
+/**
+ * The cookies of the request as one `Cookie` header value. HTTP/2 and HTTP/3 clients may send the
+ * cookie pairs as several `cookie` field lines (RFC 9113 section 8.2.3), and a proxy may forward them
+ * that way. The generic single-value header view joins repeated lines with a comma, which is not a
+ * cookie separator, so the lines are read one by one here and joined with `; ` as the RFC prescribes.
+ */
+internal fun GenericHttpRequest.cookieHeader(): String? {
+    val lines = multiValueHeaders.entries
+        .filter { (name, _) -> name.equals("cookie", ignoreCase = true) }
+        .flatMap { (_, values) -> values }
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+    if (lines.isNotEmpty()) return lines.joinToString("; ")
+    return headers["cookie"] ?: headers["Cookie"]
+}
+
 internal fun GenericHttpRequest.loginSessionCookieValue(): String? {
-    val header = headers["cookie"] ?: headers["Cookie"] ?: return null
+    val header = cookieHeader() ?: return null
     return header
         .splitToSequence(';')
         .map { it.trim() }
@@ -703,7 +719,7 @@ internal const val OIDC_DEVICE_COOKIE_MAX_AGE_SECONDS: Long = 34_560_000L
  * tampered value is replaced by a freshly minted one instead of being passed on.
  */
 internal fun GenericHttpRequest.deviceIdCookieValue(): String? {
-    val header = headers["cookie"] ?: headers["Cookie"] ?: return null
+    val header = cookieHeader() ?: return null
     return header
         .splitToSequence(';')
         .map { it.trim() }
@@ -760,7 +776,7 @@ internal const val OIDC_LOGIN_CSRF_COOKIE_NAME: String = "oidc_login_csrf"
  * [loginSessionCookieValue] but extracts the CSRF tab-binding cookie instead.
  */
 internal fun GenericHttpRequest.loginCsrfCookieValue(): String? {
-    val header = headers["cookie"] ?: headers["Cookie"] ?: return null
+    val header = cookieHeader() ?: return null
     return header
         .splitToSequence(';')
         .map { it.trim() }
