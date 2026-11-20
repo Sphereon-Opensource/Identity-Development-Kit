@@ -20,6 +20,7 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
+import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.events.EventTypes
@@ -58,14 +59,17 @@ import dev.zacsweers.metro.ExposeImplBinding
  * 1. Validate access token via AS bridge
  * 2. Look up deferred entry by transaction ID
  * 3. If READY: atomically consume the stored credential, mark as DELIVERED
- * 4. If PENDING: enforce `expiresAt`, then hand off to
+ * 4. If PENDING and the entry awaits a release that the issuance signal has not given yet: enforce `expiresAt` and
+ *    return the transactionId+interval response. No pipeline phase runs and nothing is written
+ * 5. If PENDING otherwise (released, or not awaiting a release): enforce `expiresAt`, then hand off to
  *    [DeferredPipelineReExecutor] which runs the DEFERRED pipeline phase, re-checks
  *    completeness, and atomically claims the format-handler signing boundary. A persisted
  *    `ISSUING` state is indeterminate and is not automatically retried. If re-execution does not
  *    fire (pure-IDK, no pipeline binding, still incomplete, etc.) return the OID4VCI 1.1 §10.2
  *    transactionId+interval response so the HTTP adapter answers 202
- * 5. If FAILED / EXPIRED / DELIVERED: return invalid_transaction_id error
- * 6. Apply encryption if requested
+ * 6. If ISSUING: return the transactionId+interval response; an interrupted signing is never retried
+ * 7. If FAILED: return the persisted failure, or credential_request_denied; if EXPIRED / DELIVERED: return invalid_transaction_id error
+ * 8. Apply encryption if requested
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -101,6 +105,8 @@ class HandleDeferredCredentialRequestCommandImpl(
      */
     private val reExecutor: DeferredPipelineReExecutor? =
         reExecutorFactory.create(
+            clock = clock,
+            propertyResolver = execution.conf.conf(ConfigLevel.PRINCIPAL),
             businessModeProvider = { execution.conf.app.getPropertyAsString("oid4vci.business-authorization.mode") },
             tenantIdProvider = {
                 runCatching { execution.sessionContext.context.tenant.tenantId }.getOrNull()
@@ -135,7 +141,8 @@ class HandleDeferredCredentialRequestCommandImpl(
             if (notificationId != null && protocolSessionId != null) {
                 val instanceId = pendingHistoryInstanceId
                     ?: return Err(IdkError.INVALID_STATE(message = "instanceId must be resolved before notification registration"))
-                val expiresAt = pendingHistorySession?.expiresAt ?: pendingDeferredExpiresAt ?: clock.now().toEpochMilliseconds() + 86_400_000L
+                // A session's expiry is in epoch seconds; a deferred entry's is in epoch milliseconds.
+                val expiresAt = pendingHistorySession?.expiresAt?.times(1000L) ?: pendingDeferredExpiresAt ?: clock.now().toEpochMilliseconds() + 86_400_000L
                 val remainingMillis = expiresAt - clock.now().toEpochMilliseconds()
                 val ttlSeconds = ((remainingMillis + 999L) / 1000L).coerceAtLeast(1L)
                 result =
@@ -254,11 +261,12 @@ class HandleDeferredCredentialRequestCommandImpl(
         return when (entry.status) {
             DeferredCredentialStatus.READY -> deliverReady(entry)
 
-            DeferredCredentialStatus.PENDING -> handlePending(entry, tokenContext)
+            DeferredCredentialStatus.PENDING ->
+                if (entry.isReleasedForSigning) handlePending(entry, tokenContext) else awaitRelease(entry)
 
             DeferredCredentialStatus.ISSUING -> pendingResponse(entry)
 
-            DeferredCredentialStatus.FAILED -> deferredFailureError(entry)?.let { Err(it) } ?: invalidTransactionId()
+            DeferredCredentialStatus.FAILED -> Err(deferredFailureError(entry) ?: credentialRequestDenied())
 
             DeferredCredentialStatus.EXPIRED,
             DeferredCredentialStatus.DELIVERED,
@@ -306,19 +314,18 @@ class HandleDeferredCredentialRequestCommandImpl(
         entry: DeferredCredentialEntry,
         tokenContext: ValidatedTokenContext,
     ): IdkResult<CredentialResponse, IdkError> {
-        val expiredResult = enforceExpiry(entry)
-        if (expiredResult != null) return expiredResult
+        enforceExpiry(entry).getOrElse { return Err(it) }
 
-        val reExecResult = reExecutor?.attempt(entry, tokenContext)
-        if (reExecResult?.isErr == true) return Err(reExecResult.error)
-        // Re-read the durable state even when the executor did not return a credential. It may
-        // have persisted READY before a later lifecycle hook failed, or another poll may have
-        // won the signing claim while this poll was running.
+        val reExecution = reExecutor?.attempt(entry, tokenContext) ?: DeferredReExecution.StillPending
+        if (reExecution is DeferredReExecution.Denied) return Err(reExecution.error)
+        // Re-read the durable state whatever the executor returned. An issued credential is stored as READY and is
+        // delivered by the one atomic READY -> DELIVERED transition; the executor may also have persisted READY before
+        // a later lifecycle hook failed, or another poll may have won the signing claim while this poll was running.
         val current = deferredStore.get(entry.transactionId).getOrElse { return Err(it) }
             ?: return invalidTransactionId()
         return when (current.status) {
             DeferredCredentialStatus.READY -> deliverReady(current)
-            DeferredCredentialStatus.FAILED -> deferredFailureError(current)?.let { Err(it) } ?: invalidTransactionId()
+            DeferredCredentialStatus.FAILED -> Err(deferredFailureError(current) ?: credentialRequestDenied())
             DeferredCredentialStatus.DELIVERED,
             DeferredCredentialStatus.EXPIRED,
             -> invalidTransactionId()
@@ -328,29 +335,38 @@ class HandleDeferredCredentialRequestCommandImpl(
         }
     }
 
-    private fun pendingResponse(entry: DeferredCredentialEntry): IdkResult<CredentialResponse, IdkError> {
-        return Ok(
+    /**
+     * PENDING branch of an entry that awaits a release which has not come: enforce expiry and answer the
+     * transactionId+interval response. Nothing is signed, no pipeline phase runs and nothing is written; the issuance
+     * signal releases the entry first.
+     */
+    private suspend fun awaitRelease(entry: DeferredCredentialEntry): IdkResult<CredentialResponse, IdkError> {
+        enforceExpiry(entry).getOrElse { return Err(it) }
+        return pendingResponse(entry)
+    }
+
+    private fun pendingResponse(entry: DeferredCredentialEntry): IdkResult<CredentialResponse, IdkError> =
+        Ok(
             CredentialResponse(
                 transactionId = entry.transactionId,
                 interval = entry.retryAfterSeconds,
             ),
         )
-    }
 
     /**
      * Returns `Err(invalid_transaction_id)` when the entry has passed its `expiresAt`. The KV
      * owner applies the entry TTL, so no new version is appended after the expiry boundary.
-     * Returns `null` otherwise so the caller continues with re-execution.
+     * Returns `Ok` otherwise so the caller continues with re-execution.
      *
      * OID4VCI 1.0 §10.2 lists `invalid_transaction_id` as the error for "the transaction does
-     * not exist, has expired, or is unknown": same code the FAILED / EXPIRED / DELIVERED branch
+     * not exist, has expired, or is unknown": same code the EXPIRED / DELIVERED branch
      * uses, surfaced consistently here when we discover expiry during a PENDING poll.
      */
-    private suspend fun enforceExpiry(entry: DeferredCredentialEntry,): IdkResult<CredentialResponse, IdkError>? {
-        if (clock.now().toEpochMilliseconds() < entry.expiresAt) return null
+    private suspend fun enforceExpiry(entry: DeferredCredentialEntry): IdkResult<Unit, IdkError> {
+        if (clock.now().toEpochMilliseconds() < entry.expiresAt) return Ok(Unit)
         // The versioned owner expires this chain by TTL. Do not append a new version after its
         // deadline; a failed append must not mask the protocol's invalid_transaction_id result.
-        return invalidTransactionId()
+        return Err(IdkError.NOT_FOUND_ERROR(message = INVALID_TRANSACTION_ID))
     }
 
     private companion object {

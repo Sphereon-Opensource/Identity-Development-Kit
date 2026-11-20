@@ -34,7 +34,14 @@ import com.sphereon.data.store.kv.KotlinxSerializationJsonKvCodec
 import com.sphereon.data.store.kv.KvNamespace
 import com.sphereon.data.store.kv.KvStore
 import kotlinx.coroutines.test.runTest
+import com.sphereon.data.store.kv.InMemoryKvStoreConfig
+import com.sphereon.data.store.kv.KvStoreScopeBinding
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
+import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -86,6 +93,7 @@ class KvDeferredCredentialStoreTest {
                     credentialConfigurationId = "IdentityCredential",
                     status = DeferredCredentialStatus.PENDING,
                     retryAfterSeconds = 10,
+                    verifiedProofs = emptyList(),
                     createdAt = now,
                     expiresAt = now + 3_600_000,
                 )
@@ -411,6 +419,7 @@ class KvDeferredCredentialStoreTest {
                     instanceId = instanceId,
                     credentialConfigurationId = "IdentityCredential",
                     status = DeferredCredentialStatus.PENDING,
+                    verifiedProofs = emptyList(),
                     createdAt = now,
                     expiresAt = now + 3_600_000,
                 )
@@ -451,6 +460,7 @@ class KvDeferredCredentialStoreTest {
                     instanceId = instanceId,
                     credentialConfigurationId = "IdentityCredential",
                     status = DeferredCredentialStatus.PENDING,
+                    verifiedProofs = emptyList(),
                     createdAt = now,
                     expiresAt = now + 3_600_000,
                 )
@@ -474,6 +484,220 @@ class KvDeferredCredentialStoreTest {
             val retrieved = getResult.getOrThrow()
             assertNotNull(retrieved)
             assertEquals(DeferredCredentialStatus.DELIVERED, retrieved.status)
+        }
+
+    @Test
+    fun verifiedProofsSurviveTheStoreRoundTrip() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val proof =
+                VerifiedProof(
+                    holderBindingKey = JsonObject(mapOf("kty" to JsonPrimitive("EC"), "crv" to JsonPrimitive("P-256"))),
+                    holderIdentifier = "did:example:holder",
+                    keyId = "key-1",
+                    algorithm = "ES256",
+                    keyAttestation =
+                        VerifiedKeyAttestation(
+                            evidenceId = "evidence-1",
+                            walletUnitId = "unit-1",
+                            issuer = "https://wallet-provider.example",
+                            expiresAtEpochSeconds = 1_900_000_000L,
+                            keyStorage = listOf("iso_18045_high"),
+                            attestedKeyCount = 1,
+                            evidence = mapOf("source" to "key-attestation"),
+                        ),
+                )
+            val entry =
+                DeferredCredentialEntry(
+                    transactionId = "txn-proofs",
+                    issuanceSessionId = "session-abc",
+                    instanceId = instanceId,
+                    credentialConfigurationId = "IdentityCredential",
+                    status = DeferredCredentialStatus.PENDING,
+                    verifiedProofs = listOf(proof),
+                    createdAt = now,
+                    expiresAt = now + 3_600_000,
+                )
+
+            assertTrue(store.create(entry).isOk)
+
+            assertEquals(listOf(proof), store.get("txn-proofs").getOrThrow()!!.verifiedProofs)
+        }
+
+    private fun awaitingEntry(transactionId: String, now: Long, awaitsRelease: Boolean = true) =
+        DeferredCredentialEntry(
+            transactionId = transactionId,
+            issuanceSessionId = "session-release",
+            instanceId = instanceId,
+            credentialConfigurationId = "IdentityCredential",
+            status = DeferredCredentialStatus.PENDING,
+            designSelection = IssuanceDesignSelection.NoDesign,
+            createdAt = now,
+            expiresAt = now + 3_600_000,
+            awaitsRelease = awaitsRelease,
+        )
+
+    @Test
+    fun anAwaitingEntryIsReleasedOnceAndStaysPending() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val pending = awaitingEntry("txn-release-once", now)
+            assertTrue(store.create(pending).isOk)
+
+            val released = pending.copy(releasedAt = now + 1)
+            assertTrue(store.update(released).isOk, "the first release is allowed")
+            val stored = assertNotNull(store.get("txn-release-once").getOrThrow())
+            assertEquals(DeferredCredentialStatus.PENDING, stored.status)
+            assertEquals(now + 1, stored.releasedAt)
+
+            assertTrue(store.update(released.copy(releasedAt = now + 2)).isErr, "the release time is set once")
+            assertTrue(store.update(released).isErr, "a second release of the same entry is refused")
+            assertEquals(now + 1, assertNotNull(store.get("txn-release-once").getOrThrow()).releasedAt)
+        }
+
+    @Test
+    fun aReleaseThatChangesAnythingElseIsRejected() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val pending = awaitingEntry("txn-release-strict", now)
+            assertTrue(store.create(pending).isOk)
+
+            assertTrue(store.update(pending.copy(releasedAt = now, retryAfterSeconds = 99)).isErr)
+            assertTrue(store.update(pending.copy(releasedAt = now, holderDid = "did:example:other")).isErr)
+            assertTrue(store.update(pending.copy(releasedAt = now, expiresAt = pending.expiresAt + 1)).isErr)
+            assertTrue(store.update(pending.copy(releasedAt = now, awaitsRelease = false)).isErr)
+            assertTrue(store.update(pending.copy(retryAfterSeconds = 99)).isErr, "a PENDING version without a release is refused")
+            assertNull(assertNotNull(store.get("txn-release-strict").getOrThrow()).releasedAt)
+        }
+
+    @Test
+    fun anEntryThatDoesNotAwaitReleaseCannotBeReleased() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val pending = awaitingEntry("txn-not-awaiting", now, awaitsRelease = false)
+            assertTrue(store.create(pending).isOk)
+
+            assertTrue(store.update(pending.copy(releasedAt = now)).isErr)
+            assertTrue(store.update(pending.copy(status = DeferredCredentialStatus.ISSUING)).isOk, "it claims ISSUING as before")
+        }
+
+    @Test
+    fun anEntryCannotBeCreatedReleased() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+
+            assertTrue(store.create(awaitingEntry("txn-created-released", now).copy(releasedAt = now)).isErr)
+        }
+
+    @Test
+    fun anUnreleasedEntryCannotClaimIssuingButCanFail() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val pending = awaitingEntry("txn-unreleased", now)
+            assertTrue(store.create(pending).isOk)
+
+            assertTrue(store.update(pending.copy(status = DeferredCredentialStatus.ISSUING)).isErr, "signing waits for the release")
+            val denied =
+                pending.copy(
+                    status = DeferredCredentialStatus.FAILED,
+                    failureCode = com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.CREDENTIAL_REQUEST_DENIED,
+                )
+            assertTrue(store.update(denied).isOk, "a denial still fails the entry")
+        }
+
+    @Test
+    fun aReleasedEntryGoesThroughIssuingToReadyAndDelivered() =
+        runTest {
+            val store = createStore()
+            val now = Clock.System.now().toEpochMilliseconds()
+            val released = awaitingEntry("txn-released-flow", now).copy(releasedAt = now)
+            assertTrue(store.create(released.copy(releasedAt = null)).isOk)
+            assertTrue(store.update(released).isOk)
+
+            val issuing = released.copy(status = DeferredCredentialStatus.ISSUING)
+            assertTrue(store.update(issuing.copy(releasedAt = now + 1)).isErr, "the release time does not change after the release")
+            assertTrue(store.update(issuing).isOk)
+            val ready = issuing.copy(status = DeferredCredentialStatus.READY, credentialResponse = JsonPrimitive("signed"))
+            assertTrue(store.update(ready).isOk)
+            assertTrue(store.update(ready.copy(status = DeferredCredentialStatus.DELIVERED)).isOk)
+
+            val delivered = assertNotNull(store.get("txn-released-flow").getOrThrow())
+            assertEquals(DeferredCredentialStatus.DELIVERED, delivered.status)
+            assertTrue(delivered.awaitsRelease)
+            assertEquals(now, delivered.releasedAt)
+        }
+
+    private val indexNamespace =
+        KvNamespace(
+            name = "oid4vci.deferred.by-correlation",
+            codec = KotlinxSerializationJsonKvCodec(json = Json, serializer = ListSerializer(String.serializer())),
+        )
+
+    private suspend fun indexLifetimeMillis(manager: InMemoryTestKvStoreManager, correlationId: String): Long {
+        val kv = manager.createFromKvStoreConfig(InMemoryKvStoreConfig(id = "oid4vci.deferred", scopeBinding = KvStoreScopeBinding.TENANT))
+        val metadata = kv.getEntry(indexNamespace, correlationId).getOrThrow()!!.metadata
+        return metadata.expiresAtEpochMillis - metadata.createdAtEpochMillis
+    }
+
+    @Test
+    fun transactionsOfACorrelationAreListedInOrder() =
+        runTest {
+            val manager = InMemoryTestKvStoreManager()
+            val store = createStore(manager)
+            val now = Clock.System.now().toEpochMilliseconds()
+
+            assertTrue(store.linkToCorrelation("corr-1", "txn-a", now + 3_600_000).isOk)
+            assertTrue(store.linkToCorrelation("corr-1", "txn-b", now + 3_600_000).isOk)
+            assertTrue(store.linkToCorrelation("corr-1", "txn-c", now + 1_800_000).isOk)
+            assertTrue(store.linkToCorrelation("corr-2", "txn-other", now + 3_600_000).isOk)
+
+            assertEquals(listOf("txn-a", "txn-b", "txn-c"), store.transactionIdsFor("corr-1").getOrThrow())
+            assertEquals(listOf("txn-other"), store.transactionIdsFor("corr-2").getOrThrow())
+            val lifetime = indexLifetimeMillis(manager, "corr-1")
+            assertTrue(lifetime in 3_590_000L..3_600_000L, "a shorter link must not shrink the index, was $lifetime ms")
+        }
+
+    @Test
+    fun aLongerLinkExtendsTheIndexLifetime() =
+        runTest {
+            val manager = InMemoryTestKvStoreManager()
+            val store = createStore(manager)
+            val now = Clock.System.now().toEpochMilliseconds()
+
+            assertTrue(store.linkToCorrelation("corr-extend", "txn-a", now + 3_600_000).isOk)
+            assertTrue(store.linkToCorrelation("corr-extend", "txn-b", now + 7_200_000).isOk)
+
+            val lifetime = indexLifetimeMillis(manager, "corr-extend")
+            assertTrue(lifetime in 7_190_000L..7_200_000L, "a longer link extends the index, was $lifetime ms")
+        }
+
+    @Test
+    fun anUnknownCorrelationHasNoTransactions() =
+        runTest {
+            val store = createStore()
+
+            val result = store.transactionIdsFor("corr-unknown")
+
+            assertTrue(result.isOk, "an unknown correlation is not an error")
+            assertEquals(emptyList(), result.getOrThrow())
+        }
+
+    @Test
+    fun linkingAnAlreadyExpiredTransactionKeepsTheIndexForTheMinimumLifetime() =
+        runTest {
+            val manager = InMemoryTestKvStoreManager()
+            val store = createStore(manager)
+            val now = Clock.System.now().toEpochMilliseconds()
+
+            assertTrue(store.linkToCorrelation("corr-expired", "txn-a", now - 5_000).isOk)
+
+            assertEquals(1_000L, indexLifetimeMillis(manager, "corr-expired"))
         }
 
     private fun legacyEntry(transactionId: String, status: DeferredCredentialStatus, now: Long) =

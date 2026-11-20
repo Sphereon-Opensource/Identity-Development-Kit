@@ -187,6 +187,7 @@ class MintDeferralScopedTokenCommandImplTest {
                 instanceId = persistedIssuerInstanceId,
                 credentialConfigurationId = "config-1",
                 status = DeferredCredentialStatus.PENDING,
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = now + 3_600_000L,
             )).isOk)

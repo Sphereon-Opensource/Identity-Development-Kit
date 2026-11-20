@@ -10,6 +10,8 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
+import com.sphereon.openid.oid4vci.issuer.hook.SigningClaimOutcome
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -24,9 +26,19 @@ import kotlin.test.assertTrue
 class PreSigningGateTest {
     private val token = "secret-invitation-token-value"
 
-    private class RecordingReservation(private val answer: () -> IdkResult<Unit, IdkError> = { Ok(Unit) }) : PreSigningReservation {
+    private class RecordingReservation(
+        private val answer: () -> IdkResult<SigningClaimOutcome, IdkError> = { Ok(SigningClaimOutcome.CLAIMED) },
+    ) : PreSigningReservation {
         val calls = mutableListOf<Pair<String, String>>()
+        val reserveOnlyCalls = mutableListOf<Pair<String, String>>()
+        var reserveAnswer: IdkResult<Unit, IdkError> = Ok(Unit)
+
         override suspend fun reserve(boundUsageToken: String, sessionId: String): IdkResult<Unit, IdkError> {
+            reserveOnlyCalls += boundUsageToken to sessionId
+            return reserveAnswer
+        }
+
+        override suspend fun claimSigning(boundUsageToken: String, sessionId: String): IdkResult<SigningClaimOutcome, IdkError> {
             calls += boundUsageToken to sessionId
             return answer()
         }
@@ -45,7 +57,7 @@ class PreSigningGateTest {
     fun aFailedReservationRefusesTheRequestAndNamesNeitherTheTokenNorTheSession() = runTest {
         val reservation = RecordingReservation { Err(IdkError.ALREADY_EXISTS_ERROR(message = "invitation $token is already redeemed")) }
 
-        val result = reserveBeforeSigning(token, "session-1", listOf(key("a")), reservation)
+        val result = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation)
 
         assertTrue(result.isErr)
         assertEquals(1, reservation.calls.size)
@@ -55,16 +67,87 @@ class PreSigningGateTest {
     }
 
     @Test
-    fun aDeferralForABoundSessionIsRefusedWithAReasonCodeAndNoTokenOrSession() {
-        val refusal = deferralRefusal()
+    fun aClaimThatIsHeldOrRefusedRefusesTheImmediateRequest() = runTest {
+        listOf(SigningClaimOutcome.IN_PROGRESS, SigningClaimOutcome.REFUSED).forEach { outcome ->
+            val reservation = RecordingReservation { Ok(outcome) }
 
-        assertEquals(com.sphereon.openid.oid4vci.common.model.Oid4vciErrors.INVALID_CREDENTIAL_REQUEST, refusal.code)
-        assertTrue(token !in refusal.message.defaultMessage)
+            val result = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation)
+
+            assertTrue(result.isErr, "$outcome must refuse a request that cannot wait")
+            assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
+            assertTrue(token !in result.error.message.defaultMessage)
+        }
+    }
+
+    @Test
+    fun reservingForADeferralTakesNoClaimAndUsesTheSameIdentityAsTheClaim() = runTest {
+        val reservation = RecordingReservation()
+
+        reserveForDeferral(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+        val claimedId = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+
+        assertTrue(reservation.reserveOnlyCalls.size == 1)
+        assertEquals(1, reservation.calls.size)
+        assertEquals(reservation.reserveOnlyCalls.single(), reservation.calls.single(), "the poll's claim finds the reservation of the request")
+        assertEquals(claimedId, reservation.calls.single().second)
+    }
+
+    @Test
+    fun aRefusedDeferralReservationIsRefusedWithoutTheToken() = runTest {
+        val reservation = RecordingReservation().apply {
+            reserveAnswer = Err(IdkError.ALREADY_EXISTS_ERROR(message = "usage token $token is already redeemed"))
+        }
+
+        val result = reserveForDeferral(token, "session-1", listOf(key("a")), reservation)
+
+        assertTrue(result.isErr)
+        assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
+        assertTrue(token !in "${result.error.code} ${result.error.message.defaultMessage}")
+        assertTrue(reservation.calls.isEmpty(), "no signing claim is taken for a deferral")
+    }
+
+    @Test
+    fun aSessionWithoutAUsageTokenReservesNothingForADeferral() = runTest {
+        val reservation = RecordingReservation()
+
+        reserveForDeferral(null, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+
+        assertTrue(reservation.reserveOnlyCalls.isEmpty())
+    }
+
+    @Test
+    fun aBoundDeferralWithoutAReservationBoundIsRefused() = runTest {
+        assertTrue(reserveForDeferral(token, "session-1", listOf(key("a")), reservation = null).isErr)
+    }
+
+    @Test
+    fun theStoredProofsGiveThePollTheIdentityOfTheFirstRequest() = runTest {
+        val reservation = RecordingReservation()
+        val firstKeys = listOf(key("a"))
+        // The key as the deferred store hands it back.
+        val storedKeys = listOf(Json.parseToJsonElement(firstKeys.single().toString()))
+
+        val first = claimBeforeSigning(token, "session-1", firstKeys, reservation).getOrElse { error(it) }
+        val polled = claimSigningAtPoll(token, "session-1", storedKeys, reservation).getOrElse { error(it) }
+
+        assertEquals(first, polled.reservationId)
+        assertEquals(reservation.calls[0], reservation.calls[1])
+    }
+
+    @Test
+    fun aPollReportsABusyOrRefusedClaimAndFailsClosedWhenItCannotDecide() = runTest {
+        listOf(SigningClaimOutcome.IN_PROGRESS, SigningClaimOutcome.REFUSED).forEach { outcome ->
+            val polled = claimSigningAtPoll(token, "session-1", listOf(key("a")), RecordingReservation { Ok(outcome) })
+            assertEquals(outcome, polled.getOrElse { error(it) }.outcome)
+        }
+        val unavailable = claimSigningAtPoll(token, "session-1", listOf(key("a")), RecordingReservation { Err(IdkError.INVALID_STATE(message = "down")) })
+        assertTrue(unavailable.isErr)
+        assertTrue(claimSigningAtPoll(token, "session-1", listOf(key("a")), reservation = null).isErr)
     }
 
     @Test
     fun aBoundSessionIsRefusedWhenNoReservationIsBound() = runTest {
-        val result = reserveBeforeSigning(token, "session-1", listOf(key("a")), reservation = null)
+        val result = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation = null)
 
         assertTrue(result.isErr, "a session bound to an invitation must never sign without a reservation")
         assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
@@ -75,8 +158,8 @@ class PreSigningGateTest {
     fun aSessionWithoutAnInvitationIsNotAffectedByAMissingReservation() = runTest {
         val unbound = RecordingReservation()
 
-        assertEquals(null, reserveBeforeSigning(null, "session-1", listOf(key("a")), reservation = null).getOrElse { error(it) })
-        assertNull(reserveBeforeSigning(null, "session-1", listOf(key("a")), unbound).getOrElse { error(it) })
+        assertEquals(null, claimBeforeSigning(null, "session-1", listOf(key("a")), reservation = null).getOrElse { error(it) })
+        assertNull(claimBeforeSigning(null, "session-1", listOf(key("a")), unbound).getOrElse { error(it) })
         assertTrue(unbound.calls.isEmpty(), "no invitation, nothing to reserve")
     }
 
@@ -84,12 +167,12 @@ class PreSigningGateTest {
     fun aRetryBySameSessionAndHolderKeyReservesTheSameIdentity() = runTest {
         val reservation = RecordingReservation()
 
-        val first = reserveBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
-        val retry = reserveBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+        val first = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+        val retry = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
 
         assertEquals(first, retry)
         assertEquals(2, reservation.calls.size)
-        assertEquals(reservation.calls[0], reservation.calls[1], "the invitation service sees one idempotent identity")
+        assertEquals(reservation.calls[0], reservation.calls[1], "the reservation sees one idempotent identity")
         assertEquals(token, reservation.calls[0].first)
     }
 
@@ -97,8 +180,8 @@ class PreSigningGateTest {
     fun aRetryBySameSessionWithADifferentHolderKeyReservesAnotherIdentity() = runTest {
         val reservation = RecordingReservation()
 
-        val first = reserveBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
-        val other = reserveBeforeSigning(token, "session-1", listOf(key("b")), reservation).getOrElse { error(it) }
+        val first = claimBeforeSigning(token, "session-1", listOf(key("a")), reservation).getOrElse { error(it) }
+        val other = claimBeforeSigning(token, "session-1", listOf(key("b")), reservation).getOrElse { error(it) }
 
         assertNotEquals(first, other, "a second key is a second reservation, which a single-use invitation refuses")
     }
@@ -107,7 +190,7 @@ class PreSigningGateTest {
     fun aSessionWithoutProofsReservesBySessionAlone() = runTest {
         val reservation = RecordingReservation()
 
-        val id = reserveBeforeSigning(token, "session-1", emptyList(), reservation).getOrElse { error(it) }
+        val id = claimBeforeSigning(token, "session-1", emptyList(), reservation).getOrElse { error(it) }
 
         assertEquals("session-1", id)
     }
@@ -116,7 +199,8 @@ class PreSigningGateTest {
     fun proofsBeyondBatchSizeAreRefused() {
         assertTrue(proofCountRefusal(proofCount = 3, batchSize = 2, boundUsageToken = null) != null)
         assertNull(proofCountRefusal(proofCount = 2, batchSize = 2, boundUsageToken = null))
-        assertNull(proofCountRefusal(proofCount = 4, batchSize = null, boundUsageToken = null), "an unbound session without advertised batching is unchanged")
+        assertTrue(proofCountRefusal(proofCount = 2, batchSize = null, boundUsageToken = null) != null, "without advertised batching a second proof is refused")
+        assertNull(proofCountRefusal(proofCount = 1, batchSize = null, boundUsageToken = null))
     }
 
     @Test

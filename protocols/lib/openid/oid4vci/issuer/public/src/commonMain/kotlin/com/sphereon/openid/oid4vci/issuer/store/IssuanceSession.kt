@@ -20,6 +20,7 @@ import com.sphereon.core.api.http.callback.CallbackSigningAlgorithm
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationPolicySnapshot
+import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
@@ -152,7 +153,15 @@ data class DeferredCredentialEntry(
     val credentialResponses: List<JsonElement>? = null,
     val notificationId: String? = null,
     val retryAfterSeconds: Int = 5,
+    /**
+     * Proofs the wallet presented and the issuer verified when the credential was deferred. A later poll signs
+     * for these holder keys; without them the credential would carry no holder binding. Every deferral writes them;
+     * the empty default lets an entry stored before they were kept still decode, so its disposition can be decided.
+     */
+    val verifiedProofs: List<VerifiedProof> = emptyList(),
+    /** Epoch milliseconds. */
     val createdAt: Long,
+    /** Epoch milliseconds. */
     val expiresAt: Long,
     val failureCode: DeferredCredentialFailureCode? = null,
     @JsExportIgnoreCompat
@@ -164,7 +173,22 @@ data class DeferredCredentialEntry(
      * did:jwk-derivable. Immutable after creation.
      */
     val holderDid: String? = null,
+    /**
+     * True when the deferral waits for an approval or an external decision about the pipeline session. Such an entry
+     * is not re-executed by a poll until [releasedAt] is set by the issuance signal. False for every other deferral and
+     * for entries stored before the flag existed: a poll of those re-runs the pipeline and may sign. Immutable after
+     * creation.
+     */
+    val awaitsRelease: Boolean = false,
+    /**
+     * Epoch milliseconds at which the issuance signal released an entry that [awaitsRelease]. Set once, on a PENDING
+     * entry, and never changed afterwards. The entry stays PENDING; the wallet's next call claims ISSUING and signs.
+     */
+    val releasedAt: Long? = null,
 ) {
+    /** Whether a poll may re-run the pipeline and sign this entry: it does not wait for a release, or was released. */
+    val isReleasedForSigning: Boolean get() = !awaitsRelease || releasedAt != null
+
     init {
         Oid4vciSessionIdentity.requireCanonical("protocolSessionId", issuanceSessionId)
         Oid4vciSessionIdentity.requireCanonical("instanceId", instanceId)
@@ -178,6 +202,8 @@ enum class DeferredCredentialFailureCode {
     ISSUANCE_DESIGN_REBIND_REQUIRED,
     /** The prepared credential was refused by the format handler; the entry is terminal. */
     INVALID_PREPARED_CREDENTIAL,
+    /** An approver or external decision denied the issuance, or its signing claim was refused; the entry is terminal. */
+    CREDENTIAL_REQUEST_DENIED,
 }
 
 @JsExportCompat

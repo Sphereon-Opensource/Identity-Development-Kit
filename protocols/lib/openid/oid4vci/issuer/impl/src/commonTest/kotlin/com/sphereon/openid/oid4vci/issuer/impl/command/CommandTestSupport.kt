@@ -16,6 +16,7 @@
 
 package com.sphereon.openid.oid4vci.issuer.impl.command
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.conf.AppConfigService
@@ -189,18 +190,45 @@ internal class RecordingSessionStore : CredentialIssuanceSessionStore {
 internal class RecordingDeferredStore : DeferredCredentialStore {
     val created = mutableListOf<DeferredCredentialEntry>()
     val updated = mutableListOf<DeferredCredentialEntry>()
+    private val current = mutableMapOf<String, DeferredCredentialEntry>()
+
+    /** When set, an update fails, as a store outage would. */
+    var failUpdates: Boolean = false
+
+    /** When set, linking a transaction to its correlation fails. */
+    var failLinks: Boolean = false
+
+    /** Every successful link as (correlation id, transaction id, expiry in epoch milliseconds). */
+    val links = mutableListOf<Triple<String, String, Long>>()
+
+    /** Puts an entry in the store without counting it as created, for a test that starts from a stored entry. */
+    fun seed(entry: DeferredCredentialEntry) {
+        current[entry.transactionId] = entry
+    }
 
     override suspend fun create(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError> {
         created += entry
+        current[entry.transactionId] = entry
         return Ok(entry)
     }
 
-    override suspend fun get(transactionId: String): IdkResult<DeferredCredentialEntry?, IdkError> = Ok(created.firstOrNull { it.transactionId == transactionId })
+    override suspend fun get(transactionId: String): IdkResult<DeferredCredentialEntry?, IdkError> = Ok(current[transactionId])
 
     override suspend fun update(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError> {
+        if (failUpdates) return Err(IdkError.INVALID_STATE(message = "store unavailable"))
         updated += entry
+        current[entry.transactionId] = entry
         return Ok(entry)
     }
+
+    override suspend fun linkToCorrelation(correlationId: String, transactionId: String, expiresAt: Long): IdkResult<Unit, IdkError> {
+        if (failLinks) return Err(IdkError.INVALID_STATE(message = "store unavailable"))
+        links += Triple(correlationId, transactionId, expiresAt)
+        return Ok(Unit)
+    }
+
+    override suspend fun transactionIdsFor(correlationId: String): IdkResult<List<String>, IdkError> =
+        Ok(links.filter { it.first == correlationId }.map { it.second })
 }
 
 /** Records every event passed to [emit] so tests can assert on type and count. */

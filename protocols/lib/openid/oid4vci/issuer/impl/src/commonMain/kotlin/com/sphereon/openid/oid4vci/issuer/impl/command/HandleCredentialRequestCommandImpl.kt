@@ -24,7 +24,6 @@ import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
-import com.sphereon.core.api.log.Log
 import com.sphereon.core.api.events.EventTypes
 import com.sphereon.core.api.service.ServiceCommandRegistry
 import com.sphereon.core.api.service.SessionScopedCommandRegistry
@@ -32,7 +31,6 @@ import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.events.SessionEventService
 import com.sphereon.data.store.credential.design.CredentialDesignService
 import com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector
-import com.sphereon.data.store.credential.design.impl.mapper.Oid4vciDesignMapper
 import com.sphereon.data.store.credential.design.model.ClaimPathSegment
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
@@ -67,18 +65,16 @@ import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerInstanceIdProvider
 import com.sphereon.openid.oid4vci.issuer.config.ResolveWalletProviderTrustArgs
 import com.sphereon.openid.oid4vci.issuer.config.requireCanonicalOid4vciIssuerInstanceId
-import com.sphereon.openid.oid4vci.issuer.config.resolveCredentialClaimSources
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
-import com.sphereon.openid.oid4vci.issuer.format.SdPolicy
 import com.sphereon.openid.oid4vci.issuer.hook.PostIssuanceHookArgs
 import com.sphereon.openid.oid4vci.issuer.impl.encryption.CredentialResponseEncryptor
 import com.sphereon.openid.oid4vci.issuer.impl.event.emitOid4vciSessionHistoryEvent
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
-import com.sphereon.openid.oid4vci.issuer.impl.hook.PostIssuanceHookDispatcher
 import com.sphereon.openid.oid4vci.issuer.impl.nonce.NonceManager
 import com.sphereon.openid.oid4vci.issuer.impl.proof.ProofVerifier
 import com.sphereon.openid.oid4vci.issuer.impl.proof.expectedProofIssuer
+import com.sphereon.openid.oid4vci.issuer.lifecycle.DeferredIssuanceSignal
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
@@ -88,7 +84,6 @@ import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocumentUrlResolver
-import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.CredentialRequestIdentity
 import com.sphereon.openid.oid4vci.issuer.store.CredentialRequestIdentityStore
@@ -105,9 +100,11 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Provider
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -119,7 +116,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
 /**
@@ -198,6 +197,13 @@ class HandleCredentialRequestCommandImpl(
      */
     private val mintDeferralScopedTokenCommand: MintDeferralScopedTokenCommand? = null,
     /**
+     * Optional signal that decides a session's pending deferred entries after an approval or external decision. When
+     * bound, a completeness-driven deferral waits for it (the entry awaits a release, see
+     * [DeferredCredentialEntry.awaitsRelease]), and it is used once after the entry is linked, to pick up a decision
+     * that landed before the link. Null keeps every deferral on the ordinary poll.
+     */
+    private val deferredIssuanceSignal: DeferredIssuanceSignal? = null,
+    /**
      * Optional callback coordinator for the §6.5.7 sync-wait fast-path. When the attribute
      * contributor reports a non-empty
      * [CredentialAttributeContribution.pendingAsyncCallbackSources] AND a coordinator is wired,
@@ -254,7 +260,7 @@ class HandleCredentialRequestCommandImpl(
     /**
      * Session correlation context captured during [doExecuteInternal]. Set
      * only when an [IssuanceSession] was resolved for the request; stays
-     * null for sessionless flows. Read by [dispatchPostIssuanceHooks] to
+     * null for sessionless flows. Read by [dispatchHooksForDeliveredCredential] to
      * populate [PostIssuanceHookArgs.boundUsageToken] / `preAuthCode` /
      * `subject` from the offer-side source of truth without re-resolving.
      *
@@ -269,14 +275,24 @@ class HandleCredentialRequestCommandImpl(
     private var pendingHistoryCredentialConfigurationId: String? = null
 
     /**
-     * The signing claim of one execution, created per call and passed down, never kept on the command. [held] names the
-     * token and reservation identity while this execution holds the claim; [spent] turns true once the session is marked
-     * issued, after which the claim is never given back.
+     * The signing step the deferred poll shares, so a credential is signed the same way whether it is issued now or after
+     * a deferral.
      */
-    private class SigningClaim {
-        var held: Pair<String, String>? = null
-        var spent: Boolean = false
-    }
+    private val issuanceStep =
+        CredentialIssuanceStep(
+            issuerConfigProvider = issuerConfigProvider,
+            formatHandlers = formatHandlers,
+            credentialDesignService = credentialDesignService,
+            issuanceDesignVersionSelector = issuanceDesignVersionSelector,
+            federationEntityResolver = federationEntityResolver,
+            lifecycleHook = lifecycleHook,
+            preSigningReservation = preSigningReservation,
+            tenantIdProvider = { execution.sessionContext.context.tenant.tenantId },
+            businessModeProvider = { execution.conf.app.getPropertyAsString("oid4vci.business-authorization.mode") },
+            governedContentValidatorFactory = governedContentValidatorFactory,
+            governedCredentialTransformerFactory = governedCredentialTransformerFactory,
+            issuerControllerDocumentUrlResolver = issuerControllerDocumentUrlResolver,
+        )
 
     private data class HookContext(
         val boundUsageToken: String?,
@@ -299,8 +315,14 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryOldState = null
         pendingHistoryCredentialConfigurationId = null
         val claim = SigningClaim()
-        val result = doExecuteInternal(args, applyDuring, claim)
-        releaseSigningClaimUnlessDelivered(claim, result)
+        val result =
+            try {
+                doExecuteInternal(args, applyDuring, claim)
+            } finally {
+                // A returned error, an exception and a cancelled request all end without a credential for the wallet, so
+                // the claim is given back, even when the coroutine is already cancelled.
+                withContext(NonCancellable) { releaseSigningClaimUnlessDelivered(claim) }
+            }
         emitOutcome(result)
         // OID4VCI 1.0 §8.3.4: a 202 deferral envelope (transactionId set, credentials null) is NOT
         // an issuance — no credential exists yet, so notification/webhook hooks must NOT fire. The
@@ -308,7 +330,7 @@ class HandleCredentialRequestCommandImpl(
         // when the credential is finally minted. Mirror the predicate used by [emitOutcome] for
         // OID4VCI_CREDENTIAL_ISSUED so the two outcome paths stay in lockstep.
         if (result.isOk && result.value.credentials != null && result.value.transactionId == null) {
-            dispatchPostIssuanceHooks(args, result.value)
+            dispatchHooksForDeliveredCredential(args, result.value)
         }
         pendingHookContext = null
         pendingHistorySession = null
@@ -320,42 +342,18 @@ class HandleCredentialRequestCommandImpl(
     }
 
     /**
-     * Gives the signing claim back when the request ends without a credential for the wallet, so a retry can sign. Once
-     * the session is marked issued the claim is never given back: the credential exists, so a failure after that point
-     * must not let a second one be signed.
+     * Gives the signing claim back when the request ends without a credential for the wallet, including by an exception,
+     * so a retry can sign. Once the session is marked issued it is never given back.
      */
-    private suspend fun releaseSigningClaimUnlessDelivered(claim: SigningClaim, result: IdkResult<CredentialResponse, IdkError>) {
-        val held = claim.held ?: return
-        claim.held = null
-        if (result.isOk || claim.spent) return
-        val reservation = preSigningReservation?.invoke() ?: return
-        reservation.release(held.first, held.second).also {
-            if (it.isErr) Log.app().withTag("PreSigningGate").warn("OID4VCI_RESERVATION_RELEASE_FAILED code=${it.error.code}")
-        }
-    }
+    private suspend fun releaseSigningClaimUnlessDelivered(claim: SigningClaim) =
+        releaseSigningClaimUnlessIssued(claim, preSigningReservation?.invoke())
 
-    /**
-     * Post-issuance hook fan-out. Resolves the configured set of hook
-     * `ServiceCommand`s via [ServiceCommandRegistry] + [PropertyResolver] and
-     * invokes each one whose [ServiceCommand.supports] returns true for the
-     * args. Per-hook failures are isolated via `runCatching` so one failing
-     * hook doesn't cascade to siblings or roll back the already-issued
-     * credential. Retry semantics are the hook's own concern — the issuer
-     * is fire-and-forget here.
-     *
-     * Pure-IDK deployments that didn't wire `serviceCommandRegistry` /
-     * `sessionScopedCommandRegistry` get a zero-cost no-op. EDK-on-classpath
-     * deployments with a registered `hook.post-issuance.*` command see it
-     * invoked automatically; operator config under
-     * `hooks.oid4vci.after-credential-issued.{commands,patterns}` overrides
-     * the default pattern.
-     */
-    private suspend fun dispatchPostIssuanceHooks(
+    /** Fires the post-issuance hooks for a credential that was just delivered; see [dispatchPostIssuanceHooks]. */
+    private suspend fun dispatchHooksForDeliveredCredential(
         args: HandleCredentialRequestArgs,
         response: CredentialResponse,
     ) {
-        val discovery = serviceCommandRegistry ?: return
-        val resolver = sessionScopedCommandRegistry ?: return
+        if (serviceCommandRegistry == null || sessionScopedCommandRegistry == null) return
         val tenantId = runCatching { execution.sessionContext.context.tenant.tenantId }.getOrNull() ?: return
         val correlation = pendingHookContext
 
@@ -373,13 +371,12 @@ class HandleCredentialRequestCommandImpl(
                 reservationId = correlation?.reservationId,
             )
 
-        PostIssuanceHookDispatcher(
-            resolver = discovery,
-            sessionCommands = resolver,
-            propertyResolver = propertyResolver,
-        ).dispatch(
+        dispatchPostIssuanceHooks(
             args = hookArgs,
-            sessionAllowList = correlation?.hookAllowList,
+            discovery = serviceCommandRegistry,
+            sessionCommands = sessionScopedCommandRegistry,
+            propertyResolver = propertyResolver,
+            hookAllowList = correlation?.hookAllowList,
         )
     }
 
@@ -653,6 +650,8 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryProtocolSessionId = protocolSessionId
         pendingHistoryInstanceId = instanceId
 
+        // The session as last written; a deferral extends this copy, so it must not carry the pre-request status.
+        var currentSession = session
         if (session != null) {
             val es = eventService
             es?.emitOid4vciSessionHistoryEvent(
@@ -675,6 +674,7 @@ class HandleCredentialRequestCommandImpl(
                 } else {
                     session
                 }
+            currentSession = requestSession
             pendingHistorySession = requestSession
             pendingHistoryOldState = requestSession.status.name
             es?.emitOid4vciSessionHistoryEvent(
@@ -750,7 +750,6 @@ class HandleCredentialRequestCommandImpl(
         val expectedAudience = applied.issuerIdentifier ?: issuerConfigProvider.issuerIdentifier
 
         val proofs = request.proofs
-        val isBatch = proofs != null && proofs.proofValues.size > 1
         // Before any proof is verified, so a refused request does not spend the wallet's nonce.
         proofs?.let {
             proofCountRefusal(
@@ -861,35 +860,17 @@ class HandleCredentialRequestCommandImpl(
 
         // 6. Merge attributes (priority: wallet-initiated config → claim sources → preSeeded →
         // accumulated → contributed)
-        val mergedAttributes = mutableMapOf<String, JsonElement>()
-        if (session == null) {
-            // Wallet-initiated authorization-code flows have no issuer-created offer/session.
-            // Resolve attributes by authenticated subject through the explicit config-backed
-            // source. A local AS login's UserInfo, surfaced only on the issuer's explicit opt-in,
-            // overrides that baseline. Federated identity claims are never merged wholesale.
-            mergedAttributes.putAll(
-                resolveConfiguredWalletInitiatedSubjectAttributes(
-                    propertyResolver = propertyResolver,
-                    subject = tokenContext.subject,
-                    credentialConfigurationId = configId,
-                    issuerInstanceId = instanceIdProvider.currentInstanceId(),
-                ).getOrElse { return Err(it) },
-            )
-            if (tokenContext.upstreamIssuer == null) {
-                tokenContext.userinfoClaims?.let { mergedAttributes.putAll(it) }
-            }
-        }
-        // Federated identity claims reach the credential only where a claim definition of this
-        // credential configuration names them as its source. Offer data still wins over them.
-        mergedAttributes.putAll(
-            resolveCredentialClaimSources(
-                sources = issuerConfigProvider.credentialClaimSources(configId).getOrElse { return Err(it) },
-                token = tokenContext,
-            ),
-        )
-        session?.preSeededAttributes?.let { mergedAttributes.putAll(it) }
-        session?.accumulatedAttributes?.let { mergedAttributes.putAll(it) }
-        mergedAttributes.putAll(effectiveContribution.attributes)
+        val mergedAttributes =
+            resolveMergedCredentialAttributes(
+                session = session,
+                tokenContext = tokenContext,
+                configId = configId,
+                issuerConfigProvider = issuerConfigProvider,
+                propertyResolver = propertyResolver,
+                issuerInstanceId = instanceIdProvider.currentInstanceId(),
+                contributed = effectiveContribution.attributes,
+            ).getOrElse { return Err(it) }
+                .toMutableMap()
 
         // Freeze the design selection before any path can create deferred work.
         val tenantId = execution.sessionContext.context.tenant.tenantId
@@ -912,297 +893,103 @@ class HandleCredentialRequestCommandImpl(
                 mergedAttributes.putAll(ownerClaims)
             }
         }
-        val designSelection = if (session != null) {
-            session.designSelections?.get(configId) ?: return Err(IdkError.fromString(
-                code = "issuance_design_rebind_required", message = "Issuance session has no immutable design selection; create a new offer"))
-        } else selectIssuanceDesign(credentialDesignService, issuanceDesignVersionSelector, tenantId, configId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
-        val resolvedDesign = resolveSelectedIssuanceDesign(credentialDesignService, designSelection, tenantId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
-
-        val governedValidation = prepareGovernedContent(credentialDesignService, designSelection, tenantId, configuration.format, governedContentValidatorFactory).getOrElse { return Err(it) }
-        val governedTransformer = prepareGovernedTransformer(credentialDesignService, designSelection, tenantId, configuration.format, governedCredentialTransformerFactory).getOrElse { return Err(it) }
+        val designSelection =
+            if (session != null) {
+                session.designSelections?.get(configId) ?: return Err(
+                    IdkError.fromString(
+                        code = "issuance_design_rebind_required",
+                        message = "Issuance session has no immutable design selection; create a new offer",
+                    ),
+                )
+            } else {
+                selectIssuanceDesign(credentialDesignService, issuanceDesignVersionSelector, tenantId, configId, configuration.format, governedContentValidatorFactory)
+                    .getOrElse { return Err(it) }
+            }
+        // A pinned design that cannot be resolved, or whose governed origin cannot be verified, refuses the request
+        // before any deferred work is created. The signing step resolves it again for the credential it signs.
+        resolveSelectedIssuanceDesign(credentialDesignService, designSelection, tenantId, configuration.format, governedContentValidatorFactory)
+            .getOrElse { return Err(it) }
+        prepareGovernedTransformer(credentialDesignService, designSelection, tenantId, configuration.format, governedCredentialTransformerFactory)
+            .getOrElse { return Err(it) }
 
         // The DID proven by the (first) credential-request proof is kept on a deferred transaction so that
-        // re-execution can bind a prepared credential to the holder. The DID only, never the key.
+        // re-execution can bind a prepared credential to the holder, next to the verified proofs themselves.
         val deferralHolderDid =
             batchVerifiedProofs?.firstOrNull()?.let {
                 com.sphereon.openid.oid4vci.issuer.impl.format.holderDidFromProofOrNull(it.verifiedHolderDid, it.keyId, it.holderBindingKey)
             }
-        val completenessResult = runCompletenessDeferral(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid)
-        if (completenessResult != null) return completenessResult
 
-        val designClaims = resolvedDesign?.design?.claims.orEmpty()
-        val typedSd = configuration.format == com.sphereon.openid.oid4vc.common.CredentialFormat.SD_JWT_VC.value
-        val sdPolicies: Map<String, SdPolicy> = if (typedSd && designClaims.isNotEmpty()) {
-            typedSdPolicyProjection(designClaims, mergedAttributes)
-                ?: return Err(unsupportedTypedSdPolicyError())
-        } else designIssuanceSdPolicies(designClaims)
-
-        // Extract mandatory claims from resolved design
-        val mandatoryClaims: Set<String> =
-            resolvedDesign
-                ?.design
-                ?.claims
-                ?.filter { it.mandatory }
-                ?.map { claim -> Oid4vciDesignMapper.claimPathString(claim) }
-                ?.toSet() ?: emptySet()
-
-        val missingMandatoryClaims = if (supportsStructuralCredentialSubject(configuration.format) && designClaims.isNotEmpty()) {
-            val subjects =
-                contributedCredentialSubjects.ifEmpty {
-                    if (contributedPreparedCredential != null) {
-                        // Mandatory claims are checked against the prepared credentialSubject only.
-                        preparedCredentialSubjects(contributedPreparedCredential) ?: listOf(JsonObject(emptyMap()))
-                    } else {
-                        listOf(JsonObject(mergedAttributes))
-                    }
-                }
-            subjects.flatMap { subject -> missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, subject).map { it.toString() } }
-        } else missingMandatoryClaimPaths(mandatoryClaims, mergedAttributes)
-        val missingVcldMandatoryClaims = if (typedSd && mergedAttributes.containsKey("ld")) {
-            missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, mergedAttributes)
-        } else emptyList()
-        if (missingVcldMandatoryClaims.isNotEmpty()) {
-            return Err(IdkError.fromString(code = Oid4vciErrors.INVALID_CREDENTIAL_REQUEST,
-                message = "missing mandatory VCLD claims"))
-        }
-        if (missingMandatoryClaims.isNotEmpty()) {
-            return Err(
-                IdkError.fromString(
-                    code = Oid4vciErrors.INVALID_CREDENTIAL_REQUEST,
-                    message = "missing mandatory claims: ${missingMandatoryClaims.joinToString()}",
-                ),
-            )
-        }
-
-        // 7. Resolve signing configuration for this credential type
-        val signingConfig =
-            issuerConfigProvider.signingConfigReloadingOnMiss(configId)
-                ?: return Err(
-                    IdkError.fromString(
-                        code = "invalid_credential_configuration",
-                        message =
-                            "Credential configuration '$configId' has no issuance signing configuration; " +
-                                "refusing to issue without platform config",
-                    ),
-                )
-
-        // Native HTTPS Data Integrity has a distinct, CID-resolvable controller identity. Resolve
-        // it from the server-owned tenant/instance binding; never accept it from request arguments.
-        // JWT proof audience and OID4VCI protocol URLs continue to use expectedAudience unchanged.
-        val dataIntegrityControllerUrl =
-            if (com.sphereon.openid.oid4vc.common.CredentialFormat.fromValue(configuration.format)?.isDataIntegrity == true &&
-                signingConfig.signingKeyMode == SigningKeyMode.JwkThumbprint
-            ) {
-                issuerControllerDocumentUrlResolver.resolve().getOrElse { return Err(it) }
-            } else {
-                null
-            }
-        // A configured validity period is optional. Preserve its absence for the format
-        // handler, which owns the credential's temporal representation and requirements.
-        val expirationInDays = signingConfig.expirationInDays
-
-        // 7b. Resolve the status-list binding, failing closed: a configuration that declares a
-        // status list whose binding cannot be resolved must abort the request — issuing without
-        // the status claim would produce a credential that can never be revoked.
-        val statusListBinding =
-            issuerConfigProvider.statusListBindingForIssuance(configId).getOrElse { return Err(it) }
-
-        // DIIP v5 Appendix B: an issuer that is an OpenID Federation entity names its Entity
-        // Identifier in every credential. Resolved once per request, before any status entry is
-        // reserved; a membership that cannot be determined refuses the request instead of issuing
-        // a credential that may lack the required federation content.
-        val federationEntityIdentifier =
-            resolveIssuerFederationEntityIdentifier(federationEntityResolver, expectedAudience)
-                .getOrElse { return Err(it) }
-
-        val businessMode = execution.conf.app.getPropertyAsString("oid4vci.business-authorization.mode")
-        if (businessMode != "ordinary" && businessMode != "required") {
-            return Err(IdkError.FORBIDDEN_ERROR(message = "issuer_business_policy_not_configured"))
-        }
-        com.sphereon.openid.oid4vci.issuer.lifecycle
-            .authorizeIssuerBusinessAction(
-                required = businessMode == "required",
-                args =
-                    com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciBusinessAuthorizationArgs(
-                        instanceId,
-                        session?.sessionId,
-                        session?.lifecycleCorrelationId,
-                        configId,
-                    ),
-                hook = lifecycleHook,
+        // 6a. §6.1 completeness-driven deferral decision tree.
+        val completenessResult =
+            runCompletenessDeferral(
+                currentSession,
+                configId,
+                tokenContext.cnfJkt,
+                batchVerifiedProofs.orEmpty(),
+                designSelection,
+                deferralHolderDid,
             ).getOrElse { return Err(it) }
+        if (completenessResult != null) return Ok(completenessResult)
 
-        contributeOid4vciPhase(
-            session = session,
-            phase = Oid4vciIssuancePhase.PRE_ISSUE,
-            fields =
-                preIssuePhaseFields(
-                    configId = configId,
-                    expectedAudience = expectedAudience,
-                    tokenContext = tokenContext,
-                ),
-        ).getOrElse { return Err(it) }
-
-        // Attributes handed to the format handler; a prepared credential carries its own content.
-        val issuanceAttributes: Map<String, JsonElement> =
-            if (contributedPreparedCredential != null) emptyMap() else mergedAttributes
-
-        // 8. Dispatch to format handler
-        val handler =
-            formatHandlers.firstOrNull { it.canHandle(request, configuration) }
-                ?: return Err(
-                    IdkError.fromString(
-                        code = "unsupported_credential_format",
-                        message = "No format handler for format: ${configuration.format}",
-                    ),
-                )
-        if (governedValidation != null && handler !is com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatingFormatHandler)
-            return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Selected format handler cannot validate governed content"))
-        if (session == null && handler.mayDefer) return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(
-            message = "Deferred issuance without a durable issuance operation is unavailable"))
-
-        // The one decision that an invitation yields one credential is taken here, atomically, before the signer runs. It has
-        // two parts: the reservation of the invitation, which is never given back (not even when signing fails), and the
-        // signing claim of this session, which is given back only when no credential was delivered (see doExecute). The
-        // post-issuance hook only reports the issuance.
-        val reservationId =
-            reserveBeforeSigning(
-                boundUsageToken = session?.boundUsageToken,
-                sessionId = session?.sessionId,
-                holderKeys = batchVerifiedProofs.orEmpty().map { it.holderBindingKey },
-                reservation = preSigningReservation?.invoke(),
-            ).getOrElse { return Err(it) }
-        pendingHookContext = pendingHookContext?.copy(reservationId = reservationId)
-        if (reservationId != null) signingClaim.held = session?.boundUsageToken?.let { it to reservationId }
-
-        // 8. Issue credential(s)
-        val response =
-            if (isBatch && batchVerifiedProofs != null) {
-                // Batch issuance: issue one credential per proof in parallel
-                val issuanceResults =
-                    coroutineScope {
-                        batchVerifiedProofs
-                            .map { verifiedProof ->
-                                async {
-                                    val issuanceContext =
-                                        IssuanceContext(
-                                            subject = tokenContext.subject,
-                                            clientId = tokenContext.clientId,
-                                            issuerIdentifier = expectedAudience,
-                                            dataIntegrityControllerUrl = dataIntegrityControllerUrl,
-                                            issuerInstanceId = instanceId,
-                                            credentialConfigurationId = configId,
-                                            credentialConfiguration = configuration,
-                                            holderBindingKey = verifiedProof.holderBindingKey,
-                                            holderIdentifier = verifiedProof.holderIdentifier,
-                                            holderKeyId = verifiedProof.keyId,
-                                            verifiedHolderDid = verifiedProof.verifiedHolderDid,
-                                            keyAttestation = verifiedProof.keyAttestation,
-                                            attributes = issuanceAttributes,
-                                            vcdmProperties = contributedVcdmProperties,
-                                            credentialId = contributedCredentialId,
-                                            credentialSubjects = contributedCredentialSubjects,
-                                            preparedCredential = contributedPreparedCredential,
-                                            bindHolderToCredentialSubject = contributedBindHolder,
-                                            governedContentValidator = governedValidation,
-                                            governedCredentialTransformer = governedTransformer,
-                                            tenantId = tenantId,
-                                            sdPolicies = sdPolicies,
-                                            mandatoryClaims = mandatoryClaims,
-                                            signingKeyAlias = signingConfig.signingKeyAlias,
-                                            signingKeyMode = signingConfig.signingKeyMode,
-                                            signingVerificationMethodId = signingConfig.signingVerificationMethodId,
-                                            dataIntegrityCryptosuite = signingConfig.dataIntegrityCryptosuite,
-                                            signingX5c = signingConfig.signingX5c,
-                                            issuanceClockSkewInSeconds = issuerConfigProvider.issuanceClockSkewInSeconds,
-                                            expirationInDays = expirationInDays,
-                                            statusListBinding = statusListBinding,
-                                            federationEntityIdentifier = federationEntityIdentifier,
-                                        )
-                                    handler.issueCredential(request, issuanceContext)
-                                }
-                            }.awaitAll()
-                    }
-
-                // Check for errors after all complete
-                val envelopes =
-                    issuanceResults.map { result ->
-                        result.getOrElse { return Err(it) }
-                    }
-
-                // If any credential in the batch is deferred, the entire response is deferred
-                if (envelopes.any { it.deferred }) {
-                    if (session?.boundUsageToken != null) return Err(deferralRefusal())
-                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid).getOrElse { return Err(it) })
-                }
-
-                var notificationId: String? = null
-                val items =
-                    envelopes.map { envelope ->
-                        if (notificationId == null) {
-                            notificationId = envelope.notificationId
-                        }
-                        CredentialResponseItem(credential = envelope.credential)
-                    }
-
-                CredentialResponse(
-                    credentials = items,
-                    notificationId = notificationId,
-                )
-            } else {
-                // Single issuance (single-proof or no-proof)
-                val verifiedProof = batchVerifiedProofs?.firstOrNull()
-
-                val issuanceContext =
-                    IssuanceContext(
-                        subject = tokenContext.subject,
-                        clientId = tokenContext.clientId,
-                        issuerIdentifier = expectedAudience,
-                        dataIntegrityControllerUrl = dataIntegrityControllerUrl,
-                        issuerInstanceId = instanceId,
-                        credentialConfigurationId = configId,
-                        credentialConfiguration = configuration,
-                        holderBindingKey = verifiedProof?.holderBindingKey,
-                        holderIdentifier = verifiedProof?.holderIdentifier,
-                        holderKeyId = verifiedProof?.keyId,
-                        verifiedHolderDid = verifiedProof?.verifiedHolderDid,
-                        keyAttestation = verifiedProof?.keyAttestation,
-                        attributes = issuanceAttributes,
+        // 6b-8. Design, signing configuration, authorization, PRE_ISSUE, reservation and one signature per proof run in
+        // the step the deferred poll shares.
+        val outcome =
+            issuanceStep
+                .issue(
+                    CredentialIssuanceInput(
+                        request = request,
+                        configId = configId,
+                        configuration = configuration,
+                        expectedAudience = expectedAudience,
+                        tokenContext = tokenContext,
+                        session = session,
+                        attributes = mergedAttributes,
                         vcdmProperties = contributedVcdmProperties,
                         credentialId = contributedCredentialId,
                         credentialSubjects = contributedCredentialSubjects,
+                        verifiedProofs = batchVerifiedProofs.orEmpty(),
+                        preIssueFields =
+                            preIssuePhaseFields(
+                                configId = configId,
+                                expectedAudience = expectedAudience,
+                                tokenContext = tokenContext,
+                            ),
+                        issuerInstanceId = instanceId,
+                        designSelection = designSelection,
                         preparedCredential = contributedPreparedCredential,
                         bindHolderToCredentialSubject = contributedBindHolder,
-                        governedContentValidator = governedValidation,
-                        governedCredentialTransformer = governedTransformer,
-                        tenantId = tenantId,
-                        sdPolicies = sdPolicies,
-                        mandatoryClaims = mandatoryClaims,
-                        signingKeyAlias = signingConfig.signingKeyAlias,
-                        signingKeyMode = signingConfig.signingKeyMode,
-                        signingVerificationMethodId = signingConfig.signingVerificationMethodId,
-                        dataIntegrityCryptosuite = signingConfig.dataIntegrityCryptosuite,
-                        signingX5c = signingConfig.signingX5c,
-                        expirationInDays = expirationInDays,
-                        statusListBinding = statusListBinding,
-                        federationEntityIdentifier = federationEntityIdentifier,
+                    ),
+                    signingClaim,
+                ).getOrElse { return Err(it) }
+        val issued =
+            when (outcome) {
+                CredentialIssuanceOutcome.Deferred ->
+                    return Ok(
+                        createDeferredResponse(
+                            currentSession,
+                            configId,
+                            tokenContext.cnfJkt,
+                            batchVerifiedProofs.orEmpty(),
+                            HANDLER_DEFERRAL_LIFETIME,
+                            designSelection = designSelection,
+                            holderDid = deferralHolderDid,
+                        ).getOrElse { return Err(it) },
                     )
 
-                val envelope =
-                    handler
-                        .issueCredential(request, issuanceContext)
-                        .getOrElse { return Err(it) }
+                is CredentialIssuanceOutcome.Issued -> outcome
 
-                if (envelope.deferred) {
-                    if (session?.boundUsageToken != null) return Err(deferralRefusal())
-                    return Ok(createDeferredResponse(session, configId, tokenContext.cnfJkt, designSelection, deferralHolderDid).getOrElse { return Err(it) })
-                }
-
-                CredentialResponse(
-                    credentials = listOf(CredentialResponseItem(credential = envelope.credential)),
-                    notificationId = envelope.notificationId,
-                )
+                // Poll-mode outcomes: the immediate path never produces them, and one that appears is not signed for.
+                CredentialIssuanceOutcome.SigningBusy,
+                CredentialIssuanceOutcome.SigningRefused,
+                is CredentialIssuanceOutcome.Unissuable,
+                -> return Err(IdkError.fromString(code = PRE_SIGNING_REFUSED_CODE, message = "The credential cannot be issued for this invitation"))
             }
+        pendingHookContext = pendingHookContext?.copy(reservationId = issued.reservationId)
+        val response =
+            CredentialResponse(
+                credentials = issued.envelopes.map { CredentialResponseItem(credential = it.credential) },
+                notificationId = issued.envelopes.firstNotNullOfOrNull { it.notificationId },
+            )
 
         // Register the exact protocol correlation before returning a response that exposes the
         // notification identifier. Offer sessions use their own lifetime; sessionless flows use
@@ -1211,7 +998,7 @@ class HandleCredentialRequestCommandImpl(
         response.notificationId?.let { notificationId ->
             val now = Clock.System.now()
             val ttlSeconds =
-                session?.let { ((it.expiresAt - now.toEpochMilliseconds() + 999L) / 1000L).coerceAtLeast(1L) }
+                session?.let { (it.expiresAt - now.epochSeconds).coerceAtLeast(1L) }
                     ?: tokenContext.expiresAtEpochSeconds?.let { (it - now.epochSeconds).coerceAtLeast(1L) }
                     ?: DEFAULT_NOTIFICATION_TTL_SECONDS
             notificationStore
@@ -1233,6 +1020,7 @@ class HandleCredentialRequestCommandImpl(
             fields = response.toPostIssuancePhaseFields(configId),
         ).getOrElse { return Err(it) }
 
+        signingClaim.delivered = true
         return Ok(response)
     }
 
@@ -1340,7 +1128,7 @@ class HandleCredentialRequestCommandImpl(
      * the verdicts are computed against is fully populated at this point.
      *
      * Returns:
-     * - `null` when the gate does not fire (no lifecycle correlation id, lifecycle hook not
+     * - [Ok] with `null` when the gate does not fire (no lifecycle correlation id, lifecycle hook not
      *   injected, or all attributes complete with no approval pending): the caller falls through
      *   to the format handler.
      * - [Ok] with a deferred [CredentialResponse] when every deferral candidate is either
@@ -1348,33 +1136,46 @@ class HandleCredentialRequestCommandImpl(
      *   the issuer instance's [MissingRequiredClaimsPolicy] is `DEFER`. The session status is
      *   updated to [IssuanceSessionStatus.DEFERRED].
      * - [Err] when at least one required claim is missing and the issuer instance's
-     *   [MissingRequiredClaimsPolicy] is `REJECT` (the default).
+     *   [MissingRequiredClaimsPolicy] is `REJECT` (the default), or when an approver rejected the
+     *   issuance (`credential_request_denied`, checked before anything is reserved or written).
      */
     private suspend fun runCompletenessDeferral(
         session: IssuanceSession?,
         configId: String,
         cnfJkt: String?,
+        verifiedProofs: List<VerifiedProof>,
         designSelection: com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection,
         holderDid: String? = null,
-    ): IdkResult<CredentialResponse, IdkError>? {
+    ): IdkResult<CredentialResponse?, IdkError> {
         val nonNullSession = session?.takeIf { it.lifecycleCorrelationId != null }
         val hook = lifecycleHook
-        if (nonNullSession == null || hook == null) return null
-        val completenessResult = evaluateCompleteness(nonNullSession, hook)
-        if (completenessResult.isErr) return Err(completenessResult.error)
-        return if (completenessResult.value) {
-            // Before anything is written: an invitation-bound session cannot defer, because the signing claim has no
-            // deferred counterpart and nothing completes a pending entry for it.
-            if (nonNullSession.boundUsageToken != null) return Err(deferralRefusal())
-            createDeferredResponse(nonNullSession, configId, cnfJkt, designSelection, holderDid)
-                .also {
-                    if (it.isOk) {
-                        sessionStore.update(nonNullSession.copy(status = IssuanceSessionStatus.DEFERRED))
-                    }
-                }
-        } else {
-            null
-        }
+        if (nonNullSession == null || hook == null) return Ok(null)
+        val decision = evaluateCompleteness(nonNullSession, hook).getOrElse { return Err(it) }
+        if (!decision.defer) return Ok(null)
+        // Before anything is written: a bound session reserves its usage token now, so no other wallet can take it
+        // while this one waits. The signing claim is taken when the poll signs. A refusal writes no entry.
+        reserveForDeferral(
+            boundUsageToken = nonNullSession.boundUsageToken,
+            sessionId = nonNullSession.sessionId,
+            holderKeys = verifiedProofs.map { it.holderBindingKey },
+            reservation = preSigningReservation?.invoke(),
+        ).getOrElse { return Err(it) }
+        // One session write carries both the DEFERRED status and the extended lifetime, so neither undoes the other.
+        // This deferral waits for an approval or an external decision about the pipeline session; when a signal is
+        // bound to deliver that decision, the entry waits for its release instead of re-running the pipeline per poll.
+        val deferred =
+            createDeferredResponse(
+                nonNullSession,
+                configId,
+                cnfJkt,
+                verifiedProofs,
+                decision.lifetime,
+                sessionStatus = IssuanceSessionStatus.DEFERRED,
+                designSelection = designSelection,
+                holderDid = holderDid,
+                awaitsRelease = deferredIssuanceSignal != null,
+            ).getOrElse { return Err(it) }
+        return Ok(deferred)
     }
 
     /**
@@ -1385,21 +1186,35 @@ class HandleCredentialRequestCommandImpl(
     private suspend fun evaluateCompleteness(
         session: IssuanceSession,
         hook: Oid4vciIssuanceLifecycleHook,
-    ): IdkResult<Boolean, IdkError> {
+    ): IdkResult<CompletenessDecision, IdkError> {
         val result =
             hook
                 .evaluateCompleteness(Oid4vciCompletenessLifecycleArgs(session.lifecycleCorrelationId!!))
                 .getOrElse { return Err(it) }
-        return resolveCompletenessOutcome(result, issuerConfigProvider.missingRequiredClaims)
+        val defer = resolveCompletenessOutcome(result, issuerConfigProvider.missingRequiredClaims).getOrElse { return Err(it) }
+        // The deferral policy sets how long the entry waits; without one the entry keeps the default lifetime.
+        val lifetime = result.maxDeferralSeconds?.takeIf { it > 0 }?.seconds ?: HANDLER_DEFERRAL_LIFETIME
+        return Ok(CompletenessDecision(defer, lifetime))
     }
+
+    /** Whether to defer, and how long the deferred entry lives when it does. */
+    private data class CompletenessDecision(
+        val defer: Boolean,
+        val lifetime: Duration,
+    )
 
     /**
      * Build the deferred-credential response: persist a PENDING [DeferredCredentialEntry] keyed by
      * a fresh transaction id and return the OID4VCI 1.0 §8.3.4 deferred response carrying that
-     * `transaction_id` and the poll `interval`.
+     * `transaction_id` and the poll `interval`. The wallet's [verifiedProofs] are kept on the entry so a
+     * later poll can bind the credential to the same holder keys.
      *
      * Shared by every deferral trigger in this command: a format handler returning a deferred
      * envelope (single and batch) and the §6.1 completeness / approval-gate decision.
+     *
+     * The entry lives for [lifetime]. A session is extended to outlive its entry, never shortened, so a poll made
+     * after the offer would have expired still finds the session. That write also sets [sessionStatus] when given, so
+     * a caller never follows it with a second write that restores the old expiry.
      *
      * §6.5 wallet-auth invariant: when the AS has refresh tokens disabled, the wallet's original
      * access token may expire before the deferral resolves. If a [mintDeferralScopedTokenCommand]
@@ -1412,8 +1227,12 @@ class HandleCredentialRequestCommandImpl(
         session: IssuanceSession?,
         configId: String,
         cnfJkt: String?,
+        verifiedProofs: List<VerifiedProof>,
+        lifetime: Duration,
+        sessionStatus: IssuanceSessionStatus? = null,
         designSelection: com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection,
         holderDid: String? = null,
+        awaitsRelease: Boolean = false,
     ): IdkResult<CredentialResponse, IdkError> {
         if (session == null) return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(
             message = "Deferred issuance without a durable issuance session is unavailable"))
@@ -1429,11 +1248,27 @@ class HandleCredentialRequestCommandImpl(
                 designSelection = designSelection,
                 holderDid = holderDid,
                 retryAfterSeconds = 5,
+                verifiedProofs = verifiedProofs,
                 createdAt = now.toEpochMilliseconds(),
-                expiresAt = now.plus(1.hours).toEpochMilliseconds(),
+                expiresAt = now.plus(lifetime).toEpochMilliseconds(),
+                // Only a deferral with a correlation can ever be released, because the signal knows only the correlation.
+                awaitsRelease = awaitsRelease && session.lifecycleCorrelationId != null,
             )
         deferredStore.create(entry).getOrElse { return Err(it) }
-        val additional = buildDeferralAccessTokenAdditionals(session, transactionId, cnfJkt)
+        session.lifecycleCorrelationId?.takeIf { entry.awaitsRelease }?.let { correlationId ->
+            deferredStore.linkToCorrelation(correlationId, transactionId, entry.expiresAt).getOrElse { return Err(it) }
+            // The decision may have landed before the entry was linked, and then no signal will come again.
+            recheckSignal(correlationId, transactionId)
+        }
+        // Session expiry is epoch seconds and entry expiry is epoch milliseconds; round up so the session never ends first.
+        val entryExpiresAtSeconds = (entry.expiresAt + 999L) / 1000L
+        val extendedExpiresAt = maxOf(session.expiresAt, entryExpiresAtSeconds)
+        if (sessionStatus != null || extendedExpiresAt != session.expiresAt) {
+            sessionStore
+                .update(session.copy(status = sessionStatus ?: session.status, expiresAt = extendedExpiresAt))
+                .getOrElse { return Err(it) }
+        }
+        val additional = buildDeferralAccessTokenAdditionals(session, transactionId, cnfJkt, lifetime)
         return Ok(
             CredentialResponse(
                 transactionId = transactionId,
@@ -1441,6 +1276,32 @@ class HandleCredentialRequestCommandImpl(
                 additionalParameters = additional,
             ),
         )
+    }
+
+    /**
+     * Reads the completeness verdict once after an entry that awaits a release is linked. An approval or rejection
+     * decided before the link has already sent its signal to an empty index, so it is replayed here: ready releases the
+     * entry, rejected marks it FAILED. This never changes the wallet's 202; a failure is logged by id and reason code
+     * only, and the entry stays PENDING awaiting its release.
+     */
+    private suspend fun recheckSignal(
+        correlationId: String,
+        transactionId: String,
+    ) {
+        val hook = lifecycleHook ?: return
+        val signal = deferredIssuanceSignal ?: return
+        val verdict =
+            hook.evaluateCompleteness(Oid4vciCompletenessLifecycleArgs(correlationId)).getOrElse {
+                log.warn("Deferred re-check of $transactionId failed: ${it.code}")
+                return
+            }
+        val outcome =
+            when {
+                verdict.approvalRejected -> signal.credentialDenied(correlationId)
+                verdict.readyToSign() -> signal.credentialReady(correlationId)
+                else -> return
+            }
+        if (outcome.isErr) log.warn("Deferred signal for $transactionId failed: ${outcome.error.code}")
     }
 
     /**
@@ -1456,8 +1317,9 @@ class HandleCredentialRequestCommandImpl(
         session: IssuanceSession?,
         transactionId: String,
         cnfJkt: String?,
+        lifetime: Duration,
     ): Map<String, JsonElement> {
-        val request = prepareDeferralTokenMintRequest(session, transactionId, cnfJkt) ?: return emptyMap()
+        val request = prepareDeferralTokenMintRequest(session, transactionId, cnfJkt, lifetime) ?: return emptyMap()
         val minted =
             request.mint
                 .execute(
@@ -1484,6 +1346,7 @@ class HandleCredentialRequestCommandImpl(
         session: IssuanceSession?,
         transactionId: String,
         @Suppress("UnusedParameter") cnfJkt: String?,
+        lifetime: Duration,
     ): DeferralTokenMintRequest? {
         val mint = mintDeferralScopedTokenCommand ?: return null
         val provider = oauth2ConfigProvider ?: return null
@@ -1518,7 +1381,7 @@ class HandleCredentialRequestCommandImpl(
         return DeferralTokenMintRequest(
             mint = mint,
             correlationId = correlationId,
-            ttlSeconds = resolveDeferralTokenTtlSeconds(),
+            ttlSeconds = maxOf(resolveDeferralTokenTtlSeconds(), lifetime.inWholeSeconds),
         )
     }
 
@@ -1532,10 +1395,8 @@ class HandleCredentialRequestCommandImpl(
      * Returns the TTL the deferral-scoped token should carry. Reads the operator-configured
      * value at [CONFIG_KEY_DEFERRAL_SCOPED_TOKEN_TTL_SECONDS]; when unset, defaults to
      * [DEFAULT_DEFERRAL_SCOPED_TOKEN_TTL_SECONDS] (matches `CredentialDeferralPolicy.maxDeferralSeconds`'s
-     * 7-day default). The token must outlive `maxDeferralSeconds` so wallets polling near the
-     * end of the deferral window still authenticate; the §6.5 invariant validator
-     * ([com.sphereon.openid.oid4vci.issuer.config.DeferralWalletAuthValidator]) enforces that
-     * relationship at config-load time.
+     * 7-day default). The token must outlive the deferred entry so wallets polling near the end of the
+     * deferral window still authenticate; the caller therefore never mints for less than the entry's lifetime.
      */
     private fun resolveDeferralTokenTtlSeconds(): Long =
         propertyResolver
@@ -1581,6 +1442,9 @@ class HandleCredentialRequestCommandImpl(
     private companion object {
         const val INVALID_CREDENTIAL_REQUEST = "invalid_credential_request"
         const val DEFAULT_NOTIFICATION_TTL_SECONDS = 24L * 60L * 60L
+
+        /** How long a deferred entry lives when no deferral policy sets it, as for a format handler that defers. */
+        val HANDLER_DEFERRAL_LIFETIME: Duration = 1.hours
         const val WALLET_INITIATED_SESSION_TTL_SECONDS = 24L * 60L * 60L
 
         // §6.5 wallet-auth invariant — additional-parameter keys returned on the 202 when a
@@ -1590,8 +1454,7 @@ class HandleCredentialRequestCommandImpl(
         const val REFRESH_TOKEN_GRANT = "refresh_token"
 
         // §6.5 wallet-auth invariant — operator-configured TTL for the minted deferral-scoped
-        // access token. Must be sized to outlive the configured `CredentialDeferralPolicy.maxDeferralSeconds`;
-        // the DeferralWalletAuthValidator enforces that relationship at config-load.
+        // access token. It is a floor: the minted token lasts at least as long as the deferred entry it polls.
         const val CONFIG_KEY_DEFERRAL_SCOPED_TOKEN_TTL_SECONDS: String =
             "oid4vci.issuer.deferral-scoped-token.default-ttl-seconds"
 
@@ -1783,6 +1646,8 @@ internal suspend fun awaitPendingCredentialContributions(
  *
  * Given the lifecycle hook's completeness verdict and the issuer instance's
  * [MissingRequiredClaimsPolicy]:
+ * - When [Oid4vciCompletenessLifecycleResult.approvalRejected] is set, the result is [Err] with
+ *   `credential_request_denied`, whatever else the verdict says.
  * - When [Oid4vciCompletenessLifecycleResult.missingRequiredClaims] is non-empty (at least one
  *   incomplete binding has no deferral policy of its own recommending deferral), the missing-
  *   required-claims policy decides the outcome: [MissingRequiredClaimsPolicy.DEFER] returns
@@ -1799,6 +1664,9 @@ internal fun resolveCompletenessOutcome(
     result: Oid4vciCompletenessLifecycleResult,
     missingRequiredClaimsPolicy: MissingRequiredClaimsPolicy,
 ): IdkResult<Boolean, IdkError> {
+    // A rejected approval is final, so it is refused before any claim policy or deferral applies and before anything is
+    // reserved or written.
+    if (result.approvalRejected) return Err(credentialRequestDenied())
     if (result.missingRequiredClaims.isNotEmpty()) {
         return when (missingRequiredClaimsPolicy) {
             MissingRequiredClaimsPolicy.DEFER -> {

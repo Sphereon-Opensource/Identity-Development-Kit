@@ -94,5 +94,6 @@ internal fun deferredFailureError(entry: com.sphereon.openid.oid4vci.issuer.stor
             com.sphereon.core.api.error.IdkError.fromString(code = "issuance_design_rebind_required", message = "Issuance session has no immutable design selection; create a new offer")
         com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.INVALID_PREPARED_CREDENTIAL ->
             com.sphereon.core.api.error.IdkError.fromString(code = "invalid_prepared_credential", message = "The prepared credential was refused by the issuer")
+        com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode.CREDENTIAL_REQUEST_DENIED -> credentialRequestDenied()
         null -> null
     }

@@ -43,8 +43,11 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
+import kotlin.math.max
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -63,6 +66,16 @@ class KvDeferredCredentialStore(
         KvNamespace(
             name = "oid4vci.deferred",
             codec = KotlinxSerializationJsonKvCodec(json = Json, serializer = DeferredCredentialEntry.serializer()),
+        )
+
+    /**
+     * Pipeline correlation id to the transaction ids that await its release, so a signal that only knows the
+     * correlation finds its entries. A plain list beside the versioned entry stream; it decides nothing by itself.
+     */
+    private val correlationNamespace =
+        KvNamespace(
+            name = "oid4vci.deferred.by-correlation",
+            codec = KotlinxSerializationJsonKvCodec(json = Json, serializer = ListSerializer(String.serializer())),
         )
 
     private val storeConfig: KvStoreConfigBase =
@@ -85,7 +98,7 @@ class KvDeferredCredentialStore(
     }
 
     override suspend fun create(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError> {
-        if (entry.status != DeferredCredentialStatus.PENDING) return Err(invalidInitialState())
+        if (entry.status != DeferredCredentialStatus.PENDING || entry.releasedAt != null) return Err(invalidInitialState())
         val versioning = versioningStore().getOrElse { return Err(it) }
         rejectLegacyMutable(entry.transactionId).getOrElse { return Err(it) }
         val remainingMillis = entry.expiresAt - Clock.System.now().toEpochMilliseconds()
@@ -126,6 +139,25 @@ class KvDeferredCredentialStore(
             is KvVersionAppendResult.Conflict -> Err(transitionConflict())
         }
     }
+
+    override suspend fun linkToCorrelation(
+        correlationId: String,
+        transactionId: String,
+        expiresAt: Long,
+    ): IdkResult<Unit, IdkError> {
+        val existing = kv.getEntry(correlationNamespace, correlationId).getOrElse { return Err(it) }
+        val linked = existing?.value.orEmpty()
+        val nowMillis = Clock.System.now().toEpochMilliseconds()
+        // The index must outlive every transaction linked to it, so a shorter link never shrinks the lifetime.
+        // An almost-expired transaction still gets its link written for at least a second.
+        val existingRemainingMillis = existing?.let { it.metadata.expiresAtEpochMillis - nowMillis } ?: 0L
+        val remainingMillis = max(1_000L, max(existingRemainingMillis, expiresAt - nowMillis))
+        kv.put(correlationNamespace, correlationId, linked + transactionId, ttl = remainingMillis.milliseconds).getOrElse { return Err(it) }
+        return Ok(Unit)
+    }
+
+    override suspend fun transactionIdsFor(correlationId: String): IdkResult<List<String>, IdkError> =
+        kv.get(correlationNamespace, correlationId).map { it.orEmpty() }
 
     /**
      * Server-only offline disposition hook. The KV namespace must already be fenced by the
@@ -248,13 +280,16 @@ class KvDeferredCredentialStore(
     }
 
     private fun isAllowedTransition(current: DeferredCredentialEntry, next: DeferredCredentialEntry): Boolean {
-        if (!samePinnedIdentity(current, next)) return false
+        if (current.status == DeferredCredentialStatus.PENDING && next.status == DeferredCredentialStatus.PENDING) {
+            return isRelease(current, next)
+        }
+        if (!samePinnedIdentity(current, next) || current.releasedAt != next.releasedAt) return false
         val allowed = when (current.status) {
+            // An entry that awaits a release cannot claim the signing boundary before it is released.
             DeferredCredentialStatus.PENDING -> next.status in setOf(
-                DeferredCredentialStatus.ISSUING,
                 DeferredCredentialStatus.FAILED,
                 DeferredCredentialStatus.EXPIRED,
-            )
+            ) || (next.status == DeferredCredentialStatus.ISSUING && current.isReleasedForSigning)
             DeferredCredentialStatus.ISSUING -> next.status == DeferredCredentialStatus.READY || next.status == DeferredCredentialStatus.FAILED
             DeferredCredentialStatus.READY -> next.status == DeferredCredentialStatus.DELIVERED || next.status == DeferredCredentialStatus.EXPIRED
             DeferredCredentialStatus.FAILED,
@@ -280,6 +315,15 @@ class KvDeferredCredentialStore(
         }
     }
 
+    /**
+     * The one PENDING -> PENDING version: the issuance signal releases an entry that awaits it. Only [releasedAt] is
+     * set, once; every other field, the status included, stays as it is.
+     */
+    private fun isRelease(current: DeferredCredentialEntry, next: DeferredCredentialEntry): Boolean {
+        val releasedAt = next.releasedAt ?: return false
+        return current.awaitsRelease && current.releasedAt == null && next == current.copy(releasedAt = releasedAt)
+    }
+
     private fun samePinnedIdentity(current: DeferredCredentialEntry, next: DeferredCredentialEntry): Boolean =
         current.transactionId == next.transactionId &&
             current.issuanceSessionId == next.issuanceSessionId &&
@@ -289,7 +333,9 @@ class KvDeferredCredentialStore(
             current.createdAt == next.createdAt &&
             current.expiresAt == next.expiresAt &&
             current.designSelection == next.designSelection &&
-            current.holderDid == next.holderDid
+            current.holderDid == next.holderDid &&
+            current.verifiedProofs == next.verifiedProofs &&
+            current.awaitsRelease == next.awaitsRelease
 
     private fun legacyEntry(): IdkError = IdkError.fromString(
         code = "DEFERRED_LEGACY_ENTRY_REQUIRES_MIGRATION",

@@ -11,12 +11,18 @@
 package com.sphereon.openid.oid4vci.issuer.impl.command
 
 import com.sphereon.core.api.Err
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -47,7 +53,7 @@ class HandleCredentialRequestSigningGateTest {
 
         assertTrue(result.isErr)
         assertEquals(0, harness.handler.issueCalls)
-        assertTrue(harness.reservation.reserveCalls.isEmpty(), "a refused request spends no reservation")
+        assertTrue(harness.reservation.claimCalls.isEmpty() && harness.reservation.reserveCalls.isEmpty(), "a refused request spends no reservation")
     }
 
     @Test
@@ -60,7 +66,7 @@ class HandleCredentialRequestSigningGateTest {
 
         assertTrue(result.isErr)
         assertEquals(0, harness.handler.issueCalls)
-        assertEquals(1, harness.reservation.reserveCalls.size, "the request asked for the reservation and was refused")
+        assertEquals(1, harness.reservation.claimCalls.size, "the request asked for the claim and was refused")
     }
 
     @Test
@@ -69,7 +75,7 @@ class HandleCredentialRequestSigningGateTest {
         harness.handler.answers =
             listOf(
                 { Err(IdkError.INVALID_STATE(message = "signer unavailable")) },
-                { com.sphereon.core.api.Ok(CredentialEnvelope(credential = JsonPrimitive("signed"), format = "dc+sd-jwt")) },
+                { Ok(CredentialEnvelope(credential = JsonPrimitive("signed"), format = "dc+sd-jwt")) },
             )
         harness.start()
 
@@ -98,31 +104,137 @@ class HandleCredentialRequestSigningGateTest {
     }
 
     @Test
-    fun aCompletenessDeferralOnABoundSessionIsRefusedAndWritesNothing() = runTest {
+    fun aCompletenessDeferralOnABoundSessionReservesAndTakesNoClaim() = runTest {
         val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
         val harness = HandleCredentialRequestHarness(lifecycleHook = hook)
         harness.start()
 
         val result = harness.request("holder-a")
 
-        assertTrue(result.isErr)
+        assertTrue(result.isOk, "the request is deferred: ${result.errorOrNull()?.code}")
         assertEquals(0, harness.handler.issueCalls)
-        assertTrue(harness.reservation.reserveCalls.isEmpty())
-        assertTrue(harness.deferred.created.isEmpty(), "no pending deferred entry")
-        assertTrue(harness.sessions.updated.none { it.status == IssuanceSessionStatus.DEFERRED }, "the session is not marked deferred")
+        assertEquals(1, harness.reservation.reserveCalls.size, "the usage token is reserved when the issuer commits to deferring")
+        assertTrue(harness.reservation.claimCalls.isEmpty(), "the signing claim is taken when the poll signs")
+        assertTrue(harness.reservation.releaseCalls.isEmpty())
+        assertEquals(1, harness.deferred.created.size)
+        assertTrue(harness.sessions.updated.any { it.status == IssuanceSessionStatus.DEFERRED })
     }
 
     @Test
-    fun aDeferredAnswerFromTheSignerOnABoundSessionIsRefusedAndWritesNothing() = runTest {
-        val harness = HandleCredentialRequestHarness()
-        harness.handler.answers = listOf({ com.sphereon.core.api.Ok(CredentialEnvelope(credential = JsonPrimitive(""), format = "dc+sd-jwt", deferred = true)) })
+    fun aRefusedDeferralReservationWritesNoEntry() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook).also { it.reservation.refuseEverything = true }
         harness.start()
 
         val result = harness.request("holder-a")
 
         assertTrue(result.isErr)
+        assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
         assertTrue(harness.deferred.created.isEmpty(), "no pending deferred entry")
-        assertTrue(harness.sessions.updated.none { it.status == IssuanceSessionStatus.DEFERRED })
-        assertEquals(1, harness.reservation.releaseCalls.size, "nothing was delivered, so the claim is given back")
+        assertTrue(harness.sessions.updated.none { it.status == IssuanceSessionStatus.DEFERRED }, "the session is not marked deferred")
+    }
+
+    @Test
+    fun aSecondWalletIsRefusedAtItsFirstRequestWhileTheFirstWaits() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook)
+        harness.start()
+
+        val first = harness.request("holder-a")
+        val second = harness.request("holder-b")
+
+        assertTrue(first.isOk)
+        assertTrue(second.isErr, "one usage token is reserved to the first wallet")
+        assertEquals(2, harness.reservation.reserveCalls.size)
+        assertEquals(1, harness.deferred.created.size, "the second wallet gets no transaction")
+    }
+
+    @Test
+    fun aHandlerDeferralOnABoundSessionGivesTheClaimBackAndKeepsTheReservation() = runTest {
+        val harness = HandleCredentialRequestHarness()
+        harness.handler.answers = deferredAnswer()
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk, "the request is deferred: ${result.errorOrNull()?.code}")
+        assertEquals(1, harness.deferred.created.size)
+        assertEquals(1, harness.reservation.claimCalls.size)
+        assertEquals(1, harness.reservation.releaseCalls.size, "nothing was delivered, so the claim is given back for the poll")
+        assertTrue(harness.sessions.updated.none { it.status == IssuanceSessionStatus.CREDENTIAL_ISSUED })
+    }
+
+    @Test
+    fun aThrowingSignerGivesTheClaimBack() = runTest {
+        val harness = HandleCredentialRequestHarness()
+        harness.handler.answers = listOf({ throw IllegalStateException("signer crashed") })
+        harness.start()
+
+        runCatching { harness.request("holder-a") }
+
+        assertEquals(1, harness.reservation.releaseCalls.size, "an exception must not leave the claim held")
+    }
+
+    @Test
+    fun aCancelledRequestGivesTheClaimBackEvenWhenReleaseSuspends() = runTest {
+        val harness = HandleCredentialRequestHarness()
+        harness.reservation.yieldOnRelease = true
+        val signing = CompletableDeferred<Unit>()
+        harness.handler.onIssue = {
+            signing.complete(Unit)
+            awaitCancellation()
+        }
+        harness.start()
+
+        val job = launch { harness.request("holder-a") }
+        signing.await()
+        job.cancelAndJoin()
+
+        assertEquals(1, harness.reservation.releaseCalls.size, "the wallet disconnected mid-signing, so the claim is given back")
+    }
+
+    private fun HandleCredentialRequestHarness.storedHolderKeys(): List<String?> =
+        deferred.created
+            .single()
+            .verifiedProofs
+            .map { ((it.holderBindingKey as JsonObject)["x"] as JsonPrimitive).content }
+
+    private fun deferredAnswer() =
+        listOf({ Ok(CredentialEnvelope(credential = JsonPrimitive(""), format = "dc+sd-jwt", deferred = true)) })
+
+    @Test
+    fun aDeferredResponseStoresTheVerifiedProofsOnTheSinglePath() = runTest {
+        val harness = HandleCredentialRequestHarness(bound = false)
+        harness.handler.answers = deferredAnswer()
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk)
+        assertEquals(listOf<String?>("holder-a"), harness.storedHolderKeys())
+    }
+
+    @Test
+    fun aDeferredResponseStoresEveryVerifiedProofOnTheBatchPath() = runTest {
+        val harness = HandleCredentialRequestHarness(bound = false)
+        harness.handler.answers = deferredAnswer()
+        harness.start()
+
+        val result = harness.request("holder-a", "holder-b")
+
+        assertTrue(result.isOk)
+        assertEquals(listOf<String?>("holder-a", "holder-b"), harness.storedHolderKeys())
+    }
+
+    @Test
+    fun aCompletenessDeferralStoresTheVerifiedProofs() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook, bound = false)
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk)
+        assertEquals(listOf<String?>("holder-a"), harness.storedHolderKeys())
     }
 }

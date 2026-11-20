@@ -16,18 +16,24 @@
 
 package com.sphereon.openid.oid4vci.issuer.impl.command
 
+import com.sphereon.core.api.conf.PropertyResolver
+import com.sphereon.core.api.service.ServiceCommandRegistry
+import com.sphereon.core.api.service.SessionScopedCommandRegistry
 import com.sphereon.data.store.credential.design.CredentialDesignService
 import com.sphereon.data.store.credential.design.IssuanceDesignVersionSelector
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vci.issuer.attribute.CredentialAttributeContributor
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
+import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialStore
 import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provider
 import dev.zacsweers.metro.SingleIn
+import kotlin.time.Clock
 
 /**
  * Factory for the optional [DeferredPipelineReExecutor]. Holds all dependencies that the
@@ -53,6 +59,14 @@ class DeferredPipelineReExecutorFactory(
      */
     private val formatDispatch: FormatDispatch = FormatDispatch(),
     private val lifecycleHook: Oid4vciIssuanceLifecycleHook? = null,
+    /**
+     * Takes the signing claim of a session bound to a usage token when the poll signs. A `Provider` for the reason given
+     * on the credential command: Metro keys an optional binding apart from the non-null one a host contributes.
+     */
+    private val preSigningReservation: Provider<PreSigningReservation>? = null,
+    /** Registries for the post-issuance hooks a polled credential fires; null fires none. */
+    private val serviceCommandRegistry: ServiceCommandRegistry? = null,
+    private val sessionScopedCommandRegistry: SessionScopedCommandRegistry? = null,
 ) {
     /**
      * Format-handler dispatch aggregate. Grouped into a single injected type so the factory's
@@ -78,7 +92,12 @@ class DeferredPipelineReExecutorFactory(
      *   session execution available to the calling command so this factory itself stays free
      *   of session-context coupling.
      */
-    fun create(tenantIdProvider: () -> String?, businessModeProvider: () -> String? = { null }): DeferredPipelineReExecutor? {
+    internal fun create(
+        tenantIdProvider: () -> String?,
+        clock: Clock,
+        propertyResolver: PropertyResolver? = null,
+        businessModeProvider: () -> String? = { null },
+    ): DeferredPipelineReExecutor? {
         val hook = lifecycleHook ?: return null
         return DeferredPipelineReExecutor(
             deferredStore = deferredStore,
@@ -86,14 +105,24 @@ class DeferredPipelineReExecutorFactory(
             attributeContributor = attributeContributor,
             lifecycleHook = hook,
             issuerConfigProvider = issuerConfigProvider,
-            formatHandlers = formatDispatch.formatHandlers,
-            credentialDesignService = formatDispatch.credentialDesignService,
-            federationEntityResolver = formatDispatch.federationEntityResolver,
-            issuanceDesignVersionSelector = formatDispatch.issuanceDesignVersionSelector,
-            governedContentValidatorFactory = formatDispatch.governedContentValidatorFactory,
-            governedCredentialTransformerFactory = formatDispatch.governedCredentialTransformerFactory,
+            preSigningReservation = preSigningReservation,
+            hookRegistries = PostIssuanceHookRegistries(serviceCommandRegistry, sessionScopedCommandRegistry, propertyResolver),
             tenantIdProvider = tenantIdProvider,
-            businessModeProvider = businessModeProvider,
+            clock = clock,
+            issuanceStep =
+                CredentialIssuanceStep(
+                    issuerConfigProvider = issuerConfigProvider,
+                    formatHandlers = formatDispatch.formatHandlers,
+                    credentialDesignService = formatDispatch.credentialDesignService,
+                    issuanceDesignVersionSelector = formatDispatch.issuanceDesignVersionSelector,
+                    federationEntityResolver = formatDispatch.federationEntityResolver,
+                    lifecycleHook = hook,
+                    preSigningReservation = preSigningReservation,
+                    tenantIdProvider = tenantIdProvider,
+                    businessModeProvider = businessModeProvider,
+                    governedContentValidatorFactory = formatDispatch.governedContentValidatorFactory,
+                    governedCredentialTransformerFactory = formatDispatch.governedCredentialTransformerFactory,
+                ),
         )
     }
 }

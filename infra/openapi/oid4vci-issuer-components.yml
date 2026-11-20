@@ -656,7 +656,7 @@ components:
     BindingCompletenessVerdict:
       description: The completeness verdict for one credential-claims binding.
       type: object
-      required: [bindingId, complete]
+      required: [bindingId, complete, maxDeferralSeconds]
       properties:
         bindingId:
           type: string
@@ -681,6 +681,18 @@ components:
           description: |
             True when the binding requires approval and the session has not yet been approved.
             Even a complete binding must defer while this is true.
+        approvalRejected:
+          type: boolean
+          default: false
+          description: |
+            True when an approver rejected the session. The binding then never completes and the
+            issuance must be refused instead of deferred.
+        maxDeferralSeconds:
+          type: integer
+          format: int64
+          description: |
+            The binding's deferral policy lifetime in seconds: how long a deferred credential for
+            it may wait.
 
     GetSessionAttributesResult:
       description: |

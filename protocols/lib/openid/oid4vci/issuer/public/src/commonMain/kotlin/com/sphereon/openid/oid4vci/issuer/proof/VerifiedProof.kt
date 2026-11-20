@@ -18,6 +18,7 @@ package com.sphereon.openid.oid4vci.issuer.proof
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
 /**
@@ -26,6 +27,7 @@ import kotlinx.serialization.json.JsonElement
  * recording only needs the resolved status reference and the enforced evidence summary.
  */
 @JsExportCompat
+@Serializable
 data class VerifiedKeyAttestation(
     val evidenceId: String? = null,
     val walletUnitId: String? = null,
@@ -49,6 +51,7 @@ data class VerifiedKeyAttestation(
  * Result of a successful proof of possession verification.
  */
 @JsExportCompat
+@Serializable
 data class VerifiedProof(
     val holderBindingKey: JsonElement,
     val holderIdentifier: String? = null,

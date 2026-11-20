@@ -16,7 +16,9 @@
 
 package com.sphereon.openid.oid4vci.issuer.store
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
@@ -126,6 +128,30 @@ interface DeferredCredentialStore {
     suspend fun get(transactionId: String): IdkResult<DeferredCredentialEntry?, IdkError>
 
     suspend fun update(entry: DeferredCredentialEntry): IdkResult<DeferredCredentialEntry, IdkError>
+
+    /**
+     * Records that [transactionId] belongs to the pipeline run identified by [correlationId], so a signal that
+     * only knows the correlation can find its deferred transactions. [expiresAt] is epoch milliseconds, like the
+     * entry's own expiry. Only entries that await a release are linked.
+     *
+     * Default: unsupported, so a deferral that would wait for a signal the store cannot route fails instead of
+     * waiting forever.
+     */
+    suspend fun linkToCorrelation(
+        correlationId: String,
+        transactionId: String,
+        expiresAt: Long,
+    ): IdkResult<Unit, IdkError> =
+        Err(
+            IdkError.UNSUPPORTED_OPERATION_ERROR("deferred.correlation-index", "This deferred store cannot link transactions to a correlation"),
+        )
+
+    /**
+     * Transaction ids linked to [correlationId] in the order they were linked. An unknown correlation yields an empty list.
+     *
+     * Default: none, matching a store that links nothing.
+     */
+    suspend fun transactionIdsFor(correlationId: String): IdkResult<List<String>, IdkError> = Ok(emptyList())
 }
 
 /**

@@ -150,6 +150,7 @@ internal fun mapOid4vciError(error: IdkError): GenericHttpResponse {
             Oid4vciErrors.INVALID_ENCRYPTION_PARAMETERS -> Oid4vciErrors.INVALID_ENCRYPTION_PARAMETERS
             Oid4vciErrors.UNSUPPORTED_CREDENTIAL_FORMAT -> Oid4vciErrors.UNSUPPORTED_CREDENTIAL_FORMAT
             Oid4vciErrors.INVALID_CREDENTIAL_REQUEST -> Oid4vciErrors.INVALID_CREDENTIAL_REQUEST
+            Oid4vciErrors.CREDENTIAL_REQUEST_DENIED -> Oid4vciErrors.CREDENTIAL_REQUEST_DENIED
             "UNSUPPORTED_PROOF_TYPE" -> Oid4vciErrors.INVALID_PROOF
             else -> Oid4vciErrors.INVALID_CREDENTIAL_REQUEST
         }

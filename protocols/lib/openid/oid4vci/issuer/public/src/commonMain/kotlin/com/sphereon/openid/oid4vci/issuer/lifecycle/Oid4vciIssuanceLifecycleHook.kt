@@ -94,6 +94,13 @@ data class Oid4vciCompletenessLifecycleArgs(
 data class Oid4vciCompletenessLifecycleResult(
     val shouldDefer: Boolean = false,
     val awaitingApproval: Boolean = false,
+    /** True when an approver rejected the issuance: the credential can never be issued and nothing may be deferred. */
+    val approvalRejected: Boolean = false,
+    /**
+     * The shortest deferral lifetime, in seconds, among the bindings that are incomplete or awaiting approval, or null
+     * when none is. A deferred entry lives this long; without a value the issuer keeps its own default.
+     */
+    val maxDeferralSeconds: Long? = null,
     @JsExportIgnoreCompat
     val missingRequiredClaims: List<String> = emptyList(),
 )

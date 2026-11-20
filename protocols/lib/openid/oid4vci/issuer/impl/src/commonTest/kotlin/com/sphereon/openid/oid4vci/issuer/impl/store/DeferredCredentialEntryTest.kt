@@ -56,6 +56,7 @@ class DeferredCredentialEntryTest {
                 credentialConfigurationId = "IdentityCredential",
                 status = DeferredCredentialStatus.READY,
                 credentialResponse = JsonPrimitive("eyJhbGciOiJFUzI1NiJ9.credential.sig"),
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -94,6 +95,7 @@ class DeferredCredentialEntryTest {
                         JsonPrimitive("eyJ.cred2.sig2"),
                         JsonPrimitive("eyJ.cred3.sig3"),
                     ),
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -125,6 +127,7 @@ class DeferredCredentialEntryTest {
                 status = DeferredCredentialStatus.READY,
                 credentialResponse = JsonPrimitive("eyJ.cred.sig"),
                 notificationId = "notif-abc-123",
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -149,6 +152,7 @@ class DeferredCredentialEntryTest {
                 instanceId = instanceId,
                 credentialConfigurationId = "IdentityCredential",
                 status = DeferredCredentialStatus.PENDING,
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -187,6 +191,7 @@ class DeferredCredentialEntryTest {
                 status = DeferredCredentialStatus.READY,
                 credentialResponse = JsonPrimitive("eyJ.cred.sig"),
                 notificationId = "notif-delivered",
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -215,6 +220,7 @@ class DeferredCredentialEntryTest {
                 instanceId = instanceId,
                 credentialConfigurationId = "IdentityCredential",
                 status = DeferredCredentialStatus.PENDING,
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )
@@ -243,6 +249,7 @@ class DeferredCredentialEntryTest {
                 instanceId = instanceId,
                 credentialConfigurationId = "IdentityCredential",
                 status = DeferredCredentialStatus.PENDING,
+                verifiedProofs = emptyList(),
                 createdAt = now,
                 expiresAt = expiresAt,
             )

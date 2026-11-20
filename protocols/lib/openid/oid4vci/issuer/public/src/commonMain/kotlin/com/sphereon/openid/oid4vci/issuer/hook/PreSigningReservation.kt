@@ -13,25 +13,37 @@ package com.sphereon.openid.oid4vci.issuer.hook
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 
+/** What taking the signing claim of one issuance came to. */
+enum class SigningClaimOutcome {
+    /** The claim is now held by the caller, which may sign. */
+    CLAIMED,
+
+    /** Another request holds the claim right now; asking again later may succeed. */
+    IN_PROGRESS,
+
+    /** The claim cannot be taken: the issuance was already spent, or the reservation is gone or belongs to another identity. */
+    REFUSED,
+}
+
 /**
- * The decision that one bound usage token (an invitation) yields one credential, taken before the signer runs.
+ * The decision that one bound usage token yields one credential, taken before the signer runs.
  *
- * The credential endpoint calls [reserve] for a session that carries a bound usage token, after the request is verified
- * and before anything is signed, and signs only on `Ok`. A post-issuance hook cannot take this decision: by then the
- * credential exists, and concurrent or repeated requests could each have received one.
+ * The credential endpoint reserves for a session that carries a bound usage token, after the request is verified and
+ * before anything is signed, and signs only once it holds the signing claim. A post-issuance hook cannot take this
+ * decision: by then the credential exists, and concurrent or repeated requests could each have received one.
  *
- * [reserve] is also the one signing claim of that issuance. It succeeds once: while the claim is held, and after a
- * credential was issued, the same identity is refused again. The issuer calls [release] only when it knows nothing was
- * delivered (a failure before signing, or before the response is returned), which lets a retry sign. If the process dies
- * while the claim is held it stays held, because integrity matters more here than availability.
+ * Two steps make up one issuance. [reserve] binds the token to one [sessionId]; it is what an issuer does when it commits
+ * to deferring a credential. [claimSigning] is the one signing claim of that issuance: it succeeds once, and while the
+ * claim is held, and after a credential was issued, the same identity is not given it again. The issuer calls [release]
+ * only when it knows nothing was delivered (a failure before signing, or before the response is returned), which lets a
+ * retry sign. If the process dies while the claim is held it stays held, because integrity matters more here than
+ * availability.
  */
 interface PreSigningReservation {
     /**
-     * Reserves the invitation's one permitted issuance and claims the signing of it, for [sessionId].
-     *
-     * [sessionId] identifies the issuance that is about to be signed: the issuer qualifies its session with the holder key
-     * the credential is bound to. A [sessionId] whose claim is held or spent is refused, and so is any other [sessionId]
-     * once a reservation exists. A refusal never carries [boundUsageToken].
+     * Reserves the token's one permitted issuance for [sessionId] and takes no signing claim. Asking again for the same
+     * [sessionId] succeeds; any other [sessionId] is refused once a reservation exists. A refusal never carries
+     * [boundUsageToken].
      */
     suspend fun reserve(
         boundUsageToken: String,
@@ -39,7 +51,19 @@ interface PreSigningReservation {
     ): IdkResult<Unit, IdkError>
 
     /**
-     * Gives back the signing claim of [sessionId] after a failure that delivered no credential. The invitation itself stays
+     * Reserves for [sessionId] when that has not happened yet, then takes its signing claim.
+     *
+     * [sessionId] identifies the issuance that is about to be signed: the issuer qualifies its session with the holder key
+     * the credential is bound to. An `Err` means the decision could not be made, so the caller must not sign. A
+     * refusal never carries [boundUsageToken].
+     */
+    suspend fun claimSigning(
+        boundUsageToken: String,
+        sessionId: String,
+    ): IdkResult<SigningClaimOutcome, IdkError>
+
+    /**
+     * Gives back the signing claim of [sessionId] after a failure that delivered no credential. The token itself stays
      * reserved to this [sessionId]. A claim that is not held is left alone.
      */
     suspend fun release(
