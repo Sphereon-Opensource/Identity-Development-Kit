@@ -33,13 +33,17 @@ data class ButtonTokens(
     val primaryShadow: String = "none",
     val primaryPaddingX: String = "24px",
     val primaryPaddingY: String = "12px",
+    /** Minimum height of the primary and outline buttons. Matches the design system's `comp.button.primary.height`. */
+    val primaryHeight: String = "42px",
     val secondaryBackground: String = "#E8DEF8",
     val secondaryForeground: String = "#1D192B",
     val secondaryBorder: String = "#79747E",
     val secondaryBorderWidth: String = "1px",
     val secondaryRadius: String = "12px",
+    val secondaryHeight: String = "42px",
     val ghostBackground: String = "transparent",
     val ghostForeground: String = "#6750A4",
+    val ghostHeight: String = "42px",
 )
 
 @Immutable

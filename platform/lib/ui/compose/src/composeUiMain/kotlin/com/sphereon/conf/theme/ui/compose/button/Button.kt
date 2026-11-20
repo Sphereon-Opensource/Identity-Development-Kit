@@ -18,6 +18,7 @@ package com.sphereon.conf.theme.ui.compose.button
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +60,18 @@ fun Button(
             horizontal = parseDp(tokens.primaryPaddingX, 24.dp),
             vertical = parseDp(tokens.primaryPaddingY, 12.dp),
         )
+    // The height tokens are the design system's minimum button height. A caller's own modifier is
+    // applied after it, so a caller can still ask for more height but never less.
+    val minHeight =
+        parseDp(
+            when (variant) {
+                ButtonVariant.Primary, ButtonVariant.Outline -> tokens.primaryHeight
+                ButtonVariant.Secondary -> tokens.secondaryHeight
+                ButtonVariant.Ghost -> tokens.ghostHeight
+            },
+            42.dp,
+        )
+    val sizedModifier = Modifier.heightIn(min = minHeight).then(modifier)
 
     when (variant) {
         ButtonVariant.Primary -> {
@@ -73,7 +86,7 @@ fun Button(
             androidx.compose.material3.Button(
                 onClick = onClick,
                 // Only paint the gradient while enabled; disabled uses the flat disabled container.
-                modifier = if (enabled) modifier.tokenGradient(fill, shape) else modifier,
+                modifier = if (enabled) sizedModifier.tokenGradient(fill, shape) else sizedModifier,
                 enabled = enabled,
                 colors =
                     ButtonDefaults.buttonColors(
@@ -96,7 +109,7 @@ fun Button(
             val disabledBase = MaterialTheme.colorScheme.onSurface
             OutlinedButton(
                 onClick = onClick,
-                modifier = modifier,
+                modifier = sizedModifier,
                 enabled = enabled,
                 colors =
                     ButtonDefaults.outlinedButtonColors(
@@ -119,7 +132,7 @@ fun Button(
             val borderColor = MaterialTheme.colorScheme.primary
             OutlinedButton(
                 onClick = onClick,
-                modifier = modifier,
+                modifier = sizedModifier,
                 enabled = enabled,
                 colors =
                     ButtonDefaults.outlinedButtonColors(
@@ -137,7 +150,7 @@ fun Button(
             val fg = parseColor(tokens.ghostForeground)
             TextButton(
                 onClick = onClick,
-                modifier = modifier,
+                modifier = sizedModifier,
                 enabled = enabled,
                 colors =
                     ButtonDefaults.textButtonColors(

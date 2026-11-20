@@ -36,6 +36,20 @@ class ComponentTokenMapperTest {
     }
 
     @Test
+    fun shouldResolveButtonHeightTokensFromTheMapAndDefaultToTheDesignSystemHeight() {
+        val result =
+            ComponentTokenMapper.toButtonTokens(
+                mapOf(
+                    TokenKeyConstants.COMP_BUTTON_PRIMARY_HEIGHT to "52px",
+                    TokenKeyConstants.COMP_BUTTON_SECONDARY_HEIGHT to "48px",
+                ),
+            )
+        assertEquals("52px", result.primaryHeight)
+        assertEquals("48px", result.secondaryHeight)
+        assertEquals("42px", result.ghostHeight)
+    }
+
+    @Test
     fun inputTokensResolveFromMap() {
         val tokens =
             mapOf(
