@@ -7,6 +7,8 @@
 
 package com.sphereon.crypto.kms.rest.server.adapter
 
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
@@ -16,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class ProvidersHttpAdapterDeleteKeyTest {
     @Test
@@ -34,6 +37,22 @@ class ProvidersHttpAdapterDeleteKeyTest {
             assertEquals(204, response.statusCode)
         }
 
+    @Test
+    fun deleteTheKmsRefusesIsForbidden() =
+        runTest {
+            val refusal =
+                IdkError.COMMAND_NOT_AUTHORIZED_ERROR(
+                    commandId = "kms.key.delete",
+                    reason = "command 'kms.key.delete' is internal to this service and cannot be invoked through a transport",
+                )
+            val service = providersService { throw IdkErrorException(refusal) }
+
+            val response = ProvidersHttpAdapter(service, unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
+
+            assertEquals(403, response.statusCode)
+            assertTrue(response.body?.contains("COMMAND_NOT_AUTHORIZED") == true)
+        }
+
     private fun request() = GenericHttpRequest(method = "DELETE", path = "/providers/resource-1/keys/key-1")
 
     private fun route() =
@@ -48,7 +67,9 @@ class ProvidersHttpAdapterDeleteKeyTest {
         )
 
     /** Only providerDeleteKey is reachable from the delete route; every other member fails the test. */
-    private fun providersService(deleted: Boolean): ProvidersRestService =
+    private fun providersService(deleted: Boolean): ProvidersRestService = providersService { deleted }
+
+    private fun providersService(delete: () -> Boolean): ProvidersRestService =
         Proxy.newProxyInstance(
             ProvidersRestService::class.java.classLoader,
             arrayOf(ProvidersRestService::class.java),
@@ -57,7 +78,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
                 "providerDeleteKey" -> {
                     assertEquals("resource-1", args[0])
                     assertEquals("key-1", args[1])
-                    deleted
+                    delete()
                 }
                 else -> error("ProvidersRestService.${method.name} must not be called")
             }

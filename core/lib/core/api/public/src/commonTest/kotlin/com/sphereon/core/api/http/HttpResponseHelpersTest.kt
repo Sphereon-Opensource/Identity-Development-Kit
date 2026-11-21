@@ -17,6 +17,9 @@
 
 package com.sphereon.core.api.http
 
+import com.sphereon.core.api.error.ErrorCategory
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.core.api.http.response.createdResponse
 import com.sphereon.core.api.http.response.errorResponse
@@ -127,6 +130,29 @@ class ErrorResponseFromThrowableTest {
     fun unknownExceptionReturns500() {
         val response = errorResponse(RuntimeException("unknown error"))
         assertEquals(500, response.statusCode)
+    }
+
+    @Test
+    fun idkErrorExceptionTakesStatusAndCodeFromTheError() {
+        val refusal =
+            IdkError(
+                code = "COMMAND_NOT_AUTHORIZED",
+                message = IdkError.Message(i18nKey = "test.refused", defaultMessage = "refused"),
+                category = ErrorCategory.FORBIDDEN,
+            )
+
+        val response = errorResponse(IdkErrorException(refusal))
+
+        assertEquals(403, response.statusCode)
+        assertTrue(response.body?.contains("COMMAND_NOT_AUTHORIZED") == true)
+        assertTrue(response.body?.contains("refused") == true)
+    }
+
+    @Test
+    fun idkErrorExceptionWithInternalCategoryStays500() {
+        val failure = IdkError.UNKNOWN_ERROR(message = "boom")
+
+        assertEquals(500, errorResponse(IdkErrorException(failure)).statusCode)
     }
 
     @Test

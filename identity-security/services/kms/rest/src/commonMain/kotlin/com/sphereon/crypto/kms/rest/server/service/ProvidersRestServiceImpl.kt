@@ -1,5 +1,6 @@
 package com.sphereon.crypto.kms.rest.server.service
 
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
@@ -155,7 +156,8 @@ class ProvidersRestServiceImpl(
                 providerId = key.providerId,
             )
 
-        return kms.deleteKey(keyInfo)
+        // The result keeps the command's error, so a refused delete reaches the client as a refusal, not a 500.
+        return kms.deleteKeyResult(keyInfo).getOrElse { throw IdkErrorException(it) }.deleted
     }
 
     @ContributesTo(SessionScope::class)

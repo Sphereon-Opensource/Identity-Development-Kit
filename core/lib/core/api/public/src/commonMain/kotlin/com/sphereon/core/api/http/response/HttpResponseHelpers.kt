@@ -17,8 +17,10 @@
 
 package com.sphereon.core.api.http.response
 
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.core.api.http.GenericHttpResponse
+import com.sphereon.core.api.http.error.categoryToHttpStatus
 
 /**
  * Top-level helpers to create HTTP responses with less boilerplate.
@@ -59,9 +61,18 @@ fun jsonResponse(
 
 /**
  * Map a [Throwable] to a [GenericHttpResponse]. The status code is derived from the exception
- * type and the body uses the canonical error envelope (see [ResponseBuilder.error]).
+ * type and the body uses the canonical error envelope (see [ResponseBuilder.error]). An
+ * [IdkErrorException] keeps its error: the status comes from the error's category and the body
+ * carries its code.
  */
 fun errorResponse(error: Throwable): GenericHttpResponse {
+    if (error is IdkErrorException) {
+        return ResponseBuilder.error(
+            statusCode = categoryToHttpStatus(error.error.category),
+            code = error.error.code,
+            message = error.error.message.defaultMessage,
+        )
+    }
     val statusCode =
         when (error) {
             is IllegalArgumentException -> HTTP_BAD_REQUEST
