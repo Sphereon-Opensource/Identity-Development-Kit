@@ -58,7 +58,7 @@ interface ThemeStore {
     /**
      * Returns the definitions of one resolution layer: exact [scope], exact [variant]
      * (null selects the common, variant-null layer), exact [productType] (PRODUCT scope),
-     * and exact [applicationId] (APPLICATION scope).
+     * exact [applicationId] (APPLICATION scope), and exact [audienceKey] (AUDIENCE scope).
      */
     suspend fun getDefinitionsByScope(
         tenant: String,
@@ -66,6 +66,7 @@ interface ThemeStore {
         variant: ThemeVariant? = null,
         productType: ProductType? = null,
         applicationId: String? = null,
+        audienceKey: String? = null,
     ): List<ThemeDefinition>
 
     // ========== Count Methods (for quota enforcement) ==========

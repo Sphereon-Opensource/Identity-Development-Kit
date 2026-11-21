@@ -24,7 +24,7 @@ import kotlin.time.Instant
 /**
  * A theme definition containing a set of design tokens at a given scope.
  *
- * Definitions are layered during resolution: SYSTEM < PRODUCT < TENANT < TENANT_PRODUCT < APPLICATION < PRINCIPAL,
+ * Definitions are layered during resolution: SYSTEM < PRODUCT < TENANT < TENANT_PRODUCT < APPLICATION < AUDIENCE < PRINCIPAL,
  * with variant-specific definitions overriding common (null-variant) ones at the same scope.
  *
  * @property id Unique identifier for this definition
@@ -37,6 +37,7 @@ import kotlin.time.Instant
  * @property tokens The design tokens defined at this level
  * @property createdAt When this definition was created
  * @property updatedAt When this definition was last updated
+ * @property audienceKey Required when [scope] is AUDIENCE; absent otherwise
  */
 @JsExportCompat
 @Serializable
@@ -54,4 +55,5 @@ data class ThemeDefinition
         val version: Long = 1,
         val createdAt: Instant? = null,
         val updatedAt: Instant? = null,
+        val audienceKey: String? = null,
     )

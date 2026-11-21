@@ -28,6 +28,7 @@ class ThemeValidatorScopeRulesTest {
         scope: ThemeScope,
         productType: ProductType? = null,
         applicationId: String? = null,
+        audienceKey: String? = null,
     ): ThemeDefinition =
         ThemeDefinition(
             id = "def-1",
@@ -35,6 +36,7 @@ class ThemeValidatorScopeRulesTest {
             scope = scope,
             productType = productType,
             applicationId = applicationId,
+            audienceKey = audienceKey,
         )
 
     @Test
@@ -126,5 +128,40 @@ class ThemeValidatorScopeRulesTest {
     fun principalScopeRejectsScopeKeys() {
         val result = ThemeValidator.validate(definition(ThemeScope.PRINCIPAL, applicationId = "app-1"))
         assertFalse(result.valid, "PRINCIPAL definition carrying an applicationId should be invalid")
+    }
+
+    @Test
+    fun audienceScopeWithAudienceKeyIsValid() {
+        val result = ThemeValidator.validate(definition(ThemeScope.AUDIENCE, audienceKey = "members"))
+        assertTrue(result.valid, "AUDIENCE definition with audienceKey should be valid: ${result.errors}")
+    }
+
+    @Test
+    fun audienceScopeRequiresAudienceKey() {
+        val result = ThemeValidator.validate(definition(ThemeScope.AUDIENCE))
+        assertFalse(result.valid, "AUDIENCE definition without audienceKey should be invalid")
+        assertTrue(result.errors.any { it.contains("audienceKey") }, "Errors should mention audienceKey: ${result.errors}")
+    }
+
+    @Test
+    fun audienceScopeRejectsProductTypeAndApplicationId() {
+        val result =
+            ThemeValidator.validate(
+                definition(ThemeScope.AUDIENCE, productType = ProductType.WEB_WALLET, applicationId = "app-1", audienceKey = "members"),
+            )
+        assertFalse(result.valid, "AUDIENCE definition carrying other scope keys should be invalid")
+        assertTrue(result.errors.any { it.contains("productType") }, "Errors should mention productType: ${result.errors}")
+        assertTrue(result.errors.any { it.contains("applicationId") }, "Errors should mention applicationId: ${result.errors}")
+    }
+
+    @Test
+    fun otherScopesRejectAudienceKey() {
+        for (scope in listOf(ThemeScope.TENANT, ThemeScope.SYSTEM, ThemeScope.PRINCIPAL)) {
+            val result = ThemeValidator.validate(definition(scope, audienceKey = "members"))
+            assertFalse(result.valid, "$scope definition carrying an audienceKey should be invalid")
+            assertTrue(result.errors.any { it.contains("audienceKey") }, "Errors should mention audienceKey: ${result.errors}")
+        }
+        val application = ThemeValidator.validate(definition(ThemeScope.APPLICATION, applicationId = "app-1", audienceKey = "members"))
+        assertFalse(application.valid, "APPLICATION definition carrying an audienceKey should be invalid")
     }
 }

@@ -74,10 +74,19 @@ object ThemeValidator {
 
     /**
      * Enforce the key rules per scope: PRODUCT and TENANT_PRODUCT definitions require a productType,
-     * APPLICATION definitions require an applicationId, and no other scope carries either key.
+     * APPLICATION definitions require an applicationId, AUDIENCE definitions require an audienceKey,
+     * and no other scope carries any of these keys.
      */
     private fun validateScopeKeys(definition: ThemeDefinition): List<String> {
         val errors = mutableListOf<String>()
+
+        if (definition.scope == ThemeScope.AUDIENCE) {
+            if (definition.audienceKey.isNullOrBlank()) {
+                errors.add("AUDIENCE-scoped definitions require an audienceKey")
+            }
+        } else if (definition.audienceKey != null) {
+            errors.add("${definition.scope}-scoped definitions must not carry an audienceKey")
+        }
 
         when (definition.scope) {
             ThemeScope.PRODUCT, ThemeScope.TENANT_PRODUCT -> {
@@ -98,7 +107,7 @@ object ThemeValidator {
                 }
             }
 
-            ThemeScope.SYSTEM, ThemeScope.TENANT, ThemeScope.PRINCIPAL -> {
+            ThemeScope.SYSTEM, ThemeScope.TENANT, ThemeScope.AUDIENCE, ThemeScope.PRINCIPAL -> {
                 if (definition.productType != null) {
                     errors.add("${definition.scope}-scoped definitions must not carry a productType")
                 }

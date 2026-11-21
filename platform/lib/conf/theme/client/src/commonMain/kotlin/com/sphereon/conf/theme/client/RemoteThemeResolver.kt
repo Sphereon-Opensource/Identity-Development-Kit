@@ -60,6 +60,7 @@ class RemoteThemeResolver(
         variant: ThemeVariant?,
         applicationId: String?,
         principalId: String?,
+        audienceKey: String?,
     ): ResolvedTheme {
         val baseUrl = themeClientBaseUrl(tenant, tenantOrigin, configProvider, execution, TAG)
         val url = "$baseUrl$THEME_API_BASE_PATH/${tenant.encodeURLPathPart()}/resolved"
@@ -67,8 +68,11 @@ class RemoteThemeResolver(
             buildMap {
                 variant?.let { put("variant", it.name) }
                 applicationId?.let { put("applicationId", it) }
+                audienceKey?.let { put("audience", it) }
             }
-        val cacheKey = "theme|$tenant|${variant?.name.orEmpty()}|${applicationId.orEmpty()}"
+        val cacheKey =
+            "theme|$tenant|${variant?.name.orEmpty()}|${applicationId.orEmpty()}" +
+                (audienceKey?.let { "|audience=$it" } ?: "")
         val body =
             fetchThemeResource(http, cache, cacheKey, url, query)
                 ?: throw ThemeClientException(

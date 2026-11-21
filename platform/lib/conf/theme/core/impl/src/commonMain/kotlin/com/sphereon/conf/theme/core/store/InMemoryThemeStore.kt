@@ -110,6 +110,7 @@ class InMemoryThemeStore : ThemeStore {
         variant: ThemeVariant?,
         productType: ProductType?,
         applicationId: String?,
+        audienceKey: String?,
     ): List<ThemeDefinition> {
         return mutex.withLock {
             val defs = store[tenant]?.values ?: return@withLock emptyList()
@@ -118,6 +119,7 @@ class InMemoryThemeStore : ThemeStore {
                 .filter { it.variant == variant }
                 .filter { it.productType == productType }
                 .filter { it.applicationId == applicationId }
+                .filter { it.audienceKey == audienceKey }
         }
     }
 

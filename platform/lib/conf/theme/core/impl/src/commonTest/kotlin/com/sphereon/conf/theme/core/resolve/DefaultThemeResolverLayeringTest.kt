@@ -203,4 +203,147 @@ class DefaultThemeResolverLayeringTest {
             assertEquals(tenant, withoutApplication.tenantId)
             assertNull(withoutApplication.applicationId)
         }
+
+    private fun layer(
+        id: String,
+        scope: ThemeScope,
+        tokens: Map<String, String>,
+        variant: ThemeVariant? = null,
+        productType: ProductType? = null,
+        applicationId: String? = null,
+        audienceKey: String? = null,
+    ): ThemeDefinition =
+        ThemeDefinition(
+            id = id,
+            name = id,
+            scope = scope,
+            variant = variant,
+            productType = productType,
+            applicationId = applicationId,
+            audienceKey = audienceKey,
+            tokens = buildTokens { tokens.forEach { (key, value) -> color(key, value) } },
+        )
+
+    /** Tenant, tenant product default, application and audience layers, each setting a different subset of keys. */
+    private suspend fun storeWithEveryOverrideLayer(): InMemoryThemeStore {
+        val store = storeWithApplication()
+        store.saveDefinition(
+            tenant,
+            layer(
+                "tenant",
+                ThemeScope.TENANT,
+                mapOf("color.primary" to "#100000", "color.secondary" to "#100001", "color.surface" to "#100002", "color.error" to "#100003"),
+            ),
+        )
+        store.saveDefinition(
+            tenant,
+            layer(
+                "tenant-product",
+                ThemeScope.TENANT_PRODUCT,
+                mapOf("color.primary" to "#200000", "color.secondary" to "#200001", "color.surface" to "#200002"),
+                productType = ProductType.WEB_WALLET,
+            ),
+        )
+        store.saveDefinition(
+            tenant,
+            layer(
+                "application",
+                ThemeScope.APPLICATION,
+                mapOf("color.primary" to "#300000", "color.secondary" to "#300001"),
+                applicationId = applicationId,
+            ),
+        )
+        store.saveDefinition(
+            tenant,
+            layer("audience-members", ThemeScope.AUDIENCE, mapOf("color.primary" to "#400000"), audienceKey = "members"),
+        )
+        return store
+    }
+
+    @Test
+    fun audienceLayerSitsAboveApplicationAndReplacesOnlyWhatItSets() =
+        runTest {
+            val resolved = DefaultThemeResolver(storeWithEveryOverrideLayer())
+                .resolve(tenant, applicationId = applicationId, audienceKey = "members")
+
+            assertEquals("#400000", resolved.tokens["color.primary"], "audience sets primary")
+            assertEquals("#300001", resolved.tokens["color.secondary"], "application keeps secondary")
+            assertEquals("#200002", resolved.tokens["color.surface"], "tenant product default keeps surface")
+            assertEquals("#100003", resolved.tokens["color.error"], "tenant keeps error")
+            assertEquals("members", resolved.audienceKey)
+        }
+
+    @Test
+    fun withoutAudienceKeyTheAudienceLayerIsSkipped() =
+        runTest {
+            val resolved = DefaultThemeResolver(storeWithEveryOverrideLayer()).resolve(tenant, applicationId = applicationId)
+
+            assertEquals("#300000", resolved.tokens["color.primary"])
+            assertEquals("#300001", resolved.tokens["color.secondary"])
+            assertEquals("#200002", resolved.tokens["color.surface"])
+            assertEquals("#100003", resolved.tokens["color.error"])
+            assertNull(resolved.audienceKey)
+        }
+
+    @Test
+    fun audienceWithoutStoredOverrideResolvesLikeNoAudience() =
+        runTest {
+            val store = storeWithEveryOverrideLayer()
+            val withUnknownAudience = DefaultThemeResolver(store).resolve(tenant, applicationId = applicationId, audienceKey = "visitors")
+            val withoutAudience = DefaultThemeResolver(store).resolve(tenant, applicationId = applicationId)
+
+            assertEquals(withoutAudience.tokens, withUnknownAudience.tokens)
+        }
+
+    @Test
+    fun audienceLayerAppliesWithoutApplication() =
+        runTest {
+            val resolved = DefaultThemeResolver(storeWithEveryOverrideLayer()).resolve(tenant, audienceKey = "members")
+
+            assertEquals("#400000", resolved.tokens["color.primary"])
+            assertEquals("#100001", resolved.tokens["color.secondary"], "tenant keeps secondary without an application")
+        }
+
+    @Test
+    fun audienceVariantSpecificBeatsAudienceCommonAndPrincipalStaysOnTop() =
+        runTest {
+            val store = storeWithEveryOverrideLayer()
+            store.saveDefinition(
+                tenant,
+                layer(
+                    "audience-members-dark",
+                    ThemeScope.AUDIENCE,
+                    mapOf("color.primary" to "#400001"),
+                    variant = ThemeVariant.DARK,
+                    audienceKey = "members",
+                ),
+            )
+            val resolver = DefaultThemeResolver(store)
+
+            assertEquals(
+                "#400001",
+                resolver.resolve(tenant, variant = ThemeVariant.DARK, applicationId = applicationId, audienceKey = "members").tokens["color.primary"],
+            )
+
+            store.saveDefinition(tenant, layer("principal", ThemeScope.PRINCIPAL, mapOf("color.primary" to "#500000")))
+            assertEquals(
+                "#500000",
+                resolver.resolve(tenant, applicationId = applicationId, principalId = "user-1", audienceKey = "members").tokens["color.primary"],
+            )
+        }
+
+    @Test
+    fun audienceLayerOfAnotherAudienceDoesNotApply() =
+        runTest {
+            val store = storeWithEveryOverrideLayer()
+            store.saveDefinition(
+                tenant,
+                layer("audience-guests", ThemeScope.AUDIENCE, mapOf("color.secondary" to "#600000"), audienceKey = "guests"),
+            )
+
+            val resolved = DefaultThemeResolver(store).resolve(tenant, applicationId = applicationId, audienceKey = "members")
+
+            assertEquals("#400000", resolved.tokens["color.primary"])
+            assertEquals("#300001", resolved.tokens["color.secondary"])
+        }
 }

@@ -186,6 +186,7 @@ class AccountActionPageThemingTest {
             variant: ThemeVariant?,
             applicationId: String?,
             principalId: String?,
+            audienceKey: String?,
         ): ResolvedTheme =
             ResolvedTheme(
                 tokens = mapOf("color.primary" to "#0085CA"),
@@ -200,6 +201,7 @@ class AccountActionPageThemingTest {
             variant: ThemeVariant?,
             applicationId: String?,
             principalId: String?,
+            audienceKey: String?,
         ): ResolvedTheme = error("theme backend unavailable")
     }
 

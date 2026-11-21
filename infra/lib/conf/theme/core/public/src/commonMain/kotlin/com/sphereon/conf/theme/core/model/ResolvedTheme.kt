@@ -37,6 +37,7 @@ import kotlin.time.Instant
  * @property branding Structured branding metadata extracted from resolved tokens
  * @property appliedLayers Names of the layers that contributed to this resolution
  * @property web Web-specific branding metadata (custom CSS URLs, font stylesheets)
+ * @property audienceKey The audience this theme was resolved for (null = no audience layer)
  */
 @JsExportCompat
 @Serializable
@@ -55,4 +56,5 @@ data class ResolvedTheme
         val branding: BrandingMetadata? = null,
         val appliedLayers: List<String>? = null,
         val web: WebBrandingMetadata? = null,
+        val audienceKey: String? = null,
     )

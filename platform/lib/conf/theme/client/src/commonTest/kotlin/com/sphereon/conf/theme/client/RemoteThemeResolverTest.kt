@@ -135,6 +135,28 @@ class RemoteThemeResolverTest {
         }
 
     @Test
+    fun audienceKeyTravelsAsAudienceQueryAndKeepsItsOwnCacheEntry() =
+        runTest {
+            val engine =
+                MockEngine { request ->
+                    val audience = request.url.parameters["audience"]
+                    val primary = if (audience == "members") "#400000" else "#0055ff"
+                    val body = theme(ThemeVariant.LIGHT).let { it.copy(tokens = it.tokens + ("color.primary" to primary), audienceKey = audience) }
+                    respond(json.encodeToString(ResolvedTheme.serializer(), body), headers = jsonHeaders)
+                }
+            val resolver = resolver(engine)
+
+            val withAudience = resolver.resolve(tenant = "acme", variant = ThemeVariant.LIGHT, audienceKey = "members")
+            val withoutAudience = resolver.resolve(tenant = "acme", variant = ThemeVariant.LIGHT)
+
+            assertEquals("#400000", withAudience.tokens["color.primary"])
+            assertEquals("members", withAudience.audienceKey)
+            assertEquals("#0055ff", withoutAudience.tokens["color.primary"])
+            assertEquals(2, engine.requestHistory.size)
+            assertEquals(null, engine.requestHistory.last().url.parameters["audience"])
+        }
+
+    @Test
     fun freshCacheEntryIsServedWithoutSecondHttpCall() =
         runTest {
             val engine =

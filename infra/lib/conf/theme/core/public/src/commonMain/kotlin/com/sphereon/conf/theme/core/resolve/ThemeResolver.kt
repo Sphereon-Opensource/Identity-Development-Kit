@@ -22,7 +22,7 @@ import com.sphereon.core.compat.JsExportCompat
 
 /**
  * Resolves a fully flattened theme by merging definition layers
- * in precedence order: SYSTEM < PRODUCT < TENANT < TENANT_PRODUCT < APPLICATION < PRINCIPAL.
+ * in precedence order: SYSTEM < PRODUCT < TENANT < TENANT_PRODUCT < APPLICATION < AUDIENCE < PRINCIPAL.
  */
 @JsExportCompat
 interface ThemeResolver {
@@ -31,12 +31,14 @@ interface ThemeResolver {
      *
      * The PRODUCT, TENANT_PRODUCT and APPLICATION layers apply only when [applicationId] is supplied:
      * the application's product type selects the PRODUCT and TENANT_PRODUCT layers and the application id
-     * selects the APPLICATION layer.
+     * selects the APPLICATION layer. The AUDIENCE layer applies only when [audienceKey] is supplied.
+     * Each layer replaces only the tokens it sets.
      *
      * @param tenant The tenant identifier
      * @param variant Optional variant to resolve (LIGHT, DARK, HIGH_CONTRAST_LIGHT, HIGH_CONTRAST_DARK)
      * @param applicationId Optional registered application to resolve for
      * @param principalId Optional principal for per-user overrides
+     * @param audienceKey Optional audience of the application to resolve for
      * @return The resolved theme
      */
     suspend fun resolve(
@@ -44,5 +46,6 @@ interface ThemeResolver {
         variant: ThemeVariant? = null,
         applicationId: String? = null,
         principalId: String? = null,
+        audienceKey: String? = null,
     ): ResolvedTheme
 }

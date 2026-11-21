@@ -39,10 +39,12 @@ import kotlin.time.Clock
  * 3. TENANT scope: common, then variant specific
  * 4. TENANT_PRODUCT scope of the application's product type: common, then variant specific
  * 5. APPLICATION scope (applicationId match): common, then variant specific
- * 6. PRINCIPAL scope (authenticated principal only): common, then variant specific
+ * 6. AUDIENCE scope (audienceKey match): common, then variant specific
+ * 7. PRINCIPAL scope (authenticated principal only): common, then variant specific
  *
  * Steps 2, 4 and 5 are skipped when no applicationId is supplied; steps 2 and 4 need the
- * application's product type, looked up through the store's application registry.
+ * application's product type, looked up through the store's application registry. Step 6 is
+ * skipped when no audienceKey is supplied. Every layer replaces only the tokens it sets.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -55,6 +57,7 @@ class DefaultThemeResolver(
         variant: ThemeVariant?,
         applicationId: String?,
         principalId: String?,
+        audienceKey: String?,
     ): ResolvedTheme {
         val layers =
             mutableListOf(
@@ -97,6 +100,14 @@ class DefaultThemeResolver(
             }
         }
 
+        // AUDIENCE scope: only when an audienceKey is supplied
+        if (audienceKey != null) {
+            layers += store.getDefinitionsByScope(tenant, ThemeScope.AUDIENCE, null, audienceKey = audienceKey)
+            if (variant != null) {
+                layers += store.getDefinitionsByScope(tenant, ThemeScope.AUDIENCE, variant, audienceKey = audienceKey)
+            }
+        }
+
         // PRINCIPAL scope: only if principalId provided
         if (principalId != null) {
             layers += store.getDefinitionsByScope(tenant, ThemeScope.PRINCIPAL, null)
@@ -115,6 +126,7 @@ class DefaultThemeResolver(
             layerCount = layers.size,
             tenantId = tenant,
             applicationId = applicationId,
+            audienceKey = audienceKey,
         )
     }
 }
