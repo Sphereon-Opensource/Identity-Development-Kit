@@ -67,6 +67,9 @@ import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.common.model.DeferredCredentialRequest
 import com.sphereon.openid.oid4vci.issuer.command.HandleDeferredCredentialRequestArgs
+import com.sphereon.openid.oid4vci.issuer.hook.CredentialRequestPrincipal
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaim
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
 import com.sphereon.openid.oid4vci.issuer.hook.SigningClaimOutcome
 import com.sphereon.openid.oid4vci.issuer.impl.encryption.CredentialResponseEncryptor
@@ -139,22 +142,46 @@ internal class ScriptedPreSigningReservation : PreSigningReservation {
     /** When set, a release first yields, so it fails if the calling job is already cancelled. */
     var yieldOnRelease: Boolean = false
 
+    /** When set, a principal with this subject is refused: its claim answers REFUSED and its reserve fails, and nothing is reserved. */
+    var refusedSubject: String? = null
+
     /** Calls that only reserve. */
     val reserveCalls = mutableListOf<Pair<String, String>>()
     val claimCalls = mutableListOf<Pair<String, String>>()
+
+    /** The principal of every reserve call and of every claim call, in call order (null for the poll). */
+    val reservePrincipals = mutableListOf<CredentialRequestPrincipal>()
+    val claimPrincipals = mutableListOf<CredentialRequestPrincipal?>()
     val releaseCalls = mutableListOf<Pair<String, String>>()
+
+    /** The principal of every admission call, in call order; an admission writes nothing and reserves nothing. */
+    val admitPrincipals = mutableListOf<CredentialRequestPrincipal>()
+
+    /** Runs inside every admission call before it answers; a test uses it to observe what was recorded so far. */
+    var onAdmit: (() -> Unit)? = null
     private var reservedTo: String? = null
     private var claimHeld: Boolean = false
 
-    override suspend fun reserve(boundUsageToken: String, sessionId: String): IdkResult<Unit, IdkError> {
+    override suspend fun reserve(boundUsageToken: String, sessionId: String, principal: CredentialRequestPrincipal): IdkResult<Unit, IdkError> {
         reserveCalls += boundUsageToken to sessionId
+        reservePrincipals += principal
+        if (principal.subject == refusedSubject) return Err(IdkError.ALREADY_EXISTS_ERROR(message = "not the recipient"))
         if (refuseEverything || (reservedTo != null && reservedTo != sessionId)) return Err(IdkError.ALREADY_EXISTS_ERROR(message = "invitation already redeemed"))
         reservedTo = sessionId
         return Ok(Unit)
     }
 
-    override suspend fun claimSigning(boundUsageToken: String, sessionId: String): IdkResult<SigningClaimOutcome, IdkError> {
+    override suspend fun admit(boundUsageToken: String, sessionId: String, principal: CredentialRequestPrincipal): IdkResult<SigningClaimOutcome, IdkError> {
+        admitPrincipals += principal
+        onAdmit?.invoke()
+        if (principal.subject == refusedSubject) return Ok(SigningClaimOutcome.REFUSED)
+        return Ok(SigningClaimOutcome.CLAIMED)
+    }
+
+    override suspend fun claimSigning(boundUsageToken: String, sessionId: String, principal: CredentialRequestPrincipal?): IdkResult<SigningClaimOutcome, IdkError> {
         claimCalls += boundUsageToken to sessionId
+        claimPrincipals += principal
+        if (principal != null && principal.subject == refusedSubject) return Ok(SigningClaimOutcome.REFUSED)
         claimError?.let { return Err(it) }
         if (refuseEverything) return Err(IdkError.ALREADY_EXISTS_ERROR(message = "invitation already redeemed"))
         forcedOutcome?.let { return Ok(it) }
@@ -184,6 +211,9 @@ internal class ScriptedLifecycleHook(
     /** Every phase recorded, in order. */
     val phases = mutableListOf<Oid4vciIssuancePhase>()
 
+    /** The full arguments of every recorded phase, in order. */
+    val phaseArgs = mutableListOf<Oid4vciPhaseLifecycleArgs>()
+
     /** How many times completeness was read. */
     var completenessReads = 0
 
@@ -194,7 +224,30 @@ internal class ScriptedLifecycleHook(
 
     override suspend fun recordPhase(args: Oid4vciPhaseLifecycleArgs): IdkResult<Oid4vciPhaseLifecycleResult, IdkError> {
         phases += args.phase
+        phaseArgs += args
         return if (args.phase == failPhase) Err(IdkError.INVALID_STATE(message = "scripted ${args.phase} failure")) else Ok(Oid4vciPhaseLifecycleResult())
+    }
+}
+
+/**
+ * A lifecycle hook that accumulates what it is handed, as the real pipeline session does: every phase's arguments stay in
+ * one shared bag, so what a refused request left behind is visible to the next request on the same session.
+ */
+internal class AccumulatingLifecycleHook : Oid4vciIssuanceLifecycleHook {
+    /** Rendered arguments of every phase recorded so far, across requests. */
+    val bag = mutableListOf<String>()
+
+    /** How many times completeness was read. */
+    var completenessReads = 0
+
+    override suspend fun evaluateCompleteness(args: Oid4vciCompletenessLifecycleArgs): IdkResult<Oid4vciCompletenessLifecycleResult, IdkError> {
+        completenessReads++
+        return Ok(Oid4vciCompletenessLifecycleResult())
+    }
+
+    override suspend fun recordPhase(args: Oid4vciPhaseLifecycleArgs): IdkResult<Oid4vciPhaseLifecycleResult, IdkError> {
+        bag += args.toString()
+        return Ok(Oid4vciPhaseLifecycleResult())
     }
 }
 
@@ -208,6 +261,8 @@ internal class HandleCredentialRequestHarness(
     sessionExpiresAt: Long = Long.MAX_VALUE / 4,
     /** When set, the session is on a hosted authorization server without refresh tokens, so a deferral mints this token. */
     mint: MintDeferralScopedTokenCommand? = null,
+    /** When set, the session was created by a pre-authorized offer, so its issuance grant is the pre-authorized code. */
+    val preAuthorized: Boolean = false,
 ) {
     private val hosted = mint != null
 
@@ -224,7 +279,7 @@ internal class HandleCredentialRequestHarness(
             issuerId = Uuid.parse(instanceId),
             authorizationServerId = Uuid.parse("00000000-0000-4000-8000-000000000002"),
             authorizationServerIssuer = "https://as.example",
-            applicableGrants = setOf(Oid4vciAuthorizationGrant.AUTHORIZATION_CODE),
+            applicableGrants = setOf(if (preAuthorized) Oid4vciAuthorizationGrant.PRE_AUTHORIZED_CODE else Oid4vciAuthorizationGrant.AUTHORIZATION_CODE),
             profile = Oid4vciIssuerSpecProfile.OID4VCI_1_0_FINAL,
             profileRevision = 3,
             bindingRevision = 4,
@@ -261,6 +316,7 @@ internal class HandleCredentialRequestHarness(
             issuerState = sessionId,
             status = sessionStatus,
             boundUsageToken = if (bound) boundToken else null,
+            preAuthCode = if (preAuthorized) "pre-authorized-code" else null,
             authorizationPolicySnapshot = snapshot,
             lifecycleCorrelationId = if (lifecycleHook != null) CORRELATION_ID else null,
             designSelections = mapOf(CONFIG_ID to com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection.NoDesign),
@@ -308,10 +364,35 @@ internal class HandleCredentialRequestHarness(
             ): IdkResult<VerifiedProof, IdkError> = Ok(VerifiedProof(holderBindingKey = holderKey((proofValue as JsonPrimitive).content)))
         }
 
+    /** The subject of the signed-in user whose token the authorization server hands back; a test changes it between requests. */
+    var tokenSubject: String = "holder-subject"
+
+    /** The identity claims the authorization server hands back with the token; null when it released none. */
+    var userinfoClaims: Map<String, kotlinx.serialization.json.JsonElement>? = null
+
+    /** The identifiers the principal is expected to carry; set by a test that expects the authorization server's verified claims. */
+    var expectedIdentifiers: Map<String, String> = emptyMap()
+
+    /** The claims designated as recipient identifiers in this harness. */
+    var designatedClaims: List<RecipientIdentifierClaim> = listOf(RecipientIdentifierClaim("email", "email"))
+
+    /** The principal a reservation is expected to receive for the current [tokenSubject]. */
+    val principal: CredentialRequestPrincipal
+        get() =
+            CredentialRequestPrincipal(
+                authorizationServerId = snapshot.authorizationServerId.toString(),
+                authorizationServerIssuer = "https://as.example",
+                authorizationServerDeployment = snapshot.authorizationServerDeployment,
+                subject = tokenSubject,
+                grant = if (preAuthorized) Oid4vciAuthorizationGrant.PRE_AUTHORIZED_CODE else Oid4vciAuthorizationGrant.AUTHORIZATION_CODE,
+                identifiers = expectedIdentifiers,
+            )
+
     /** The context the authorization server hands back for every token in this harness. */
-    val tokenContext =
+    val tokenContext
+        get() =
         ValidatedTokenContext(
-            subject = "holder-subject",
+            subject = tokenSubject,
             clientId = "wallet",
             scope = "credential",
             credentialConfigurationIds = listOf(CONFIG_ID),
@@ -320,6 +401,7 @@ internal class HandleCredentialRequestHarness(
             credentialIdentifiers = listOf(identifier),
             credentialIdentifierMappings = mapOf(identifier to CONFIG_ID),
             issuerState = sessionId,
+            userinfoClaims = userinfoClaims,
         )
 
     private val bridge =
@@ -416,6 +498,7 @@ internal class HandleCredentialRequestHarness(
                 },
             clock = Clock.System,
             preSigningReservation = Provider<PreSigningReservation> { reservation },
+            recipientIdentifierClaims = recipientIdentifierClaims,
             oauth2ConfigProvider = oauth2Config,
             mintDeferralScopedTokenCommand = mint,
             deferredIssuanceSignal = signal,
@@ -441,7 +524,13 @@ internal class HandleCredentialRequestHarness(
             formatDispatch = DeferredPipelineReExecutorFactory.FormatDispatch(formatHandlers = setOf(handler)),
             lifecycleHook = lifecycleHook,
             preSigningReservation = Provider<PreSigningReservation> { reservation },
+            recipientIdentifierClaims = recipientIdentifierClaims,
         )
+
+    val recipientIdentifierClaims: RecipientIdentifierClaimsSource =
+        object : RecipientIdentifierClaimsSource {
+            override suspend fun designated(): List<RecipientIdentifierClaim> = designatedClaims
+        }
 
     /** The deferred-credential command over the same stores, so a poll reaches the real status routing. */
     val deferredCommand: HandleDeferredCredentialRequestCommandImpl by lazy {

@@ -41,6 +41,7 @@ import com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedContentValidato
 import com.sphereon.openid.oid4vci.issuer.format.SdPolicy
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 import com.sphereon.openid.oid4vci.issuer.hook.SigningClaimOutcome
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciBusinessAuthorizationArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
@@ -157,6 +158,7 @@ internal class CredentialIssuanceStep(
     private val federationEntityResolver: IssuerFederationEntityResolver?,
     private val lifecycleHook: Oid4vciIssuanceLifecycleHook?,
     private val preSigningReservation: Provider<PreSigningReservation>?,
+    private val recipientIdentifierClaims: RecipientIdentifierClaimsSource,
     private val tenantIdProvider: () -> String?,
     private val businessModeProvider: () -> String?,
     private val governedContentValidatorFactory: GovernedContentValidatorFactory? = null,
@@ -338,6 +340,14 @@ internal class CredentialIssuanceStep(
                     boundUsageToken = boundUsageToken,
                     sessionId = session?.sessionId,
                     holderKeys = holderKeys,
+                    principal = {
+                        credentialRequestPrincipal(
+                            input.tokenContext,
+                            session?.authorizationPolicySnapshot,
+                            issuanceGrantOf(session),
+                            recipientIdentifierClaims.designated(),
+                        )
+                    },
                     reservation = preSigningReservation?.invoke(),
                 ).getOrElse { return Err(it) }
         }

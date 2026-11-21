@@ -11,6 +11,7 @@
 package com.sphereon.openid.oid4vci.issuer.hook
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 
 /** What taking the signing claim of one issuance came to. */
@@ -44,11 +45,31 @@ interface PreSigningReservation {
      * Reserves the token's one permitted issuance for [sessionId] and takes no signing claim. Asking again for the same
      * [sessionId] succeeds; any other [sessionId] is refused once a reservation exists. A refusal never carries
      * [boundUsageToken].
+     *
+     * [principal] is the verified signed-in user making the request. An implementation may refuse a principal that is not
+     * the token's recipient; such a refusal reserves nothing.
      */
     suspend fun reserve(
         boundUsageToken: String,
         sessionId: String,
+        principal: CredentialRequestPrincipal,
     ): IdkResult<Unit, IdkError>
+
+    /**
+     * Asks whether [principal] may take part in this token's issuance, and writes nothing: no reservation is made, no
+     * signing claim is taken and nothing is recorded. [CLAIMED][SigningClaimOutcome.CLAIMED] means the principal is
+     * admitted; [REFUSED][SigningClaimOutcome.REFUSED] means it is not the token's recipient. An `Err` means no decision
+     * could be made, so the caller must treat the principal as not admitted.
+     *
+     * The credential endpoint asks this before it records anything of the request in the shared issuance session, so
+     * that a refused principal leaves no trace there. [reserve] and [claimSigning] keep their own check. The default
+     * admits every principal, which is right for an implementation that never refuses by principal.
+     */
+    suspend fun admit(
+        boundUsageToken: String,
+        sessionId: String,
+        principal: CredentialRequestPrincipal,
+    ): IdkResult<SigningClaimOutcome, IdkError> = Ok(SigningClaimOutcome.CLAIMED)
 
     /**
      * Reserves for [sessionId] when that has not happened yet, then takes its signing claim.
@@ -56,10 +77,16 @@ interface PreSigningReservation {
      * [sessionId] identifies the issuance that is about to be signed: the issuer qualifies its session with the holder key
      * the credential is bound to. An `Err` means the decision could not be made, so the caller must not sign. A
      * refusal never carries [boundUsageToken].
+     *
+     * [principal] is the verified signed-in user making the request. A null [principal] means "claim an existing
+     * reservation only; never create one": it is what the deferred poll passes, because the poll's token carries no
+     * subject. An implementation may refuse a principal that is not the token's recipient; such a refusal reserves
+     * nothing.
      */
     suspend fun claimSigning(
         boundUsageToken: String,
         sessionId: String,
+        principal: CredentialRequestPrincipal?,
     ): IdkResult<SigningClaimOutcome, IdkError>
 
     /**

@@ -71,6 +71,7 @@ import com.sphereon.openid.oid4vci.issuer.hook.PostIssuanceHookArgs
 import com.sphereon.openid.oid4vci.issuer.impl.encryption.CredentialResponseEncryptor
 import com.sphereon.openid.oid4vci.issuer.impl.event.emitOid4vciSessionHistoryEvent
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 import com.sphereon.openid.oid4vci.issuer.impl.nonce.NonceManager
 import com.sphereon.openid.oid4vci.issuer.impl.proof.ProofVerifier
 import com.sphereon.openid.oid4vci.issuer.impl.proof.expectedProofIssuer
@@ -243,6 +244,8 @@ class HandleCredentialRequestCommandImpl(
      * without one is not affected.
      */
     private val preSigningReservation: Provider<PreSigningReservation>? = null,
+    /** Which claims of the authorization server identify the signed-in user on the principal a reservation receives. */
+    private val recipientIdentifierClaims: RecipientIdentifierClaimsSource,
 ) : TypedServiceCommandAdapter<HandleCredentialRequestArgs, CredentialResponse, IdkError>(
         commandId = HandleCredentialRequestCommand.COMMAND_ID,
         execution = execution,
@@ -287,6 +290,7 @@ class HandleCredentialRequestCommandImpl(
             federationEntityResolver = federationEntityResolver,
             lifecycleHook = lifecycleHook,
             preSigningReservation = preSigningReservation,
+            recipientIdentifierClaims = recipientIdentifierClaims,
             tenantIdProvider = { execution.sessionContext.context.tenant.tenantId },
             businessModeProvider = { execution.conf.app.getPropertyAsString("oid4vci.business-authorization.mode") },
             governedContentValidatorFactory = governedContentValidatorFactory,
@@ -584,6 +588,13 @@ class HandleCredentialRequestCommandImpl(
         }
         if (session != null) {
             validateIssuanceAuthorizationSnapshot(session, configId, request).getOrElse { return Err(it) }
+            // Before the first phase is recorded: a refused redeemer must leave no trace in the shared issuance session.
+            admitBeforeRecording(
+                boundUsageToken = session.boundUsageToken,
+                sessionId = session.sessionId,
+                principal = { credentialRequestPrincipal(tokenContext, session.authorizationPolicySnapshot, issuanceGrantOf(session), recipientIdentifierClaims.designated()) },
+                reservation = preSigningReservation?.invoke(),
+            ).getOrElse { error -> return Err(error) }
         }
         val protocolSessionId =
             try {
@@ -924,7 +935,7 @@ class HandleCredentialRequestCommandImpl(
             runCompletenessDeferral(
                 currentSession,
                 configId,
-                tokenContext.cnfJkt,
+                tokenContext,
                 batchVerifiedProofs.orEmpty(),
                 designSelection,
                 deferralHolderDid,
@@ -1142,7 +1153,7 @@ class HandleCredentialRequestCommandImpl(
     private suspend fun runCompletenessDeferral(
         session: IssuanceSession?,
         configId: String,
-        cnfJkt: String?,
+        tokenContext: ValidatedTokenContext,
         verifiedProofs: List<VerifiedProof>,
         designSelection: com.sphereon.openid.oid4vci.issuer.store.IssuanceDesignSelection,
         holderDid: String? = null,
@@ -1150,7 +1161,7 @@ class HandleCredentialRequestCommandImpl(
         val nonNullSession = session?.takeIf { it.lifecycleCorrelationId != null }
         val hook = lifecycleHook
         if (nonNullSession == null || hook == null) return Ok(null)
-        val decision = evaluateCompleteness(nonNullSession, hook).getOrElse { return Err(it) }
+        val decision = evaluateCompleteness(nonNullSession, hook).getOrElse { error -> return Err(error) }
         if (!decision.defer) return Ok(null)
         // Before anything is written: a bound session reserves its usage token now, so no other wallet can take it
         // while this one waits. The signing claim is taken when the poll signs. A refusal writes no entry.
@@ -1158,6 +1169,7 @@ class HandleCredentialRequestCommandImpl(
             boundUsageToken = nonNullSession.boundUsageToken,
             sessionId = nonNullSession.sessionId,
             holderKeys = verifiedProofs.map { it.holderBindingKey },
+            principal = { credentialRequestPrincipal(tokenContext, nonNullSession.authorizationPolicySnapshot, issuanceGrantOf(nonNullSession), recipientIdentifierClaims.designated()) },
             reservation = preSigningReservation?.invoke(),
         ).getOrElse { return Err(it) }
         // One session write carries both the DEFERRED status and the extended lifetime, so neither undoes the other.
@@ -1167,7 +1179,7 @@ class HandleCredentialRequestCommandImpl(
             createDeferredResponse(
                 nonNullSession,
                 configId,
-                cnfJkt,
+                tokenContext.cnfJkt,
                 verifiedProofs,
                 decision.lifetime,
                 sessionStatus = IssuanceSessionStatus.DEFERRED,
@@ -1519,6 +1531,14 @@ internal fun validateAuthorizationServerSnapshot(
     return Ok(Unit)
 }
 
+/** The grant the issuance [session] used; a request without a session is a wallet-initiated authorization-code request. */
+internal fun issuanceGrantOf(session: IssuanceSession?): Oid4vciAuthorizationGrant =
+    if (session?.preAuthCode != null) {
+        Oid4vciAuthorizationGrant.PRE_AUTHORIZED_CODE
+    } else {
+        Oid4vciAuthorizationGrant.AUTHORIZATION_CODE
+    }
+
 /**
  * Enforces the immutable authorization-server/profile decision at the credential endpoint.
  * Offer-linked authorization-code and pre-authorized-code requests must never re-resolve mutable
@@ -1542,12 +1562,7 @@ internal fun validateIssuanceAuthorizationSnapshot(
     if (credentialConfigurationId !in session.credentialConfigurationIds) {
         return Err(IdkError.INVALID_STATE(message = "Credential configuration is outside the immutable issuance snapshot"))
     }
-    val requiredGrant =
-        if (session.preAuthCode != null) {
-            Oid4vciAuthorizationGrant.PRE_AUTHORIZED_CODE
-        } else {
-            Oid4vciAuthorizationGrant.AUTHORIZATION_CODE
-        }
+    val requiredGrant = issuanceGrantOf(session)
     if (requiredGrant !in snapshot.applicableGrants) {
         return Err(IdkError.INVALID_STATE(message = "Immutable authorization snapshot does not permit the issuance grant"))
     }

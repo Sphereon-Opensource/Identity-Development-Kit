@@ -21,10 +21,16 @@ import com.sphereon.crypto.core.generic.hash
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.tryGenerateJwkThumbprint
 import com.sphereon.openid.oid4vci.common.model.Oid4vciErrors
+import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationGrant
+import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationPolicySnapshot
+import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedTokenContext
+import com.sphereon.openid.oid4vci.issuer.hook.CredentialRequestPrincipal
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaim
 import com.sphereon.openid.oid4vci.issuer.hook.SigningClaimOutcome
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** Code of a credential request that was refused before signing because its invitation could not be reserved. */
 internal const val PRE_SIGNING_REFUSED_CODE: String = Oid4vciErrors.CREDENTIAL_REQUEST_DENIED
@@ -42,19 +48,22 @@ private val gateLog = Log.app().withTag("PreSigningGate")
  * reserves the same identity, which the reservation treats as idempotent; the same session with another key reserves
  * another identity, which a single-use token refuses.
  *
- * A refusal states only a reason code in the log and a fixed message in the result: neither carries the token.
+ * A refusal states only a reason code in the log and a fixed message in the result: neither carries the token. The
+ * [principal] is built only when a bound usage token meets a bound reservation, so other requests read no recipient
+ * identifier configuration.
  */
 internal suspend fun claimBeforeSigning(
     boundUsageToken: String?,
     sessionId: String?,
     holderKeys: List<JsonElement>,
+    principal: suspend () -> CredentialRequestPrincipal,
     reservation: PreSigningReservation?,
 ): IdkResult<String?, IdkError> {
     if (boundUsageToken == null) return Ok(null)
     if (sessionId == null) return refuse("no_session")
     if (reservation == null) return refuse("no_reservation_bound")
     val reservationId = reservationIdentity(sessionId, holderKeys)
-    val claimed = reservation.claimSigning(boundUsageToken, reservationId)
+    val claimed = reservation.claimSigning(boundUsageToken, reservationId, principal())
     if (claimed.isErr) return refuse("reservation_${claimed.error.code}")
     return when (claimed.value) {
         SigningClaimOutcome.CLAIMED -> Ok(reservationId)
@@ -72,14 +81,37 @@ internal suspend fun reserveForDeferral(
     boundUsageToken: String?,
     sessionId: String?,
     holderKeys: List<JsonElement>,
+    principal: suspend () -> CredentialRequestPrincipal,
     reservation: PreSigningReservation?,
 ): IdkResult<Unit, IdkError> {
     if (boundUsageToken == null) return Ok(Unit)
     if (sessionId == null) return refuse("no_session")
     if (reservation == null) return refuse("no_reservation_bound")
-    val reserved = reservation.reserve(boundUsageToken, reservationIdentity(sessionId, holderKeys))
+    val reserved = reservation.reserve(boundUsageToken, reservationIdentity(sessionId, holderKeys), principal())
     if (reserved.isErr) return refuse("reservation_${reserved.error.code}")
     return Ok(Unit)
+}
+
+/**
+ * Asks the reservation whether the signed-in principal of a request on a bound session is admitted, before anything of
+ * the request is recorded in the shared issuance session. Nothing is reserved or claimed. A session without a bound usage
+ * token is not affected. A refusal, a failure to decide and a missing reservation all refuse like [claimBeforeSigning].
+ */
+internal suspend fun admitBeforeRecording(
+    boundUsageToken: String?,
+    sessionId: String,
+    principal: suspend () -> CredentialRequestPrincipal,
+    reservation: PreSigningReservation?,
+): IdkResult<Unit, IdkError> {
+    if (boundUsageToken == null) return Ok(Unit)
+    if (reservation == null) return refuse("no_reservation_bound")
+    val admitted = reservation.admit(boundUsageToken, sessionId, principal())
+    if (admitted.isErr) return refuse("reservation_${admitted.error.code}")
+    return when (admitted.value) {
+        SigningClaimOutcome.CLAIMED -> Ok(Unit)
+        SigningClaimOutcome.IN_PROGRESS -> refuse("admission_in_progress")
+        SigningClaimOutcome.REFUSED -> refuse("admission_refused")
+    }
 }
 
 /** The signing claim a deferred poll asked for, with the reservation identity it was asked under. */
@@ -92,7 +124,8 @@ internal data class PolledClaim(
  * Takes the signing claim of a bound session on the deferred poll. The reservation exists since the request that
  * deferred, so this is the only reservation call. Unlike [claimBeforeSigning] it reports the outcome instead of
  * refusing: whether to wait or to deny is the poll's decision. An `Err` means no decision could be made, and the poll
- * must not sign.
+ * must not sign. The poll passes no principal: its token carries no subject, so the reservation may only be claimed, never
+ * created.
  */
 internal suspend fun claimSigningAtPoll(
     boundUsageToken: String,
@@ -103,9 +136,59 @@ internal suspend fun claimSigningAtPoll(
     if (sessionId == null) return refuse("no_session")
     if (reservation == null) return refuse("no_reservation_bound")
     val reservationId = reservationIdentity(sessionId, holderKeys)
-    val claimed = reservation.claimSigning(boundUsageToken, reservationId)
+    val claimed = reservation.claimSigning(boundUsageToken, reservationId, principal = null)
     if (claimed.isErr) return refuse("reservation_${claimed.error.code}")
     return Ok(PolledClaim(claimed.value, reservationId))
+}
+
+/**
+ * The signed-in principal of a credential request, built from the verified [tokenContext], the authorization-server
+ * [snapshot] pinned on the issuance session (null when the session pins none), the [grant] the issuance session used and
+ * the [designated] identifier claims. A blank token value becomes null. Building it never fails a request.
+ */
+internal fun credentialRequestPrincipal(
+    tokenContext: ValidatedTokenContext,
+    snapshot: Oid4vciAuthorizationPolicySnapshot?,
+    grant: Oid4vciAuthorizationGrant,
+    designated: List<RecipientIdentifierClaim>,
+): CredentialRequestPrincipal =
+    CredentialRequestPrincipal(
+        authorizationServerId = tokenContext.authorizationServerId.takeIf { value -> value.isNotBlank() },
+        authorizationServerIssuer = tokenContext.authorizationServerIssuer.takeIf { value -> value.isNotBlank() },
+        authorizationServerDeployment = snapshot?.authorizationServerDeployment,
+        subject = tokenContext.subject,
+        grant = grant,
+        upstreamIssuer = tokenContext.upstreamIssuer.takeIf { value -> !value.isNullOrBlank() },
+        upstreamSubject = tokenContext.upstreamSubject.takeIf { value -> !value.isNullOrBlank() },
+        identifiers = tokenContext.userinfoClaims.provedIdentifiers(designated),
+    )
+
+/**
+ * Claims, and identifier types, whose value is only a proof of identity when the authorization server marks it verified. A
+ * designated claim mapped onto one of these types (`mail=email`) needs its own companion as well.
+ */
+private val CLAIMS_REQUIRING_VERIFICATION = setOf("email", "phone_number")
+
+/**
+ * The value of each [designated] claim the authorization server proved, as identifier type to value. A claim counts when it
+ * is a non-blank JSON string. `email` and `phone_number`, as the claim or as the identifier type it maps to, additionally
+ * need the claim's own `<claim>_verified` companion to be true; any other claim is dropped when its companion is present and
+ * not true. The companion is true when it is the JSON boolean `true`
+ * or the JSON string `"true"`, which is how the federated identity linker reads `email_verified` at login, so login and
+ * issuance agree on which value is verified. When two designated claims share an identifier type the first one wins.
+ */
+internal fun Map<String, JsonElement>?.provedIdentifiers(designated: List<RecipientIdentifierClaim>): Map<String, String> {
+    val claims = this ?: return emptyMap()
+    val proved = LinkedHashMap<String, String>()
+    for (entry in designated) {
+        val value = (claims[entry.claim] as? JsonPrimitive)?.takeIf { primitive -> primitive.isString }?.content?.takeIf { text -> text.isNotBlank() } ?: continue
+        val companion = claims["${entry.claim}_verified"]
+        val verified = (companion as? JsonPrimitive)?.content?.toBooleanStrictOrNull() == true
+        val needsProof = entry.claim in CLAIMS_REQUIRING_VERIFICATION || entry.identifierType in CLAIMS_REQUIRING_VERIFICATION
+        val admitted = if (needsProof) verified else companion == null || verified
+        if (admitted && entry.identifierType !in proved) proved[entry.identifierType] = value
+    }
+    return proved
 }
 
 /**
@@ -119,8 +202,8 @@ internal suspend fun releaseSigningClaimUnlessIssued(
     val held = claim.held ?: return
     claim.held = null
     if (claim.delivered || claim.spent) return
-    reservation?.release(held.first, held.second)?.also {
-        if (it.isErr) gateLog.warn("OID4VCI_RESERVATION_RELEASE_FAILED code=${it.error.code}")
+    reservation?.release(held.first, held.second)?.also { released ->
+        if (released.isErr) gateLog.warn("OID4VCI_RESERVATION_RELEASE_FAILED code=${released.error.code}")
     }
 }
 

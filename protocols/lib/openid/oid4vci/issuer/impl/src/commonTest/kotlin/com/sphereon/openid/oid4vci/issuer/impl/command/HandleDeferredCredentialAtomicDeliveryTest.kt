@@ -47,6 +47,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaim
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 
 class HandleDeferredCredentialAtomicDeliveryTest {
     @Test
@@ -290,6 +292,7 @@ class HandleDeferredCredentialAtomicDeliveryTest {
         notificationStore = NoOpNotificationStateStore,
         clock = Clock.System,
         reExecutorFactory = DeferredPipelineReExecutorFactory(
+            recipientIdentifierClaims = NoRecipientIdentifierClaims,
             deferredStore = deferredStore,
             sessionStore = sessionStore,
             attributeContributor = object : CredentialAttributeContributor {
@@ -329,6 +332,7 @@ class HandleDeferredCredentialAtomicDeliveryTest {
         notificationStore = NoOpNotificationStateStore,
         clock = Clock.System,
         reExecutorFactory = DeferredPipelineReExecutorFactory(
+            recipientIdentifierClaims = NoRecipientIdentifierClaims,
             deferredStore = deferredStore,
             sessionStore = sessionStore,
             attributeContributor = object : CredentialAttributeContributor {
@@ -399,4 +403,9 @@ class HandleDeferredCredentialAtomicDeliveryTest {
             event: CredentialNotificationEvent,
         ): IdkResult<NotificationReceipt?, IdkError> = Ok(null)
     }
+}
+
+/** No designated identifier claims: these tests do not exercise recipient binding. */
+private val NoRecipientIdentifierClaims = object : RecipientIdentifierClaimsSource {
+    override suspend fun designated(): List<RecipientIdentifierClaim> = emptyList()
 }

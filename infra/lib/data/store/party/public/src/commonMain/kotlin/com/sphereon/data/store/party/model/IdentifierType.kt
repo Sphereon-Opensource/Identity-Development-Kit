@@ -108,6 +108,12 @@ value class IdentifierType(
         /** Credential issuer signing key identifier (`kid`). */
         val JWK = IdentifierType("jwk")
         val JWKS_URL = IdentifierType("jwks_url")
+
+        /**
+         * An issuer-qualified OIDC subject: an RFC 9493 `iss_sub` subject identifier in JCS canonical
+         * JSON, built with [oidcSubjectValue].
+         */
+        val OIDC_SUBJECT = IdentifierType("oidc_subject")
     }
 
     override fun toString(): String = value

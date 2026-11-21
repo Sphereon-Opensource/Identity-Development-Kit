@@ -13,6 +13,8 @@ package com.sphereon.openid.oid4vci.issuer.impl.command
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationGrant
+import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciAuthorizationServerDeployment
 import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
@@ -42,6 +44,104 @@ class HandleCredentialRequestSigningGateTest {
         assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
         assertEquals(0, harness.handler.issueCalls, "nothing may be signed")
         assertFalse(harness.boundToken in result.error.toString(), "the refusal must not echo the invitation token")
+    }
+
+    @Test
+    fun aReservationThatRefusesTheTokenSubjectIssuesNothingAndAnswersCredentialRequestDenied() = runTest {
+        val harness = HandleCredentialRequestHarness().also { it.reservation.refusedSubject = "holder-subject" }
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isErr)
+        assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
+        assertEquals("credential_request_denied", result.error.code)
+        assertEquals(0, harness.handler.issueCalls)
+        assertTrue(harness.reservation.releaseCalls.isEmpty())
+    }
+
+    @Test
+    fun thePrincipalCarriesTheSubjectTheAuthorizationServerAndTheSnapshotDeploymentAndGrant() = runTest {
+        val harness = HandleCredentialRequestHarness()
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk, "${result.errorOrNull()?.code}")
+        val principal = harness.reservation.claimPrincipals.single()
+        assertEquals(harness.principal, principal)
+        assertEquals("holder-subject", principal?.subject)
+        assertEquals("https://as.example", principal?.authorizationServerIssuer)
+        assertEquals(Oid4vciAuthorizationServerDeployment.HOSTED, principal?.authorizationServerDeployment)
+        assertEquals(Oid4vciAuthorizationGrant.AUTHORIZATION_CODE, principal?.grant)
+    }
+
+    @Test
+    fun aPreAuthorizedSessionStillIssuesAndItsPrincipalNamesThePreAuthorizedGrant() = runTest {
+        val harness = HandleCredentialRequestHarness(preAuthorized = true)
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk, "${result.errorOrNull()?.code}")
+        assertEquals(Oid4vciAuthorizationGrant.PRE_AUTHORIZED_CODE, harness.reservation.claimPrincipals.single()?.grant)
+    }
+
+    @Test
+    fun theVerifiedEmailReachesAdmissionAndTheClaimAndTheRefusalNamesNoEmail() = runTest {
+        val harness = HandleCredentialRequestHarness()
+        harness.userinfoClaims = verifiedEmailClaims()
+        harness.expectedIdentifiers = mapOf("email" to ADDRESS)
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk, "${result.errorOrNull()?.code}")
+        assertEquals(ADDRESS, harness.reservation.claimPrincipals.single()?.identifiers?.get("email"))
+        assertEquals(listOf(ADDRESS), harness.reservation.admitPrincipals.map { principal -> principal.identifiers["email"] })
+        assertEquals(harness.principal, harness.reservation.claimPrincipals.single())
+        assertFalse(ADDRESS in harness.principal.toString(), "a principal never prints the email")
+        assertTrue("email" in harness.principal.toString(), "the identifier type is named")
+    }
+
+    @Test
+    fun aRefusedRequestNamesNoEmail() = runTest {
+        val harness = HandleCredentialRequestHarness().also { it.reservation.refusedSubject = "holder-subject" }
+        harness.userinfoClaims = verifiedEmailClaims()
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isErr)
+        assertFalse(ADDRESS in result.error.toString(), "the refusal must not echo the email")
+    }
+
+    @Test
+    fun theVerifiedEmailReachesTheDeferralReservation() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook)
+        harness.userinfoClaims = verifiedEmailClaims()
+        harness.expectedIdentifiers = mapOf("email" to ADDRESS)
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk)
+        assertEquals(listOf(ADDRESS), harness.reservation.reservePrincipals.map { principal -> principal.identifiers["email"] })
+    }
+
+    private fun verifiedEmailClaims() = mapOf("email" to JsonPrimitive(ADDRESS), "email_verified" to JsonPrimitive(true))
+
+    @Test
+    fun aDeferralReservationReceivesThePrincipal() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook)
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk)
+        assertEquals(listOf(harness.principal), harness.reservation.reservePrincipals)
     }
 
     @Test
@@ -132,6 +232,21 @@ class HandleCredentialRequestSigningGateTest {
         assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
         assertTrue(harness.deferred.created.isEmpty(), "no pending deferred entry")
         assertTrue(harness.sessions.updated.none { it.status == IssuanceSessionStatus.DEFERRED }, "the session is not marked deferred")
+    }
+
+    @Test
+    fun aDeferralForARefusedSubjectWritesNoEntryAndLeavesTheSessionNotDeferred() = runTest {
+        val hook = ScriptedLifecycleHook(completeness = Oid4vciCompletenessLifecycleResult(shouldDefer = true))
+        val harness = HandleCredentialRequestHarness(lifecycleHook = hook).also { it.reservation.refusedSubject = "holder-subject" }
+        harness.start()
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isErr)
+        assertEquals(PRE_SIGNING_REFUSED_CODE, result.error.code)
+        assertTrue(harness.deferred.created.isEmpty(), "no pending deferred entry")
+        assertTrue(harness.sessions.updated.none { session -> session.status == IssuanceSessionStatus.DEFERRED }, "the session is not marked deferred")
+        assertTrue(harness.reservation.reserveCalls.isEmpty(), "nothing is reserved for the refused subject")
     }
 
     @Test
@@ -236,5 +351,9 @@ class HandleCredentialRequestSigningGateTest {
 
         assertTrue(result.isOk)
         assertEquals(listOf<String?>("holder-a"), harness.storedHolderKeys())
+    }
+
+    private companion object {
+        const val ADDRESS = "invitee@example.org"
     }
 }

@@ -26,6 +26,7 @@ import com.sphereon.openid.oid4vci.issuer.attribute.CredentialAttributeContribut
 import com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider
 import com.sphereon.openid.oid4vci.issuer.format.CredentialFormatHandler
 import com.sphereon.openid.oid4vci.issuer.hook.PreSigningReservation
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
@@ -64,6 +65,8 @@ class DeferredPipelineReExecutorFactory(
      * on the credential command: Metro keys an optional binding apart from the non-null one a host contributes.
      */
     private val preSigningReservation: Provider<PreSigningReservation>? = null,
+    /** Which claims of the authorization server identify the signed-in user on the principal a poll signs for. */
+    private val recipientIdentifierClaims: RecipientIdentifierClaimsSource,
     /** Registries for the post-issuance hooks a polled credential fires; null fires none. */
     private val serviceCommandRegistry: ServiceCommandRegistry? = null,
     private val sessionScopedCommandRegistry: SessionScopedCommandRegistry? = null,
@@ -118,6 +121,7 @@ class DeferredPipelineReExecutorFactory(
                     federationEntityResolver = formatDispatch.federationEntityResolver,
                     lifecycleHook = hook,
                     preSigningReservation = preSigningReservation,
+                    recipientIdentifierClaims = recipientIdentifierClaims,
                     tenantIdProvider = tenantIdProvider,
                     businessModeProvider = businessModeProvider,
                     governedContentValidatorFactory = formatDispatch.governedContentValidatorFactory,

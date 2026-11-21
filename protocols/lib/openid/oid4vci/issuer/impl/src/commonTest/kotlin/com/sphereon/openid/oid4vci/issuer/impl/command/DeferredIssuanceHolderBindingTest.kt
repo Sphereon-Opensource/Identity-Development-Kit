@@ -157,6 +157,7 @@ class DeferredIssuanceHolderBindingTest {
                     federationEntityResolver = null,
                     lifecycleHook = hook,
                     preSigningReservation = reservation,
+                    recipientIdentifierClaims = harness.recipientIdentifierClaims,
                     tenantIdProvider = { "tenant-1" },
                     businessModeProvider = { "ordinary" },
                 ),
@@ -319,7 +320,7 @@ class DeferredIssuanceHolderBindingTest {
         val hook = CapturingHook()
         // The identity the first request reserved under, computed the way that request computes it.
         val firstRequestId =
-            claimBeforeSigning(harness.boundToken, harness.sessionId, listOf(stored.holderBindingKey), ScriptedPreSigningReservation()).getOrElse { error(it) }
+            claimBeforeSigning(harness.boundToken, harness.sessionId, listOf(stored.holderBindingKey), { harness.principal }, ScriptedPreSigningReservation()).getOrElse { error(it) }
 
         val result = executor(harness, registries = registriesFor(hook)).attempt(entry(harness, listOf(stored)), token(harness))
 

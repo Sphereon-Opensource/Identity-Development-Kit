@@ -25,6 +25,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaim
+import com.sphereon.openid.oid4vci.issuer.hook.RecipientIdentifierClaimsSource
 
 class IssuanceDesignResolutionTest {
     private val tenant = "tenant-a"
@@ -230,6 +232,7 @@ class IssuanceDesignResolutionTest {
         val lifecycle = object : com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook {}
         val issuerConfig = configuration
         val factoryForCommand = DeferredPipelineReExecutorFactory(
+            recipientIdentifierClaims = NoRecipientIdentifierClaims,
             deferredStore = deferred,
             sessionStore = sessions,
             attributeContributor = contributor,
@@ -364,6 +367,7 @@ class IssuanceDesignResolutionTest {
             )
         } else null
         val command = HandleCredentialRequestCommandImpl(
+            recipientIdentifierClaims = NoRecipientIdentifierClaims,
             execution = TestSessionExecution(appConfig = TestAppConfigService(mapOf("oid4vci.business-authorization.mode" to "ordinary"))),
             asBridge = asBridge,
             proofVerifiers = emptySet(),
@@ -787,6 +791,7 @@ class IssuanceDesignResolutionTest {
             },
             clock = Clock.System,
             reExecutorFactory = DeferredPipelineReExecutorFactory(
+                recipientIdentifierClaims = NoRecipientIdentifierClaims,
                 deferredStore = store,
                 sessionStore = sessions,
                 attributeContributor = contributor,
@@ -821,4 +826,9 @@ class IssuanceDesignResolutionTest {
         assertNull(resolveSessionIssuanceDesign(null, noDesign, tenant, config).value)
     }
 
+}
+
+/** No designated identifier claims: these tests do not exercise recipient binding. */
+private val NoRecipientIdentifierClaims = object : RecipientIdentifierClaimsSource {
+    override suspend fun designated(): List<RecipientIdentifierClaim> = emptyList()
 }
