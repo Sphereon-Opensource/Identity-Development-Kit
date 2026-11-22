@@ -284,7 +284,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                         ),
                     ).getOrThrow()
 
-            assertNotNull(handled.responseCode)
+            val handledResponseCode = assertNotNull(handled.responseCode)
             assertTrue(handled.redirectUri.contains("response_code="))
 
             // 4) retrieve by response_code
@@ -292,7 +292,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                 retrieve
                     .retrieveAuthorizationResponse(
                         RetrieveAuthorizationResponseArgs(
-                            responseCode = handled.responseCode,
+                            responseCode = handledResponseCode,
                             markAsUsed = true,
                         ),
                     ).getOrThrow()

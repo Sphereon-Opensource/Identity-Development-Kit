@@ -322,6 +322,65 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
         assertFalse(messages.any { it.startsWith("OID4VP_DIRECT_POST_REFUSED") })
     }
 
+    @Test
+    fun walletErrorResponseSkipsTrustResolutionAndAnswersSuccessWithTheSessionRedirect() = runTest {
+        val fixture = fixture(session = testSession().copy(directPostResponseRedirectUri = "https://verifier.example/callback"))
+
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = "session-correlation"))
+
+        assertTrueOk(result)
+        assertEquals(200, result.value.statusCode)
+        val body = Json.parseToJsonElement(result.value.body.orEmpty()) as JsonObject
+        assertEquals("https://verifier.example/callback", (body["redirect_uri"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals(1, fixture.handle.invocations)
+        val forwarded = fixture.handle.lastArgs!!
+        assertEquals("access_denied", forwarded.responseParams["error"])
+        assertEquals("session-correlation", forwarded.responseParams["state"])
+        assertEquals(fixture.session.authorizationRequest, forwarded.originalRequest)
+        assertTrue(forwarded.trustedAuthentications.isEmpty())
+        assertEquals(null, forwarded.jarmDecryptionKey)
+    }
+
+    @Test
+    fun walletErrorResponseWithoutConfiguredRedirectAnswersAnEmptySuccessBody() = runTest {
+        val fixture = fixture()
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = "session-correlation"))
+
+        assertTrueOk(result)
+        assertEquals(200, result.value.statusCode)
+        assertEquals("{}", result.value.body)
+    }
+
+    @Test
+    fun walletErrorResponseForAnUnknownStateIsRefusedAsNotFound() = runTest {
+        val messages = mutableListOf<String>()
+        val fixture = fixture(messages = messages)
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = "unknown-state"))
+
+        assertFalse(result.isOk)
+        assertEquals(IdkError.NOT_FOUND_ERROR(message = "probe").code, result.error.code)
+        assertEquals(0, fixture.handle.invocations)
+        assertTrue(messages.any { it.startsWith("OID4VP_DIRECT_POST_REFUSED") })
+    }
+
+    /** A resolver an error response must never consult: it presents nothing and needs no trust material. */
+    private fun untouchedResolver(): VerifierTrustedAuthenticationResolver =
+        object : VerifierTrustedAuthenticationResolver {
+            override suspend fun resolveTrustedAuthentications(request: VerifierTrustedAuthenticationRequest): IdkResult<List<TrustedAuthenticationResolution>, IdkError> =
+                error("holder trust resolved for an error response")
+
+            override suspend fun resolveTrustedCredentialIssuerAuthentications(request: VerifierTrustedAuthenticationRequest): IdkResult<List<TrustedAuthenticationResolution>, IdkError> =
+                error("issuer trust resolved for an error response")
+        }
+
+    private fun errorRequest(state: String): GenericHttpRequest =
+        GenericHttpRequest.withTextBody(
+            method = "POST",
+            path = "/auth/response",
+            body = "error=access_denied&error_description=The+holder+declined&state=$state",
+            headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+        )
+
     private fun fixture(session: AuthorizationSession = testSession(), messages: MutableList<String>? = null): Fixture {
         return Fixture(
             session = session,

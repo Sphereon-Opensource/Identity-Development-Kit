@@ -23,6 +23,7 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.conf.PropertyResolver
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.sourceAs
 import com.sphereon.core.api.events.EventTypes
 import com.sphereon.core.api.service.ServiceCommandRegistry
 import com.sphereon.core.api.service.SessionScopedCommandRegistry
@@ -37,6 +38,9 @@ import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseCommand
+import com.sphereon.openid.oid4vp.verifier.WalletAuthorizationError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.hook.AcceptedCredential
 import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs
 import com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptance
@@ -135,7 +139,8 @@ class HandleDirectPostResponseCommandImpl(
         if (pendingHistorySession != null) {
             emitOutcome(result)
         }
-        if (result.isOk) {
+        // Post-presentation hooks fire only for an accepted presentation, never for a wallet error response.
+        if (result.isOk && result.value.error == null) {
             dispatchPostPresentationHooks(args, result.value)
         }
         pendingHistorySession = null
@@ -174,7 +179,7 @@ class HandleDirectPostResponseCommandImpl(
             PostPresentationHookArgs(
                 tenantId = tenantId,
                 authorizationSessionId = session?.sessionId ?: correlationId,
-                transactionId = response.responseCode,
+                transactionId = response.responseCode ?: return,
                 state = correlationId,
                 nonce = args.originalRequest.nonce,
                 verifierClientId = args.originalRequest.clientId,
@@ -262,6 +267,9 @@ class HandleDirectPostResponseCommandImpl(
             parseAuthorizationResponseCommand
                 .execute(parseArgs)
                 .getOrElse { error ->
+                    error.sourceAs<WalletAuthorizationError>()?.let { walletError ->
+                        return recordWalletError(historyCorrelationId, walletError, processedArgs.redirectUri)
+                    }
                     log.error("Failed to parse authorization response: ${error.message}")
                     return Err(error)
                 }
@@ -399,6 +407,48 @@ class HandleDirectPostResponseCommandImpl(
     }
 
     /**
+     * Record an Authorization Error Response (OpenID4VP 1.0 §8.5) on the session: it ends in the terminal error state
+     * carrying the wallet's code, so status reads and callbacks report it. No response is stored and no response_code
+     * is issued, because the wallet presented nothing. The endpoint answers 200 with the session's redirect, as §8.2
+     * asks for a processed error response. A session that already received or finished a response is refused.
+     */
+    private suspend fun recordWalletError(
+        correlationId: String,
+        walletError: WalletAuthorizationError,
+        redirectUri: String,
+    ): IdkResult<DirectPostHandledResponse, IdkError> {
+        val session = requireNotNull(pendingHistorySession) { "OID4VP direct-post error has no persisted authorization session" }
+        if (session.status !in WALLET_ERROR_ACCEPTING_STATUSES) {
+            log.warn("Authorization error response for a session in status ${session.status}; refused")
+            return Err(IdkError.INVALID_STATE(message = "Completed authorization verification is immutable"))
+        }
+        val updated =
+            authorizationSessionStore
+                .updateStatus(
+                    correlationId = correlationId,
+                    status = AuthorizationSessionStatus.ERROR,
+                    error =
+                        AuthorizationSessionError(
+                            code = walletError.error,
+                            message = walletError.errorDescription ?: "The wallet answered with ${walletError.error}",
+                        ),
+                ).getOrElse { return Err(it) }
+        pendingHistorySession = updated
+        eventService?.emitOid4vpSessionHistoryEvent(
+            type = EventTypes.OID4VP_RESPONSE_FAILED,
+            origin = HandleDirectPostResponseCommand.COMMAND_ID,
+            session = updated,
+            oldState = session.status.name,
+            newState = updated.status.name,
+            stage = "DIRECT_POST",
+            outcome = "WALLET_ERROR",
+            errorCode = walletError.error,
+        )
+        log.info("Recorded the wallet's authorization error response: error=${walletError.error}")
+        return Ok(DirectPostHandledResponse(redirectUri = redirectUri, responseCode = null, expiresAt = null, error = walletError.error))
+    }
+
+    /**
      * Build the redirect URI with response_code in the fragment.
      *
      * Per OID4VP 1.0: the response_code is appended as a URI fragment.
@@ -451,5 +501,12 @@ class HandleDirectPostResponseCommandImpl(
     private companion object {
         private const val HEX_BYTE_MASK = 0xFF
         private const val HEX_RADIX = 16
+
+        /** A wallet error answers an open request; it never replaces a received or finished response. */
+        private val WALLET_ERROR_ACCEPTING_STATUSES =
+            setOf(
+                AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED,
+                AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED,
+            )
     }
 }

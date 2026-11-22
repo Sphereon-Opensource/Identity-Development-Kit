@@ -187,14 +187,13 @@ class ResponseCodeProtectionTest {
             // Then: Should generate response_code and return redirect_uri
             val response = result.getOrThrow()
 
-            assertNotNull(response.responseCode)
-            assertTrue(response.responseCode.isNotEmpty())
+            assertTrue(assertNotNull(response.responseCode).isNotEmpty())
             assertTrue(response.redirectUri.contains("response_code="))
             assertTrue(
                 response.redirectUri.startsWith("https://verifier.example.com/callback?response_code="),
                 "Expected query param response_code per OID4VP spec, got: ${response.redirectUri}",
             )
-            assertTrue(response.expiresAt > f.clock.now().toEpochMilliseconds())
+            assertTrue(assertNotNull(response.expiresAt) > f.clock.now().toEpochMilliseconds())
         }
 
     private fun gateArgs(state: String) =
@@ -389,7 +388,7 @@ class ResponseCodeProtectionTest {
                 )
             f.persistAuthorizationSession(handleArgs, instanceId = "verifier-instance-response-code-retrieval")
             val handleResult = f.handleCommand.handleDirectPostResponse(handleArgs)
-            val responseCode = handleResult.getOrThrow().responseCode
+            val responseCode = assertNotNull(handleResult.getOrThrow().responseCode)
 
             // When: Retrieving by response_code
             val retrieveArgs =
@@ -427,7 +426,7 @@ class ResponseCodeProtectionTest {
                 )
             f.persistAuthorizationSession(handleArgs, instanceId = "verifier-instance-response-code-single-use")
             val handleResult = f.handleCommand.handleDirectPostResponse(handleArgs)
-            val responseCode = handleResult.getOrThrow().responseCode
+            val responseCode = assertNotNull(handleResult.getOrThrow().responseCode)
 
             // When: First retrieval (marks as used)
             val firstResult =
@@ -465,7 +464,7 @@ class ResponseCodeProtectionTest {
                 )
             f.persistAuthorizationSession(handleArgs, instanceId = "verifier-instance-response-code-reusable")
             val handleResult = f.handleCommand.handleDirectPostResponse(handleArgs)
-            val responseCode = handleResult.getOrThrow().responseCode
+            val responseCode = assertNotNull(handleResult.getOrThrow().responseCode)
 
             // When: Retrieving without marking as used
             val firstResult =

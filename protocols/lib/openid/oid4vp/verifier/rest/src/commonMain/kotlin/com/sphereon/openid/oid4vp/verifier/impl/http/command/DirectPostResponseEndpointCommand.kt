@@ -190,6 +190,24 @@ class DirectPostResponseEndpointCommandImpl(
         // omit it, and the wallet stays on its current screen.
         val sessionRedirectUri = session.directPostResponseRedirectUri.orEmpty()
 
+        // An Authorization Error Response (OpenID4VP 1.0 §8.5) in plain form parameters presents nothing: it needs no
+        // decryption key, mdoc handover or trust material. The wallet uses this form for `direct_post` and as the
+        // fallback for `direct_post.jwt` when it cannot encrypt. The handler matches its state and records the error.
+        if (responseParams.containsKey("error") && !responseParams.containsKey("response")) {
+            return handleDirectPostCommand
+                .execute(
+                    HandleDirectPostResponseArgs(
+                        responseParams = responseParams,
+                        originalRequest = session.authorizationRequest,
+                        dcqlQuery = session.dcqlQuery,
+                        redirectUri = sessionRedirectUri,
+                        verifierId = session.verifierId,
+                        dcqlQueryId = session.dcqlQueryId,
+                        templateId = session.templateId,
+                    ),
+                ).map { result -> directPostHttpResponse(result.redirectUri.takeIf { sessionRedirectUri.isNotBlank() }) }
+        }
+
         // A `direct_post.jwt` session decrypts under the key the server holds for its verifier
         // instance. The session carries the instance, never a key selector, so a stored session
         // cannot steer decryption at any raw alias, provider, or key id. The resolved name builds
@@ -356,29 +374,32 @@ class DirectPostResponseEndpointCommandImpl(
 
         // Delegate to the service command
         return handleDirectPostCommand.execute(directPostArgs).map { result ->
-            // Per OID4VP 1.0: response is HTTP 200 with optional redirect_uri
-            // containing response_code as fragment. When no redirect is configured,
-            // return empty JSON — the wallet treats HTTP 200 as success.
-            val includeRedirect = sessionRedirectUri.isNotBlank()
-            GenericHttpResponse(
-                statusCode = 200,
-                headers =
-                    mapOf(
-                        "Content-Type" to "application/json",
-                        "Cache-Control" to "no-store",
-                    ),
-                body =
-                    json.encodeToString(
-                        kotlinx.serialization.serializer(),
-                        buildJsonObject {
-                            if (includeRedirect) {
-                                put("redirect_uri", result.redirectUri)
-                            }
-                        },
-                    ),
-            )
+            directPostHttpResponse(result.redirectUri.takeIf { sessionRedirectUri.isNotBlank() })
         }
     }
+
+    /**
+     * Per OID4VP 1.0 §8.2 the response is HTTP 200 with an optional redirect_uri, which carries the response_code for
+     * a presentation. When no redirect is configured the body is empty JSON; the wallet treats HTTP 200 as success.
+     */
+    private fun directPostHttpResponse(redirectUri: String?): GenericHttpResponse =
+        GenericHttpResponse(
+            statusCode = 200,
+            headers =
+                mapOf(
+                    "Content-Type" to "application/json",
+                    "Cache-Control" to "no-store",
+                ),
+            body =
+                json.encodeToString(
+                    kotlinx.serialization.serializer(),
+                    buildJsonObject {
+                        if (redirectUri != null) {
+                            put("redirect_uri", redirectUri)
+                        }
+                    },
+                ),
+        )
 
     /**
      * Read the `kid` parameter from the JWE Protected Header without performing any

@@ -738,12 +738,14 @@ data class HandleDirectPostResponseArgs(
 /**
  * Result of handling a direct_post response.
  *
- * Contains the redirect_uri with the response_code appended.
- * The wallet should redirect the user agent to this URI.
+ * For a presentation it contains the redirect_uri with the response_code appended. For an Authorization Error Response
+ * (OpenID4VP 1.0 §8.5) the session records the wallet's error, no response_code is issued and [error] names the code.
+ * The wallet should redirect the user agent to [redirectUri] when it is not blank.
  *
- * @property redirectUri The redirect URI with response_code (e.g., "https://client.example/cb?response_code=xxx")
- * @property responseCode The generated response code
- * @property expiresAt Timestamp when the response code expires (epoch milliseconds)
+ * @property redirectUri The redirect URI, with response_code for a presentation (e.g., "https://client.example/cb?response_code=xxx")
+ * @property responseCode The generated response code; null for an error response
+ * @property expiresAt Timestamp when the response code expires (epoch milliseconds); null for an error response
+ * @property error The wallet's `error` code when the wallet answered with an error response
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("DirectPostHandledResponse", exact = true)
@@ -751,8 +753,9 @@ data class HandleDirectPostResponseArgs(
 @JsExportCompat
 data class DirectPostHandledResponse(
     val redirectUri: String,
-    val responseCode: String,
-    val expiresAt: Long,
+    val responseCode: String?,
+    val expiresAt: Long?,
+    val error: String? = null,
 )
 
 /**

@@ -32,9 +32,12 @@ import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.verifier.ParseAuthorizationResponseCommandService
 import com.sphereon.openid.oid4vp.verifier.ParsedAuthorizationResponse
+import com.sphereon.openid.oid4vp.verifier.WalletAuthorizationError
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 import dev.zacsweers.metro.ExposeImplBinding
 /**
@@ -87,23 +90,19 @@ class ParseAuthorizationResponseCommandImpl(
 
         val responseParams = processedArgs.responseParams
 
-        // Check for error response first
-        val error = responseParams["error"]
-        if (error != null) {
-            val errorDescription = responseParams["error_description"]
-            val errorUri = responseParams["error_uri"]
-            val errorMessage =
-                buildString {
-                    append("Authorization response error: $error")
-                    if (errorDescription != null) {
-                        append(" - $errorDescription")
-                    }
-                    if (errorUri != null) {
-                        append(" (see: $errorUri)")
-                    }
-                }
-            log.error(errorMessage)
-            return Err(IdkError.fromString(message = errorMessage, code = error))
+        // An Authorization Error Response (OpenID4VP 1.0 §8.5) carries `error` instead of a presentation. A wallet
+        // sends it as plain form parameters, also for `direct_post.jwt` when it cannot encrypt.
+        if (responseParams.containsKey("error")) {
+            if (responseParams.containsKey("vp_token") || responseParams.containsKey("response")) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "An authorization error response carries no vp_token or response parameter"))
+            }
+            return walletError(
+                error = responseParams["error"],
+                errorDescription = responseParams["error_description"],
+                errorUri = responseParams["error_uri"],
+                state = responseParams["state"],
+                expectedState = processedArgs.originalRequest?.state,
+            )
         }
 
         // Check for JARM response (direct_post.jwt)
@@ -168,6 +167,20 @@ class ParseAuthorizationResponseCommandImpl(
 
         val payload = jarmResult.payload
         val responseParams = payload.responseParameters
+
+        // An encrypted Authorization Error Response carries `error` as a top-level member and no vp_token.
+        if (responseParams.containsKey("error")) {
+            if (responseParams.containsKey("vp_token")) {
+                return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "An authorization error response carries no vp_token"))
+            }
+            return walletError(
+                error = responseParams.stringMember("error"),
+                errorDescription = responseParams.stringMember("error_description"),
+                errorUri = responseParams.stringMember("error_uri"),
+                state = payload.state,
+                expectedState = args.originalRequest?.state,
+            )
+        }
 
         // Extract vp_token from JARM response parameters.
         //
@@ -276,6 +289,45 @@ class ParseAuthorizationResponseCommandImpl(
             ),
         )
     }
+
+    /**
+     * Turn the parameters of an Authorization Error Response into a failed result whose source is a
+     * [WalletAuthorizationError]. The `error` value must be a well-formed RFC 6749 §4.1.2.1 code and the echoed `state`
+     * must match the request's state, as for a presentation.
+     */
+    private fun walletError(
+        error: String?,
+        errorDescription: String?,
+        errorUri: String?,
+        state: String?,
+        expectedState: String?,
+    ): IdkResult<ParsedAuthorizationResponse, IdkError> {
+        if (error == null || error.length > WalletAuthorizationError.MAX_ERROR_LENGTH ||
+            !WalletAuthorizationError.isValidErrorText(error) || error.contains(' ')
+        ) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "The authorization error response has no valid error code"))
+        }
+        if (expectedState != null && state != expectedState) {
+            log.warn("State mismatch in authorization error response")
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "State mismatch: response state does not match request state"))
+        }
+        val description =
+            errorDescription
+                ?.takeIf { WalletAuthorizationError.isValidErrorText(it) }
+                ?.take(WalletAuthorizationError.MAX_DESCRIPTION_LENGTH)
+        val walletError =
+            WalletAuthorizationError(
+                error = error,
+                errorDescription = description,
+                errorUri = errorUri?.takeIf { WalletAuthorizationError.isValidErrorText(it) && !it.contains(' ') },
+                state = state,
+            )
+        log.info("Received authorization error response: error=$error")
+        return Err(walletError.toIdkError())
+    }
+
+    private fun JsonObject.stringMember(name: String): String? =
+        (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     /**
      * Parse vp_token from string.
