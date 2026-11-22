@@ -267,6 +267,13 @@ private class SingleSessionAuthorizationSessionStore(
         error: AuthorizationSessionError?,
     ): IdkResult<AuthorizationSession, IdkError> = Err(readOnly("updateStatus"))
 
+    override suspend fun updateStatusIf(
+        correlationId: String,
+        expectedStatuses: Set<AuthorizationSessionStatus>,
+        status: AuthorizationSessionStatus,
+        error: AuthorizationSessionError?,
+    ): IdkResult<AuthorizationSession?, IdkError> = Err(readOnly("updateStatusIf"))
+
     override suspend fun storeResponse(
         correlationId: String,
         parsedResponse: ParsedAuthorizationResponse,

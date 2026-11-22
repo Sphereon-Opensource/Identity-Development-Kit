@@ -40,6 +40,7 @@ import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseArgs
 import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.verifier.WalletAuthorizationError
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionErrorSource
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.hook.AcceptedCredential
 import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs
@@ -242,7 +243,8 @@ class HandleDirectPostResponseCommandImpl(
         log.debug(
             "Authorization response (raw form params): " +
                 processedArgs.responseParams.entries.joinToString(", ") { (k, v) ->
-                    "$k=${if (k == "vp_token" || k == "response") "(length=${v.length})" else v}"
+                    // Wallet free text is never logged verbatim: it may carry control characters or line breaks.
+                    "$k=${if (k in LENGTH_ONLY_LOGGED_PARAMS) "(length=${v.length})" else v}"
                 },
         )
         processedArgs.responseParams["vp_token"]?.let { log.debug("Authorization response vp_token: $it") }
@@ -407,10 +409,28 @@ class HandleDirectPostResponseCommandImpl(
     }
 
     /**
-     * Record an Authorization Error Response (OpenID4VP 1.0 §8.5) on the session: it ends in the terminal error state
-     * carrying the wallet's code, so status reads and callbacks report it. No response is stored and no response_code
-     * is issued, because the wallet presented nothing. The endpoint answers 200 with the session's redirect, as §8.2
-     * asks for a processed error response. A session that already received or finished a response is refused.
+     * Record an Authorization Error Response (OpenID4VP 1.0 §8.5) on the session: it moves to the error state carrying
+     * the wallet's code, so status reads and callbacks report it. No response is stored and no response_code is
+     * issued, because the wallet presented nothing. The endpoint answers 200 with the session's redirect, as §8.2 asks
+     * for a processed error response.
+     *
+     * Soft decline. Nothing authenticates an error response: `state` is readable by anyone who fetches the request
+     * object, a plain-form error is the fallback §8.3.1 explicitly allows for `direct_post.jwt` ("If a Wallet is unable
+     * to generate an encrypted response, it MAY send an error response without encryption"), and even an encrypted
+     * error is only encrypted to the verifier's public key, not signed by the wallet. So the error is recorded with
+     * [AuthorizationSessionErrorSource.WALLET] and a later presentation for the session within its lifetime still
+     * replaces it and is validated as usual; only a valid, holder-bound presentation can complete the session. A forged
+     * decline therefore cannot lock the holder out; at most the relying party briefly sees a decline before the real
+     * outcome.
+     *
+     * Ordering. The error applies through [AuthorizationSessionStore.updateStatusIf] only while the session is still
+     * open (created or retrieved), atomically with respect to the session's other transitions, so a decline never
+     * overwrites a response being validated or a finished outcome. A repeated error for an already declined session
+     * answers 200 and keeps the first decline. Any other state is refused as before.
+     *
+     * Wallet text. Status reads and callbacks carry only the code and verifier text naming it. The wallet's bounded,
+     * printable `error_description` stays on the session record ([AuthorizationSessionError.walletDescription]);
+     * `error_uri` is not kept.
      */
     private suspend fun recordWalletError(
         correlationId: String,
@@ -418,21 +438,31 @@ class HandleDirectPostResponseCommandImpl(
         redirectUri: String,
     ): IdkResult<DirectPostHandledResponse, IdkError> {
         val session = requireNotNull(pendingHistorySession) { "OID4VP direct-post error has no persisted authorization session" }
-        if (session.status !in WALLET_ERROR_ACCEPTING_STATUSES) {
-            log.warn("Authorization error response for a session in status ${session.status}; refused")
-            return Err(IdkError.INVALID_STATE(message = "Completed authorization verification is immutable"))
-        }
+        val accepted = DirectPostHandledResponse(redirectUri = redirectUri, responseCode = null, expiresAt = null, error = walletError.error)
         val updated =
             authorizationSessionStore
-                .updateStatus(
+                .updateStatusIf(
                     correlationId = correlationId,
+                    expectedStatuses = WALLET_ERROR_ACCEPTING_STATUSES,
                     status = AuthorizationSessionStatus.ERROR,
                     error =
                         AuthorizationSessionError(
                             code = walletError.error,
-                            message = walletError.errorDescription ?: "The wallet answered with ${walletError.error}",
+                            message = "The wallet answered the request with ${walletError.error}",
+                            source = AuthorizationSessionErrorSource.WALLET,
+                            walletDescription = walletError.errorDescription,
                         ),
                 ).getOrElse { return Err(it) }
+        if (updated == null) {
+            val current = authorizationSessionStore.get(correlationId).getOrElse { return Err(it) }
+            if (current?.status == AuthorizationSessionStatus.ERROR && current.error?.source == AuthorizationSessionErrorSource.WALLET) {
+                log.info("Authorization error response for an already declined session; the first decline stands")
+                pendingHistorySession = null
+                return Ok(accepted)
+            }
+            log.warn("Authorization error response for a session in status ${current?.status}; refused")
+            return Err(IdkError.INVALID_STATE(message = "Completed authorization verification is immutable"))
+        }
         pendingHistorySession = updated
         eventService?.emitOid4vpSessionHistoryEvent(
             type = EventTypes.OID4VP_RESPONSE_FAILED,
@@ -445,7 +475,7 @@ class HandleDirectPostResponseCommandImpl(
             errorCode = walletError.error,
         )
         log.info("Recorded the wallet's authorization error response: error=${walletError.error}")
-        return Ok(DirectPostHandledResponse(redirectUri = redirectUri, responseCode = null, expiresAt = null, error = walletError.error))
+        return Ok(accepted)
     }
 
     /**
@@ -501,6 +531,8 @@ class HandleDirectPostResponseCommandImpl(
     private companion object {
         private const val HEX_BYTE_MASK = 0xFF
         private const val HEX_RADIX = 16
+
+        private val LENGTH_ONLY_LOGGED_PARAMS = setOf("vp_token", "response", "error_description", "error_uri")
 
         /** A wallet error answers an open request; it never replaces a received or finished response. */
         private val WALLET_ERROR_ACCEPTING_STATUSES =

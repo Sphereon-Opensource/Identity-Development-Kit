@@ -103,6 +103,19 @@ class EventPublishingAuthorizationSessionStore private constructor(
         error: AuthorizationSessionError?,
     ): IdkResult<AuthorizationSession, IdkError> = transition(correlationId) { delegate.updateStatus(correlationId, status, error) }
 
+    override suspend fun updateStatusIf(
+        correlationId: String,
+        expectedStatuses: Set<AuthorizationSessionStatus>,
+        status: AuthorizationSessionStatus,
+        error: AuthorizationSessionError?,
+    ): IdkResult<AuthorizationSession?, IdkError> {
+        val previous = current(correlationId)
+        val result = delegate.updateStatusIf(correlationId, expectedStatuses, status, error)
+        val updated = if (result.isOk) result.value else null
+        if (updated != null && previous?.status != updated.status) publish(previous, updated)
+        return result
+    }
+
     override suspend fun storeResponse(
         correlationId: String,
         parsedResponse: ParsedAuthorizationResponse,

@@ -85,7 +85,28 @@ interface AuthorizationSessionStore : Oid4vpStore<String, AuthorizationSession> 
     ): IdkResult<AuthorizationSession, IdkError>
 
     /**
+     * Compare-and-set of the session status: set [status] and [error] only while the stored status is one of
+     * [expectedStatuses], as one atomic step with respect to the other transitions of this store.
+     *
+     * The verifier records a wallet's Authorization Error Response this way, so a decline can never overwrite a
+     * response that is being validated or a finished outcome, however the two requests interleave.
+     *
+     * @return the updated session, or null when the session exists but its status was no longer one of
+     *   [expectedStatuses]; nothing changed and no callback ran in that case. A missing or expired session is an error.
+     */
+    suspend fun updateStatusIf(
+        correlationId: String,
+        expectedStatuses: Set<AuthorizationSessionStatus>,
+        status: AuthorizationSessionStatus,
+        error: AuthorizationSessionError? = null,
+    ): IdkResult<AuthorizationSession?, IdkError>
+
+    /**
      * Store the parsed authorization response (transitions to RESPONSE_RECEIVED).
+     *
+     * Implementations refuse a response for a finished session. A session whose only outcome is a wallet error
+     * ([com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionErrorSource.WALLET]) is not finished: the
+     * response replaces that soft decline and clears its error.
      */
     suspend fun storeResponse(
         correlationId: String,

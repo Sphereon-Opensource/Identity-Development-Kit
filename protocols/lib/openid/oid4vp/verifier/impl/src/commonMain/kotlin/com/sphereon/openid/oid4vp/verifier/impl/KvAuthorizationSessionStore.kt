@@ -59,8 +59,11 @@ import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionCallbackConfig
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionCreateArgs
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionErrorSource
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.model.Oid4vpSessionIdentity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import com.sphereon.openid.oid4vp.verifier.store.AuthorizationSessionStore
 import com.sphereon.statuslist.CredentialStatusPolicy
 import dev.whyoleg.cryptography.random.CryptographyRandom
@@ -141,8 +144,22 @@ class KvAuthorizationSessionStore(
     internal data class AuthorizationSessionErrorEntry(
         val code: String,
         val message: String,
+        /** Absent on errors stored before the source was persisted; those were all verifier errors. */
+        val source: AuthorizationSessionErrorSource = AuthorizationSessionErrorSource.VERIFIER,
+        val walletDescription: String? = null,
     ) {
-        fun toPublic(): AuthorizationSessionError = AuthorizationSessionError(code = code, message = message)
+        fun toPublic(): AuthorizationSessionError =
+            AuthorizationSessionError(code = code, message = message, source = source, walletDescription = walletDescription)
+
+        companion object {
+            fun fromPublic(error: AuthorizationSessionError): AuthorizationSessionErrorEntry =
+                AuthorizationSessionErrorEntry(
+                    code = error.code,
+                    message = error.message,
+                    source = error.source,
+                    walletDescription = error.walletDescription,
+                )
+        }
     }
 
     @Serializable
@@ -412,13 +429,38 @@ class KvAuthorizationSessionStore(
         error: AuthorizationSessionError?,
     ): IdkResult<AuthorizationSession, IdkError> =
         update(correlationId) { existing, now ->
-            val updatedError = error?.let { AuthorizationSessionErrorEntry(code = it.code, message = it.message) } ?: existing.error
+            val updatedError = error?.let(AuthorizationSessionErrorEntry::fromPublic) ?: existing.error
             existing.copy(
                 status = status.name,
                 error = updatedError,
                 updatedAt = now,
             )
         }
+
+    override suspend fun updateStatusIf(
+        correlationId: String,
+        expectedStatuses: Set<AuthorizationSessionStatus>,
+        status: AuthorizationSessionStatus,
+        error: AuthorizationSessionError?,
+    ): IdkResult<AuthorizationSession?, IdkError> {
+        val expected = expectedStatuses.map { it.name }.toSet()
+        var matched = true
+        val result =
+            update(correlationId) { existing, now ->
+                if (existing.status !in expected) {
+                    matched = false
+                    existing
+                } else {
+                    existing.copy(
+                        status = status.name,
+                        error = error?.let(AuthorizationSessionErrorEntry::fromPublic) ?: existing.error,
+                        updatedAt = now,
+                    )
+                }
+            }
+        if (result.isErr) return Err(result.error)
+        return Ok(result.value.takeIf { matched })
+    }
 
     override suspend fun storeResponse(
         correlationId: String,
@@ -427,6 +469,8 @@ class KvAuthorizationSessionStore(
         update(correlationId) { existing, now ->
             existing.copy(
                 status = AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED.name,
+                // A response replaces a wallet's soft decline; any other error never reaches here (see update()).
+                error = existing.error?.takeUnless { it.source == AuthorizationSessionErrorSource.WALLET },
                 parsedResponse =
                     ParsedAuthorizationResponseEntry(
                         rawVpToken = parsedResponse.rawVpToken,
@@ -578,7 +622,7 @@ class KvAuthorizationSessionStore(
                 templateRevision = value.templateRevision,
                 authorizationRequestJson = authorizationRequestJson,
                 status = value.status.name,
-                error = value.error?.let { AuthorizationSessionErrorEntry(code = it.code, message = it.message) },
+                error = value.error?.let(AuthorizationSessionErrorEntry::fromPublic),
                 parsedResponse =
                     value.parsedResponse?.let {
                         ParsedAuthorizationResponseEntry(
@@ -828,11 +872,39 @@ class KvAuthorizationSessionStore(
         }
     }
 
+    /**
+     * Read, transform and write one session as a single step with respect to every other transition of the same
+     * session in this process: the read-modify-write runs under a lock keyed by tenant and correlation id, so a
+     * compare-and-set such as [updateStatusIf] sees the status the write replaces. Claimed sessions are additionally
+     * protected across processes by the versioned append. Ordinary sessions on a KV backend shared by several verifier
+     * processes are serialised per process only, because the KV contract has no conditional write for them.
+     * Callbacks and status events run after the lock is released.
+     */
     private suspend fun update(
         correlationId: String,
         dispatch: Boolean = true,
         transform: (AuthorizationSessionEntry, nowEpochMillis: Long) -> AuthorizationSessionEntry,
     ): IdkResult<AuthorizationSession, IdkError> {
+        val transition =
+            sessionLock(correlationId).withLock { applyUpdate(correlationId, transform) }.getOrElse { return Err(it) }
+        val (previous, public) = transition
+        if (dispatch && previous != null) {
+            emitStatusTransition(previous, public)
+            if (previous.status != public.status) dispatchIfConfigured(public)
+        }
+        return Ok(public)
+    }
+
+    private fun sessionLock(correlationId: String): Mutex {
+        val tenant = runCatching { execution.tenantId }.getOrNull().orEmpty()
+        return SESSION_LOCKS[(("$tenant|$correlationId").hashCode() and Int.MAX_VALUE) % SESSION_LOCKS.size]
+    }
+
+    /** @return the previous and the stored session, or a null previous when nothing changed. */
+    private suspend fun applyUpdate(
+        correlationId: String,
+        transform: (AuthorizationSessionEntry, nowEpochMillis: Long) -> AuthorizationSessionEntry,
+    ): IdkResult<Pair<AuthorizationSession?, AuthorizationSession>, IdkError> {
         val now = clock.now().toEpochMilliseconds()
 
         val versionStore = if (isClaimed(correlationId)) durableVersioning().getOrElse { return Err(it) } else null
@@ -854,6 +926,8 @@ class KvAuthorizationSessionStore(
         }
 
         val updated = transform(existing, now)
+        // A transform that changes nothing (an unmatched compare-and-set, a repeated identical outcome) writes nothing.
+        if (existing.copy(updatedAt = updated.updatedAt) == updated) return Ok(null to existing.toPublic(json))
         if (versionStore != null) {
             if (existing.parsedResponse != null && updated.parsedResponse != existing.parsedResponse) {
                 return Err(IdkError.INVALID_STATE(message = "Claimed verification response is immutable once received"))
@@ -863,35 +937,29 @@ class KvAuthorizationSessionStore(
                 return Err(IdkError.INVALID_STATE(message = "Claimed verification requires a received response and successful verifier result"))
             }
         }
-        // Completed verification cannot be reopened by response ingestion on either storage path.
-        if (existing.status in setOf(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED.name, AuthorizationSessionStatus.ERROR.name)) {
-            if (existing.copy(updatedAt = updated.updatedAt) == updated) return Ok(existing.toPublic(json))
+        // Completed verification cannot be reopened by response ingestion on either storage path. The one exception is
+        // a wallet's soft decline: nothing authenticates an Authorization Error Response, so a received response may
+        // still replace it (and is then validated as usual), while nothing else may.
+        val softDecline =
+            existing.status == AuthorizationSessionStatus.ERROR.name &&
+                existing.error?.source == AuthorizationSessionErrorSource.WALLET &&
+                updated.status == AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED.name
+        if (!softDecline &&
+            existing.status in setOf(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED.name, AuthorizationSessionStatus.ERROR.name)
+        ) {
             return Err(IdkError.INVALID_STATE(message = "Completed authorization verification is immutable"))
         }
         if (versionStore != null) {
             val result = versionStore.append(namespace, claimedStorageKey(correlationId), head?.versionId, updated, (existing.expiresAt - now).milliseconds).getOrElse { return Err(it) }
             if (result is KvVersionAppendResult.Conflict) return Err(IdkError.INVALID_STATE(message = "Concurrent claimed verification update"))
-            val public = updated.toPublic(json)
-            if (dispatch) {
-                val previous = existing.toPublic(json)
-                emitStatusTransition(previous, public)
-                if (previous.status != public.status) dispatchIfConfigured(public)
-            }
-            return Ok(public)
+            return Ok(existing.toPublic(json) to updated.toPublic(json))
         }
         val ttlSecondsRemaining = ((updated.expiresAt - now).coerceAtLeast(0L) / AUTHORIZATION_SESSION_MILLIS_PER_SECOND).coerceAtLeast(1L)
 
         kv.put(namespace, correlationId, updated, ttlSecondsRemaining.seconds).getOrElse { e ->
             return Err(IdkError.fromString(message = "Failed to update authorization session: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR"))
         }
-
-        val previous = existing.toPublic(json)
-        val public = updated.toPublic(json)
-        if (dispatch) {
-            emitStatusTransition(previous, public)
-            if (previous.status != public.status) dispatchIfConfigured(public)
-        }
-        return Ok(public)
+        return Ok(existing.toPublic(json) to updated.toPublic(json))
     }
 
     private suspend fun emitStatusTransition(
@@ -972,6 +1040,12 @@ class KvAuthorizationSessionStore(
     }
 
     private companion object {
+        /**
+         * Process-wide striped locks for session transitions. The store is session-scoped (one instance per request),
+         * so the locks live here to serialise the transitions of one session across concurrent requests.
+         */
+        private val SESSION_LOCKS: Array<Mutex> = Array(64) { Mutex() }
+
         fun parseVpToken(vpTokenRaw: String): VpToken? {
             return try {
                 val trimmed = vpTokenRaw.trim()

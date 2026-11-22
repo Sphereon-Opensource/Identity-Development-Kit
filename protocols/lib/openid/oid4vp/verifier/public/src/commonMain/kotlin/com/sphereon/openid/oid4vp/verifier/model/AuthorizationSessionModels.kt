@@ -86,7 +86,32 @@ data class AuthorizationSessionCallbackConfig(
 )
 
 /**
+ * Who reported a session's error.
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("AuthorizationSessionErrorSource", exact = true)
+@JsExportCompat
+@Serializable
+enum class AuthorizationSessionErrorSource {
+    /** The verifier refused or failed the session, for example a presentation that did not validate. Terminal. */
+    @SerialName("verifier")
+    VERIFIER,
+
+    /**
+     * The wallet answered with an Authorization Error Response (OpenID4VP 1.0 §8.5), for example `access_denied`.
+     * Nothing authenticates such an answer, so it is a soft decline: a later presentation for the same session within
+     * its lifetime still replaces it.
+     */
+    @SerialName("wallet")
+    WALLET,
+}
+
+/**
  * Additional error information for a failed session.
+ *
+ * [code] and [message] are what status reads and callbacks report. For a wallet error the [message] is verifier text
+ * naming the code; the wallet's own `error_description`, bounded and restricted to printable ASCII, is kept only in
+ * [walletDescription] on the session record and is never forwarded to status reads or callbacks.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("AuthorizationSessionError", exact = true)
@@ -94,6 +119,8 @@ data class AuthorizationSessionCallbackConfig(
 data class AuthorizationSessionError(
     val code: String,
     val message: String,
+    val source: AuthorizationSessionErrorSource = AuthorizationSessionErrorSource.VERIFIER,
+    val walletDescription: String? = null,
 )
 
 /**

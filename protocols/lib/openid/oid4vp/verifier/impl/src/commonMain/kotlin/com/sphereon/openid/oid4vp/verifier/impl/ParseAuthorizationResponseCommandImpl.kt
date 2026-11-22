@@ -91,7 +91,8 @@ class ParseAuthorizationResponseCommandImpl(
         val responseParams = processedArgs.responseParams
 
         // An Authorization Error Response (OpenID4VP 1.0 §8.5) carries `error` instead of a presentation. A wallet
-        // sends it as plain form parameters, also for `direct_post.jwt` when it cannot encrypt.
+        // sends it as plain form parameters, also for `direct_post.jwt`: §8.3.1 lets a wallet that is unable to
+        // generate an encrypted response send the error without encryption as per §8.2.
         if (responseParams.containsKey("error")) {
             if (responseParams.containsKey("vp_token") || responseParams.containsKey("response")) {
                 return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "An authorization error response carries no vp_token or response parameter"))
@@ -99,7 +100,6 @@ class ParseAuthorizationResponseCommandImpl(
             return walletError(
                 error = responseParams["error"],
                 errorDescription = responseParams["error_description"],
-                errorUri = responseParams["error_uri"],
                 state = responseParams["state"],
                 expectedState = processedArgs.originalRequest?.state,
             )
@@ -176,7 +176,6 @@ class ParseAuthorizationResponseCommandImpl(
             return walletError(
                 error = responseParams.stringMember("error"),
                 errorDescription = responseParams.stringMember("error_description"),
-                errorUri = responseParams.stringMember("error_uri"),
                 state = payload.state,
                 expectedState = args.originalRequest?.state,
             )
@@ -293,33 +292,26 @@ class ParseAuthorizationResponseCommandImpl(
     /**
      * Turn the parameters of an Authorization Error Response into a failed result whose source is a
      * [WalletAuthorizationError]. The `error` value must be a well-formed RFC 6749 §4.1.2.1 code and the echoed `state`
-     * must match the request's state, as for a presentation.
+     * must match the request's state, as for a presentation. The `error_description` is bounded and kept only when it
+     * is printable ASCII; `error_uri` is not kept.
      */
     private fun walletError(
         error: String?,
         errorDescription: String?,
-        errorUri: String?,
         state: String?,
         expectedState: String?,
     ): IdkResult<ParsedAuthorizationResponse, IdkError> {
-        if (error == null || error.length > WalletAuthorizationError.MAX_ERROR_LENGTH ||
-            !WalletAuthorizationError.isValidErrorText(error) || error.contains(' ')
-        ) {
+        if (error == null || !WalletAuthorizationError.isValidErrorCode(error)) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "The authorization error response has no valid error code"))
         }
         if (expectedState != null && state != expectedState) {
             log.warn("State mismatch in authorization error response")
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "State mismatch: response state does not match request state"))
         }
-        val description =
-            errorDescription
-                ?.takeIf { WalletAuthorizationError.isValidErrorText(it) }
-                ?.take(WalletAuthorizationError.MAX_DESCRIPTION_LENGTH)
         val walletError =
             WalletAuthorizationError(
                 error = error,
-                errorDescription = description,
-                errorUri = errorUri?.takeIf { WalletAuthorizationError.isValidErrorText(it) && !it.contains(' ') },
+                errorDescription = WalletAuthorizationError.sanitizeDescription(errorDescription),
                 state = state,
             )
         log.info("Received authorization error response: error=$error")

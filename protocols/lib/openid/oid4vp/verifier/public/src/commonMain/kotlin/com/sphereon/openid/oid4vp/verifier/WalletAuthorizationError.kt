@@ -27,15 +27,17 @@ import com.sphereon.core.api.error.IdkErrorType
  * keep failing on it, while the direct_post handler reads it with `IdkError.sourceAs<WalletAuthorizationError>()` and
  * records the wallet's answer on the session. The [code] is the wire `error` value.
  *
+ * Only the code and a bounded, printable [errorDescription] are kept. The wallet's `error_uri` is not kept: it is a
+ * wallet-chosen link with no use on the verifier side. The message never repeats the wallet's free text, so logs and
+ * error renderings that print it carry only the code.
+ *
  * @property error The `error` parameter, a value from RFC 6749 §4.1.2.1 or OpenID4VP 1.0 §8.5.
- * @property errorDescription The optional `error_description` parameter.
- * @property errorUri The optional `error_uri` parameter.
+ * @property errorDescription The `error_description` parameter after [sanitizeDescription], or null.
  * @property state The `state` the wallet echoed from the authorization request.
  */
 data class WalletAuthorizationError(
     val error: String,
     val errorDescription: String? = null,
-    val errorUri: String? = null,
     val state: String? = null,
 ) : IdkErrorType {
     override val code: String get() = error
@@ -44,12 +46,7 @@ data class WalletAuthorizationError(
             IdkError.Message(
                 i18nKey = "oid4vp.verifier.error.wallet_authorization_error",
                 i18nParams = mapOf("error" to error),
-                defaultMessage =
-                    buildString {
-                        append("Authorization response error: $error")
-                        errorDescription?.let { append(" - $it") }
-                        errorUri?.let { append(" (see: $it)") }
-                    },
+                defaultMessage = "Authorization response error: $error",
             )
     override val severity: IdkError.Severity get() = IdkError.Severity.WARNING
     override val exception: Throwable? get() = null
@@ -62,14 +59,29 @@ data class WalletAuthorizationError(
         /** Longest `error` value accepted; OAuth error codes are short ASCII tokens. */
         const val MAX_ERROR_LENGTH: Int = 128
 
-        /** Longest `error_description` value kept on the session. */
-        const val MAX_DESCRIPTION_LENGTH: Int = 1024
+        /** Longest `error_description` value kept on the session record. */
+        const val MAX_DESCRIPTION_LENGTH: Int = 256
 
         /**
          * Whether [value] uses only the characters RFC 6749 §4.1.2.1 allows in `error` and `error_description`:
-         * printable ASCII except `"` and `\`.
+         * printable ASCII except `"` and `\`, so no control characters, line breaks or non-ASCII text.
          */
         fun isValidErrorText(value: String): Boolean =
             value.isNotEmpty() && value.all { it.code in 0x20..0x7E && it != '"' && it != '\\' }
+
+        /** Whether [value] is a well-formed `error` code: allowed characters, no spaces, at most [MAX_ERROR_LENGTH]. */
+        fun isValidErrorCode(value: String): Boolean =
+            value.length <= MAX_ERROR_LENGTH && isValidErrorText(value) && !value.contains(' ')
+
+        /**
+         * The `error_description` the verifier keeps: null when absent, blank or carrying any character outside
+         * [isValidErrorText] (a description with control characters is dropped whole, never partly kept), otherwise
+         * trimmed and cut to [MAX_DESCRIPTION_LENGTH] characters.
+         */
+        fun sanitizeDescription(value: String?): String? =
+            value
+                ?.trim()
+                ?.takeIf { isValidErrorText(it) }
+                ?.take(MAX_DESCRIPTION_LENGTH)
     }
 }

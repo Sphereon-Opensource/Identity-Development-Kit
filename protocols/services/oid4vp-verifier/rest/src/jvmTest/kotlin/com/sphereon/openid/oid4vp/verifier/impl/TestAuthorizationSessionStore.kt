@@ -114,6 +114,21 @@ internal class TestAuthorizationSessionStore : AuthorizationSessionStore {
         return Ok(updated)
     }
 
+    override suspend fun updateStatusIf(
+        correlationId: String,
+        expectedStatuses: Set<AuthorizationSessionStatus>,
+        status: AuthorizationSessionStatus,
+        error: AuthorizationSessionError?,
+    ): IdkResult<AuthorizationSession?, IdkError> {
+        val existing =
+            entries[correlationId]
+                ?: return com.sphereon.core.api.Err(IdkError.NOT_FOUND_ERROR(message = "Authorization session not found"))
+        if (existing.value.status !in expectedStatuses) return Ok(null)
+        val updated = existing.value.copy(status = status, error = error ?: existing.value.error, updatedAt = clock.now().toEpochMilliseconds())
+        entries[correlationId] = existing.copy(value = updated)
+        return Ok(updated)
+    }
+
     override suspend fun storeResponse(
         correlationId: String,
         parsedResponse: ParsedAuthorizationResponse,

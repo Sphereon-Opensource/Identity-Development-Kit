@@ -509,6 +509,13 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
             error: AuthorizationSessionError?,
         ): IdkResult<AuthorizationSession, IdkError> = unused()
 
+        override suspend fun updateStatusIf(
+            correlationId: String,
+            expectedStatuses: Set<AuthorizationSessionStatus>,
+            status: AuthorizationSessionStatus,
+            error: AuthorizationSessionError?,
+        ): IdkResult<AuthorizationSession?, IdkError> = unused()
+
         override suspend fun storeResponse(
             correlationId: String,
             parsedResponse: ParsedAuthorizationResponse,

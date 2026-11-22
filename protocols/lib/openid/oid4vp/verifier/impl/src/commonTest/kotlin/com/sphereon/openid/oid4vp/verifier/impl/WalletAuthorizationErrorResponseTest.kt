@@ -21,7 +21,24 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.TypeToken
 import com.sphereon.core.api.binary.typeToken
+import com.sphereon.core.api.conf.ConfigService
+import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.data.store.kv.KvNamespace
+import com.sphereon.data.store.kv.KvPutResult
+import com.sphereon.data.store.kv.KvStore
+import com.sphereon.data.store.kv.KvStoreConfigBase
+import com.sphereon.data.store.kv.impl.KvStoreManager
+import com.sphereon.openid.oid4vp.common.vpTokenOf
+import com.sphereon.openid.oid4vp.verifier.ParsedAuthorizationResponse
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionErrorSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+import kotlin.time.Duration
 import com.sphereon.core.api.error.sourceAs
 import com.sphereon.oauth2.common.jarm.JarmMode
 import com.sphereon.oauth2.common.jarm.JarmResponsePayload
@@ -58,8 +75,9 @@ import kotlin.time.Clock
 
 /**
  * An Authorization Error Response (OpenID4VP 1.0 §8.5), such as a holder declining, is a processed answer: the
- * direct_post handler records the wallet's code on the session in the terminal error state, issues no response_code,
- * stores no presentation and runs no validation. Normal responses keep every check.
+ * direct_post handler records the wallet's code on the session as a soft decline, issues no response_code, stores no
+ * presentation and runs no validation. A later presentation still replaces the decline; a verifier error stays
+ * terminal; transitions of one session are serialised. Normal responses keep every check.
  */
 class WalletAuthorizationErrorResponseTest {
     private val clientId = "https://verifier.example.com"
@@ -72,12 +90,16 @@ class WalletAuthorizationErrorResponseTest {
         val callbacks: MutableList<GetAuthorizationRequestStatusOutput>,
     )
 
-    private fun rig(jarm: VerifyJarmResponseCommand = UnusedJarmCommand()): Rig {
+    private fun rig(
+        jarm: VerifyJarmResponseCommand = UnusedJarmCommand(),
+        kvStoreManager: KvStoreManager = KvStoreTestKvStoreManager(Clock.System),
+        validate: CountingValidateCommand = CountingValidateCommand(),
+    ): Rig {
         val execution = Oid4vpVerifierTestContext("wallet-error-response-test", this).execution
         val callbacks = mutableListOf<GetAuthorizationRequestStatusOutput>()
         val sessions =
             KvAuthorizationSessionStore(
-                kvStoreManager = KvStoreTestKvStoreManager(Clock.System),
+                kvStoreManager = kvStoreManager,
                 kvStoreService = KvStoreTestNoOpKvStoreService(),
                 dcqlQueryConfigurationStore = KvStoreTestNoOpDcqlQueryConfigurationStore(),
                 callbackDispatcher =
@@ -95,7 +117,6 @@ class WalletAuthorizationErrorResponseTest {
                 execution = execution,
                 clock = Clock.System,
             )
-        val validate = CountingValidateCommand()
         val handle =
             HandleDirectPostResponseCommandImpl(
                 execution = execution,
@@ -121,6 +142,7 @@ class WalletAuthorizationErrorResponseTest {
     private suspend fun Rig.liveSession(
         state: String,
         status: AuthorizationSessionStatus = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED,
+        responseMode: String? = null,
     ) {
         val now = Clock.System.now().toEpochMilliseconds()
         val session =
@@ -129,7 +151,7 @@ class WalletAuthorizationErrorResponseTest {
                 sessionId = "session-$state",
                 correlationId = state,
                 dcqlQuery = dcql,
-                authorizationRequest = request(state),
+                authorizationRequest = request(state).copy(responseMode = responseMode),
                 status = status,
                 callback = AuthorizationSessionCallbackConfig(url = callbackUrl),
                 createdAt = now,
@@ -171,7 +193,10 @@ class WalletAuthorizationErrorResponseTest {
             val session = assertNotNull(rig.sessions.getByCorrelationId("declined-state").getOrThrow())
             assertEquals(AuthorizationSessionStatus.ERROR, session.status)
             assertEquals("access_denied", session.error?.code)
-            assertEquals("The holder declined", session.error?.message)
+            assertEquals(AuthorizationSessionErrorSource.WALLET, session.error?.source)
+            // The wallet's own text stays on the session record only; status reads and callbacks carry verifier text.
+            assertEquals("The holder declined", session.error?.walletDescription)
+            assertEquals("The wallet answered the request with access_denied", session.error?.message)
             // The wallet presented nothing, so nothing is stored or validated as a presentation.
             assertNull(session.parsedResponse)
             assertNull(session.validationResult)
@@ -184,6 +209,8 @@ class WalletAuthorizationErrorResponseTest {
             val delivered = rig.callbacks.single()
             assertEquals(AuthorizationSessionStatus.ERROR, delivered.status)
             assertEquals("access_denied", delivered.error?.code)
+            assertFalse(delivered.error!!.message.contains("holder declined"))
+            assertFalse(status.error!!.message.contains("holder declined"))
         }
 
     @Test
@@ -334,7 +361,201 @@ class WalletAuthorizationErrorResponseTest {
             assertNull(session.error)
         }
 
-    private class CountingValidateCommand : ValidateAuthorizationResponseCommand {
+    @Test
+    fun aForgedPlainDeclineOnADirectPostJwtSessionIsASoftDeclineThatAPresentationStillReplaces() =
+        runTest {
+            val rig = rig()
+            // The request asked for direct_post.jwt; anyone who fetched the request object knows its state.
+            rig.liveSession("jwt-session", responseMode = "direct_post.jwt")
+
+            // A plain-form decline is what OpenID4VP 1.0 §8.3.1 allows a wallet that cannot encrypt to send.
+            val declined = rig.handle.handleDirectPostResponse(args("jwt-session", mapOf("error" to "access_denied", "state" to "jwt-session"))).getOrThrow()
+            assertEquals("access_denied", declined.error)
+            assertEquals(AuthorizationSessionErrorSource.WALLET, rig.sessions.getByCorrelationId("jwt-session").getOrThrow()?.error?.source)
+
+            // The holder's real presentation still arrives within the session lifetime and replaces the decline.
+            val presented =
+                rig.handle
+                    .handleDirectPostResponse(args("jwt-session", mapOf("vp_token" to """{"diploma":["eyJhbGciOiJFUzI1NiJ9.payload.sig"]}""", "state" to "jwt-session")))
+                    .getOrThrow()
+            assertNull(presented.error)
+            assertNotNull(presented.responseCode)
+            val received = assertNotNull(rig.sessions.getByCorrelationId("jwt-session").getOrThrow())
+            assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED, received.status)
+            assertNull(received.error)
+            assertEquals(1, rig.validate.invocations)
+
+            // Its validation result then completes the session.
+            val verified = rig.sessions.storeValidationResult("jwt-session", ValidationResult(valid = true)).getOrThrow()
+            assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED, verified.status)
+            assertEquals(
+                listOf(AuthorizationSessionStatus.ERROR, AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED, AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED),
+                rig.callbacks.map { it.status },
+            )
+        }
+
+    @Test
+    fun aRepeatedDeclineAnswersSuccessAndKeepsTheFirstDecline() =
+        runTest {
+            val rig = rig()
+            rig.liveSession("repeated-decline")
+
+            rig.handle.handleDirectPostResponse(args("repeated-decline", mapOf("error" to "access_denied", "state" to "repeated-decline"))).getOrThrow()
+            val second = rig.handle.handleDirectPostResponse(args("repeated-decline", mapOf("error" to "invalid_request", "state" to "repeated-decline")))
+
+            assertTrue(second.isOk)
+            assertEquals("access_denied", rig.sessions.getByCorrelationId("repeated-decline").getOrThrow()?.error?.code)
+            assertEquals(1, rig.callbacks.size)
+        }
+
+    @Test
+    fun aVerifierErrorStaysTerminalForBothADeclineAndAPresentation() =
+        runTest {
+            val rig = rig()
+            rig.liveSession("failed-state", status = AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED)
+            rig.sessions.storeValidationResult("failed-state", ValidationResult(valid = false, errors = listOf("bad signature"))).getOrThrow()
+            rig.callbacks.clear()
+
+            val decline = rig.handle.handleDirectPostResponse(args("failed-state", mapOf("error" to "access_denied", "state" to "failed-state")))
+            val presentation =
+                rig.handle.handleDirectPostResponse(
+                    args("failed-state", mapOf("vp_token" to """{"diploma":["eyJhbGciOiJFUzI1NiJ9.payload.sig"]}""", "state" to "failed-state")),
+                )
+
+            assertFalse(decline.isOk)
+            assertFalse(presentation.isOk)
+            val session = assertNotNull(rig.sessions.getByCorrelationId("failed-state").getOrThrow())
+            assertEquals("validation_failed", session.error?.code)
+            assertEquals(AuthorizationSessionErrorSource.VERIFIER, session.error?.source)
+            assertTrue(rig.callbacks.isEmpty())
+        }
+
+    @Test
+    fun anOversizedDescriptionIsCutAndOneWithControlCharactersIsDropped() =
+        runTest {
+            val rig = rig()
+            rig.liveSession("long-text")
+            rig.liveSession("control-text")
+
+            rig.handle
+                .handleDirectPostResponse(
+                    args("long-text", mapOf("error" to "access_denied", "error_description" to "x".repeat(5_000), "error_uri" to "https://evil.example/x", "state" to "long-text")),
+                ).getOrThrow()
+            rig.handle
+                .handleDirectPostResponse(
+                    args("control-text", mapOf("error" to "access_denied", "error_description" to "declined\r\nINJECTED log line\u0007", "state" to "control-text")),
+                ).getOrThrow()
+
+            val long = assertNotNull(rig.sessions.getByCorrelationId("long-text").getOrThrow()?.error)
+            assertEquals(WalletAuthorizationError.MAX_DESCRIPTION_LENGTH, long.walletDescription?.length)
+            assertFalse(long.message.contains("evil.example"))
+            assertFalse(long.walletDescription!!.contains("evil.example"))
+            val control = assertNotNull(rig.sessions.getByCorrelationId("control-text").getOrThrow()?.error)
+            assertEquals("access_denied", control.code)
+            assertNull(control.walletDescription)
+            assertFalse(control.message.contains("INJECTED"))
+
+            assertNull(WalletAuthorizationError.sanitizeDescription("tab\there"))
+            assertNull(WalletAuthorizationError.sanitizeDescription("non-ASCII ë"))
+            assertEquals("kept", WalletAuthorizationError.sanitizeDescription("  kept  "))
+        }
+
+    @Test
+    fun aDeclineArrivingWhileAPresentationIsValidatedIsRefusedAndThePresentationStands() =
+        runTest {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val rig = rig(validate = CountingValidateCommand(entered, release))
+            rig.liveSession("racing-state")
+
+            val presentation =
+                async {
+                    rig.handle.handleDirectPostResponse(
+                        args("racing-state", mapOf("vp_token" to """{"diploma":["eyJhbGciOiJFUzI1NiJ9.payload.sig"]}""", "state" to "racing-state")),
+                    )
+                }
+            entered.await()
+            val decline = rig.handle.handleDirectPostResponse(args("racing-state", mapOf("error" to "access_denied", "state" to "racing-state")))
+            release.complete(Unit)
+
+            assertFalse(decline.isOk)
+            assertEquals(IdkError.INVALID_STATE(message = "probe").code, decline.error.code)
+            val handled = presentation.await().getOrThrow()
+            assertNotNull(handled.responseCode)
+            val session = assertNotNull(rig.sessions.getByCorrelationId("racing-state").getOrThrow())
+            assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED, session.status)
+            assertNull(session.error)
+        }
+
+    @Test
+    fun interleavedDeclineAndVerifiedPresentationAlwaysEndVerified() =
+        runTest {
+            listOf(true, false).forEach { declineFirst ->
+                val rig = rig(kvStoreManager = YieldingKvStoreManager())
+                val state = "interleaved-$declineFirst"
+                rig.liveSession(state)
+                val parsed =
+                    ParsedAuthorizationResponse(
+                        vpToken = vpTokenOf("diploma", "eyJhbGciOiJFUzI1NiJ9.payload.sig"),
+                        rawVpToken = """{"diploma":["eyJhbGciOiJFUzI1NiJ9.payload.sig"]}""",
+                        state = state,
+                    )
+                val decline: suspend () -> Unit = {
+                    rig.sessions.updateStatusIf(
+                        correlationId = state,
+                        expectedStatuses = setOf(AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED, AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED),
+                        status = AuthorizationSessionStatus.ERROR,
+                        error = AuthorizationSessionError("access_denied", "declined", AuthorizationSessionErrorSource.WALLET),
+                    ).getOrThrow()
+                }
+                val present: suspend () -> Unit = {
+                    rig.sessions.storeResponse(state, parsed).getOrThrow()
+                    rig.sessions.storeValidationResult(state, ValidationResult(valid = true)).getOrThrow()
+                }
+                coroutineScope {
+                    if (declineFirst) {
+                        launch { decline() }
+                        launch { present() }
+                    } else {
+                        launch { present() }
+                        launch { decline() }
+                    }
+                }
+
+                val session = assertNotNull(rig.sessions.getByCorrelationId(state).getOrThrow())
+                assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED, session.status, "declineFirst=$declineFirst")
+                assertNull(session.error, "declineFirst=$declineFirst")
+                assertNotNull(session.parsedResponse)
+            }
+        }
+
+    @Test
+    fun theCompareAndSetLeavesANonMatchingSessionUntouched() =
+        runTest {
+            val rig = rig()
+            rig.liveSession("cas-state", status = AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED)
+
+            val result =
+                rig.sessions.updateStatusIf(
+                    correlationId = "cas-state",
+                    expectedStatuses = setOf(AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED),
+                    status = AuthorizationSessionStatus.ERROR,
+                    error = AuthorizationSessionError("access_denied", "declined", AuthorizationSessionErrorSource.WALLET),
+                ).getOrThrow()
+
+            assertNull(result)
+            val session = assertNotNull(rig.sessions.getByCorrelationId("cas-state").getOrThrow())
+            assertEquals(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED, session.status)
+            assertNull(session.error)
+            assertTrue(rig.callbacks.isEmpty())
+            assertFalse(rig.sessions.updateStatusIf("missing-state", emptySet(), AuthorizationSessionStatus.ERROR).isOk)
+        }
+
+    /** Answers valid; with [release] it first signals [entered] and waits, so a test can act while validation runs. */
+    private class CountingValidateCommand(
+        private val entered: CompletableDeferred<Unit>? = null,
+        private val release: CompletableDeferred<Unit>? = null,
+    ) : ValidateAuthorizationResponseCommand {
         override val isEnabled: Boolean = true
         override val inputTypeToken: TypeToken<ValidateAuthorizationResponseArgs> = typeToken<ValidateAuthorizationResponseArgs>()
         override val outputTypeToken: TypeToken<ValidationResult> = typeToken<ValidationResult>()
@@ -342,8 +563,49 @@ class WalletAuthorizationErrorResponseTest {
 
         override suspend fun execute(args: ValidateAuthorizationResponseArgs): IdkResult<ValidationResult, IdkError> {
             invocations++
+            entered?.complete(Unit)
+            release?.await()
             return Ok(ValidationResult(valid = true, matchedCredentials = emptyList(), errors = emptyList()))
         }
+    }
+
+    /** Suspends at every read and write, so concurrent transitions of one session interleave unless serialised. */
+    private class YieldingKvStore(
+        private val delegate: KvStore,
+    ) : KvStore by delegate {
+        override suspend fun <V : Any> get(
+            namespace: KvNamespace<V>,
+            key: String,
+        ): IdkResult<V?, IdkError> {
+            yield()
+            return delegate.get(namespace, key).also { yield() }
+        }
+
+        override suspend fun <V : Any> put(
+            namespace: KvNamespace<V>,
+            key: String,
+            value: V,
+            ttl: Duration,
+        ): IdkResult<KvPutResult, IdkError> {
+            yield()
+            return delegate.put(namespace, key, value, ttl)
+        }
+    }
+
+    private class YieldingKvStoreManager : KvStoreManager {
+        private val store = YieldingKvStore(KvStoreTestKvStore(Clock.System))
+
+        override fun createFromKvStoreConfig(config: KvStoreConfigBase): KvStore = store
+
+        override fun createFromKvStoreConfig(
+            config: KvStoreConfigBase,
+            execution: SessionExecution?,
+        ): KvStore = store
+
+        override fun createFromProperties(
+            configService: ConfigService,
+            execution: SessionExecution?,
+        ): Set<KvStore> = setOf(store)
     }
 
     private class UnusedJarmCommand : VerifyJarmResponseCommand {
