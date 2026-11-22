@@ -7,6 +7,7 @@
 package com.sphereon.wallet.interaction.protocol.iso18013
 
 import com.sphereon.mdoc.engagement.MdocEngagementManager
+import com.sphereon.wallet.interaction.WalletCounterpartyAssociationRequest
 import com.sphereon.wallet.interaction.WalletCounterpartyRole
 import com.sphereon.wallet.interaction.WalletCounterpartySummary
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
@@ -109,7 +110,8 @@ class Iso18013WalletInteractionProtocolAdapter(
         val reader =
             WalletCounterpartySummary(
                 role = WalletCounterpartyRole.MDOC_READER,
-                identifier = entryPoint.summary().scheme ?: "mdoc-reader",
+                // Until the reader authenticates its request it names no party.
+                identifier = UNIDENTIFIED_READER_IDENTIFIER,
             )
         val trust =
             context.trustResolver
@@ -180,14 +182,24 @@ class Iso18013WalletInteractionProtocolAdapter(
         initialTrust: com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary,
         review: Iso18013RequestReview,
     ): WalletInteractionState {
-        storePrivate(mapOf(Iso18013MdocDisclosureExecutor.DEVICE_REQUEST_RECEIVED_PRIVATE_KEY to "true"))
-        val reader = requireNotNull(started.counterparty)
+        val registrationReview = review.decision == WalletRegistrationDecision.WARN_AND_APPROVE
+        storePrivate(
+            mapOf(
+                Iso18013MdocDisclosureExecutor.DEVICE_REQUEST_RECEIVED_PRIVATE_KEY to "true",
+                REGISTRATION_REVIEW_PRIVATE_KEY to registrationReview.toString(),
+            ),
+        )
+        // The reader is known once its request is received: the encounter is recorded with the identity of its reader
+        // authentication certificate, so the wallet's contact for this party is found or created as for OpenID4VP.
+        val encounter = recordCounterpartyEncounter(WalletProtocol.ISO18013, readerCounterparty(requireNotNull(started.counterparty), review))
+        val reader = encounter.counterparty
         val trust =
-            review.trust
-                ?.let { resolved -> resolved.copy(counterparty = reader, policyAction = trustPolicy.evaluate(resolved).action) }
-                ?: initialTrust
+            (review.trust?.let { resolved -> resolved.copy(policyAction = trustPolicy.evaluate(resolved).action) } ?: initialTrust)
+                .copy(counterparty = reader)
         val reviewed =
             started.copy(
+                counterparty = reader,
+                counterpartyEncounter = encounter,
                 trust = trust,
                 credentialSelection = review.selection,
                 disclosure = WalletDisclosureSummary(verifier = reader, requestedClaims = review.requestedClaims),
@@ -220,15 +232,75 @@ class Iso18013WalletInteractionProtocolAdapter(
                     ),
             )
         }
-        val status =
-            when {
-                review.decision == WalletRegistrationDecision.WARN_AND_APPROVE ||
-                    trust.policyAction == WalletTrustPolicyAction.ASK_USER ||
-                    trust.policyAction == WalletTrustPolicyAction.FIRST_CONTACT_PROMPT
-                -> WalletInteractionStatus.TrustReview
-                else -> reviewed.shareStatus()
-            }
-        return reviewed.copy(status = status)
+        // A party the wallet met for the first time gets its contact named before anything else.
+        if (encounter.organizationCreated) return reviewed.copy(status = WalletInteractionStatus.CounterpartyNotice)
+        return reviewed.copy(status = reviewed.reviewStatus(registrationReview, encounter.firstInteraction))
+    }
+
+    /** The trust review when the holder must look at the reader first, else the share step. */
+    private fun WalletInteractionState.reviewStatus(
+        registrationReview: Boolean,
+        firstInteraction: Boolean,
+    ): WalletInteractionStatus =
+        when {
+            registrationReview ||
+                firstInteraction ||
+                trust?.policyAction == WalletTrustPolicyAction.ASK_USER ||
+                trust?.policyAction == WalletTrustPolicyAction.FIRST_CONTACT_PROMPT
+            -> WalletInteractionStatus.TrustReview
+            else -> shareStatus()
+        }
+
+    /** Names or links the contact of a reader met for the first time, as the OpenID4VP flow does, then goes on. */
+    private suspend fun WalletInteractionContext.resolveCounterpartyContact(
+        sessionState: WalletInteractionState,
+        action: WalletInteractionAction,
+    ): WalletInteractionState {
+        val encounter = sessionState.counterpartyEncounter
+        val decision = action.counterpartyAssociation
+        if (sessionState.status != WalletInteractionStatus.CounterpartyNotice || encounter == null || decision == null) {
+            return sessionState.copy(
+                revision = sessionState.revision + 1,
+                error =
+                    classifiedWalletInteractionError(
+                        code = WalletInteractionFailureCodes.ISO18013_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED,
+                        messageKey = "wallet.interaction.error.action_not_allowed",
+                    ),
+            )
+        }
+        val resolvedEncounter =
+            counterpartyEncounterRegistry.resolveAssociation(
+                WalletCounterpartyAssociationRequest(
+                    walletUnitId = sessionState.walletUnitId,
+                    encounter = encounter,
+                    decision = decision,
+                ),
+            )
+        require(resolvedEncounter.resolved) { "wallet_counterparty_association_unresolved" }
+        require(resolvedEncounter.associationCandidates.isEmpty()) { "wallet_counterparty_association_candidates_remaining" }
+        require(resolvedEncounter.counterparty.role == encounter.counterparty.role) { "wallet_counterparty_association_role_changed" }
+        require(resolvedEncounter.counterparty.identifier == encounter.counterparty.identifier) { "wallet_counterparty_association_identifier_changed" }
+        val counterparty = resolvedEncounter.counterparty
+        val registrationReview =
+            privateSessionStore.get(sessionId, capability.adapterId)?.values?.get(REGISTRATION_REVIEW_PRIVATE_KEY) == "true"
+        val resolved =
+            sessionState.copy(
+                revision = sessionState.revision + 1,
+                counterparty = counterparty,
+                counterpartyEncounter = resolvedEncounter,
+                trust = sessionState.trust?.copy(counterparty = counterparty),
+                disclosure = sessionState.disclosure?.copy(verifier = counterparty),
+                error = null,
+            )
+        return resolved.copy(status = resolved.reviewStatus(registrationReview, resolvedEncounter.firstInteraction))
+    }
+
+    override suspend fun onCancelled(
+        context: WalletInteractionContext,
+        sessionState: WalletInteractionState,
+    ) {
+        // A cancelled session tells the reader that nothing is shared, like a decline.
+        disclosureExecutor.refuse(context, sessionState)
     }
 
     /** The holder chooses what is shared when the request asks for documents, else only confirms. */
@@ -254,7 +326,17 @@ class Iso18013WalletInteractionProtocolAdapter(
             WalletInteractionActionType.CONTINUE,
             WalletInteractionActionType.SELECT_CREDENTIALS,
             -> {
-                if (sessionState.status == WalletInteractionStatus.TrustReview) {
+                if (sessionState.status == WalletInteractionStatus.CounterpartyNotice) {
+                    // The contact is named first; nothing is shared from this step.
+                    sessionState.copy(
+                        revision = sessionState.revision + 1,
+                        error =
+                            classifiedWalletInteractionError(
+                                code = WalletInteractionFailureCodes.ISO18013_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED,
+                                messageKey = "wallet.interaction.error.action_not_allowed",
+                            ),
+                    )
+                } else if (sessionState.status == WalletInteractionStatus.TrustReview) {
                     sessionState.copy(
                         status = sessionState.shareStatus(),
                         revision = sessionState.revision + 1,
@@ -292,14 +374,7 @@ class Iso18013WalletInteractionProtocolAdapter(
             }
 
             WalletInteractionActionType.RESOLVE_COUNTERPARTY_CONTACT -> {
-                sessionState.copy(
-                    revision = sessionState.revision + 1,
-                    error =
-                        classifiedWalletInteractionError(
-                            code = WalletInteractionFailureCodes.ISO18013_ACTION_COUNTERPARTY_RESOLUTION_NOT_ALLOWED,
-                            messageKey = "wallet.interaction.error.action_not_allowed",
-                        ),
-                )
+                context.resolveCounterpartyContact(sessionState, action)
             }
 
             else -> {
@@ -451,6 +526,9 @@ class Iso18013WalletInteractionProtocolAdapter(
 
     companion object {
         const val ADAPTER_ID: String = "iso18013"
+
+        /** Private session key: the request goes beyond the registration and the holder confirms it on the trust review. */
+        internal const val REGISTRATION_REVIEW_PRIVATE_KEY: String = "registration_review"
     }
 }
 

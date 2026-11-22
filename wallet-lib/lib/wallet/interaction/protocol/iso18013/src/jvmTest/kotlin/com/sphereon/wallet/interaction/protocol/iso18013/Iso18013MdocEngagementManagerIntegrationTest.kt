@@ -368,7 +368,7 @@ class Iso18013MdocEngagementManagerIntegrationTest {
                 coEvery { evaluateReaderAuthentication(any(), any()) } answers {
                     MdocReaderAuthenticationEvidence(
                         signature = VerifySignatureResult(error = false, name = "readerAuth", critical = false),
-                        readerCertificateChain = listOf("MIIBreader"),
+                        readerCertificateChain = listOf("MIIBcmVhZGVy"),
                         euWrprc = byteArrayOf(1, 2, 3),
                         requestedCredential = firstArg<DocRequest>().itemsRequest.toWrpRequestedCredential(),
                     )

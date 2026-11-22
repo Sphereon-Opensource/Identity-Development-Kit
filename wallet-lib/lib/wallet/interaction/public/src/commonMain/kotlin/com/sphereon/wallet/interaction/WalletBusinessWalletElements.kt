@@ -26,8 +26,9 @@ import kotlinx.serialization.json.contentOrNull
  * and `client_id`.
  *
  * [read] decodes an element and checks the key-binding claims against the request. It does not verify signatures
- * or the attestation issuer; those need trust anchors the caller evaluates, so a matching binding is reported as
- * [WalletRelyingPartyCheckStatus.NOT_EVALUATED] and only a mismatch or an unreadable element as FAILED.
+ * or the attestation issuer, so a matching binding is reported as [WalletRelyingPartyCheckStatus.NOT_EVALUATED] and
+ * only a mismatch or an unreadable element as FAILED. A trust resolver that verifies the elements fills the other
+ * checks of [WalletBusinessWalletElementEvidence]; [passed] tells whether all of them passed.
  */
 object WalletBusinessWalletElements {
     const val FORMAT_EBWOID: String = "ebwoid"
@@ -103,3 +104,7 @@ object WalletBusinessWalletElements {
 
     private fun JsonObject.string(name: String): String? = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
 }
+
+/** True only when every check of the element passed; NOT_EVALUATED never counts as passed. */
+val WalletBusinessWalletElementEvidence.passed: Boolean
+    get() = listOf(binding, issuerTrust, signature, content, validity, status).all { it == WalletRelyingPartyCheckStatus.PASSED }

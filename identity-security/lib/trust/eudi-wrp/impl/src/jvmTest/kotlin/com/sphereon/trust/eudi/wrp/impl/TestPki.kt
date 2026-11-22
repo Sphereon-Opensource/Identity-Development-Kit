@@ -6,6 +6,7 @@
 
 package com.sphereon.trust.eudi.wrp.impl
 
+import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.crypto.core.kms.X509CertificateExtensionSpec
 import com.sphereon.crypto.core.x509.Certificate
 import com.sphereon.crypto.core.x509.certificateFromDer
@@ -16,6 +17,9 @@ import dev.whyoleg.cryptography.CryptographyProvider
 import dev.whyoleg.cryptography.algorithms.EC
 import dev.whyoleg.cryptography.algorithms.ECDSA
 import dev.whyoleg.cryptography.algorithms.SHA256
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import kotlin.time.Duration.Companion.days
@@ -31,6 +35,17 @@ class TestKey(
     suspend fun signDer(data: ByteArray): ByteArray = keyPair.privateKey.signatureGenerator(SHA256, ECDSA.SignatureFormat.DER).generateSignature(data)
 
     suspend fun signRaw(data: ByteArray): ByteArray = keyPair.privateKey.signatureGenerator(SHA256, ECDSA.SignatureFormat.RAW).generateSignature(data)
+
+    /** The public key as a P-256 JWK, from the uncompressed point `04 || x || y`. */
+    suspend fun publicJwk(): JsonObject {
+        val point = keyPair.publicKey.encodeToByteArray(EC.PublicKey.Format.RAW)
+        return buildJsonObject {
+            put("kty", "EC")
+            put("crv", "P-256")
+            put("x", point.copyOfRange(1, 33).encodeToBase64Url())
+            put("y", point.copyOfRange(33, 65).encodeToBase64Url())
+        }
+    }
 }
 
 /** Builds DER certificates for tests with the module's own DER writer. */

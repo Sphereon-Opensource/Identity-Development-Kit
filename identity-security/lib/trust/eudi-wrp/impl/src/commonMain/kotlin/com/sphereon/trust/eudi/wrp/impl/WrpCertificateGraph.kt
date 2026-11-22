@@ -8,6 +8,7 @@ package com.sphereon.trust.eudi.wrp.impl
 
 import com.sphereon.di.session.SessionScope
 import com.sphereon.trust.eudi.wrp.WrpAccessCertificateParser
+import com.sphereon.trust.eudi.wrp.WrpBusinessWalletElementVerifier
 import com.sphereon.trust.eudi.wrp.WrpAccessCertificateProfile
 import com.sphereon.trust.eudi.wrp.WrpMappers
 import com.sphereon.trust.eudi.wrp.WrpOverAskingEvaluator
@@ -28,4 +29,5 @@ interface WrpCertificateGraph {
     val wrpOverAskingEvaluator: WrpOverAskingEvaluator
     val wrpMappers: WrpMappers
     val wrpRegistryClient: WrpRegistryClient
+    val wrpBusinessWalletElementVerifier: WrpBusinessWalletElementVerifier
 }

@@ -122,7 +122,26 @@ data class Iso18013RequestReview(
     val decision: WalletRegistrationDecision = WalletRegistrationDecision.PROCEED,
     /** A registration certificate was presented but none could be accepted. */
     val registrationInvalid: Boolean = false,
+    /** The reader authentication certificate as observed; null when the reader did not authenticate. */
+    val readerCertificate: Iso18013ReaderCertificate? = null,
 )
+
+/**
+ * The certificate a reader authenticated its request with (`readerAuth`), as the wallet observed it. Nothing here is a
+ * trust result: [chain] is the presented path, leaf first, and the names are the leaf certificate's own subject.
+ */
+data class Iso18013ReaderCertificate(
+    /** Base64 DER, the reader authentication certificate first. */
+    val chain: List<String>,
+    /** Subject organisation (`O`). */
+    val organizationName: String? = null,
+    /** Subject common name (`CN`). */
+    val commonName: String? = null,
+) {
+    init {
+        require(chain.isNotEmpty()) { "iso18013_reader_certificate_chain_empty" }
+    }
+}
 
 /** Whether the reader was told that the wallet shares nothing. */
 enum class Iso18013RefusalOutcome {

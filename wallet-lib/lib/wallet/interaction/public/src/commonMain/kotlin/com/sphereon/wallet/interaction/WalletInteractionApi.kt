@@ -89,6 +89,15 @@ interface WalletInteractionProtocolAdapter {
         sessionState: WalletInteractionState,
         action: WalletInteractionAction,
     ): WalletInteractionState
+
+    /**
+     * Called once when the holder or host cancels a session that is not finished yet, before the engine marks it
+     * cancelled, so the protocol can tell its counterparty. The default does nothing.
+     */
+    suspend fun onCancelled(
+        context: WalletInteractionContext,
+        sessionState: WalletInteractionState,
+    ) = Unit
 }
 
 @Serializable

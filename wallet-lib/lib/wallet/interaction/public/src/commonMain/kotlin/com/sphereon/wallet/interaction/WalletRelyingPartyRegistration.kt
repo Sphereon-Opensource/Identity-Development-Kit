@@ -125,18 +125,26 @@ data class WalletRegistrationCertificateEvidence(
 
 /**
  * ADR 24 business-wallet element of `verifier_info` (`ebwoid` or `ebw_wallet_unit`) as the wallet read it.
- * [binding] reports whether the key-binding proof names this request's `nonce` and `client_id`; [issuerTrust]
- * whether the attestation itself anchors in a list the wallet trusts.
+ * [binding] reports whether the key-binding proof is signed with the attested key and names this request's `nonce`
+ * and `client_id`; [issuerTrust] whether the attestation itself anchors in a list the wallet trusts; [signature],
+ * [content], [validity] and [status] the issuer signature, the format rules, the validity period and the revocation
+ * status. The element counts as passed only when every check is PASSED.
  */
 @Serializable
 data class WalletBusinessWalletElementEvidence(
     val format: String,
     val binding: WalletRelyingPartyCheckStatus,
     val issuerTrust: WalletRelyingPartyCheckStatus = WalletRelyingPartyCheckStatus.NOT_EVALUATED,
-    /** Disclosed organisation identifier and name (EBWOID `id` / `name`), when readable. */
+    /** Organisation identifier and name: EBWOID `id` / `name`, or the owner a wallet unit attestation names. */
     val organizationIdentifier: String? = null,
     val organizationName: String? = null,
     val diagnostics: List<String> = emptyList(),
+    val signature: WalletRelyingPartyCheckStatus = WalletRelyingPartyCheckStatus.NOT_EVALUATED,
+    val content: WalletRelyingPartyCheckStatus = WalletRelyingPartyCheckStatus.NOT_EVALUATED,
+    val validity: WalletRelyingPartyCheckStatus = WalletRelyingPartyCheckStatus.NOT_EVALUATED,
+    val status: WalletRelyingPartyCheckStatus = WalletRelyingPartyCheckStatus.NOT_EVALUATED,
+    /** Wallet unit identifier of an `ebw_wallet_unit` element (the BWIA `sub`). */
+    val walletUnitIdentifier: String? = null,
 )
 
 /** Everything the wallet established from a counterparty's relying-party certificates. */

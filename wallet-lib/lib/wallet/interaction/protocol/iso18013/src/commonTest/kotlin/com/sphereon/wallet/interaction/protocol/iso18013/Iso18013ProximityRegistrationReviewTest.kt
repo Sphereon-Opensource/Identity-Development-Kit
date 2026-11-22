@@ -6,9 +6,24 @@
 
 package com.sphereon.wallet.interaction.protocol.iso18013
 
+import com.sphereon.core.api.decodeFromBase64
+import com.sphereon.core.api.encodeToBase64Url
+import com.sphereon.crypto.core.generic.DigestAlg
+import com.sphereon.crypto.core.generic.hash
 import com.sphereon.wallet.interaction.ProtocolExecutionOwner
 import com.sphereon.wallet.interaction.WalletAccessCertificateEvidence
+import com.sphereon.wallet.interaction.WalletAttributeSourceKind
 import com.sphereon.wallet.interaction.WalletClaimDescriptor
+import com.sphereon.wallet.interaction.WalletCounterpartyAssociationDecision
+import com.sphereon.wallet.interaction.WalletCounterpartyAssociationRequest
+import com.sphereon.wallet.interaction.WalletCounterpartyEncounterRegistry
+import com.sphereon.wallet.interaction.WalletCounterpartyEncounterRequest
+import com.sphereon.wallet.interaction.WalletCounterpartyEncounterResult
+import com.sphereon.wallet.interaction.WalletInteractionDiagnostics
+import com.sphereon.wallet.interaction.WalletInteractionInput
+import com.sphereon.wallet.interaction.WalletProtocol
+import com.sphereon.wallet.interaction.impl.DefaultWalletInteractionEngine
+import com.sphereon.wallet.interaction.impl.InMemoryWalletInteractionSessionStore
 import com.sphereon.wallet.interaction.WalletCounterpartyRole
 import com.sphereon.wallet.interaction.WalletCounterpartySummary
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
@@ -155,16 +170,158 @@ class Iso18013ProximityRegistrationReviewTest {
             assertEquals(null, started.trust?.relyingParty)
         }
 
-    private fun adapterFor(executor: Iso18013DisclosureExecutor): Pair<Iso18013WalletInteractionProtocolAdapter, WalletInteractionContext> =
+    @Test
+    fun anAuthenticatedReaderIsIdentifiedByItsCertificateAndBecomesAContactFirst() =
+        runTest {
+            val registry = RecordingEncounterRegistry()
+            val executor = ReviewingExecutor(identifiedReview(admitted = true))
+            val (adapter, context) = adapterFor(executor, registry)
+
+            val started = adapter.start(context, WalletEntryPoint.rawQr("mdoc:reader-engagement")).state
+
+            val reader = started.counterparty!!
+            assertEquals(WalletInteractionStatus.CounterpartyNotice, started.status)
+            assertEquals(expectedReaderIdentifier(), reader.identifier)
+            assertEquals("Reader Org", reader.displayName)
+            assertEquals(WalletAttributeSourceKind.ACCESS_CERTIFICATE, reader.displayNameSource?.kind)
+            assertEquals("X509_HASH", reader.metadata["client_id_scheme"])
+            assertEquals(WalletProtocol.ISO18013, registry.requests.single().protocol)
+            assertEquals(reader.identifier, started.trust?.counterparty?.identifier)
+            assertTrue(started.counterpartyEncounter!!.organizationCreated)
+
+            // Nothing is shared from the contact step.
+            val premature = adapter.handle(context, started, WalletInteractionAction.continueFlow())
+            assertEquals(WalletInteractionStatus.CounterpartyNotice, premature.status)
+            assertEquals("iso18013.action_counterparty_resolution_not_allowed", premature.error?.code)
+            assertEquals(0, executor.sendCalls)
+
+            val named =
+                adapter.handle(
+                    context,
+                    started,
+                    WalletInteractionAction.resolveCounterpartyContact(WalletCounterpartyAssociationDecision.KeepSeparate("Stadswacht")),
+                )
+            assertEquals(WalletInteractionStatus.TrustReview, named.status)
+            assertEquals("Stadswacht", named.counterparty?.displayName)
+            assertEquals(named.counterparty?.partyId, named.trust?.counterparty?.partyId)
+        }
+
+    @Test
+    fun theSameReaderCertificateIsTheSamePartyNextTime() =
+        runTest {
+            val registry = RecordingEncounterRegistry()
+            val first = adapterFor(ReviewingExecutor(identifiedReview(admitted = true)), registry, "first")
+            val second = adapterFor(ReviewingExecutor(identifiedReview(admitted = true)), registry, "second")
+
+            val met = first.first.start(first.second, WalletEntryPoint.rawQr("mdoc:reader-engagement")).state
+            val again = second.first.start(second.second, WalletEntryPoint.rawQr("mdoc:reader-engagement")).state
+
+            assertEquals(met.counterparty?.identifier, again.counterparty?.identifier)
+            assertEquals(met.counterparty?.partyId, again.counterparty?.partyId)
+            assertEquals(false, again.counterpartyEncounter?.organizationCreated)
+            // The registration still goes beyond what was registered, so the holder confirms it.
+            assertEquals(WalletInteractionStatus.TrustReview, again.status)
+        }
+
+    @Test
+    fun aReaderCertificateNoTrustDomainAdmittedNamesTheReaderAsItDeclaresItself() =
+        runTest {
+            val (adapter, context) = adapterFor(ReviewingExecutor(identifiedReview(admitted = false)), RecordingEncounterRegistry())
+
+            val reader = adapter.start(context, WalletEntryPoint.rawQr("mdoc:reader-engagement")).state.counterparty!!
+
+            assertEquals(expectedReaderIdentifier(), reader.identifier)
+            assertEquals("Stadswacht BV", reader.displayName)
+            assertEquals(WalletAttributeSourceKind.SELF_ASSERTED, reader.displayNameSource?.kind)
+        }
+
+    @Test
+    fun aReaderWithoutReaderAuthenticationStaysUnidentified() =
+        runTest {
+            val registry = RecordingEncounterRegistry()
+            val (adapter, context) = adapterFor(ReviewingExecutor(review(WalletRegistrationDecision.PROCEED, overAsking = false)), registry)
+
+            val reader = adapter.start(context, WalletEntryPoint.rawQr("mdoc:reader-engagement")).state.counterparty!!
+
+            assertEquals("mdoc-reader", reader.identifier)
+            assertEquals(null, reader.displayName)
+            assertEquals("mdoc-reader", registry.requests.single().counterparty.identifier)
+        }
+
+    @Test
+    fun cancellingTheSessionTellsTheReader() =
+        runTest {
+            val executor = ReviewingExecutor(review(WalletRegistrationDecision.WARN_AND_APPROVE, overAsking = true))
+            val engine =
+                DefaultWalletInteractionEngine(
+                    adapters = listOf(Iso18013WalletInteractionProtocolAdapter(disclosureExecutor = executor)),
+                    securityGate = WalletSecurityGate.allow,
+                    sensitiveInputAuthority = Iso18013TestSensitiveInputAuthority,
+                    privateSessionStore = InMemoryWalletInteractionPrivateSessionStore(),
+                    sessionStore = InMemoryWalletInteractionSessionStore(),
+                    launchAuthorities = setOf(iso18013TestLaunchAuthority),
+                    diagnostics = WalletInteractionDiagnostics.none,
+                )
+            val session = engine.start(WalletInteractionInput(walletUnitId = "wallet", entryPoint = WalletEntryPoint.rawQr("mdoc:reader-engagement")))
+            assertEquals(WalletInteractionStatus.TrustReview, session.state.status)
+
+            engine.cancel(session.sessionId)
+
+            assertEquals(WalletInteractionStatus.Cancelled, engine.observe(session.sessionId).value.status)
+            assertEquals(1, executor.refuseCalls)
+            assertEquals(0, executor.sendCalls)
+            // A finished session is not answered twice.
+            engine.cancel(session.sessionId)
+            assertEquals(1, executor.refuseCalls)
+        }
+
+    private fun adapterFor(
+        executor: Iso18013DisclosureExecutor,
+        registry: WalletCounterpartyEncounterRegistry = WalletCounterpartyEncounterRegistry.none,
+        sessionId: String = "mdoc-review",
+    ): Pair<Iso18013WalletInteractionProtocolAdapter, WalletInteractionContext> =
         Iso18013WalletInteractionProtocolAdapter(disclosureExecutor = executor) to
             WalletInteractionContext(
-                sessionId = WalletInteractionSessionId("mdoc-review"),
+                sessionId = WalletInteractionSessionId(sessionId),
                 walletUnitId = "wallet",
                 executionOwner = ProtocolExecutionOwner.WALLET_APP,
                 securityGate = WalletSecurityGate.allow,
                 privateSessionStore = InMemoryWalletInteractionPrivateSessionStore(),
                 sensitiveInputAuthority = Iso18013TestSensitiveInputAuthority,
+                counterpartyEncounterRegistry = registry,
             )
+
+    /** A party registry in the shape of the wallet's own: one party per primary identifier, created on first contact. */
+    private class RecordingEncounterRegistry : WalletCounterpartyEncounterRegistry {
+        val requests = mutableListOf<WalletCounterpartyEncounterRequest>()
+        private val parties = mutableMapOf<String, String>()
+        private val counts = mutableMapOf<String, Long>()
+
+        override suspend fun encounter(request: WalletCounterpartyEncounterRequest): WalletCounterpartyEncounterResult {
+            requests += request
+            val key = request.counterparty.identifier
+            val created = key !in parties
+            val partyId = parties.getOrPut(key) { "party-${parties.size + 1}" }
+            val previous = counts.getOrElse(key) { 0L }
+            counts[key] = previous + 1
+            return WalletCounterpartyEncounterResult(
+                counterparty = request.counterparty.copy(partyId = partyId),
+                resolved = true,
+                organizationCreated = created,
+                firstInteraction = previous == 0L,
+                previousInteractionCount = previous,
+                lastInteractionAtEpochSeconds = if (previous == 0L) null else 1_800_000_000L,
+            )
+        }
+
+        override suspend fun resolveAssociation(request: WalletCounterpartyAssociationRequest): WalletCounterpartyEncounterResult =
+            request.encounter.copy(
+                counterparty =
+                    request.encounter.counterparty.copy(
+                        displayName = (request.decision as WalletCounterpartyAssociationDecision.KeepSeparate).displayName,
+                    ),
+            )
+    }
 
     private class ReviewingExecutor(
         private val review: Iso18013RequestReview,
@@ -197,6 +354,27 @@ class Iso18013ProximityRegistrationReviewTest {
     private companion object {
         const val MDL = "org.iso.18013.5.1.mDL"
         const val NAMESPACE = "org.iso.18013.5.1"
+
+        /** Stand-in DER bytes of a reader authentication certificate; only its hash is used. */
+        const val READER_CERTIFICATE = "cmVhZGVyLWF1dGhlbnRpY2F0aW9uLWNlcnRpZmljYXRl"
+
+        fun expectedReaderIdentifier(): String =
+            "x509_hash:" + hash(READER_CERTIFICATE.decodeFromBase64(), DigestAlg.SHA256).encodeToBase64Url().trimEnd('=')
+
+        fun identifiedReview(admitted: Boolean): Iso18013RequestReview {
+            val base = review(WalletRegistrationDecision.WARN_AND_APPROVE, overAsking = true)
+            val trust = base.trust!!
+            val access =
+                WalletAccessCertificateEvidence(
+                    chainTrust = if (admitted) WalletRelyingPartyCheckStatus.PASSED else WalletRelyingPartyCheckStatus.FAILED,
+                    name = "Reader Org",
+                    admittingDomain = if (admitted) "eu-access-certificates" else null,
+                )
+            return base.copy(
+                trust = trust.copy(relyingParty = trust.relyingParty!!.copy(accessCertificate = access)),
+                readerCertificate = Iso18013ReaderCertificate(chain = listOf(READER_CERTIFICATE), organizationName = "Stadswacht BV", commonName = "reader-01"),
+            )
+        }
 
         fun requirement(
             registration: WalletRequirementRegistration?,

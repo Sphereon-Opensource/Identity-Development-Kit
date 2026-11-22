@@ -247,7 +247,16 @@ class Iso18013MdocDisclosureExecutor(
         val docRequests = deviceRequest.effectiveDocRequests()
         val requirementIds = requirementIdsOf(docRequests)
         val evidence = docRequests.map { transfer.evaluateReaderAuthentication(it, requireReaderAuthentication = false) }
-        val accessChain = evidence.firstOrNull { !it.signature.error && it.readerCertificateChain.isNotEmpty() }?.readerCertificateChain.orEmpty()
+        val authenticated = evidence.firstOrNull { !it.signature.error && it.readerCertificateChain.isNotEmpty() }
+        val accessChain = authenticated?.readerCertificateChain.orEmpty()
+        val readerCertificate =
+            authenticated?.let {
+                Iso18013ReaderCertificate(
+                    chain = it.readerCertificateChain,
+                    organizationName = it.accessCertificate?.organizationName?.takeIf(String::isNotBlank),
+                    commonName = it.accessCertificate?.commonName?.takeIf(String::isNotBlank),
+                )
+            }
         val certificates =
             WalletRelyingPartyCertificates(
                 accessCertificateChain = accessChain,
@@ -326,6 +335,7 @@ class Iso18013MdocDisclosureExecutor(
                     trust = trust,
                     decision = decision,
                     registrationInvalid = assessment?.registrationInvalid == true,
+                    readerCertificate = readerCertificate,
                 ),
             requirementIds = requirementIds,
             registeredSubset = registeredSubset,
