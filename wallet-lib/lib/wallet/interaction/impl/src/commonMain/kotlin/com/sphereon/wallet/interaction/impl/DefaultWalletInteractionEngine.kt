@@ -178,17 +178,19 @@ class DefaultWalletInteractionEngine(
                 WalletInteractionActionType.CANCEL -> {
                     val current = record.state.value
                     val adapter = record.adapter
-                    // The protocol is told first so it can answer the counterparty; a failure there never blocks the cancel.
-                    if (!current.terminal && adapter != null) {
+                    val ended = current.next(status = WalletInteractionStatus.Cancelled, terminal = true)
+                    // The protocol answers the counterparty first; a failure there never blocks the cancel.
+                    if (current.terminal || adapter == null) {
+                        ended
+                    } else {
                         try {
-                            withCounterpartyEgress { adapter.onCancelled(contextFor(sessionId, record.input), current) }
+                            withCounterpartyEgress { adapter.cancel(contextFor(sessionId, record.input), current) }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
-                            Unit
+                            ended
                         }
                     }
-                    current.next(status = WalletInteractionStatus.Cancelled, terminal = true)
                 }
 
                 else -> {

@@ -98,6 +98,19 @@ interface WalletInteractionProtocolAdapter {
         context: WalletInteractionContext,
         sessionState: WalletInteractionState,
     ) = Unit
+
+    /**
+     * Ends a live interaction the person cancelled and returns its cancelled state. The default tells the
+     * protocol through [onCancelled] first. An adapter whose answer to the counterparty changes the ended state
+     * (for example a redirect the verifier returns) overrides this instead.
+     */
+    suspend fun cancel(
+        context: WalletInteractionContext,
+        sessionState: WalletInteractionState,
+    ): WalletInteractionState {
+        onCancelled(context, sessionState)
+        return sessionState.next(status = WalletInteractionStatus.Cancelled, terminal = true)
+    }
 }
 
 @Serializable

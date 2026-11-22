@@ -7,6 +7,7 @@
 package com.sphereon.wallet.interaction.protocol.oid4vp
 
 import com.sphereon.wallet.interaction.WalletInteractionCompletionTransport
+import com.sphereon.oauth2.common.model.AuthorizationErrorResponse
 import com.sphereon.oauth2.common.model.AuthorizationRequest
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.common.responseUri
@@ -67,12 +68,14 @@ import com.sphereon.wallet.interaction.validateFor
 import com.sphereon.wallet.interaction.WalletTrustStatus
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
 import com.sphereon.wallet.interaction.classifiedWalletInteractionError
+import com.sphereon.wallet.interaction.toDiagnosticDetails
 import com.sphereon.wallet.interaction.WalletRegistrationAssessment
 import com.sphereon.wallet.interaction.WalletRegistrationDecision
 import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
 import com.sphereon.wallet.interaction.withRegistration
 import com.sphereon.trust.eudi.wrp.WrpOverAskingEvaluator
 import com.sphereon.trust.eudi.wrp.impl.DefaultWrpOverAskingEvaluator
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -563,7 +566,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
     ): WalletInteractionState =
         when (action.type) {
             WalletInteractionActionType.DECLINE -> {
-                sessionState.next(WalletInteractionStatus.Cancelled, terminal = true)
+                context.endRefused(sessionState)
             }
 
             WalletInteractionActionType.RESOLVE_COUNTERPARTY_CONTACT -> {
@@ -675,6 +678,85 @@ class Oid4vpWalletInteractionProtocolAdapter(
                 }
             }
         }
+
+    override suspend fun cancel(
+        context: WalletInteractionContext,
+        sessionState: WalletInteractionState,
+    ): WalletInteractionState = context.endRefused(sessionState)
+
+    /**
+     * Ends a request the person declined or closed. OpenID4VP 1.0 section 8.5 lets the verifier end its
+     * session on an error authorization response, so a request still waiting for the person gets exactly one
+     * `access_denied` with the request's `state`, sent in the request's own response mode. Nothing is sent for
+     * a request whose client was not authenticated, whose verifier the trust checks blocked or flagged, or
+     * whose presentation was already dispatched. The holder sends it under the counterparty egress rule, so
+     * loopback and private-network response URIs stay unreachable.
+     */
+    private suspend fun WalletInteractionContext.endRefused(sessionState: WalletInteractionState): WalletInteractionState {
+        val refused = sessionState.next(WalletInteractionStatus.Cancelled, terminal = true)
+        val answer =
+            try {
+                answerRefusal(sessionState)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                diagnostics.warn("oid4vp.refusal_response_failed", sessionId, failure.toDiagnosticDetails())
+                null
+            }
+        return when (answer) {
+            is SubmissionResult.Success ->
+                answer.redirectUri?.let { uri ->
+                    refused.copy(
+                        completionHandoffRef = sensitiveInputAuthority.register(sessionId, WalletInteractionSensitiveInputPurpose.PROTOCOL_COMPLETION_HANDOFF, uri),
+                        completionHandoffTransport = WalletInteractionCompletionTransport.BROWSER_REDIRECT,
+                    )
+                } ?: refused
+            is SubmissionResult.DigitalCredential -> {
+                val protocol = privateSessionStore.get(sessionId, ADAPTER_ID)?.values?.get(DIGITAL_CREDENTIAL_PROTOCOL_PRIVATE_KEY)
+                if (protocol == null) {
+                    refused
+                } else {
+                    val response =
+                        buildJsonObject {
+                            put("protocol", JsonPrimitive(protocol))
+                            put("data", answer.data)
+                        }
+                    refused.copy(
+                        completionHandoffRef = sensitiveInputAuthority.register(sessionId, WalletInteractionSensitiveInputPurpose.PROTOCOL_COMPLETION_HANDOFF, response.toString()),
+                        completionHandoffTransport = WalletInteractionCompletionTransport.DIGITAL_CREDENTIALS_API,
+                    )
+                }
+            }
+            else -> refused
+        }
+    }
+
+    private suspend fun WalletInteractionContext.answerRefusal(sessionState: WalletInteractionState): SubmissionResult? {
+        if (sessionState.terminal || sessionState.status !in REFUSAL_ANSWERABLE_STATUSES) return null
+        val trust = sessionState.trust ?: return null
+        if (trust.status !in REFUSAL_ANSWERABLE_TRUST || trust.policyAction == WalletTrustPolicyAction.BLOCK) return null
+        val holderService = holder ?: return null
+        val privateValues = privateSessionStore.get(sessionId, ADAPTER_ID)?.values.orEmpty()
+        if (PRESENTATION_DISPATCH_STARTED_PRIVATE_KEY in privateValues) return null
+        val request =
+            privateValues["authorization_request"]
+                ?.let { json.decodeFromString(AuthorizationRequest.serializer(), it) }
+                ?: return null
+        val resolved = holderService.resolveAuthorizationRequest(request).getOrNull() ?: return null
+        if (resolved.authorizationError != null || !resolved.verifierInfo.clientIdValid || resolved.interactiveAuthorizationEndpoint != null) {
+            return null
+        }
+        val submitted =
+            holderService.submitAuthorizationErrorResponse(
+                resolvedRequest = resolved,
+                error = AuthorizationErrorResponse(error = ACCESS_DENIED, state = resolved.request.state),
+            )
+        if (submitted.isErr) {
+            diagnostics.warn("oid4vp.refusal_response_failed", sessionId, submitted.error.toDiagnosticDetails())
+            return null
+        }
+        return submitted.value
+    }
 
     private suspend fun WalletInteractionContext.resolveCounterpartyContact(
         sessionState: WalletInteractionState,
@@ -1119,6 +1201,22 @@ class Oid4vpWalletInteractionProtocolAdapter(
         const val DIGITAL_CREDENTIAL_ORIGIN_METADATA_KEY: String = "digital_credentials.origin"
         internal const val DIGITAL_CREDENTIAL_PROTOCOL_PRIVATE_KEY: String = "digital_credential.protocol"
         internal const val CLIENT_AUTHENTICATION_PRIVATE_KEY: String = "verifier_client_authentication"
+        /** Set by the presentation executor once a prepared presentation is on its way to the verifier. */
+        internal const val PRESENTATION_DISPATCH_STARTED_PRIVATE_KEY: String = "jwt_vp.dispatch_started"
+        private const val ACCESS_DENIED: String = "access_denied"
+
+        /** States in which the request still waits for the person and no response has left the wallet. */
+        private val REFUSAL_ANSWERABLE_STATUSES: Set<WalletInteractionStatus> =
+            setOf(
+                WalletInteractionStatus.CounterpartyNotice,
+                WalletInteractionStatus.TrustReview,
+                WalletInteractionStatus.CredentialSelection,
+                WalletInteractionStatus.DisclosureConsent,
+                WalletInteractionStatus.SecurityUnlockRequired,
+            )
+
+        /** A blocked or flagged verifier gets nothing; an authenticated verifier the wallet does not know yet is told. */
+        private val REFUSAL_ANSWERABLE_TRUST: Set<WalletTrustStatus> = setOf(WalletTrustStatus.TRUSTED, WalletTrustStatus.UNKNOWN)
         internal val DIGITAL_CREDENTIAL_PROTOCOLS: Set<String> =
             setOf(DIGITAL_CREDENTIAL_PROTOCOL_UNSIGNED, DIGITAL_CREDENTIAL_PROTOCOL_SIGNED, DIGITAL_CREDENTIAL_PROTOCOL_MULTI_SIGNED)
         internal val json: Json =

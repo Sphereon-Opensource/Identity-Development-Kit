@@ -220,6 +220,160 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
     }
 
     @Test
+    fun declineWithACardSendsOneAccessDeniedWithTheRequestStateInItsResponseMode() = runTest {
+        val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest())
+        val context = refusalContext("decline-with-card")
+        val adapter = refusalAdapter(holder, candidates("pid-1"))
+        val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+        assertFalse(started.terminal)
+
+        val declined = adapter.handle(context, started, WalletInteractionAction.decline())
+
+        assertEquals(WalletInteractionStatus.Cancelled, declined.status)
+        assertTrue(declined.terminal)
+        assertEquals(1, holder.errorSubmitCalls)
+        assertEquals(AuthorizationErrorResponse(error = "access_denied", state = "state"), holder.submittedError)
+        assertEquals(ResponseMode.DIRECT_POST_JWT.value, holder.submittedErrorRequest?.request?.responseMode)
+        assertNull(holder.submittedErrorResponseMode, "the request's own response mode applies")
+        assertEquals(0, holder.submitCalls)
+        assertNull(declined.completionHandoffRef)
+    }
+
+    @Test
+    fun declineWithNoEligibleCardSendsOneAccessDenied() = runTest {
+        val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest())
+        val context = refusalContext("decline-no-card")
+        val adapter = refusalAdapter(holder, Oid4vpCredentialCandidateResolver.none)
+        val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+        assertFalse(assertNotNull(started.credentialSelection).satisfiable)
+
+        val declined = adapter.handle(context, started, WalletInteractionAction.decline())
+
+        assertEquals(WalletInteractionStatus.Cancelled, declined.status)
+        assertEquals(1, holder.errorSubmitCalls)
+        assertEquals(AuthorizationErrorResponse(error = "access_denied", state = "state"), holder.submittedError)
+        assertEquals(0, holder.submitCalls)
+    }
+
+    @Test
+    fun closingTheRequestSendsOneAccessDeniedAndHandsOverTheVerifierRedirect() = runTest {
+        val completionUri = "https://verifier.example/declined#one-use-test-value"
+        val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest(), submissionResult = SubmissionResult.Success(redirectUri = completionUri))
+        val context = refusalContext("close-request")
+        val adapter = refusalAdapter(holder, candidates("pid-1"))
+        val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+
+        val closed = adapter.cancel(context, started)
+
+        assertEquals(WalletInteractionStatus.Cancelled, closed.status)
+        assertTrue(closed.terminal)
+        assertEquals(1, holder.errorSubmitCalls)
+        assertEquals("access_denied", holder.submittedError?.error)
+        assertEquals(WalletInteractionCompletionTransport.BROWSER_REDIRECT, closed.completionHandoffTransport)
+        assertFalse(Json.encodeToString(closed).contains("one-use-test-value"))
+        assertEquals(completionUri, context.sensitiveInputAuthority.consume(closed.sessionId, WalletInteractionSensitiveInputPurpose.PROTOCOL_COMPLETION_HANDOFF, assertNotNull(closed.completionHandoffRef)))
+    }
+
+    @Test
+    fun declineSendsNothingToAnUnauthenticatedBlockedOrFlaggedVerifier() = runTest {
+        data class Case(val name: String, val validClient: Boolean, val trust: WalletTrustStatus, val action: WalletTrustPolicyAction, val expectedSubmissions: Int)
+        val cases = listOf(
+            Case("trusted", true, WalletTrustStatus.TRUSTED, WalletTrustPolicyAction.ALLOW, 1),
+            Case("unknown-but-authenticated", true, WalletTrustStatus.UNKNOWN, WalletTrustPolicyAction.ASK_USER, 1),
+            Case("unauthenticated-client", false, WalletTrustStatus.TRUSTED, WalletTrustPolicyAction.ALLOW, 0),
+            Case("blocked-verifier", true, WalletTrustStatus.BLOCKED, WalletTrustPolicyAction.ALLOW, 0),
+            Case("flagged-verifier", true, WalletTrustStatus.WARNING, WalletTrustPolicyAction.WARN, 0),
+        )
+        for (case in cases) {
+            val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest(clientIdValid = case.validClient))
+            val context = refusalContext("decline-${case.name}", case.trust, case.action)
+            val adapter = refusalAdapter(holder, candidates("pid-1"))
+            val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+
+            val declined = adapter.handle(context, started, WalletInteractionAction.decline())
+
+            assertEquals(WalletInteractionStatus.Cancelled, declined.status, case.name)
+            assertEquals(case.expectedSubmissions, holder.errorSubmitCalls, case.name)
+            assertEquals(0, holder.submitCalls, case.name)
+        }
+    }
+
+    @Test
+    fun declineSendsNothingOnceThePresentationIsOnItsWayOrTheInteractionEnded() = runTest {
+        val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest())
+        val context = refusalContext("decline-after-dispatch")
+        val adapter = refusalAdapter(holder, candidates("pid-1"))
+        val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+
+        assertEquals(WalletInteractionStatus.Cancelled, adapter.handle(context, started.next(WalletInteractionStatus.Sharing), WalletInteractionAction.decline()).status)
+        assertEquals(WalletInteractionStatus.Cancelled, adapter.cancel(context, started.next(WalletInteractionStatus.Completed, terminal = true)).status)
+        val existing = context.privateSessionStore.get(context.sessionId, Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID)?.values.orEmpty()
+        context.privateSessionStore.put(
+            context.sessionId,
+            WalletInteractionPrivateSessionData(Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID, existing + ("jwt_vp.dispatch_started" to "true")),
+        )
+        assertEquals(WalletInteractionStatus.Cancelled, adapter.handle(context, started, WalletInteractionAction.decline()).status)
+
+        assertEquals(0, holder.errorSubmitCalls)
+    }
+
+    @Test
+    fun aFailedRefusalResponseStillEndsTheInteraction() = runTest {
+        val holder = RecordingOid4vpHolderService(resolvedRequest = refusalRequest(), submitError = IdkError.ILLEGAL_ARGUMENT_ERROR(message = "response_uri unreachable"))
+        val context = refusalContext("decline-unreachable")
+        val adapter = refusalAdapter(holder, candidates("pid-1"))
+        val started = adapter.start(context, WalletEntryPoint.rawQr("openid4vp://?client_id=verifier")).state
+
+        val declined = adapter.handle(context, started, WalletInteractionAction.decline())
+
+        assertEquals(WalletInteractionStatus.Cancelled, declined.status)
+        assertTrue(declined.terminal)
+        assertNull(declined.error)
+        assertEquals(1, holder.errorSubmitCalls)
+    }
+
+    private fun refusalRequest(clientIdValid: Boolean = true): ResolvedOid4vpRequest =
+        resolvedRequest().let {
+            it.copy(
+                request = it.request.copy(responseMode = ResponseMode.DIRECT_POST_JWT.value),
+                verifierInfo = it.verifierInfo.copy(clientIdValid = clientIdValid),
+            )
+        }
+
+    private fun refusalContext(
+        sessionId: String,
+        trust: WalletTrustStatus = WalletTrustStatus.TRUSTED,
+        action: WalletTrustPolicyAction = WalletTrustPolicyAction.ALLOW,
+    ): WalletInteractionContext =
+        WalletInteractionContext(
+            sessionId = WalletInteractionSessionId(sessionId),
+            walletUnitId = "wallet",
+            executionOwner = ProtocolExecutionOwner.WALLET_APP,
+            privateSessionStore = RecordingPrivateSessionStore(),
+            trustResolver = object : WalletCounterpartyTrustResolver {
+                override suspend fun resolve(input: WalletCounterpartyTrustRequest) = WalletCounterpartyTrustSummary(input.counterparty, trust)
+            },
+            trustPolicy = object : WalletTrustPolicy {
+                override suspend fun evaluate(summary: WalletCounterpartyTrustSummary) = WalletTrustPolicyDecision(action)
+            },
+        )
+
+    private fun refusalAdapter(
+        holder: RecordingOid4vpHolderService,
+        candidateResolver: Oid4vpCredentialCandidateResolver,
+    ) = Oid4vpWalletInteractionProtocolAdapter(
+        presentationExecutor = Oid4vpPresentationExecutor.notConfigured,
+        holder = holder,
+        candidateResolver = candidateResolver,
+    )
+
+    private fun candidates(vararg ids: String): Oid4vpCredentialCandidateResolver =
+        object : Oid4vpCredentialCandidateResolver {
+            override suspend fun candidateCredentialIds(context: WalletInteractionContext, resolvedRequest: ResolvedOid4vpRequest): Map<String, List<String>> =
+                mapOf("pid" to ids.toList())
+        }
+
+    @Test
     fun legacyHolderSubmitOverrideRefusesPreparedRecipientBinding() = runTest {
         val holder = RecordingOid4vpHolderService()
         val request = ResolvedOid4vpRequest(
@@ -3355,6 +3509,8 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
     ) : Oid4vpHolderService {
         var errorSubmitCalls: Int = 0
         var submittedError: AuthorizationErrorResponse? = null
+        var submittedErrorRequest: ResolvedOid4vpRequest? = null
+        var submittedErrorResponseMode: ResponseMode? = null
         var submitCalls: Int = 0
         var submittedRequest: ResolvedOid4vpRequest? = null
         var submittedResponseMode: ResponseMode? = null
@@ -3407,6 +3563,8 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         ): IdkResult<SubmissionResult, IdkError> {
             errorSubmitCalls++
             submittedError = error
+            submittedErrorRequest = resolvedRequest
+            submittedErrorResponseMode = responseMode
             return submitError?.let { Err(it).asResult() } ?: Ok(submissionResult).asResult()
         }
 

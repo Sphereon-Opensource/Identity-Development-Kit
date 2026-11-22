@@ -560,6 +560,23 @@ class DefaultWalletInteractionEngineTest {
 
             assertEquals(listOf(true), marking.startMarks)
         }
+
+    @Test
+    fun cancellingALiveInteractionLetsItsAdapterEndItOnceUnderTheEgressMark() =
+        runTest {
+            val marking = MarkRecordingAdapter()
+            val engine = testWalletInteractionEngine(adapters = listOf(marking), sessionIdGenerator = FixedWalletInteractionSessionIdGenerator())
+            val session = engine.start(WalletInteractionInput("wallet", WalletEntryPoint.rawQr("direct")))
+
+            engine.cancel(session.sessionId)
+            assertEquals(listOf(true), marking.cancelMarks, "cancel must reach the adapter under the mark")
+            assertEquals(WalletInteractionStatus.Cancelled, engine.observe(session.sessionId).value.status)
+
+            // An interaction that already ended has no counterparty left to answer.
+            engine.cancel(session.sessionId)
+            assertEquals(listOf(true), marking.cancelMarks)
+            assertEquals(WalletInteractionStatus.Cancelled, engine.observe(session.sessionId).value.status)
+        }
 }
 
 private fun createInteractionTestKvStore(backingStorage: InMemoryKvBackingStorageImpl = InMemoryKvBackingStorageImpl(),): KvStore =
@@ -749,6 +766,7 @@ private class EntryPointCapturingAdapter : WalletInteractionProtocolAdapter {
 private class MarkRecordingAdapter : WalletInteractionProtocolAdapter {
     val startMarks = mutableListOf<Boolean>()
     val handleMarks = mutableListOf<Boolean>()
+    val cancelMarks = mutableListOf<Boolean>()
 
     override val capability: WalletProtocolCapability =
         WalletProtocolCapability(
@@ -783,5 +801,13 @@ private class MarkRecordingAdapter : WalletInteractionProtocolAdapter {
     ): WalletInteractionState {
         handleMarks += isCounterpartyEgress()
         return sessionState.next()
+    }
+
+    override suspend fun cancel(
+        context: WalletInteractionContext,
+        sessionState: WalletInteractionState,
+    ): WalletInteractionState {
+        cancelMarks += isCounterpartyEgress()
+        return sessionState.next(status = WalletInteractionStatus.Cancelled, terminal = true)
     }
 }
