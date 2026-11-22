@@ -765,6 +765,11 @@ data class WalletCredentialOfferSummary(
     val authorizationCodeAvailable: Boolean = false,
     val txCodeRequired: Boolean = false,
     val branding: List<WalletCredentialBranding> = emptyList(),
+    /**
+     * Whether an accepted registration of the issuer covers every offered credential type. Null when the issuer's
+     * registration was not assessed, which is the case for an issuer outside an ecosystem with registrations.
+     */
+    val registeredForOffer: Boolean? = null,
 )
 
 @Serializable

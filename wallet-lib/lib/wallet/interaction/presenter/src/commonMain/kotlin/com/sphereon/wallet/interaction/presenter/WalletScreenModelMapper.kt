@@ -21,6 +21,9 @@ import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletInteractionFlowKind
 import com.sphereon.wallet.interaction.presenter.contracts.*
+import com.sphereon.wallet.interaction.acceptedRegistrations
+import com.sphereon.wallet.interaction.eudiContext
+import com.sphereon.wallet.interaction.registrationInvalid
 
 /**
  * Pure mapping from [WalletInteractionState] to the framework-free [WalletScreenModel] UI
@@ -144,7 +147,7 @@ private fun projection(state: WalletInteractionState): WalletInteractionScreenPr
         WalletInteractionStatus.TrustReview,
         -> WalletInteractionScreenProjection.PartyReview(
             state.counterparty.toPresentation(state.trust),
-            state.trust.toPresentation(),
+            state.trust.toPresentation(state.credentialOffer),
             state.counterpartyEncounter.toPresentation(),
             state.offerPresentation(),
         )
@@ -152,7 +155,7 @@ private fun projection(state: WalletInteractionState): WalletInteractionScreenPr
             state.offerPresentation()?.let { offer ->
                 WalletInteractionScreenProjection.OfferReview(
                     offer = offer,
-                    trust = state.trust.toPresentation(),
+                    trust = state.trust.toPresentation(state.credentialOffer),
                     encounter = state.counterpartyEncounter.toPresentation(),
                 )
             } ?: WalletInteractionScreenProjection.Unavailable(state.status.toPresentation(), "wallet_interaction_offer_projection_missing")
@@ -359,7 +362,7 @@ private fun WalletInteractionState.receiveContext(): WalletReceiveTerminalContex
     if (issuer.role != WalletPartyRolePresentation.ISSUER) return null
     return WalletReceiveTerminalContextPresentation(
         issuer = issuer,
-        trust = trust.toPresentation(),
+        trust = trust.toPresentation(credentialOffer),
         encounter = encounter,
         offer = offer.copy(issuer = issuer),
     )
@@ -383,7 +386,9 @@ private fun com.sphereon.wallet.interaction.WalletCounterpartyEncounterResult?.t
             )
         }
 
-private fun com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary?.toPresentation(): WalletTrustPresentation {
+private fun com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary?.toPresentation(
+    offer: com.sphereon.wallet.interaction.WalletCredentialOfferSummary? = null,
+): WalletTrustPresentation {
     val sources = this?.sources.orEmpty()
     val hasEtsi = sources.any { it.type == WalletTrustSourceType.EUDI_TRUSTED_LIST }
     val hasFederation = sources.any { it.type == WalletTrustSourceType.OPENID_FEDERATION }
@@ -450,6 +455,41 @@ private fun com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary?.toPr
                 )
             },
         organisation = this?.takeIf { it.status == WalletTrustStatus.TRUSTED }?.organisation?.toPresentation(),
+        registration = this?.relyingParty?.toRegistrationPresentation(offer),
+    )
+}
+
+/**
+ * The counterparty's registration, only when it acts in an ecosystem with registrations. The organisation comes from
+ * an access certificate whose chain the wallet's trust domains admitted, never from the certificate alone.
+ */
+private fun com.sphereon.wallet.interaction.WalletRelyingPartyEvidence.toRegistrationPresentation(
+    offer: com.sphereon.wallet.interaction.WalletCredentialOfferSummary?,
+): WalletRegistrationPresentation? {
+    if (!eudiContext) return null
+    val organisation =
+        accessCertificate
+            ?.takeIf { it.chainTrust == com.sphereon.wallet.interaction.WalletRelyingPartyCheckStatus.PASSED }
+            ?.let { certificate ->
+                val name = certificate.name?.takeIf(String::isNotBlank) ?: certificate.organizationName?.takeIf(String::isNotBlank)
+                name?.let {
+                    WalletRegisteredOrganisationPresentation(
+                        name = it,
+                        legalName = certificate.organizationName?.takeIf { legal -> legal.isNotBlank() && legal != it },
+                        organisationIdentifier = certificate.organizationIdentifier?.takeIf(String::isNotBlank),
+                        country = certificate.country?.takeIf(String::isNotBlank),
+                    )
+                }
+            }
+    return WalletRegistrationPresentation(
+        organisation = organisation,
+        standing =
+            when {
+                acceptedRegistrations.isNotEmpty() -> WalletRegistrationStandingPresentation.REGISTERED
+                registrationInvalid -> WalletRegistrationStandingPresentation.NOT_CONFIRMED
+                else -> WalletRegistrationStandingPresentation.NOT_SHOWN
+            },
+        coversOffer = offer?.registeredForOffer,
     )
 }
 

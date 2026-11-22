@@ -120,6 +120,48 @@ data class WalletTrustPresentation(
     val admission: WalletTrustAdmissionPresentation = WalletTrustAdmissionPresentation.ABSENT,
     /** The counterparty's organisation as the recognising trust framework describes it; null when self-declared only. */
     val organisation: WalletOrganisationPresentation? = null,
+    /** Who the counterparty is registered as and what for; null outside an ecosystem with registrations. */
+    val registration: WalletRegistrationPresentation? = null,
+)
+
+/** Whether the counterparty showed a registration the wallet could confirm. */
+@Serializable
+enum class WalletRegistrationStandingPresentation {
+    /** At least one registration was confirmed. */
+    REGISTERED,
+
+    /** A registration was shown, but none of it could be confirmed. */
+    NOT_CONFIRMED,
+
+    /** No registration was shown. */
+    NOT_SHOWN,
+}
+
+/** The organisation a counterparty's admitted access certificate names. */
+@Serializable
+data class WalletRegisteredOrganisationPresentation(
+    val name: String,
+    val legalName: String? = null,
+    /** Registration identifier with its scheme prefix, for a renderer to read into a labelled line. */
+    val organisationIdentifier: String? = null,
+    /** Two-letter country code. */
+    val country: String? = null,
+) {
+    init {
+        require(name.isNotBlank()) { "wallet_registered_organisation_name_blank" }
+    }
+}
+
+/**
+ * The counterparty's registration as the wallet evaluated it. [organisation] is set only when the access certificate
+ * chains to an access certificate authority the wallet's trust domains admit.
+ */
+@Serializable
+data class WalletRegistrationPresentation(
+    val organisation: WalletRegisteredOrganisationPresentation? = null,
+    val standing: WalletRegistrationStandingPresentation,
+    /** For an issuer: whether its registration covers every offered credential type; null when not assessed. */
+    val coversOffer: Boolean? = null,
 )
 
 @Serializable

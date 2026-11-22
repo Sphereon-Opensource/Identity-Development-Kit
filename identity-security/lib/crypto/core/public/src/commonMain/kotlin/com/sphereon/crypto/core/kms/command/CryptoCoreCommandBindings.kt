@@ -108,6 +108,11 @@ interface CryptoCoreCommandBindings {
             ?: error("No binding for ${StoreKeyCertificateChainCommand.COMMAND_ID}")
 
     @Provides
+    fun deleteKeyCertificateChain(registry: SessionScopedCommandRegistry): DeleteKeyCertificateChainCommand =
+        registry.get(DeleteKeyCertificateChainCommand.COMMAND_ID) as? DeleteKeyCertificateChainCommand
+            ?: error("No binding for ${DeleteKeyCertificateChainCommand.COMMAND_ID}")
+
+    @Provides
     fun createKeyCertificateSigningRequest(registry: SessionScopedCommandRegistry): CreateKeyCertificateSigningRequestCommand =
         registry.get(CreateKeyCertificateSigningRequestCommand.COMMAND_ID) as? CreateKeyCertificateSigningRequestCommand
             ?: error("No binding for ${CreateKeyCertificateSigningRequestCommand.COMMAND_ID}")

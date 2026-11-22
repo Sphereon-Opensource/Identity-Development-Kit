@@ -2,6 +2,7 @@ package com.sphereon.crypto.kms.rest.server.command
 
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
+import com.sphereon.crypto.core.kms.command.DeleteKeyCertificateChainCommand
 import com.sphereon.crypto.core.kms.command.StoreKeyCertificateChainCommand
 import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
@@ -29,6 +30,10 @@ interface KmsCommandDescriptors {
     @Provides @IntoMap
     @StringKey(StoreKeyCertificateChainCommand.COMMAND_ID)
     fun storeKeyCertificateChain(impl: StoreKeyCertificateChainCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(DeleteKeyCertificateChainCommand.COMMAND_ID)
+    fun deleteKeyCertificateChain(impl: DeleteKeyCertificateChainCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides @IntoMap
     @StringKey(GetKeyServiceCommand.COMMAND_ID)

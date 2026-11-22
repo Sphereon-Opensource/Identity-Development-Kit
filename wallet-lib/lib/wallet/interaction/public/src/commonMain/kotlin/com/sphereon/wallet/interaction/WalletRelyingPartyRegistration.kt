@@ -145,21 +145,25 @@ data class WalletRelyingPartyEvidence(
     val accessCertificate: WalletAccessCertificateEvidence? = null,
     val registrationCertificates: List<WalletRegistrationCertificateEvidence> = emptyList(),
     val businessWalletElements: List<WalletBusinessWalletElementEvidence> = emptyList(),
-) {
-    val acceptedRegistrations: List<WalletRegistrationCertificateEvidence> get() = registrationCertificates.filter { it.accepted }
+)
 
-    /** A registration certificate was presented but none was accepted. */
-    val registrationInvalid: Boolean get() = registrationCertificates.isNotEmpty() && acceptedRegistrations.isEmpty()
+// Derived views of the evidence. Extensions, not members, so the wire contract stays the serialized properties only.
 
-    /**
-     * Whether the counterparty acts in the EUDI Wallet ecosystem: it presented a registration certificate, or an access
-     * certificate whose chain anchors in the access CAs the wallet's trust domains admit. Registration rules apply only
-     * then. Other ecosystems, such as DIIP with OpenID Federation or a plain X.509 client identifier, never need access
-     * or registration certificates.
-     */
-    val eudiContext: Boolean
-        get() = registrationCertificates.isNotEmpty() || accessCertificate?.chainTrust == WalletRelyingPartyCheckStatus.PASSED
-}
+val WalletRelyingPartyEvidence.acceptedRegistrations: List<WalletRegistrationCertificateEvidence>
+    get() = registrationCertificates.filter { it.accepted }
+
+/** A registration certificate was presented but none was accepted. */
+val WalletRelyingPartyEvidence.registrationInvalid: Boolean
+    get() = registrationCertificates.isNotEmpty() && acceptedRegistrations.isEmpty()
+
+/**
+ * Whether the counterparty acts in the EUDI Wallet ecosystem: it presented a registration certificate, or an access
+ * certificate whose chain anchors in the access CAs the wallet's trust domains admit. Registration rules apply only
+ * then. Other ecosystems, such as DIIP with OpenID Federation or a plain X.509 client identifier, never need access or
+ * registration certificates.
+ */
+val WalletRelyingPartyEvidence.eudiContext: Boolean
+    get() = registrationCertificates.isNotEmpty() || accessCertificate?.chainTrust == WalletRelyingPartyCheckStatus.PASSED
 
 /** Whether a requirement stays within what the relying party registered (ARF RPRC_21). */
 @Serializable

@@ -869,6 +869,51 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun theOfferKeepsWhetherTheIssuersRegistrationCoversWhatItOffers() =
+        runTest {
+            suspend fun offerWith(relyingParty: com.sphereon.wallet.interaction.WalletRelyingPartyEvidence?): com.sphereon.wallet.interaction.WalletInteractionState {
+                val adapter =
+                    Oid4vciWalletInteractionProtocolAdapter(
+                        holder = RecordingOid4vciHolderService(),
+                        issuanceExecutor = Oid4vciIssuanceExecutor.notConfigured,
+                    )
+                val context =
+                    WalletInteractionContext(
+                        sessionId = WalletInteractionSessionId("issuer-registration"),
+                        walletUnitId = "wallet",
+                        executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                        privateSessionStore = RecordingPrivateSessionStore(),
+                        trustResolver =
+                            object : WalletCounterpartyTrustResolver {
+                                override suspend fun resolve(input: WalletCounterpartyTrustRequest) =
+                                    WalletCounterpartyTrustSummary(input.counterparty, WalletTrustStatus.TRUSTED, relyingParty = relyingParty)
+                            },
+                    )
+                return adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=fixture")).state
+            }
+            fun registeredFor(format: String) =
+                com.sphereon.wallet.interaction.WalletRelyingPartyEvidence(
+                    registrationCertificates =
+                        listOf(
+                            com.sphereon.wallet.interaction.WalletRegistrationCertificateEvidence(
+                                accepted = true,
+                                providesAttestations = listOf(com.sphereon.wallet.interaction.WalletRegisteredCredential(format = format)),
+                            ),
+                        ),
+                )
+
+            val covered = offerWith(registeredFor("dc+sd-jwt"))
+            assertEquals(true, covered.credentialOffer?.registeredForOffer)
+
+            val uncovered = offerWith(registeredFor("mso_mdoc"))
+            assertEquals(false, uncovered.credentialOffer?.registeredForOffer)
+            assertEquals(WalletInteractionStatus.TrustReview, uncovered.status)
+
+            // Outside an ecosystem with registrations nothing is assessed.
+            assertEquals(null, offerWith(null).credentialOffer?.registeredForOffer)
+        }
+
+    @Test
     fun startProjectsUiSafeOfferState() =
         runTest {
             val adapter = Oid4vciWalletInteractionProtocolAdapter(issuanceExecutor = Oid4vciIssuanceExecutor.notConfigured)

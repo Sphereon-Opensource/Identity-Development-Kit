@@ -153,6 +153,64 @@ class WalletScreenModelMapperTest {
     }
 
     @Test
+    fun anIssuersRegistrationReachesPartyAndOfferReview() {
+        val issuer = WalletCounterpartySummary(role = WalletCounterpartyRole.ISSUER, identifier = "https://issuer.example", partyId = "party-issuer")
+        val relyingParty =
+            com.sphereon.wallet.interaction.WalletRelyingPartyEvidence(
+                accessCertificate =
+                    com.sphereon.wallet.interaction.WalletAccessCertificateEvidence(
+                        chainTrust = com.sphereon.wallet.interaction.WalletRelyingPartyCheckStatus.PASSED,
+                        name = "Example Issuing Body",
+                        organizationName = "Example Issuing Body Ltd",
+                        organizationIdentifier = "NTRNL-12345678",
+                        country = "NL",
+                    ),
+                registrationCertificates = listOf(com.sphereon.wallet.interaction.WalletRegistrationCertificateEvidence(accepted = true)),
+            )
+        val base =
+            state(WalletInteractionStatus.TrustReview).copy(
+                counterparty = issuer,
+                trust = WalletCounterpartyTrustSummary(counterparty = issuer, status = WalletTrustStatus.TRUSTED, relyingParty = relyingParty),
+                counterpartyEncounter = WalletCounterpartyEncounterResult(counterparty = issuer, resolved = true, organizationCreated = false, firstInteraction = true),
+                credentialOffer = WalletCredentialOfferSummary(issuer = issuer, credentialConfigurationIds = listOf("identity"), registeredForOffer = false),
+            )
+        val expected =
+            WalletRegistrationPresentation(
+                organisation =
+                    WalletRegisteredOrganisationPresentation(
+                        name = "Example Issuing Body",
+                        legalName = "Example Issuing Body Ltd",
+                        organisationIdentifier = "NTRNL-12345678",
+                        country = "NL",
+                    ),
+                standing = WalletRegistrationStandingPresentation.REGISTERED,
+                coversOffer = false,
+            )
+
+        val partyReview = assertIs<WalletInteractionScreenProjection.PartyReview>(WalletScreenModelMapper.map(base).projection)
+        assertEquals(expected, partyReview.trust.registration)
+        val offerReview =
+            assertIs<WalletInteractionScreenProjection.OfferReview>(
+                WalletScreenModelMapper.map(base.copy(status = WalletInteractionStatus.CredentialOfferReview)).projection,
+            )
+        assertEquals(expected, offerReview.trust.registration)
+
+        // An access certificate the trust domains did not admit names nobody.
+        val unadmitted =
+            base.copy(
+                trust =
+                    base.trust!!.copy(
+                        relyingParty = relyingParty.copy(accessCertificate = relyingParty.accessCertificate!!.copy(chainTrust = com.sphereon.wallet.interaction.WalletRelyingPartyCheckStatus.FAILED)),
+                    ),
+            )
+        assertNull(assertIs<WalletInteractionScreenProjection.PartyReview>(WalletScreenModelMapper.map(unadmitted).projection).trust.registration?.organisation)
+
+        // Outside an ecosystem with registrations nothing about registration is projected.
+        val plain = base.copy(trust = base.trust!!.copy(relyingParty = null))
+        assertNull(assertIs<WalletInteractionScreenProjection.PartyReview>(WalletScreenModelMapper.map(plain).projection).trust.registration)
+    }
+
+    @Test
     fun credentialOfferReviewDefersAcceptanceToTypedReceivePresenter() {
         val model = WalletScreenModelMapper.map(state(WalletInteractionStatus.CredentialOfferReview))
         assertEquals("wallet.interaction.status.credential_offer_review", model.titleKey)

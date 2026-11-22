@@ -13,6 +13,7 @@ import com.sphereon.openid.oid4vci.common.model.CredentialIssuerMetadata
 import com.sphereon.openid.oid4vci.holder.Oid4vciHolderService
 import com.sphereon.oauth2.client.util.extractQueryParameters
 import com.sphereon.wallet.interaction.WalletCounterpartyRole
+import com.sphereon.wallet.interaction.eudiContext
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletApprovalOperations
 import com.sphereon.wallet.interaction.WalletSecurityGrant
@@ -194,6 +195,8 @@ class Oid4vciWalletInteractionProtocolAdapter(
             trust.relyingParty
                 ?.takeIf { it.eudiContext }
                 ?.let { issuerRegistrationOutcome(it, offeredConfigurations, relyingPartyPolicy, clock.now()) }
+        // The outcome stays with the offer so the holder sees whether the issuer registered to issue what it offers.
+        val assessedSummary = summary.copy(registeredForOffer = registrationOutcome?.let { it == Oid4vciIssuerRegistrationOutcome.REGISTERED })
         if (registrationOutcome == Oid4vciIssuerRegistrationOutcome.REFUSE) {
             val state =
                 context
@@ -207,7 +210,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
                         counterparty = summary.issuer,
                         counterpartyEncounter = encounter,
                         trust = trust,
-                        credentialOffer = summary,
+                        credentialOffer = assessedSummary,
                         terminal = true,
                         error =
                             classifiedWalletInteractionError(
@@ -234,7 +237,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
                         counterpartyEncounter = encounter,
                         trust = resolvedTrust,
                         issuerAuthentication = issuerAuthentication,
-                        credentialOffer = summary,
+                        credentialOffer = assessedSummary,
                         terminal = true,
                         error =
                             classifiedWalletInteractionError(
@@ -267,7 +270,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     counterpartyEncounter = encounter,
                     trust = resolvedTrust,
                     issuerAuthentication = issuerAuthentication,
-                    credentialOffer = summary,
+                    credentialOffer = assessedSummary,
                     txCode =
                         if (summary.txCodeRequired) {
                             offer?.grants?.preAuthorizedCode?.txCode.toTxCodeSpec()

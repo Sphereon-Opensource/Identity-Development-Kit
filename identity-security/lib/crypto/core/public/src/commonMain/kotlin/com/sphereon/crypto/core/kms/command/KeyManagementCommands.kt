@@ -433,6 +433,48 @@ interface StoreKeyCertificateChainCommand : ServiceCommand<StoreKeyCertificateCh
 }
 
 // ============================================================================
+// DeleteKeyCertificateChain Command
+// ============================================================================
+
+/**
+ * Arguments for removing the X.509 certificate chain stored beside an existing key.
+ *
+ * The key itself stays; only its chain is removed, so key reads and signatures no longer carry it as `x5c`. The
+ * command runs where the key lives, so a caller in another process reaches the KMS that holds the key.
+ *
+ * @property alias The alias of the existing key
+ * @property providerId The KMS provider holding the key; null selects the default provider
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("DeleteKeyCertificateChainArgs", exact = true)
+@Serializable
+data class DeleteKeyCertificateChainArgs(
+    val alias: String,
+    val providerId: String? = null,
+)
+
+/**
+ * Result of removing a key certificate chain.
+ *
+ * @property deleted True when a chain was removed, false when the key had none
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("DeleteKeyCertificateChainResult", exact = true)
+@Serializable
+data class DeleteKeyCertificateChainResult(
+    val deleted: Boolean,
+)
+
+/** Command interface for removing the certificate chain of an existing key in the KMS that holds it. */
+interface DeleteKeyCertificateChainCommand : ServiceCommand<DeleteKeyCertificateChainArgs, DeleteKeyCertificateChainResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.key.delete-certificate-chain"
+    }
+}
+
+// ============================================================================
 // CreateKeyCertificateSigningRequest Command
 // ============================================================================
 

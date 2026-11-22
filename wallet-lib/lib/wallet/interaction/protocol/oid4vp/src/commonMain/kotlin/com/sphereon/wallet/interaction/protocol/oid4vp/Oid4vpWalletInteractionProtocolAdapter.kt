@@ -21,6 +21,8 @@ import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.WalletHolderIdentityResolver
 import com.sphereon.wallet.WalletHolderVerificationMethodResolver
 import com.sphereon.wallet.interaction.WalletClaimDescriptor
+import com.sphereon.wallet.interaction.eudiContext
+import com.sphereon.wallet.interaction.registrationInvalid
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletApprovalOperations
 import com.sphereon.wallet.interaction.WalletSecurityGrant

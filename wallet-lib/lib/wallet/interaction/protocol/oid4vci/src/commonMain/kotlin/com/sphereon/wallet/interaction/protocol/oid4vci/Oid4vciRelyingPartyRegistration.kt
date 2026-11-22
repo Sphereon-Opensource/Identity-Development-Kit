@@ -15,6 +15,8 @@ import com.sphereon.openid.oid4vci.common.providesAttestation
 import com.sphereon.trust.eudi.wrp.WrpCredential
 import com.sphereon.trust.eudi.wrp.WrpCredentialMeta
 import com.sphereon.wallet.interaction.WalletRegisteredCredential
+import com.sphereon.wallet.interaction.acceptedRegistrations
+import com.sphereon.wallet.interaction.eudiContext
 import com.sphereon.wallet.interaction.WalletRelyingPartyCertificates
 import com.sphereon.wallet.interaction.WalletRelyingPartyEvidence
 import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
