@@ -205,6 +205,51 @@ class HandleAuthorizeCallbackCommandImplTest {
     }
 
     @Test
+    fun codeIssuanceSeesTheAuthenticationThatJustCompleted() =
+        runTest {
+            var seenCodeArgs: CreateAuthorizationCodeArgs? = null
+            val service =
+                service(
+                    codeStub =
+                        stubCreateAuthorizationCode { args ->
+                            seenCodeArgs = args
+                            Ok(StringResult(value = "AC-fresh"))
+                        },
+                    responseStub = stubCreateAuthorizationResponse { args -> Ok(AuthorizationResponseData(args.code, args.state, args.redirectUri)) },
+                )
+            val authenticatedAt = Clock.System.now()
+            // Parked with max_age and the time of an earlier session that was sent back to the login page.
+            val stale = session("sess-fresh").copy(maxAge = 300, authTime = authenticatedAt.epochSeconds - 3600)
+            val unauthenticated = session("sess-first").copy(maxAge = 300)
+            val store = FakePendingAuthorizationSessionStore(mapOf(stale.sessionId to stale, unauthenticated.sessionId to unauthenticated))
+            val authProvider =
+                FakeUserAuthenticationProvider(
+                    authenticatedUser =
+                        AuthenticatedUser(
+                            userId = "user-1",
+                            authenticatedAt = authenticatedAt,
+                            authenticationMethod = AuthenticationMethod.PASSWORD,
+                        ),
+                )
+            val command =
+                HandleAuthorizeCallbackCommandImpl(
+                    ctx.execution,
+                    service,
+                    store,
+                    authProvider,
+                    DefaultOidcLoginSessionIdProvider(),
+                    InMemoryOidcLoginSessionStore(Clock.System),
+                )
+
+            for (pending in listOf(stale, unauthenticated)) {
+                val result = command.execute(HandleAuthorizeCallbackArgs(sessionId = pending.sessionId))
+                assertTrue(result.isOk)
+                assertEquals(authenticatedAt.epochSeconds, seenCodeArgs?.session?.authTime)
+                assertEquals(300, seenCodeArgs?.session?.maxAge)
+            }
+        }
+
+    @Test
     fun successPathThreadsThroughCreateCodeAndCreateResponse() =
         runTest {
             var seenCodeArgs: CreateAuthorizationCodeArgs? = null

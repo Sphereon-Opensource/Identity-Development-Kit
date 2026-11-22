@@ -35,7 +35,7 @@ import com.sphereon.oauth2.server.authorization.command.authorization.HandleAuth
 import com.sphereon.oauth2.server.authorization.command.authorization.HandleAuthorizeCallbackCommand
 import com.sphereon.oauth2.server.authorization.impl.http.OAuth2ServerBaseUrlResolver
 import com.sphereon.oauth2.server.authorization.impl.http.loginSessionCookieValue
-import com.sphereon.oauth2.server.authorization.impl.http.oauth2ErrorResponse
+import com.sphereon.oauth2.server.authorization.impl.http.oauth2HtmlErrorPage
 import com.sphereon.oauth2.server.authorization.impl.http.requiredaction.RequiredActionsRedirectHandler
 import com.sphereon.oauth2.server.authorization.storage.MutableOidcLoginSessionIdProvider
 import dev.zacsweers.metro.ContributesBinding
@@ -44,7 +44,6 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.StringKey
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
-import kotlinx.serialization.json.Json
 
 /**
  * HTTP shell over [HandleAuthorizeCallbackCommand]. Resumes the authorization flow after upstream
@@ -86,12 +85,10 @@ class AuthorizeCallbackHttpEndpointCommandImpl @Inject constructor(
         baseUrlResolver = baseUrlResolver,
     )
 
-    private val json =
-        Json {
-            prettyPrint = false
-            ignoreUnknownKeys = true
-        }
-
+    /**
+     * This endpoint is only ever reached by a browser navigating back from the login page, so a
+     * failure is shown as the authorization error page, never as a JSON document.
+     */
     override suspend fun doExecute(
         args: GenericHttpRequest,
         applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
@@ -102,7 +99,7 @@ class AuthorizeCallbackHttpEndpointCommandImpl @Inject constructor(
         val queryParams = request.queryParameters.filterValues { it != null } as Map<String, String>
         val sessionId =
             queryParams["session_id"]
-                ?: return Ok(oauth2ErrorResponse(400, "invalid_request", "Missing session_id parameter", json))
+                ?: return Ok(oauth2HtmlErrorPage(400, "invalid_request", "Missing session_id parameter"))
         val authenticationSessionId = queryParams["authentication_session_id"]?.takeIf(String::isNotBlank)
 
         val baseUrlOverride = baseUrlResolver.resolveBaseUrl(request, configProvider)
@@ -132,11 +129,15 @@ class AuthorizeCallbackHttpEndpointCommandImpl @Inject constructor(
             .handle(error = error, sessionId = sessionId, baseUrl = baseUrlOverride)
             ?.let { return Ok(it) }
 
-        val errorCode = error.code
         val errorDescription = error.message.defaultMessage ?: "Authorization approval failed"
-        val status = if (errorCode == "invalid_request") 400 else 500
-        val oauthCode = if (status == 400) "invalid_request" else "server_error"
-        return Ok(oauth2ErrorResponse(status, oauthCode, errorDescription, json))
+        val (status, oauthCode) =
+            when (error.code) {
+                "invalid_request" -> 400 to "invalid_request"
+                // RFC 9470 §3: the person is signed in, but not recently or strongly enough for this request.
+                "insufficient_user_authentication" -> 401 to "login_required"
+                else -> 500 to "server_error"
+            }
+        return Ok(oauth2HtmlErrorPage(status, oauthCode, errorDescription))
     }
 
     private fun emitAuthorizationResponse(response: AuthorizationResponseData): GenericHttpResponse =

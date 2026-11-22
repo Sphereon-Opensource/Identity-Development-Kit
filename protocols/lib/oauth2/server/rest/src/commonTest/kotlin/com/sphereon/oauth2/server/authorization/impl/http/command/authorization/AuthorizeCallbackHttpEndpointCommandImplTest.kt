@@ -179,6 +179,42 @@ class AuthorizeCallbackHttpEndpointCommandImplTest {
 
             assertTrue(result.isOk)
             assertEquals(400, result.value.statusCode)
+            assertTrue(result.value.headers.getValue("Content-Type").startsWith("text/html"))
+        }
+
+    @Test
+    fun aFailureIsShownToTheBrowserAsAPageAndNeverAsJson() =
+        runTest {
+            val failures =
+                mapOf(
+                    "insufficient_user_authentication" to 401,
+                    "server_error" to 500,
+                )
+            for ((code, status) in failures) {
+                val command =
+                    AuthorizeCallbackHttpEndpointCommandImpl(
+                        execution = TestSessionExecution(),
+                        loginSessionIdProvider = TestMutableOidcLoginSessionIdProvider(),
+                        configProvider = TestOAuth2ServersConfigProvider(),
+                        requiredActionsRedirectHandler = NoopRedirectHandler,
+                        baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
+                        handleAuthorizeCallbackCommand =
+                            FakeCallbackCommand { Err(IdkError.fromString(code = code, message = "refused")) },
+                    )
+                val result =
+                    command.execute(
+                        GenericHttpRequest(
+                            method = "GET",
+                            path = "/authorize/callback",
+                            queryParameters = mapOf("session_id" to "sess-$code"),
+                        ),
+                    )
+
+                assertTrue(result.isOk)
+                assertEquals(status, result.value.statusCode)
+                assertTrue(result.value.headers.getValue("Content-Type").startsWith("text/html"))
+                assertTrue(result.value.body!!.trimStart().startsWith("<!doctype html>"))
+            }
         }
 
     @Test

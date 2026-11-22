@@ -103,7 +103,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
         if (findResult.isErr) {
             return Err(findResult.error)
         }
-        val session =
+        val pendingSession =
             findResult.value
                 ?: return Err(
                     IdkError.fromString(
@@ -128,6 +128,12 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                     ),
                 )
         val authenticatedUser = resolvedAuthenticatedUser.user
+
+        // The request was parked before the person authenticated, so it carries no authentication
+        // time, or the time of an earlier session that `prompt=login` or `max_age` sent back to the
+        // login page. The authentication that completed just now is the one the code, the `max_age`
+        // check (OIDC Core §3.1.2.1) and the id_token's `auth_time` describe.
+        val session = pendingSession.copy(authTime = authenticatedUser.authenticatedAt.epochSeconds)
 
         // Pull user claims so the issued code can carry them downstream. A claims-fetch failure
         // is non-fatal: first-party credentials were already authenticated by the identity-owning
