@@ -15,18 +15,30 @@ import com.sphereon.crypto.core.generic.X509DistinguishedNameElements
 import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.crypto.core.kms.KmsProvider
 import com.sphereon.crypto.core.testutil.createCryptoTestAppGraph
+import com.sphereon.crypto.core.x509.X509DnsNames
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderConfig
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderFactoryImpl
 import dev.whyoleg.cryptography.CryptographyProvider
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.encodeToByteArray
+import org.bouncycastle.asn1.DERIA5String
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers
+import org.bouncycastle.asn1.x509.Extension
+import org.bouncycastle.asn1.x509.Extensions
+import org.bouncycastle.asn1.x509.GeneralName
+import org.bouncycastle.asn1.x509.GeneralNames
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.operator.jcajce.JcaContentVerifierProviderBuilder
+import org.bouncycastle.pkcs.PKCS10CertificationRequest
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -86,6 +98,51 @@ class ManagedKeyCsrTest {
         verifier.initVerify(publicKey)
         verifier.update(DER.encodeToByteArray(parsed.certificationRequestInfo))
         assertTrue(verifier.verify(parsed.signatureValue.rawBytes), "CSR signature must verify against its embedded subject key")
+    }
+
+    @Test
+    fun dnsNameExtensionRequestReachesTheSignedCsr() = runTest {
+        val key = provider.generateKeyAsync(alias = "csr-dns-names", alg = SignatureAlgorithm.ECDSA_SHA256)
+        val csr = certificates.generateCSR(
+            subjectKeyInfo = key.joseToManagedKeyInfo(),
+            distinguishedNameElements = X509DistinguishedNameElements(commonName = "Venue Entrance"),
+            attributes = listOf(X509DnsNames.extensionRequest(listOf("Entrance.Venue.example", "tickets.venue.example.", "entrance.venue.example"))),
+        )
+        val request = PKCS10CertificationRequest(csr.der)
+        assertTrue(request.isSignatureValid(JcaContentVerifierProviderBuilder().setProvider(BouncyCastleProvider()).build(request.subjectPublicKeyInfo)))
+        val attribute = request.getAttributes(PKCSObjectIdentifiers.pkcs_9_at_extensionRequest).single()
+        val extensions = Extensions.getInstance(attribute.attrValues.getObjectAt(0))
+        assertFalse(extensions.getExtension(Extension.subjectAlternativeName).isCritical)
+        val names = GeneralNames.fromExtensions(extensions, Extension.subjectAlternativeName).names
+        assertEquals(listOf(GeneralName.dNSName, GeneralName.dNSName), names.map { it.tagNo })
+        assertEquals(listOf("entrance.venue.example", "tickets.venue.example"), names.map { DERIA5String.getInstance(it.name).string })
+    }
+
+    @Test
+    fun dnsNamesAreValidatedBeforeTheyAreRequested() {
+        assertEquals(listOf("entrance.venue.example"), X509DnsNames.requireValid(listOf(" Entrance.Venue.example. ")))
+        listOf("verifier.example.com", "a-b.c0.example", "xn--bcher-kva.example").forEach { assertNull(X509DnsNames.problem(it), it) }
+        listOf(
+            "*.example.com",
+            "https://example.com",
+            "example.com:443",
+            "example.com/path",
+            "user@example.com",
+            "192.0.2.10",
+            "::1",
+            "[2001:db8::1]",
+            "localhost",
+            "-a.example.com",
+            "a-.example.com",
+            "a..example.com",
+            "a_b.example.com",
+            "a".repeat(64) + ".example.com",
+            ("a".repeat(60) + ".").repeat(5) + "com",
+            "example.123",
+            "",
+        ).forEach { assertNotNull(X509DnsNames.problem(it), "'$it' must be refused") }
+        assertFailsWith<IllegalArgumentException> { X509DnsNames.extensionRequest(emptyList()) }
+        assertFailsWith<IllegalArgumentException> { X509DnsNames.extensionRequest(listOf("*.example.com")) }
     }
 
     @Test

@@ -29,6 +29,7 @@ import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletProtocolCapability
 import com.sphereon.wallet.interaction.WalletProtocolExecutionRequest
 import com.sphereon.wallet.interaction.WalletProtocolMatch
+import com.sphereon.wallet.interaction.WalletRegistrationDecision
 import com.sphereon.wallet.interaction.WalletSecurityContextAttributes
 import com.sphereon.wallet.interaction.WalletSecurityGateResult
 import com.sphereon.wallet.interaction.WalletSecurityOperation
@@ -134,7 +135,7 @@ class Iso18013WalletInteractionProtocolAdapter(
                 )
             return WalletInteractionSession(context.sessionId, state)
         }
-        val state =
+        val started =
             base(context, entryPoint).copy(
                 status =
                     if (trust.policyAction == WalletTrustPolicyAction.ASK_USER ||
@@ -151,8 +152,92 @@ class Iso18013WalletInteractionProtocolAdapter(
                         verifier = reader,
                     ),
             )
+        // ISO/IEC 18013-5 asks for consent on the requested data elements, so the reader's request is received and
+        // reviewed before the holder is asked anything. An executor that cannot do that keeps the earlier flow.
+        val state =
+            when (val received = disclosureExecutor.receiveRequest(context, started)) {
+                Iso18013RequestReceiveResult.NotSupported -> started
+                is Iso18013RequestReceiveResult.Failed ->
+                    started.copy(
+                        status = WalletInteractionStatus.Failed,
+                        terminal = true,
+                        error = classifiedWalletInteractionError(received.code, received.messageKey, received.arguments),
+                    )
+                is Iso18013RequestReceiveResult.Received -> context.reviewedState(started, trust, received.review)
+            }
         return WalletInteractionSession(context.sessionId, state)
     }
+
+    /**
+     * The state after the reader's request was reviewed, as the OpenID4VP path decides it: a blocked reader or a
+     * request the wallet provider's relying-party policy refuses is stopped and the reader told so; a request that
+     * goes beyond the registration (or whose registration could not be confirmed) under
+     * [com.sphereon.wallet.interaction.WalletOverAskingPolicy.WARN_AND_APPROVE] goes to the trust review, where the
+     * holder confirms it; otherwise the holder reviews what is shared.
+     */
+    private suspend fun WalletInteractionContext.reviewedState(
+        started: WalletInteractionState,
+        initialTrust: com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary,
+        review: Iso18013RequestReview,
+    ): WalletInteractionState {
+        storePrivate(mapOf(Iso18013MdocDisclosureExecutor.DEVICE_REQUEST_RECEIVED_PRIVATE_KEY to "true"))
+        val reader = requireNotNull(started.counterparty)
+        val trust =
+            review.trust
+                ?.let { resolved -> resolved.copy(counterparty = reader, policyAction = trustPolicy.evaluate(resolved).action) }
+                ?: initialTrust
+        val reviewed =
+            started.copy(
+                trust = trust,
+                credentialSelection = review.selection,
+                disclosure = WalletDisclosureSummary(verifier = reader, requestedClaims = review.requestedClaims),
+            )
+        val refusal =
+            when {
+                trust.policyAction == WalletTrustPolicyAction.BLOCK ->
+                    WalletInteractionFailureCodes.ISO18013_READER_BLOCKED to "wallet.interaction.error.mdoc_reader_blocked"
+                review.decision == WalletRegistrationDecision.REJECT_OVER_ASKING ->
+                    WalletInteractionFailureCodes.ISO18013_READER_OVER_ASKING to "wallet.interaction.error.reader_over_asking"
+                review.decision == WalletRegistrationDecision.REJECT_REGISTRATION_REQUIRED ->
+                    WalletInteractionFailureCodes.ISO18013_REGISTRATION_CERTIFICATE_REQUIRED to "wallet.interaction.error.registration_certificate_required"
+                else -> null
+            }
+        if (refusal != null) {
+            val outcome = disclosureExecutor.refuse(this, reviewed)
+            return reviewed.copy(
+                status = WalletInteractionStatus.Failed,
+                terminal = true,
+                error =
+                    classifiedWalletInteractionError(
+                        code = refusal.first,
+                        messageKey = refusal.second,
+                        arguments =
+                            buildMap {
+                                review.selection.overAskingPolicy?.let { put("policy", it.name) }
+                                put("registrationInvalid", review.registrationInvalid.toString())
+                                put(Iso18013MdocDisclosureExecutor.READER_INFORMED_ARGUMENT, (outcome == Iso18013RefusalOutcome.READER_INFORMED).toString())
+                            },
+                    ),
+            )
+        }
+        val status =
+            when {
+                review.decision == WalletRegistrationDecision.WARN_AND_APPROVE ||
+                    trust.policyAction == WalletTrustPolicyAction.ASK_USER ||
+                    trust.policyAction == WalletTrustPolicyAction.FIRST_CONTACT_PROMPT
+                -> WalletInteractionStatus.TrustReview
+                else -> reviewed.shareStatus()
+            }
+        return reviewed.copy(status = status)
+    }
+
+    /** The holder chooses what is shared when the request asks for documents, else only confirms. */
+    private fun WalletInteractionState.shareStatus(): WalletInteractionStatus =
+        if (credentialSelection?.requirements.orEmpty().isEmpty()) {
+            WalletInteractionStatus.DisclosureConsent
+        } else {
+            WalletInteractionStatus.CredentialSelection
+        }
 
     override suspend fun handle(
         context: WalletInteractionContext,
@@ -161,6 +246,8 @@ class Iso18013WalletInteractionProtocolAdapter(
     ): WalletInteractionState =
         when (action.type) {
             WalletInteractionActionType.DECLINE -> {
+                // The holder refused: the reader is told that nothing is shared instead of losing the session silently.
+                disclosureExecutor.refuse(context, sessionState)
                 sessionState.next(WalletInteractionStatus.Cancelled, terminal = true)
             }
 
@@ -169,10 +256,11 @@ class Iso18013WalletInteractionProtocolAdapter(
             -> {
                 if (sessionState.status == WalletInteractionStatus.TrustReview) {
                     sessionState.copy(
-                        status = WalletInteractionStatus.DisclosureConsent,
+                        status = sessionState.shareStatus(),
                         revision = sessionState.revision + 1,
                     )
                 } else {
+                    context.storeSelection(sessionState, action)
                     context.authorizeMdocDisclosure(sessionState)
                 }
             }
@@ -258,6 +346,7 @@ class Iso18013WalletInteractionProtocolAdapter(
             }
 
             is WalletSecurityGateResult.Denied -> {
+                disclosureExecutor.refuse(this, sessionState)
                 sessionState.next(
                     status = WalletInteractionStatus.Failed,
                     terminal = true,
@@ -317,6 +406,23 @@ class Iso18013WalletInteractionProtocolAdapter(
                 )
             }
         }
+
+    /** Keeps the credentials the holder chose for the requested documents; a choice outside the candidates is ignored. */
+    private suspend fun WalletInteractionContext.storeSelection(
+        sessionState: WalletInteractionState,
+        action: WalletInteractionAction,
+    ) {
+        val requirements = sessionState.credentialSelection?.requirements.orEmpty().associateBy { it.id }
+        val chosen =
+            action.selection
+                ?.selectedCredentialIdsByRequirement
+                .orEmpty()
+                .flatMap { (requirementId, ids) -> ids.filter { it in requirements[requirementId]?.candidateCredentialIds.orEmpty() } }
+                .distinct()
+        if (chosen.isNotEmpty()) {
+            storePrivate(mapOf(Iso18013MdocDisclosureExecutor.SELECTED_CREDENTIAL_IDS_PRIVATE_KEY to chosen.joinToString(",")))
+        }
+    }
 
     private suspend fun WalletInteractionContext.storePrivate(values: Map<String, String>) {
         val sanitized = values.filterValues { it.isNotBlank() }

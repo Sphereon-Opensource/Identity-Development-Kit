@@ -65,17 +65,27 @@ class WalletStoreIso18013DocumentProvider(
     private val mobileSecurityObjectCborCodec: MobileSecurityObjectCborCodec,
     private val credentialStatusVerifiers: Set<CredentialStatusVerifier> = emptySet(),
     private val credentialStatusPolicy: CredentialStatusPolicy = CredentialStatusPolicy(requireStatus = true),
-) : DocumentProvider {
+) : DocumentProvider,
+    Iso18013CandidateCredentialSource {
     override suspend fun getDocuments(selectorData: Any?): Set<DocumentWithKeyAlias> {
-        val requestedDocTypes = (selectorData as? Iso18013DocumentSelectorData)?.requestedDocTypes.orEmpty()
+        val selector = selectorData as? Iso18013DocumentSelectorData
+        val requestedDocTypes = selector?.requestedDocTypes.orEmpty()
+        val selected = selector?.selectedCredentialIds.orEmpty()
         val metadata = credentialMetadata(requestedDocTypes)
         val now = Clock.System.now()
 
         return metadata
             .filter { it.isPresentationCandidate() }
+            // Only the credentials the holder chose are shared when a choice was made.
+            .filter { selected.isEmpty() || it.credentialRecordId in selected }
             .mapNotNull { candidate -> candidate.toWalletDocument(now) }
             .toSet()
     }
+
+    override suspend fun candidateCredentialIds(docTypes: Set<String>): Map<String, List<String>> =
+        docTypes.associateWith { docType ->
+            credentialMetadata(setOf(docType)).filter { it.isPresentationCandidate() }.map { it.credentialRecordId }
+        }
 
     private suspend fun credentialMetadata(requestedDocTypes: Set<String>): List<CredentialMetadata> {
         if (requestedDocTypes.isEmpty()) {

@@ -487,6 +487,9 @@ interface DeleteKeyCertificateChainCommand : ServiceCommand<DeleteKeyCertificate
  * @property alias The alias of the existing key
  * @property providerId The KMS provider holding the key; null selects the default provider
  * @property subject The subject distinguished name of the request
+ * @property dnsNames DNS names to request in a subjectAltName extension (PKCS#9 extensionRequest attribute). Each must
+ *   be a fully qualified host name without wildcard, IP address, scheme, port or path (see `X509DnsNames`). Empty
+ *   requests no extension.
  */
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("CreateKeyCertificateSigningRequestArgs", exact = true)
@@ -495,6 +498,7 @@ data class CreateKeyCertificateSigningRequestArgs(
     val alias: String,
     val providerId: String? = null,
     val subject: X509DistinguishedNameElements,
+    val dnsNames: List<String> = emptyList(),
 )
 
 /**

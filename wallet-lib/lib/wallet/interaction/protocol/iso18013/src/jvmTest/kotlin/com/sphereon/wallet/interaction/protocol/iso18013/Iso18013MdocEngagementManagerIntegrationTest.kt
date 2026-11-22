@@ -23,8 +23,34 @@ import com.sphereon.wallet.wscd.testfixtures.TestWscdSupport
 import com.sphereon.di.app.AppGraph
 import com.sphereon.di.context.NoOpSessionContext
 import com.sphereon.di.session.SessionContext
+import com.sphereon.crypto.core.generic.VerifySignatureResult
+import com.sphereon.mdoc.data.device.DataElementIdentifier
+import com.sphereon.mdoc.data.device.DeviceItemsRequest
 import com.sphereon.mdoc.data.device.DeviceRequest
 import com.sphereon.mdoc.data.device.DeviceResponse
+import com.sphereon.mdoc.data.device.DocRequest
+import com.sphereon.mdoc.data.device.DocType
+import com.sphereon.mdoc.data.device.DocumentError
+import com.sphereon.mdoc.data.device.IntentToRetain
+import com.sphereon.mdoc.data.device.NameSpace
+import com.sphereon.mdoc.data.device.toWrpRequestedCredential
+import com.sphereon.mdoc.transfer.MdocReaderAuthenticationEvidence
+import com.sphereon.trust.eudi.wrp.WrpCredentialFormats
+import com.sphereon.wallet.interaction.WalletAccessCertificateEvidence
+import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
+import com.sphereon.wallet.interaction.WalletCounterpartyTrustResolver
+import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
+import com.sphereon.wallet.interaction.WalletOverAskingPolicy
+import com.sphereon.wallet.interaction.WalletRegisteredCredential
+import com.sphereon.wallet.interaction.WalletRegistrationCertificateEvidence
+import com.sphereon.wallet.interaction.WalletRegistrationOutcome
+import com.sphereon.wallet.interaction.WalletRelyingPartyCheckStatus
+import com.sphereon.wallet.interaction.WalletRelyingPartyEvidence
+import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
+import com.sphereon.wallet.interaction.WalletTrustPolicyAction
+import com.sphereon.wallet.interaction.WalletTrustStatus
+import kotlinx.serialization.json.JsonPrimitive
+import kotlin.test.assertTrue
 import com.sphereon.mdoc.engagement.DeviceEngagementCborCodecImpl
 import com.sphereon.mdoc.engagement.EngagementInstance
 import com.sphereon.mdoc.engagement.MdocEngagementFactory
@@ -211,6 +237,205 @@ class Iso18013MdocEngagementManagerIntegrationTest {
             }
         }
 
+    @Test
+    fun warnAndApproveReviewsTheReceivedRequestBeforeTheFullRequestIsAnswered() =
+        runTest {
+            val run = proximityRun(WalletRelyingPartyPolicy.default)
+            try {
+                val started = run.adapter.start(run.context, WalletEntryPoint.rawQr(RDW_WEBSITE_READER_ENGAGEMENT)).state
+
+                assertEquals(WalletInteractionStatus.TrustReview, started.status, "error=${started.error?.code}")
+                assertEquals(listOf("start", "receiveDeviceRequest"), run.calls)
+                val requirement = started.credentialSelection!!.requirements.single()
+                assertEquals(WalletRegistrationOutcome.OUTSIDE_REGISTRATION, requirement.registration?.outcome)
+                assertEquals(listOf(listOf(JsonPrimitive(NAMESPACE), JsonPrimitive("portrait"))), requirement.registration?.excessClaimPaths)
+
+                val selecting = run.adapter.handle(run.context, started, WalletInteractionAction.continueFlow())
+                assertEquals(WalletInteractionStatus.CredentialSelection, selecting.status)
+                val shared = run.adapter.handle(run.context, selecting, WalletInteractionAction.continueFlow())
+
+                assertEquals(WalletInteractionStatus.Completed, shared.status, "error=${shared.error?.code}")
+                assertEquals(setOf("family_name", "portrait"), run.answeredElements())
+                assertTrue(run.sentResponses.single().documentErrors.isNullOrEmpty())
+            } finally {
+                run.manager.close()
+            }
+        }
+
+    @Test
+    fun registeredSubsetPolicyAnswersOnlyTheRegisteredElements() =
+        runTest {
+            val run = proximityRun(WalletRelyingPartyPolicy(overAsking = WalletOverAskingPolicy.DISCLOSE_REGISTERED_SUBSET))
+            try {
+                val started = run.adapter.start(run.context, WalletEntryPoint.rawQr(RDW_WEBSITE_READER_ENGAGEMENT)).state
+
+                assertEquals(WalletInteractionStatus.CredentialSelection, started.status, "error=${started.error?.code}")
+                assertTrue(started.credentialSelection!!.registeredSubsetApplied)
+                val shared = run.adapter.handle(run.context, started, WalletInteractionAction.continueFlow())
+
+                assertEquals(WalletInteractionStatus.Completed, shared.status, "error=${shared.error?.code}")
+                assertEquals(setOf("family_name"), run.answeredElements())
+            } finally {
+                run.manager.close()
+            }
+        }
+
+    @Test
+    fun rejectPolicyTellsTheReaderThatNothingIsShared() =
+        runTest {
+            val run = proximityRun(WalletRelyingPartyPolicy.weBuild)
+            try {
+                val started = run.adapter.start(run.context, WalletEntryPoint.rawQr(RDW_WEBSITE_READER_ENGAGEMENT)).state
+
+                assertEquals(WalletInteractionStatus.Failed, started.status)
+                assertEquals("iso18013.reader_over_asking", started.error?.code)
+                assertEquals("true", started.error?.arguments?.get(Iso18013MdocDisclosureExecutor.READER_INFORMED_ARGUMENT))
+                assertEquals(listOf("start", "receiveDeviceRequest", "sendDeviceResponse"), run.calls)
+                run.assertRefusalSent()
+            } finally {
+                run.manager.close()
+            }
+        }
+
+    @Test
+    fun holderDeclineTellsTheReaderThatNothingIsShared() =
+        runTest {
+            val run = proximityRun(WalletRelyingPartyPolicy.default)
+            try {
+                val started = run.adapter.start(run.context, WalletEntryPoint.rawQr(RDW_WEBSITE_READER_ENGAGEMENT)).state
+                val declined = run.adapter.handle(run.context, started, WalletInteractionAction.decline())
+
+                assertEquals(WalletInteractionStatus.Cancelled, declined.status)
+                assertEquals(listOf("start", "receiveDeviceRequest", "sendDeviceResponse"), run.calls)
+                run.assertRefusalSent()
+            } finally {
+                run.manager.close()
+            }
+        }
+
+    private class ProximityRun(
+        val manager: MdocEngagementManager,
+        val adapter: Iso18013WalletInteractionProtocolAdapter,
+        val context: WalletInteractionContext,
+        val calls: MutableList<String>,
+        val answeredRequests: MutableList<DeviceRequest>,
+        val sentResponses: MutableList<DeviceResponse>,
+    ) {
+        fun answeredElements(): Set<String> =
+            answeredRequests.single().docRequests!!.single().itemsRequest.nameSpaces.values.flatMap { it.keys }.map { it.toString() }.toSet()
+
+        /** ISO/IEC 18013-5 8.3.2.1.2.3: no documents, the requested document named with error code 0. */
+        fun assertRefusalSent() {
+            assertTrue(answeredRequests.isEmpty())
+            val refusal = sentResponses.single()
+            assertTrue(refusal.documents.isNullOrEmpty())
+            assertEquals(0u, refusal.status.value)
+            assertEquals(listOf(mapOf(DocType(MDL) to DocumentError(0))), refusal.documentErrors!!.toList())
+        }
+    }
+
+    private suspend fun proximityRun(policy: WalletRelyingPartyPolicy): ProximityRun {
+        val calls = mutableListOf<String>()
+        val answered = mutableListOf<DeviceRequest>()
+        val sent = mutableListOf<DeviceResponse>()
+        val deviceRequest =
+            DeviceRequest(
+                docRequests =
+                    arrayOf(
+                        DocRequest(
+                            itemsRequest =
+                                DeviceItemsRequest(
+                                    docType = DocType(MDL),
+                                    nameSpaces =
+                                        mapOf(
+                                            NameSpace(NAMESPACE) to
+                                                mapOf(
+                                                    DataElementIdentifier("family_name") to IntentToRetain(false),
+                                                    DataElementIdentifier("portrait") to IntentToRetain(false),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                    ),
+                original = null,
+            )
+        val transfer =
+            mockk<TransferManager>(relaxed = true) {
+                coEvery { receiveDeviceRequest() } coAnswers {
+                    calls += "receiveDeviceRequest"
+                    deviceRequest
+                }
+                coEvery { evaluateReaderAuthentication(any(), any()) } answers {
+                    MdocReaderAuthenticationEvidence(
+                        signature = VerifySignatureResult(error = false, name = "readerAuth", critical = false),
+                        readerCertificateChain = listOf("MIIBreader"),
+                        euWrprc = byteArrayOf(1, 2, 3),
+                        requestedCredential = firstArg<DocRequest>().itemsRequest.toWrpRequestedCredential(),
+                    )
+                }
+                coEvery { createResponse(any(), any()) } coAnswers {
+                    calls += "createResponse"
+                    answered += firstArg<DeviceRequest>()
+                    DeviceResponse(documents = null, original = null)
+                }
+                coEvery { sendDeviceResponse(any()) } coAnswers {
+                    calls += "sendDeviceResponse"
+                    sent += firstArg<DeviceResponse>()
+                    7
+                }
+            }
+        val manager =
+            createMdocManager(
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineName("iso18013-proximity-review-test")),
+                logMessages = mutableListOf(),
+                engagement = mockEngagement(transfer, calls),
+            )
+        val adapter =
+            Iso18013WalletInteractionProtocolAdapter(
+                engagementManager = manager,
+                disclosureExecutor = Iso18013MdocDisclosureExecutor(manager, relyingPartyPolicy = policy),
+            )
+        val context =
+            WalletInteractionContext(
+                sessionId = WalletInteractionSessionId("iso-proximity-${Uuid.random()}"),
+                walletUnitId = "wallet",
+                executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                trustResolver = RegisteredReaderTrustResolver,
+                securityGate = WalletSecurityGate.allow,
+                privateSessionStore = InMemoryWalletInteractionPrivateSessionStore(),
+                sensitiveInputAuthority = Iso18013TestSensitiveInputAuthority,
+            )
+        return ProximityRun(manager, adapter, context, calls, answered, sent)
+    }
+
+    /** A reader whose access certificate the wallet's trust domains admit and that registered only the family name. */
+    private object RegisteredReaderTrustResolver : WalletCounterpartyTrustResolver {
+        override suspend fun resolve(input: WalletCounterpartyTrustRequest): WalletCounterpartyTrustSummary =
+            WalletCounterpartyTrustSummary(
+                counterparty = input.counterparty,
+                status = WalletTrustStatus.TRUSTED,
+                policyAction = WalletTrustPolicyAction.ALLOW,
+                relyingParty =
+                    WalletRelyingPartyEvidence(
+                        accessCertificate = WalletAccessCertificateEvidence(chainTrust = WalletRelyingPartyCheckStatus.PASSED, name = "Reader Org"),
+                        registrationCertificates =
+                            listOf(
+                                WalletRegistrationCertificateEvidence(
+                                    accepted = true,
+                                    registeredCredentials =
+                                        listOf(
+                                            WalletRegisteredCredential(
+                                                format = WrpCredentialFormats.MSO_MDOC,
+                                                doctype = MDL,
+                                                claimPaths = listOf(listOf(JsonPrimitive(NAMESPACE), JsonPrimitive("family_name"))),
+                                            ),
+                                        ),
+                                ),
+                            ),
+                    ),
+            )
+    }
+
     private fun createRealGraphMdocManager(sessionId: String): MdocEngagementManager {
         val app =
             createIso18013MdocIntegrationTestAppGraph(
@@ -393,6 +618,8 @@ class Iso18013MdocEngagementManagerIntegrationTest {
     }
 
     private companion object {
+        private const val MDL = "org.iso.18013.5.1.mDL"
+        private const val NAMESPACE = "org.iso.18013.5.1"
         private const val RDW_WEBSITE_READER_ENGAGEMENT =
             "mdoc://owBjMS4xAYIB2BhYS6QBAiABIVggzzR7n13ilUKBaRhmnAApagKPiqn1qOfEkWQ_TKVq5UYiWCBc6ZWwMkjVLAlVIRLvAkslI04EjJVvUow8EHBY8bSggAKBgwQBoQB4Umh0dHBzOi8vcmVhZGVyLnJkdy5tZG9jLm9ubGluZS9hcGkvMi4wL0FubmV4QS8zNzhjM2U4Yi05ZmZjLTQyMDYtYWI3Yy1jMzY5N2FiOGVjYzU"
     }

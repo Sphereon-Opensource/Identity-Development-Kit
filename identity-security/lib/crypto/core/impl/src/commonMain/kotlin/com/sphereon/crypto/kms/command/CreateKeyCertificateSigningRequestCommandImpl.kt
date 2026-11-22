@@ -25,6 +25,7 @@ import com.sphereon.crypto.core.kms.KeyManagerService
 import com.sphereon.crypto.core.kms.command.CreateKeyCertificateSigningRequestArgs
 import com.sphereon.crypto.core.kms.command.CreateKeyCertificateSigningRequestCommand
 import com.sphereon.crypto.core.kms.command.CreateKeyCertificateSigningRequestResult
+import com.sphereon.crypto.core.x509.X509DnsNames
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ExposeImplBinding
 import dev.zacsweers.metro.Inject
@@ -64,6 +65,8 @@ class CreateKeyCertificateSigningRequestCommandImpl(
         val input = applyDuring(args)
         val kms = kmsProvider()
         if (input.alias.isBlank()) return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "alias is required"))
+        input.dnsNames.firstNotNullOfOrNull { X509DnsNames.problem(it) }?.let { return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = it)) }
+        val attributes = if (input.dnsNames.isEmpty()) emptyList() else listOf(X509DnsNames.extensionRequest(input.dnsNames))
         val providerId = input.providerId?.takeIf { it.isNotBlank() } ?: kms.defaultProviderId()
         val found = kms.getKeyResult(KeyInfo<KeyType>(alias = input.alias, providerId = providerId))
         if (found.isErr) return Err(found.error)
@@ -71,7 +74,7 @@ class CreateKeyCertificateSigningRequestCommandImpl(
             found.value.key as? ManagedKeyInfoType<*>
                 ?: return Err(IdkError.NOT_FOUND_ERROR(message = "The KMS has no key '${input.alias}'"))
         return try {
-            val csr = certificateServiceProvider().generateCSR(subjectKeyInfo = key, distinguishedNameElements = input.subject)
+            val csr = certificateServiceProvider().generateCSR(subjectKeyInfo = key, distinguishedNameElements = input.subject, attributes = attributes)
             Ok(CreateKeyCertificateSigningRequestResult(csr = Base64.Default.encode(csr.der)))
         } catch (cancelled: CancellationException) {
             throw cancelled
