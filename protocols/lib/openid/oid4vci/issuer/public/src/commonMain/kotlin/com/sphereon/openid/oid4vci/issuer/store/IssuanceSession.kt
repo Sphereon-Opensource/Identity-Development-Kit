@@ -99,11 +99,30 @@ data class IssuanceSession(
     /** Server-derived per-configuration selection. Null marks a pre-selection legacy session. */
     @JsExportIgnoreCompat
     val designSelections: Map<String, IssuanceDesignSelection>? = null,
+    /**
+     * Why a credential request ended the offer, set together with [IssuanceSessionStatus.FAILED] when the issuer refused a
+     * credential no later request could get. Null for every other session, and for a failed session whose cause is not known.
+     */
+    val failureCause: IssuanceFailureCause? = null,
 ) {
     init {
         Oid4vciSessionIdentity.requireCanonical("protocolSessionId", sessionId)
         Oid4vciSessionIdentity.requireCanonical("instanceId", instanceId)
     }
+}
+
+/** Why the issuer refused a credential in a way that ends the offer. */
+@JsExportCompat
+@Serializable
+enum class IssuanceFailureCause {
+    /** The offer's own data cannot make the credential, for example a governed profile that cannot express the offered values. */
+    OFFER_CONTENT,
+
+    /**
+     * The issuer's own configuration cannot make or sign the credential, for example a signing suite whose canonicalisation the
+     * credential's JSON-LD contexts do not support. The offered data is not at fault.
+     */
+    ISSUER_CONFIGURATION,
 }
 
 @Serializable

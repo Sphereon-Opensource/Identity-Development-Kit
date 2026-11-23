@@ -42,3 +42,18 @@ suspend fun CredentialIssuanceSessionStore.advanceStatus(
     if (current.status.isFinal() || current.status.ordinal >= status.ordinal) return Ok(null)
     return update(current.copy(status = status)).let { if (it.isErr) Err(it.error) else Ok(it.value) }
 }
+
+/**
+ * Moves the issuance session [sessionId] to [IssuanceSessionStatus.FAILED] with [cause], under the same rules as
+ * [advanceStatus]: a session that already reached a final status keeps it and its cause.
+ *
+ * Returns the stored session when it moved, null when the session does not exist or did not move.
+ */
+suspend fun CredentialIssuanceSessionStore.failWithCause(
+    sessionId: String,
+    cause: IssuanceFailureCause,
+): IdkResult<IssuanceSession?, IdkError> {
+    val current = get(sessionId).let { if (it.isErr) return Err(it.error) else it.value } ?: return Ok(null)
+    if (current.status.isFinal()) return Ok(null)
+    return update(current.copy(status = IssuanceSessionStatus.FAILED, failureCause = cause)).let { if (it.isErr) Err(it.error) else Ok(it.value) }
+}

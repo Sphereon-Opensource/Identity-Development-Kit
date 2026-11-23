@@ -130,6 +130,19 @@ class StandardCredentialProfileRecogniserTest {
     }
 
     @Test
+    fun openBadgeWithTheExtensionsContextAfterTheRequiredContextsIsRecognised() {
+        val extended =
+            document(OB3_CREDENTIAL).with(
+                "@context",
+                """["https://www.w3.org/ns/credentials/v2", "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json", "https://purl.imsglobal.org/spec/ob/v3p0/extensions.json"]""",
+            )
+
+        val recognition = assertIs<CredentialProfileRecognition.Recognised>(recogniser.recognise(extended, CredentialSecuringMechanism.DATA_INTEGRITY))
+
+        assertEquals(ProfileValidationLevel.STRUCTURAL, recognition.profile.validation)
+    }
+
+    @Test
     fun openBadgeWithContextsInTheWrongOrderIsRejected() {
         val reordered =
             document(OB3_CREDENTIAL).with(

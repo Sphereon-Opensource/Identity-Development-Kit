@@ -22,6 +22,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSession
@@ -152,6 +153,25 @@ class GetCredentialOfferStatusServiceCommandImplTest {
             assertTrue(otherInstance.isErr)
             assertEquals(IdkError.NOT_FOUND_ERROR().code, otherInstance.error.code)
             assertTrue(sameInstance.isOk, "the instance the session belongs to is answered: $sameInstance")
+        }
+
+    @Test
+    fun shouldTellAnIssuerConfigurationFailureFromAFailureOfTheOfferedData() =
+        runTest {
+            val expected = mapOf(
+                IssuanceFailureCause.ISSUER_CONFIGURATION to Oid4vciRestErrorCodes.SESSION_ISSUER_CONFIGURATION_ERROR,
+                IssuanceFailureCause.OFFER_CONTENT to Oid4vciRestErrorCodes.SESSION_ISSUANCE_ERROR,
+                null to Oid4vciRestErrorCodes.SESSION_ISSUANCE_ERROR,
+            )
+            for ((cause, code) in expected) {
+                val failed = protocolSession(IssuanceSessionStatus.FAILED).copy(failureCause = cause)
+                val answer = command(StatusTestOfferStore(storedSession()), StatusTestIssuanceStore(Ok(failed)))
+                    .execute(GetCredentialOfferStatusInput(correlationId))
+
+                assertTrue(answer.isOk, "a failed offer is answered: $answer")
+                assertEquals(CredentialOfferSessionStatus.ERROR, answer.value.status)
+                assertEquals(code, answer.value.error?.code, "a failure caused by $cause")
+            }
         }
 
     @Test

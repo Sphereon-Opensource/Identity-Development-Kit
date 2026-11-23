@@ -29,6 +29,7 @@ import com.sphereon.core.events.SessionEventService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vc.common.SessionError
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSession
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSessionStatus
@@ -108,7 +109,7 @@ class GetCredentialOfferStatusServiceCommandImpl(
 
         val error =
             if (currentStatus == CredentialOfferSessionStatus.ERROR) {
-                SessionError(code = "issuance_error", message = "Credential issuance failed")
+                sessionError(session)
             } else {
                 null
             }
@@ -164,6 +165,20 @@ class GetCredentialOfferStatusServiceCommandImpl(
                 category = ErrorCategory.CONFLICT,
             ),
         )
+    }
+
+    /**
+     * The error of a failed offer. A failure the issuer's own configuration caused has a code of its own, so a reader can tell
+     * it from a failure of the offered data. Any other failure, and one whose protocol session is gone, is the general
+     * issuance error.
+     */
+    private suspend fun sessionError(session: CredentialOfferSession): SessionError {
+        val cause = issuanceSessionStore.get(session.issuanceSessionId).getOrElse { null }?.failureCause
+        return if (cause == IssuanceFailureCause.ISSUER_CONFIGURATION) {
+            SessionError(code = Oid4vciRestErrorCodes.SESSION_ISSUER_CONFIGURATION_ERROR, message = "The issuer could not create the credential")
+        } else {
+            SessionError(code = Oid4vciRestErrorCodes.SESSION_ISSUANCE_ERROR, message = "Credential issuance failed")
+        }
     }
 
     private suspend fun buildIssuanceData(session: CredentialOfferSession): IssuanceData? {

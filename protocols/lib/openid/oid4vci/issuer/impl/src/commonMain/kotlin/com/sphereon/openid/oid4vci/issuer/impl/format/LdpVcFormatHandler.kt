@@ -44,6 +44,7 @@ import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerCredentialSigner
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerDataIntegrityProofSigningRequest
 import com.sphereon.openid.oid4vci.issuer.impl.signing.IssuerSigningKey
 import com.sphereon.openid.oid4vci.issuer.format.SigningKeyMode
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import com.sphereon.statuslist.StatusListSpec
 import com.sphereon.statuslist.spi.CredentialStatusEnricher
 import com.sphereon.statuslist.spi.StatusClaimMergeTarget
@@ -293,10 +294,12 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
                     credentialWithStatus
                 }
             if (requiresRdfCanonicalization(cryptosuite)) {
-                val undefined = termsWithoutAbsoluteIri(jsonLdProcessor, signable).getOrElse { return Err(it) }
+                // The issuer's own document loader resolves the contexts, so a credential it cannot expand never signs.
+                val undefined = termsWithoutAbsoluteIri(jsonLdProcessor, signable)
+                    .getOrElse { return Err(it.endingOffer(IssuanceFailureCause.ISSUER_CONFIGURATION)) }
                 if (undefined.isNotEmpty()) {
                     return Err(
-                        invalidConfiguration(
+                        configurationFault(
                             "the $cryptosuite cryptosuite canonicalises the credential as RDF, but its @context defines no IRI for " +
                                 "${undefined.joinToString()}; add a context that defines them or use a JCS cryptosuite such as eddsa-jcs-2022",
                         ),
@@ -366,7 +369,7 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
         val extended = JsonArray(contexts + JsonPrimitive(WellKnownContexts.VC_DATA_INTEGRITY_V2))
         if (!definesDataIntegrityProofTerms(jsonLdProcessor, extended, cryptosuite).getOrElse { return Err(it) }) {
             return Err(
-                invalidConfiguration(
+                configurationFault(
                     "the $cryptosuite cryptosuite canonicalises the proof as RDF, but the credential @context does not define the " +
                         "Data Integrity proof terms and conflicts with ${WellKnownContexts.VC_DATA_INTEGRITY_V2}",
                 ),
@@ -702,6 +705,13 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
 
         fun invalidConfiguration(message: String): IdkError =
             IdkError.fromString(code = "invalid_ldp_vc_configuration", message = message)
+
+        /**
+         * A refusal that follows from the issuer's own configuration of the credential, its contexts and its signing suite.
+         * The offered data is not at fault and no later request of the offer can succeed, so it ends the offer.
+         */
+        fun configurationFault(message: String): IdkError =
+            invalidConfiguration(message).endingOffer(IssuanceFailureCause.ISSUER_CONFIGURATION)
 
         fun invalidPrepared(message: String): IdkError = invalidPreparedCredential(message)
 

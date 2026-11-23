@@ -1,6 +1,6 @@
 {
   "_comment": "Pinned bundle of canonical JSON-LD @context documents shipped with IDK. Generator (DefaultBuiltInContextRegistry) reads this manifest at build time and emits a Kotlin Map<iri, jsonContent>. Hashes are SHA-256 over the exact file bytes in this directory; regenerate after any update via 'sha256sum *.jsonld' in this directory.",
-  "_generatedAt": "2026-11-05",
+  "_generatedAt": "2026-11-23",
   "entries": [
     {
       "iri": "https://www.w3.org/2018/credentials/v1",
@@ -64,6 +64,15 @@
       "license": "1EdTech Specification Document License (https://www.1edtech.org/standards/specification-license): unmodified copy distributed with an implementing product, copyright 1EdTech Consortium, attribution kept; not covered by this project's Apache 2.0 licence",
       "fetchedAt": "2026-11-04",
       "description": "1EdTech Open Badges 3.0.3 context (upstream Last-Modified 2026-06-29, revision with endorsementJwt); second @context entry after VCDM 2.0"
+    },
+    {
+      "iri": "https://purl.imsglobal.org/spec/ob/v3p0/extensions.json",
+      "file": "openbadges-3.0-extensions.jsonld",
+      "sha256": "1c4f705af92007783c589eb1f1b221ecc24ac588a83e0212faf1728c69b61487",
+      "source": "https://purl.imsglobal.org/spec/ob/v3p0/extensions.json (served with CRLF line endings, 419 bytes, sha256 87c06c81bc2317663bf288d740d94fddd2818c4342b186270ff6371dfaa63f93, upstream Last-Modified 2022-09-08); stored with LF line endings, otherwise byte for byte",
+      "license": "1EdTech Specification Document License (https://www.1edtech.org/standards/specification-license): unmodified copy distributed with an implementing product, copyright 1EdTech Consortium, attribution kept; not covered by this project's Apache 2.0 licence",
+      "fetchedAt": "2026-11-23",
+      "description": "1EdTech Open Badges 3.0 extensions context: defines the credentialSchema type 1EdTechJsonSchemaValidator2019, 1EdTechRevocationList and 1EdTechCredentialRefresh, which the OB 3.0.3 context does not; listed after the OB 3.0.3 context by a credential that uses them"
     },
     {
       "iri": "http://data.europa.eu/snb/model/context/edc-ap",

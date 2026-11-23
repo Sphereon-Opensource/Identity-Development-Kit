@@ -21,6 +21,7 @@ import com.sphereon.jsonld.WellKnownContexts
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -100,9 +101,24 @@ class BuiltInContextLinkedDataDocumentLoaderTest {
                 "https://w3id.org/security/data-integrity/v2",
                 "https://vocabulary.uncefact.org/untp/",
                 "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json",
+                "https://purl.imsglobal.org/spec/ob/v3p0/extensions.json",
                 "http://data.europa.eu/snb/model/context/edc-ap",
             )
         assertEquals(expected, default.listIris())
+    }
+
+    @Test
+    fun defaultRegistryDefinesTheOpenBadgesExtensionTypes() {
+        val default = DefaultBuiltInContextRegistry()
+        val terms = assertNotNull(default.get("https://purl.imsglobal.org/spec/ob/v3p0/extensions.json"))["@context"] as JsonObject
+        assertEquals(
+            JsonPrimitive("https://purl.imsglobal.org/spec/vccs/v1p0/context.json#1EdTechJsonSchemaValidator2019"),
+            terms["1EdTechJsonSchemaValidator2019"],
+        )
+        assertTrue("1EdTechRevocationList" in terms && "1EdTechCredentialRefresh" in terms)
+        // The OB 3.0.3 context itself does not define them; a credential that uses them lists the extensions context too.
+        val ob = assertNotNull(default.get("https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"))["@context"] as JsonObject
+        assertTrue("1EdTechJsonSchemaValidator2019" !in ob)
     }
 
     @Test

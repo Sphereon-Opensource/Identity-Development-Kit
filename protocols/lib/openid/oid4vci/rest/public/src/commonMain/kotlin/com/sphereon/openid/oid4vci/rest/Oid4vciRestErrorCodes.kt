@@ -38,6 +38,15 @@ object Oid4vciRestErrorCodes {
     /** The session exists, but the protocol session that decides its outcome is gone and no terminal status was stored. */
     const val OFFER_OUTCOME_UNKNOWN: String = "OID4VCI_OFFER_OUTCOME_UNKNOWN"
 
+    /** `error.code` of an offer status in `error`: issuing the credential failed. */
+    const val SESSION_ISSUANCE_ERROR: String = "issuance_error"
+
+    /**
+     * `error.code` of an offer status in `error` when the issuer's own configuration could not create or sign the credential,
+     * for example a signing suite the credential's contexts do not support. The offered data was not at fault.
+     */
+    const val SESSION_ISSUER_CONFIGURATION_ERROR: String = "issuer_configuration_error"
+
     /**
      * Codes the issuer also returns after it has written. Do not use them to decide that nothing exists: read
      * [com.sphereon.openid.oid4vci.issuer.command.nothingWritten] on the error instead.

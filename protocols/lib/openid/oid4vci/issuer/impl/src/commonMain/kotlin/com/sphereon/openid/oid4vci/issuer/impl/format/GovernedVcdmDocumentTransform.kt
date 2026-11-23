@@ -25,6 +25,7 @@ import com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformCont
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.issuer.format.PreparedGovernedCredentialTransformer
 import com.sphereon.openid.oid4vci.issuer.impl.command.INVALID_CREDENTIAL_CONFIGURATION
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.Instant
@@ -116,21 +117,31 @@ internal suspend fun applyGovernedVcdmTransform(
  */
 private val FINAL_TRANSFORM_REFUSALS = setOf(ErrorCategory.VALIDATION, ErrorCategory.UNPROCESSABLE_ENTITY)
 
-/** Meta key on a credential request refusal that no repeat of the request can overcome, because it follows from the offer's own data. */
+/**
+ * Meta key on a credential request refusal that no repeat of the request can overcome, because it follows from the offer's own
+ * data or from the issuer's own configuration.
+ */
 internal const val ENDS_OFFER_META: String = "oid4vci.issuance.ends_offer"
+
+/** Meta key with the [IssuanceFailureCause] of a refusal that ends the offer; see [ENDS_OFFER_META]. */
+internal const val ENDS_OFFER_CAUSE_META: String = "oid4vci.issuance.ends_offer.cause"
 
 /** Whether this refusal ends the offer it was made for; see [ENDS_OFFER_META]. */
 internal val IdkError.endsOffer: Boolean
     get() = meta[ENDS_OFFER_META] == true
 
-internal fun IdkError.endingOffer(): IdkError =
+/** Why this refusal ends the offer, or null when it does not end it. A refusal marked without a cause is the offer's content. */
+internal val IdkError.offerEndingCause: IssuanceFailureCause?
+    get() = if (!endsOffer) null else IssuanceFailureCause.entries.firstOrNull { it.name == meta[ENDS_OFFER_CAUSE_META] } ?: IssuanceFailureCause.OFFER_CONTENT
+
+internal fun IdkError.endingOffer(cause: IssuanceFailureCause = IssuanceFailureCause.OFFER_CONTENT): IdkError =
     IdkError(
         code = code,
         message = message,
         severity = severity,
         category = category,
         causes = causes,
-        meta = meta + (ENDS_OFFER_META to true),
+        meta = meta + (ENDS_OFFER_META to true) + (ENDS_OFFER_CAUSE_META to cause.name),
         exception = exception,
         source = source,
     )

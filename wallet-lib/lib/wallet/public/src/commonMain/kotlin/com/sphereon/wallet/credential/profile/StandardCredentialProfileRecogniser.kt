@@ -92,10 +92,12 @@ class StandardCredentialProfileRecogniser : CredentialProfileRecogniser {
     ): CredentialProfileRecognition {
         fun reject(rule: String, reason: String) = CredentialProfileRecognition.Rejected(OB3_ID, OB3_VERSION, rule, reason)
 
-        if (!hasExactContexts(document, OB3_CONTEXTS)) {
+        // OB 3.0.3 fixes the first two @context entries; further contexts, such as the OB extensions context that defines the
+        // 1EdTech credentialSchema type, may follow.
+        if (!hasLeadingContexts(document, OB3_CONTEXTS)) {
             return reject(
                 OB3_RULE_CONTEXT,
-                "Open Badges 3.0.3 credentials must declare @context exactly as ${OB3_CONTEXTS.joinToString(", ")} in that order",
+                "Open Badges 3.0.3 credentials must declare @context starting with ${OB3_CONTEXTS.joinToString(", ")} in that order",
             )
         }
         val subject = document["credentialSubject"] as? JsonObject
@@ -197,6 +199,17 @@ class StandardCredentialProfileRecogniser : CredentialProfileRecogniser {
     ): Boolean {
         val contexts = document["@context"] as? JsonArray ?: return false
         if (contexts.size != expected.size) return false
+        return contexts.zip(expected).all { (actual, wanted) ->
+            actual is JsonPrimitive && actual.isString && actual.content == wanted
+        }
+    }
+
+    private fun hasLeadingContexts(
+        document: JsonObject,
+        expected: List<String>,
+    ): Boolean {
+        val contexts = document["@context"] as? JsonArray ?: return false
+        if (contexts.size < expected.size) return false
         return contexts.zip(expected).all { (actual, wanted) ->
             actual is JsonPrimitive && actual.isString && actual.content == wanted
         }

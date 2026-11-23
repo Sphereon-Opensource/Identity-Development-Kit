@@ -64,7 +64,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -1526,6 +1530,11 @@ class LdpVcFormatHandlerTest {
         }
         assertFalse(message.contains("did:example"), "absolute identifiers are not reported: $message")
         assertEquals(0, command.calls, "nothing is signed")
+        assertEquals(
+            IssuanceFailureCause.ISSUER_CONFIGURATION,
+            result.error.offerEndingCause,
+            "no later request of the offer can sign it, and the offered data is not at fault",
+        )
 
         // The same raw credential signs with a JCS suite, which canonicalises the JSON itself.
         val jcs = RecordingAddProofCommand()
@@ -1552,6 +1561,68 @@ class LdpVcFormatHandlerTest {
             command.lastInput!!.unsecuredDocument["@context"]!!.jsonArray.map { it.jsonPrimitive.content },
         )
     }
+
+    /**
+     * Open Badges 3.0 names its JSON Schema `credentialSchema` type `1EdTechJsonSchemaValidator2019`. The OB 3.0.3 context does not
+     * define it: the published OB extensions context does. With both contexts every term has an IRI and the badge signs under an
+     * RDF-canonicalisation suite; without the extensions context the issuer refuses and names the type.
+     */
+    @Test
+    fun rdfCanonicalisationSignsAnOpenBadgeWithItsJsonSchemaValidatorUnderTheExtensionsContext() = runTest {
+        val command = RecordingAddProofCommand()
+        val contexts = listOf(VcdmProfiles.V2_0_CONTEXT, OB3_CONTEXT, OB3_EXTENSIONS_CONTEXT)
+        val result = VcFormatHandler(command, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.VC.value),
+            openBadgeContext(contexts),
+        )
+
+        assertTrue(result.isOk, "every Open Badges term has an IRI: ${if (result.isErr) result.error else ""}")
+        val signed = command.lastInput!!
+        assertEquals("eddsa-rdfc-2022", signed.proofs.single().cryptosuite)
+        assertEquals(contexts, signed.unsecuredDocument["@context"]!!.jsonArray.map { it.jsonPrimitive.content })
+        val schema = signed.unsecuredDocument["credentialSchema"]!!.jsonArray.single().jsonObject
+        assertEquals("1EdTechJsonSchemaValidator2019", schema["type"]!!.jsonPrimitive.content, "the credential keeps its credentialSchema")
+
+        val withoutExtensions = RecordingAddProofCommand()
+        val refused = VcFormatHandler(withoutExtensions, testLoader).issueCredential(
+            CredentialRequest(format = CredentialFormat.VC.value),
+            openBadgeContext(listOf(VcdmProfiles.V2_0_CONTEXT, OB3_CONTEXT)),
+        )
+        assertTrue(refused.isErr, "the OB 3.0.3 context alone does not define the validator type")
+        assertTrue(refused.error.message.defaultMessage.contains("type '1EdTechJsonSchemaValidator2019'"), refused.error.message.defaultMessage)
+        assertEquals(0, withoutExtensions.calls, "nothing is signed")
+    }
+
+    private fun openBadgeContext(contexts: List<String>): IssuanceContext =
+        contextWithDefinition(CredentialDefinition(context = contexts, type = listOf("VerifiableCredential", "OpenBadgeCredential")))
+            .copy(
+                attributes = emptyMap(),
+                credentialSubjects = listOf(
+                    buildJsonObject {
+                        put("id", "did:example:holder")
+                        putJsonArray("type") { add(JsonPrimitive("AchievementSubject")) }
+                        putJsonObject("achievement") {
+                            put("id", "https://issuer.example/achievements/1")
+                            putJsonArray("type") { add(JsonPrimitive("Achievement")) }
+                            put("name", "Example achievement")
+                            put("description", "Completed the example course")
+                            putJsonObject("criteria") { put("narrative", "Pass the final assessment") }
+                        }
+                    },
+                ),
+                vcdmProperties = buildJsonObject {
+                    put("name", "Example badge")
+                    putJsonArray("credentialSchema") {
+                        add(
+                            buildJsonObject {
+                                put("id", "https://purl.imsglobal.org/spec/ob/v3p0/schema/json/ob_v3p0_achievementcredential_schema.json")
+                                put("type", "1EdTechJsonSchemaValidator2019")
+                            },
+                        )
+                    }
+                },
+                dataIntegrityCryptosuite = "eddsa-rdfc-2022",
+            )
 
     /**
      * The VCDM 1.1 base context defines `proof` but not `DataIntegrityProof` or `cryptosuite`. An RDF-canonicalisation
@@ -1801,6 +1872,9 @@ private class RecordingStatusEnricher(
         return Ok(Unit)
     }
 }
+
+private const val OB3_CONTEXT = "https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json"
+private const val OB3_EXTENSIONS_CONTEXT = "https://purl.imsglobal.org/spec/ob/v3p0/extensions.json"
 
 /**
  * The extension context of the prepared-credential tests, with terms that alias server-controlled

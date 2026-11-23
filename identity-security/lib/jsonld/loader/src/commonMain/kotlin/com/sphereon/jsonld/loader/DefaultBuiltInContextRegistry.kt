@@ -42,7 +42,7 @@ import kotlinx.serialization.json.JsonObject
  *
  * Construct directly for tests; for the AppScope DI binding use
  * [DefaultBuiltInContextRegistry], which exposes the W3C VCDM 2.0, W3C VC
- * Data Integrity v1/v2, UN/CEFACT UNTP 0.7.0, Open Badges 3.0.3 and Europass EDC bundles.
+ * Data Integrity v1/v2, UN/CEFACT UNTP 0.7.0, Open Badges 3.0.3 (with its extensions) and Europass EDC bundles.
  */
 class MapBackedBuiltInContextRegistry(
     private val entries: Map<String, JsonObject>,
@@ -83,6 +83,9 @@ interface ContributedJsonLdContextMultibindDeclarations {
  *   (shared `@context` across DPP, DCC, DTE, DFR, DIA)
  * - `https://purl.imsglobal.org/spec/ob/v3p0/context-3.0.3.json` - 1EdTech
  *   Open Badges 3.0.3
+ * - `https://purl.imsglobal.org/spec/ob/v3p0/extensions.json` - 1EdTech
+ *   Open Badges 3.0 extensions (`1EdTechJsonSchemaValidator2019`,
+ *   `1EdTechRevocationList`, `1EdTechCredentialRefresh`)
  * - `http://data.europa.eu/snb/model/context/edc-ap` - European Learning
  *   Model Europass Digital Credential application profile
  *

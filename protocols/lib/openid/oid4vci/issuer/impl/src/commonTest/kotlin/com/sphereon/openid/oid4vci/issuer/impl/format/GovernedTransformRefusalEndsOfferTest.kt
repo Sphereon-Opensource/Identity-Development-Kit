@@ -11,6 +11,7 @@ import com.sphereon.openid.oid4vci.common.model.CredentialDefinition
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
 import com.sphereon.openid.oid4vci.issuer.impl.command.failOfferEndedBy
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
 import kotlinx.coroutines.test.runTest
@@ -55,6 +56,28 @@ class GovernedTransformRefusalEndsOfferTest {
             val store = MapSessionStore(offerSession(IssuanceSessionStatus.CREDENTIAL_REQUESTED))
             failOfferEndedBy(store, "offer-session", transform(Err(refusalOf(ErrorCategory.VALIDATION))).error)
             assertEquals(IssuanceSessionStatus.FAILED, store.sessions.getValue("offer-session").status)
+            assertEquals(IssuanceFailureCause.OFFER_CONTENT, store.sessions.getValue("offer-session").failureCause, "the offered data is at fault")
+        }
+
+    @Test
+    fun aRefusalOfTheIssuersOwnConfigurationEndsTheOfferAsAConfigurationFailure() =
+        runTest {
+            val marked = MapSessionStore(offerSession(IssuanceSessionStatus.CREDENTIAL_REQUESTED))
+            failOfferEndedBy(marked, "offer-session", refusalOf(ErrorCategory.VALIDATION).endingOffer(IssuanceFailureCause.ISSUER_CONFIGURATION))
+            assertEquals(IssuanceSessionStatus.FAILED, marked.sessions.getValue("offer-session").status)
+            assertEquals(IssuanceFailureCause.ISSUER_CONFIGURATION, marked.sessions.getValue("offer-session").failureCause)
+
+            // A signing configuration refusal ends the offer wherever it was raised.
+            for (code in listOf("invalid_ldp_vc_signing", "invalid_signing_verification_method")) {
+                val signing = MapSessionStore(offerSession(IssuanceSessionStatus.CREDENTIAL_REQUESTED))
+                failOfferEndedBy(signing, "offer-session", IdkError.fromString(code = code, message = "an explicit Data Integrity cryptosuite is required"))
+                assertEquals(IssuanceFailureCause.ISSUER_CONFIGURATION, signing.sessions.getValue("offer-session").failureCause, code)
+            }
+
+            // A failed session keeps the cause it failed with.
+            failOfferEndedBy(marked, "offer-session", transform(Err(refusalOf(ErrorCategory.VALIDATION))).error)
+            assertEquals(IssuanceFailureCause.ISSUER_CONFIGURATION, marked.sessions.getValue("offer-session").failureCause)
+            assertEquals(1, marked.updates)
         }
 
     @Test
