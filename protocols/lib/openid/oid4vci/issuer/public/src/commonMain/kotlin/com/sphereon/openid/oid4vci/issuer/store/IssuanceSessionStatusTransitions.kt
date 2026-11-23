@@ -23,7 +23,9 @@ import com.sphereon.core.api.error.IdkError
 
 /**
  * Whether [status] ends the issuance: a credential was issued or deferred, the session completed, expired or failed.
- * A final status is never replaced by a status transition outside the credential request itself.
+ * A final status is never replaced by a status transition outside the credential request itself, with two exceptions:
+ * the wallet's notification about an issued or deferred session completes it on `credential_accepted`
+ * ([completeReceivedCredential]) and fails it on `credential_failure` ([failReceivedCredential]).
  */
 fun IssuanceSessionStatus.isFinal(): Boolean = ordinal >= IssuanceSessionStatus.CREDENTIAL_ISSUED.ordinal
 
@@ -41,6 +43,39 @@ suspend fun CredentialIssuanceSessionStore.advanceStatus(
     val current = get(sessionId).let { if (it.isErr) return Err(it.error) else it.value } ?: return Ok(null)
     if (current.status.isFinal() || current.status.ordinal >= status.ordinal) return Ok(null)
     return update(current.copy(status = status)).let { if (it.isErr) Err(it.error) else Ok(it.value) }
+}
+
+/**
+ * Moves the issuance session [sessionId] from [IssuanceSessionStatus.CREDENTIAL_ISSUED] or
+ * [IssuanceSessionStatus.DEFERRED] to [IssuanceSessionStatus.FAILED] with
+ * [IssuanceFailureCause.WALLET_REPORTED_FAILURE], when the wallet reported with a `credential_failure` notification that
+ * it did not store the credential it received. This is the one transition out of a final status: the issuer sent the
+ * credential, but the issuance did not succeed. A session in any other status keeps it.
+ *
+ * Returns the stored session when it moved, null when the session does not exist or did not move.
+ */
+suspend fun CredentialIssuanceSessionStore.failReceivedCredential(
+    sessionId: String,
+): IdkResult<IssuanceSession?, IdkError> {
+    val current = get(sessionId).let { if (it.isErr) return Err(it.error) else it.value } ?: return Ok(null)
+    if (current.status != IssuanceSessionStatus.CREDENTIAL_ISSUED && current.status != IssuanceSessionStatus.DEFERRED) return Ok(null)
+    return update(current.copy(status = IssuanceSessionStatus.FAILED, failureCause = IssuanceFailureCause.WALLET_REPORTED_FAILURE))
+        .let { if (it.isErr) Err(it.error) else Ok(it.value) }
+}
+
+/**
+ * Moves the issuance session [sessionId] from [IssuanceSessionStatus.CREDENTIAL_ISSUED] or
+ * [IssuanceSessionStatus.DEFERRED] to [IssuanceSessionStatus.COMPLETED], when the wallet reported with a
+ * `credential_accepted` notification that it stored the credential. A session in any other status keeps it.
+ *
+ * Returns the stored session when it moved, null when the session does not exist or did not move.
+ */
+suspend fun CredentialIssuanceSessionStore.completeReceivedCredential(
+    sessionId: String,
+): IdkResult<IssuanceSession?, IdkError> {
+    val current = get(sessionId).let { if (it.isErr) return Err(it.error) else it.value } ?: return Ok(null)
+    if (current.status != IssuanceSessionStatus.CREDENTIAL_ISSUED && current.status != IssuanceSessionStatus.DEFERRED) return Ok(null)
+    return update(current.copy(status = IssuanceSessionStatus.COMPLETED)).let { if (it.isErr) Err(it.error) else Ok(it.value) }
 }
 
 /**

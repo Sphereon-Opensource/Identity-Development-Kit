@@ -398,7 +398,36 @@ data class IssuanceData(
      */
     @SerialName("credential_identifiers")
     val credentialIdentifiers: List<String>? = null,
+    /** Unix timestamp in milliseconds at which the issuer sent the credential; null for a session issued before it was recorded. */
+    @SerialName("issued_at")
+    val issuedAt: Long? = null,
+    /** What the wallet reported after receiving the credential; null for a session issued before it was recorded. */
+    @SerialName("wallet_confirmation")
+    val walletConfirmation: WalletConfirmation? = null,
 )
+
+/**
+ * What the wallet reported after it received the credential, through the OID4VCI notification endpoint (OID4VCI 1.0
+ * Section 11). A wallet that did not store the credential reports `credential_failure`, which ends the session with
+ * [CredentialOfferSessionStatus.ERROR] instead.
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("WalletConfirmation", exact = true)
+@JsExportCompat
+@Serializable
+enum class WalletConfirmation {
+    /** The issuer gave the wallet a `notification_id` and has not received its notification yet. */
+    @SerialName("awaiting")
+    AWAITING,
+
+    /** The wallet reported `credential_accepted`. */
+    @SerialName("confirmed")
+    CONFIRMED,
+
+    /** The issuer did not ask the wallet for a notification, so none follows. */
+    @SerialName("not_requested")
+    NOT_REQUESTED,
+}
 
 /**
  * Callback payload POSTed to the webhook URL on status changes.

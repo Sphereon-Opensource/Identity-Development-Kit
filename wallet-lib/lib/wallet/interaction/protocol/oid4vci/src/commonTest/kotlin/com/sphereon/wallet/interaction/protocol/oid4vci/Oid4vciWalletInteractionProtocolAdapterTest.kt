@@ -1362,6 +1362,44 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun aCredentialTheWalletCannotStoreIsReportedToTheIssuerAsCredentialFailure() =
+        runTest {
+            val holder = RecordingOid4vciHolderService()
+            val adapter =
+                Oid4vciWalletInteractionProtocolAdapter(
+                    holder = holder,
+                    issuanceExecutor =
+                        Oid4vciHolderIssuanceExecutor(
+                            holder = holder,
+                            credentialRequestProofProvider = HolderServiceOid4vciCredentialRequestProofProvider(holder),
+                            optionsProvider = StaticIssuanceOptionsProvider(),
+                            credentialReceiver = RefusingCredentialResponseReceiver(),
+                            nestedPresentationExecutor = WalletNestedPresentationExecutor.notConfigured,
+                            credentialStore = RecordingWalletCredentialStore(existingRecord = null),
+                            issuanceSessionStore = RecordingWalletIssuanceSessionStore(refreshToken = null),
+                            refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
+                            keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
+                            tokenEndpointProofsProvider = RecordingDeferredDpopProofsProvider(),
+                        ),
+                )
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("s1"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                    privateSessionStore = RecordingPrivateSessionStore(),
+                )
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+            val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+            assertEquals(WalletInteractionStatus.Failed, next.status)
+            assertEquals(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED, next.error?.code)
+            assertEquals(CredentialNotificationEvent.CREDENTIAL_FAILURE, holder.notificationEvent)
+            assertEquals("credential_receive_failed", holder.notificationEventDescription)
+        }
+
+    @Test
     fun wrongTransactionCodeReturnsToTheCodeStepAndTheRetryIssues() =
         runTest {
             val holder = RecordingOid4vciHolderService(offer = txCodeOffer(), tokenEndpointErrors = mutableListOf("invalid_grant", "invalid_grant"))
@@ -3661,6 +3699,17 @@ private class RecordingDeferredDpopProofsProvider : Oid4vciTokenEndpointProofsPr
 
 private const val RECORDED_CREDENTIAL_RESPONSE_BODY = "{\"credentials\":[{\"credential\":\"credential-secret\"}]}"
 
+/** A receiver that refuses every credential, as the store receiver does when a proof does not verify. */
+private class RefusingCredentialResponseReceiver : Oid4vciCredentialResponseReceiver {
+    override suspend fun receiveCredentialResponse(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        credentialResponse: CredentialResponse,
+        credentialResponseText: String?,
+    ): List<WalletCredentialPreview> = error("the issued credential did not verify")
+}
+
 private class RecordingCredentialResponseReceiver : Oid4vciCredentialResponseReceiver {
     var receivedCredentialValue: String? = null
     var receivedCredentialResponseText: String? = null
@@ -3778,6 +3827,7 @@ private class RecordingOid4vciHolderService(
     val deferredDpopProofJwtHistory = mutableListOf<String?>()
     val deferredAccessTokenHistory = mutableListOf<String>()
     var notificationEvent: CredentialNotificationEvent? = null
+    var notificationEventDescription: String? = null
     val notificationDpopProofJwtHistory = mutableListOf<String?>()
     var lastInitiateIaeArgs: InitiateIaeArgs? = null
     var lastFollowUpIaeArgs: FollowUpIaeArgs? = null
@@ -4042,6 +4092,7 @@ private class RecordingOid4vciHolderService(
         eventDescription: String?,
     ): IdkResult<Unit, IdkError> {
         notificationEvent = event
+        notificationEventDescription = eventDescription
         notificationDpopProofJwtHistory += dpopProofJwt
         if (notificationEndpointDpopNonceChallenge != null && notificationDpopProofJwtHistory.size == 1) {
             return Err(

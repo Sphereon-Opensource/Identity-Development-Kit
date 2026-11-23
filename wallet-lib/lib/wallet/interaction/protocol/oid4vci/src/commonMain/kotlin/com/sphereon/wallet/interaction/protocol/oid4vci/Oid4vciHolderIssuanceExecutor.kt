@@ -3005,6 +3005,9 @@ class Oid4vciHolderIssuanceExecutor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
+                // The wallet stored nothing: tell the issuer, so its issuance does not stay reported as issued
+                // (OID4VCI 1.0 Section 11). Best effort; the receive failure is the outcome either way.
+                notifyReceiveFailure(context, state)
                 return failed(
                     code = WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED,
                     messageKey = "wallet.interaction.error.oid4vci_credential_receiver_failed",
@@ -3017,6 +3020,32 @@ class Oid4vciHolderIssuanceExecutor(
                 )
             }
         return Oid4vciIssuanceExecutionResult.Received(credentialPreview = previews)
+    }
+
+    /**
+     * Sends `credential_failure` with the description [CREDENTIAL_RECEIVE_FAILED_DESCRIPTION] when the issuer offered a
+     * notification endpoint for the received credential. A notification that cannot be sent is recorded in the
+     * diagnostics and changes nothing else.
+     */
+    private suspend fun notifyReceiveFailure(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+    ) {
+        val result =
+            try {
+                notifyIssuer(context, state, CredentialNotificationEvent.CREDENTIAL_FAILURE, eventDescription = CREDENTIAL_RECEIVE_FAILED_DESCRIPTION)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notificationFailed("notification_exception")
+            }
+        if (result is Oid4vciIssuerNotificationResult.Failed) {
+            context.diagnostics.warn(
+                event = "oid4vci.credential_failure_notification.failed",
+                sessionId = context.sessionId,
+                details = mapOf("code" to result.code, "providerErrorCode" to (result.arguments["providerErrorCode"] ?: "")),
+            )
+        }
     }
 
     private suspend fun notifyIssuer(
@@ -3107,6 +3136,9 @@ class Oid4vciHolderIssuanceExecutor(
         const val OAUTH_INVALID_GRANT = "invalid_grant"
         const val OID4VCI_INVALID_NONCE = "invalid_nonce"
         const val OAUTH_INVALID_TOKEN = "invalid_token"
+
+        /** The `event_description` of the `credential_failure` a wallet sends when it could not store a credential. */
+        const val CREDENTIAL_RECEIVE_FAILED_DESCRIPTION = "credential_receive_failed"
     }
 
     private fun failed(

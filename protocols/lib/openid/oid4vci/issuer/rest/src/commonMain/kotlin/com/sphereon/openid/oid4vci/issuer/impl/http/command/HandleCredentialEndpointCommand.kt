@@ -199,7 +199,7 @@ class HandleCredentialEndpointCommandImpl(
         val isPending = response.transactionId != null && response.credentials == null
         if (isPending) {
             val pendingJson = protocolJson.encodeToString(response)
-            log.info("Credential response (deferred): $pendingJson")
+            log.info("Credential response deferred: ${responseSummary(credentialRequest, pendingJson)}")
             return Ok(
                 GenericHttpResponse(
                     statusCode = 202,
@@ -230,9 +230,25 @@ class HandleCredentialEndpointCommandImpl(
 
             is MaybeEncryptedCredentialResponse.Plain -> {
                 val responseJson = protocolJson.encodeToString(maybeEncrypted.response)
-                log.info("Credential response: $responseJson")
+                log.info(
+                    "Credential response: ${responseSummary(credentialRequest, responseJson)}, " +
+                        "credentials=${maybeEncrypted.response.credentials?.size ?: 0}",
+                )
                 Ok(jsonResponse(200, responseJson))
             }
         }
+    }
+
+    /**
+     * What the log may say about a credential response: the requested configuration, its format and the body size.
+     * The body carries the holder's credential and the deferral's transaction id, so it is never logged.
+     */
+    private fun responseSummary(
+        credentialRequest: CredentialRequest,
+        body: String,
+    ): String {
+        val configurationId = credentialRequest.credentialConfigurationId
+        val format = configurationId?.let { configProvider.credentialConfigurations[it]?.format } ?: credentialRequest.format
+        return "configurationId=${configurationId ?: "by_identifier"}, format=${format ?: "unknown"}, bytes=${body.encodeToByteArray().size}"
     }
 }

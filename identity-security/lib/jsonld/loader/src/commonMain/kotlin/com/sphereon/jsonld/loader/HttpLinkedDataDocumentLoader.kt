@@ -47,8 +47,8 @@ import kotlin.coroutines.cancellation.CancellationException
  * `rel="http://www.w3.org/ns/json-ld#context"` is allowed and is resolved
  * against the final URL after redirects.
  *
- * On non-2xx, unsupported media types, network errors, malformed JSON, or
- * malformed/multiple context links, returns
+ * On non-2xx, unsupported media types, network errors, malformed JSON, a body
+ * larger than 512 KiB, or malformed/multiple context links, returns
  * [JsonLdError.LoadingDocumentFailed] with a structured `reason` for
  * diagnostics. This deliberately fails closed: a response whose bytes or
  * metadata are ambiguous is never exposed as a JSON-LD remote document.
@@ -238,9 +238,17 @@ internal class HttpLinkedDataDocumentLoader(
             )
         }
 
+        val declaredLength = response.headers[HttpHeaders.ContentLength]?.trim()?.toLongOrNull()
+        if (declaredLength != null && declaredLength > MAX_DOCUMENT_BYTES) {
+            return loadingFailure(iri, "Response body exceeds the $MAX_DOCUMENT_BYTES byte limit for a JSON-LD document")
+        }
         val body =
             try {
-                response.bodyAsText()
+                response.bodyAsText().also {
+                    if (it.encodeToByteArray().size > MAX_DOCUMENT_BYTES) {
+                        return loadingFailure(iri, "Response body exceeds the $MAX_DOCUMENT_BYTES byte limit for a JSON-LD document")
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
@@ -467,6 +475,9 @@ internal class HttpLinkedDataDocumentLoader(
         val TOKEN = Regex("""^[^\s;,<>]+$""")
         val RELATION_WHITESPACE = Regex("\\s+")
         const val MAX_DOCUMENT_HOPS = 8
+
+        /** A JSON-LD context is a small document; a larger body is refused rather than parsed. */
+        const val MAX_DOCUMENT_BYTES = 512 * 1024
         val REDIRECT_STATUS_CODES = setOf(300, 301, 302, 303, 307, 308)
         val DEFAULT_JSON = Json { ignoreUnknownKeys = true }
     }

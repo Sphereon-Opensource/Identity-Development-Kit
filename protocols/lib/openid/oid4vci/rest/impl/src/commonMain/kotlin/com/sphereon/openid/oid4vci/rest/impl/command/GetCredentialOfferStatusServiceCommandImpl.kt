@@ -30,6 +30,7 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vc.common.SessionError
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceFailureCause
+import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSession
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSessionStatus
@@ -40,6 +41,7 @@ import com.sphereon.openid.oid4vci.rest.GetCredentialOfferStatusServiceCommand
 import com.sphereon.openid.oid4vci.rest.IssuanceData
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestErrorCodes
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestEventTypes
+import com.sphereon.openid.oid4vci.rest.WalletConfirmation
 import com.sphereon.openid.oid4vci.rest.impl.event.putSessionEventIdentity
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -192,8 +194,24 @@ class GetCredentialOfferStatusServiceCommandImpl(
         return IssuanceData(
             credentialConfigurationIds = internalSession.credentialConfigurationIds,
             credentialIdentifiers = internalSession.credentialIdentifiers.ifEmpty { null },
+            issuedAt = internalSession.credentialIssuedAt,
+            walletConfirmation = walletConfirmationOf(internalSession),
         )
     }
+
+    /**
+     * Whether the wallet confirmed it stored the credential: [WalletConfirmation.CONFIRMED] after its
+     * `credential_accepted`, [WalletConfirmation.AWAITING] while a requested notification has not arrived, and
+     * [WalletConfirmation.NOT_REQUESTED] when the response carried no `notification_id`. Null for a session issued
+     * before the issuer recorded either.
+     */
+    private fun walletConfirmationOf(session: IssuanceSession): WalletConfirmation? =
+        when {
+            session.status == IssuanceSessionStatus.COMPLETED -> WalletConfirmation.CONFIRMED
+            session.walletNotificationRequested -> WalletConfirmation.AWAITING
+            session.credentialIssuedAt != null -> WalletConfirmation.NOT_REQUESTED
+            else -> null
+        }
 
     private suspend fun emitStatusPolledEvent(
         session: CredentialOfferSession,

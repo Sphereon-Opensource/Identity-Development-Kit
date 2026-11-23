@@ -30,6 +30,7 @@ import com.sphereon.openid.oid4vci.rest.CredentialOfferSessionStatus
 import com.sphereon.openid.oid4vci.rest.CredentialOfferSessionStore
 import com.sphereon.openid.oid4vci.rest.GetCredentialOfferStatusInput
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestErrorCodes
+import com.sphereon.openid.oid4vci.rest.WalletConfirmation
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -172,6 +173,43 @@ class GetCredentialOfferStatusServiceCommandImplTest {
                 assertEquals(CredentialOfferSessionStatus.ERROR, answer.value.status)
                 assertEquals(code, answer.value.error?.code, "a failure caused by $cause")
             }
+        }
+
+    @Test
+    fun shouldSayWhetherTheWalletConfirmedAnIssuedCredential() =
+        runTest {
+            val issued = protocolSession(IssuanceSessionStatus.CREDENTIAL_ISSUED).copy(credentialIssuedAt = 1_500)
+            val expected = mapOf(
+                issued.copy(walletNotificationRequested = true) to WalletConfirmation.AWAITING,
+                issued.copy(status = IssuanceSessionStatus.COMPLETED, walletNotificationRequested = true) to WalletConfirmation.CONFIRMED,
+                issued to WalletConfirmation.NOT_REQUESTED,
+                protocolSession(IssuanceSessionStatus.CREDENTIAL_ISSUED) to null,
+            )
+            for ((session, confirmation) in expected) {
+                val answer = command(StatusTestOfferStore(storedSession()), StatusTestIssuanceStore(Ok(session)))
+                    .execute(GetCredentialOfferStatusInput(correlationId))
+
+                assertTrue(answer.isOk, "an issued offer is answered: $answer")
+                assertEquals(CredentialOfferSessionStatus.CREDENTIAL_ISSUED, answer.value.status)
+                assertEquals(confirmation, answer.value.issuanceData?.walletConfirmation, "${session.status} requested=${session.walletNotificationRequested}")
+                assertEquals(session.credentialIssuedAt, answer.value.issuanceData?.issuedAt)
+            }
+        }
+
+    @Test
+    fun shouldAnswerACredentialTheWalletReportedAsFailedAsAnIssuanceError() =
+        runTest {
+            val failed = protocolSession(IssuanceSessionStatus.FAILED).copy(
+                failureCause = IssuanceFailureCause.WALLET_REPORTED_FAILURE,
+                credentialIssuedAt = 1_500,
+                walletNotificationRequested = true,
+            )
+            val answer = command(StatusTestOfferStore(storedSession(CredentialOfferSessionStatus.CREDENTIAL_ISSUED)), StatusTestIssuanceStore(Ok(failed)))
+                .execute(GetCredentialOfferStatusInput(correlationId))
+
+            assertTrue(answer.isOk, "a failed offer is answered: $answer")
+            assertEquals(CredentialOfferSessionStatus.ERROR, answer.value.status, "an offer read as issued before turns to error")
+            assertEquals(Oid4vciRestErrorCodes.SESSION_ISSUANCE_ERROR, answer.value.error?.code)
         }
 
     @Test

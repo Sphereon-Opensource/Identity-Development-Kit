@@ -104,6 +104,14 @@ data class IssuanceSession(
      * credential no later request could get. Null for every other session, and for a failed session whose cause is not known.
      */
     val failureCause: IssuanceFailureCause? = null,
+    /** Epoch milliseconds at which the issuer sent the credential response. Null until then. */
+    val credentialIssuedAt: Long? = null,
+    /**
+     * True when the credential response carried a `notification_id`, so the issuer expects the wallet to report with
+     * `credential_accepted` or `credential_failure` (OID4VCI 1.0 Section 11). [IssuanceSessionStatus.COMPLETED] records
+     * the wallet's `credential_accepted`.
+     */
+    val walletNotificationRequested: Boolean = false,
 ) {
     init {
         Oid4vciSessionIdentity.requireCanonical("protocolSessionId", sessionId)
@@ -123,6 +131,12 @@ enum class IssuanceFailureCause {
      * credential's JSON-LD contexts do not support. The offered data is not at fault.
      */
     ISSUER_CONFIGURATION,
+
+    /**
+     * The issuer sent the credential, and the wallet reported with a `credential_failure` notification (OID4VCI 1.0
+     * Section 11) that it did not store it, for example because the credential did not verify at the wallet.
+     */
+    WALLET_REPORTED_FAILURE,
 }
 
 @Serializable

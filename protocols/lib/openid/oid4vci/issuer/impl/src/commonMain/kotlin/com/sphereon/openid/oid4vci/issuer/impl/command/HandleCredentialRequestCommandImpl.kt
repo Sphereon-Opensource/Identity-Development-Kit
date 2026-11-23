@@ -1023,7 +1023,13 @@ class HandleCredentialRequestCommandImpl(
         // 9. Update session status to issued
         session?.let {
             sessionStore
-                .update(it.copy(status = IssuanceSessionStatus.CREDENTIAL_ISSUED))
+                .update(
+                    it.copy(
+                        status = IssuanceSessionStatus.CREDENTIAL_ISSUED,
+                        credentialIssuedAt = Clock.System.now().toEpochMilliseconds(),
+                        walletNotificationRequested = response.notificationId != null,
+                    ),
+                )
                 .getOrElse { return Err(it) }
         }
         signingClaim.spent = true

@@ -27,6 +27,9 @@ import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.events.SessionEventService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.openid.oid4vci.common.model.CredentialNotification
+import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
+import com.sphereon.openid.oid4vci.issuer.store.completeReceivedCredential
+import com.sphereon.openid.oid4vci.issuer.store.failReceivedCredential
 import com.sphereon.openid.oid4vci.issuer.bridge.Oid4vciAuthorizationServerBridge
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidateAccessTokenArgs
 import com.sphereon.openid.oid4vci.issuer.bridge.ValidatedTokenContext
@@ -190,6 +193,20 @@ class HandleNotificationCommandImpl(
         // session intentionally has no IssuanceSession row, and a transient optional lookup failure
         // must not discard the atomically accepted receipt or its durable history event.
         pendingHistorySession = session
+
+        // The wallet's report ends the issuance: completed when it stored the credential, failed when it did not, so a
+        // reader of the offer status sees what became of the credential. Recording it is best effort: the receipt
+        // stands either way.
+        val moved =
+            when (notification.event) {
+                CredentialNotificationEvent.CREDENTIAL_ACCEPTED -> sessionStore.completeReceivedCredential(session.sessionId)
+                CredentialNotificationEvent.CREDENTIAL_FAILURE -> sessionStore.failReceivedCredential(session.sessionId)
+                CredentialNotificationEvent.CREDENTIAL_DELETED -> null
+            }
+        moved?.fold(
+            success = { updated -> if (updated != null) pendingHistorySession = updated },
+            failure = { failure -> log.warn("OID4VCI_NOTIFIED_OUTCOME_NOT_STORED event=${notification.event.value} code=${failure.code}") },
+        )
 
         contributeNotificationReceiptPhase(tokenContext, notification, pendingHistorySession).getOrElse { return Err(it) }
 

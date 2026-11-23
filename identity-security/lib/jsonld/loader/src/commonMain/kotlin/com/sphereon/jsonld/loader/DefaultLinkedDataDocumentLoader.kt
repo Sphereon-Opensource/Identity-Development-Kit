@@ -25,8 +25,10 @@ import com.sphereon.jsonld.JsonLdError
 import com.sphereon.jsonld.LinkedDataDocument
 import com.sphereon.ktor.http.client.provider.HttpClientFactory
 import com.sphereon.ktor.http.client.provider.HttpClientOptions
+import com.sphereon.ktor.http.client.provider.UrlValidationPolicy
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
@@ -50,7 +52,9 @@ import kotlin.time.Duration.Companion.hours
  *   `replaces` semantics to introduce tenant-configured pinning.
  * - **Http** is the lazy network terminator using the IDK
  *   [HttpClientFactory] with `enableHttpCache = true`, content negotiation
- *   enabled, and automatic redirects disabled. It is constructed only after
+ *   enabled, automatic redirects disabled and the counterparty egress policy
+ *   (HTTPS only; no loopback, private, link-local or metadata addresses,
+ *   checked on the resolved addresses). It is constructed only after
  *   all bundled, allowlist, integrity, and cache short-circuits have missed;
  *   unsupported platform construction is returned as a typed
  *   [JsonLdError.LoadingDocumentFailed].
@@ -88,6 +92,10 @@ class DefaultLinkedDataDocumentLoader(
                                                         // checked against the tenant's document-loading policy before any
                                                         // request is sent to the next authority.
                                                         followRedirects = false,
+                                                        // A JSON-LD document named by a credential is counterparty input:
+                                                        // HTTPS only, and never a loopback, private, link-local or
+                                                        // metadata address, checked on the addresses a host resolves to.
+                                                        urlValidation = UrlValidationPolicy.COUNTERPARTY_EGRESS,
                                                     ),
                                                     policy = loadingPolicy,
                                                 ),
@@ -130,6 +138,15 @@ class BuiltInOnlyJsonLdDocumentLoadingPolicy(
     private val allowed = builtInRegistry.listIris() + builtInRegistry.contributedPins().keys
 
     override suspend fun isAllowed(iri: String): Boolean = iri in allowed
+}
+
+/**
+ * Exposes the app's [JsonLdDocumentLoadingPolicy], so an assembly can check which policy its graph selected (the
+ * built-in-only default or a replacement such as a public HTTPS policy).
+ */
+@ContributesTo(AppScope::class)
+interface JsonLdDocumentLoadingPolicyGraph {
+    val jsonLdDocumentLoadingPolicy: JsonLdDocumentLoadingPolicy
 }
 
 /**
