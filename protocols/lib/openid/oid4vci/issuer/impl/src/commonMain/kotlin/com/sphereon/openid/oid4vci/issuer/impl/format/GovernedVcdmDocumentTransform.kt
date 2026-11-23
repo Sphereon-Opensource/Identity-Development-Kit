@@ -19,6 +19,7 @@ package com.sphereon.openid.oid4vci.issuer.impl.format
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformContext
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
@@ -101,12 +102,38 @@ internal suspend fun applyGovernedVcdmTransform(
             issuedAt = now,
             holderDid = holderDid,
         ),
-    ).getOrElse { return Err(it) }
+    ).getOrElse { return Err(if (it.category in FINAL_TRANSFORM_REFUSALS) it.endingOffer() else it) }
     checkTransformKeepsProtectedFields(unsigned, transformed, errorCode, extraProtectedKeys).getOrElse { return Err(it) }
     extraCheck?.invoke(unsigned, transformed)?.let { return Err(it) }
     validate(transformed).getOrElse { return Err(it) }
     return Ok(transformed)
 }
+
+/**
+ * The categories of a transformer refusal that say the document itself cannot be produced. The offer's data does not change
+ * between credential requests, so such a refusal ends the offer. Any other category, an unavailable dependency for example,
+ * leaves the offer open for another request.
+ */
+private val FINAL_TRANSFORM_REFUSALS = setOf(ErrorCategory.VALIDATION, ErrorCategory.UNPROCESSABLE_ENTITY)
+
+/** Meta key on a credential request refusal that no repeat of the request can overcome, because it follows from the offer's own data. */
+internal const val ENDS_OFFER_META: String = "oid4vci.issuance.ends_offer"
+
+/** Whether this refusal ends the offer it was made for; see [ENDS_OFFER_META]. */
+internal val IdkError.endsOffer: Boolean
+    get() = meta[ENDS_OFFER_META] == true
+
+internal fun IdkError.endingOffer(): IdkError =
+    IdkError(
+        code = code,
+        message = message,
+        severity = severity,
+        category = category,
+        causes = causes,
+        meta = meta + (ENDS_OFFER_META to true),
+        exception = exception,
+        source = source,
+    )
 
 private fun checkTransformKeepsProtectedFields(
     before: JsonObject,

@@ -167,8 +167,11 @@ class HandleDirectPostResponseCommandImpl(
         val resolver = sessionScopedCommandRegistry ?: return
         val tenantId = runCatching { execution.sessionContext.context.tenant.tenantId }.getOrNull() ?: return
 
-        // Pull the verifier session by state for the boundInvitationToken etc.
-        val correlationId = args.sessionCorrelationId ?: args.originalRequest.state
+        // Pull the verifier session the response was matched to, for the boundInvitationToken etc.
+        val correlationId =
+            authorizationSessionStore
+                .correlationIdOfResponse(args.sessionCorrelationId, args.originalRequest.state)
+                .getOrNull()
         val session =
             if (!correlationId.isNullOrBlank()) {
                 authorizationSessionStore.get(correlationId).fold(success = { it }, failure = { null })
@@ -221,12 +224,9 @@ class HandleDirectPostResponseCommandImpl(
     ): IdkResult<DirectPostHandledResponse, IdkError> {
         val processedArgs = applyDuring(args)
         val historyCorrelationId =
-            (processedArgs.sessionCorrelationId ?: processedArgs.originalRequest.state)?.takeIf { it.isNotBlank() }
-                ?: return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(
-                        message = "OID4VP direct_post response has no session correlation state",
-                    ),
-                )
+            authorizationSessionStore
+                .correlationIdOfResponse(processedArgs.sessionCorrelationId, processedArgs.originalRequest.state)
+                .getOrElse { return Err(it) }
         pendingHistorySession =
             authorizationSessionStore.get(historyCorrelationId).getOrElse { return Err(it) }
                 ?: return Err(
@@ -305,7 +305,7 @@ class HandleDirectPostResponseCommandImpl(
             ValidateAuthorizationResponseArgs(
                 parsedResponse = parsedResponse,
                 originalRequest = processedArgs.originalRequest,
-                sessionCorrelationId = processedArgs.sessionCorrelationId,
+                sessionCorrelationId = historyCorrelationId,
                 dcqlQuery = processedArgs.dcqlQuery,
                 expectedNonce = processedArgs.originalRequest.nonce ?: "",
                 verifierEncryptionJwkThumbprint = processedArgs.verifierEncryptionJwkThumbprint,
@@ -350,7 +350,7 @@ class HandleDirectPostResponseCommandImpl(
                             tenantId = tenantId,
                             verifierClientId = processedArgs.originalRequest.clientId,
                             verifierId = processedArgs.verifierId,
-                            authorizationSessionId = processedArgs.sessionCorrelationId ?: parsedResponse.state,
+                            authorizationSessionId = historyCorrelationId,
                             queryId = processedArgs.dcqlQueryId,
                             credentials =
                                 validationResult.matchedCredentials.mapNotNull { matched ->

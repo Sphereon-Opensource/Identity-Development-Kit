@@ -137,6 +137,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -253,11 +254,13 @@ class Oid4vpUniversalFlowWithMocksTest {
                             responseUri = "https://verifier.example.com/response",
                             responseMode = ResponseMode.DIRECT_POST,
                             nonce = "nonce12345678",
-                            state = "state-1234",
+                            correlationId = "state-1234",
                         ),
                     ).getOrThrow()
 
             assertNotNull(created.sessionId)
+            val requestState = assertNotNull(created.request.state)
+            assertNotEquals("state-1234", requestState)
             // Signing is enabled with a did:jwk binding, so the HTTPS client_id is substituted
             // with the §5.9.3 decentralized_identifier-prefixed form at request-creation time.
             assertEquals("decentralized_identifier:$testDid", created.request.clientId)
@@ -276,7 +279,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                             responseParams =
                                 mapOf(
                                     "vp_token" to vpToken,
-                                    "state" to "state-1234",
+                                    "state" to requestState,
                                 ),
                             originalRequest = created.request,
                             dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(id = "cred", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:credential")))),
@@ -297,7 +300,7 @@ class Oid4vpUniversalFlowWithMocksTest {
                         ),
                     ).getOrThrow()
 
-            assertEquals("state-1234", retrieved.state)
+            assertEquals(requestState, retrieved.state)
             assertEquals(1, retrieved.parsedResponse.vpToken.presentations.size)
         }
 
@@ -557,11 +560,12 @@ class UniversalOid4vpE2ETest {
                             redirectUri = "https://frontend.example.com/callback",
                             responseMode = ResponseMode.DIRECT_POST,
                             nonce = "nonce12345678",
-                            state = "state-1234",
+                            correlationId = "state-1234",
                             clientMetadata = clientMetadata,
                         ),
                     ).getOrThrow()
-            assertEquals("state-1234", created.request.state)
+            val requestState = assertNotNull(created.request.state)
+            assertNotEquals("state-1234", requestState)
 
             val correlationId = created.sessionId ?: error("Expected RP to return a sessionId")
             val requestUri = "https://verifier.example.com${Oid4vpVerifierHttpAdapter.REQUEST_URI_PREFIX}$correlationId"
@@ -799,7 +803,7 @@ class UniversalOid4vpE2ETest {
                             Parameters
                                 .build {
                                     append("vp_token", vpToken)
-                                    append("state", "state-1234")
+                                    append("state", requestState)
                                 }.formUrlEncode(),
                         )
                     }.bodyAsText()
@@ -818,7 +822,7 @@ class UniversalOid4vpE2ETest {
                         ),
                     ).getOrThrow()
 
-            assertEquals("state-1234", retrieved.state)
+            assertEquals(requestState, retrieved.state)
             assertEquals(1, retrieved.parsedResponse.vpToken.presentations.size)
 
             // Optional: verify the RP session status has advanced as expected.
@@ -910,11 +914,13 @@ class UniversalOid4vpE2ETest {
                             redirectUri = "https://frontend.example.com/callback",
                             responseMode = ResponseMode.DIRECT_POST_JWT,
                             nonce = "nonce12345678",
-                            state = "state-1234",
+                            correlationId = "state-1234",
                             clientMetadata = clientMetadata,
                         ),
                     ).getOrThrow()
             val correlationId = created.sessionId ?: error("Expected RP to return a sessionId")
+            val requestState = assertNotNull(created.request.state)
+            assertNotEquals("state-1234", requestState)
 
             val requestUri = "https://verifier.example.com${Oid4vpVerifierHttpAdapter.REQUEST_URI_PREFIX}$correlationId"
 
@@ -1182,7 +1188,7 @@ class UniversalOid4vpE2ETest {
             val response =
                 buildOid4vpAuthorizationResponse {
                     vpToken("cred", vpPresentation)
-                    state("state-1234")
+                    state(requestState)
                 }
 
             val submission =
@@ -1226,7 +1232,7 @@ class UniversalOid4vpE2ETest {
                             markAsUsed = true,
                         ),
                     ).getOrThrow()
-            assertEquals("state-1234", retrieved.state)
+            assertEquals(requestState, retrieved.state)
             assertEquals(1, retrieved.parsedResponse.vpToken.presentations.size)
         }
 

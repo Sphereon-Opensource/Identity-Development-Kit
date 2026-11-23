@@ -174,10 +174,6 @@ data class CreateAuthorizationRequestInput(
     @SerialName("client_metadata_id")
     val clientMetadataId: String? = null,
     /**
-     * Caller-provided state for correlation (extension).
-     */
-    val state: String? = null,
-    /**
      * Session TTL in seconds (extension).
      */
     @SerialName("ttl_seconds")

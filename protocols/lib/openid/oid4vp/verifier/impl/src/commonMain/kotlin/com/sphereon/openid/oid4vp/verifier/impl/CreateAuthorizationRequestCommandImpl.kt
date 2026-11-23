@@ -245,25 +245,26 @@ class CreateAuthorizationRequestCommandImpl(
         // Generate session ID for response correlation (returned to caller and stored in the authorization request as additional param).
         val sessionId = generateSessionId()
 
-        // The effective state is what the wallet echoes back in the direct_post response.
-        // When the caller provides a custom state, use that; otherwise default to sessionId.
-        // This value is also used as the session's correlationId / KV store key so that
-        // the direct_post endpoint can look up the session by the echoed state.
-        val effectiveState = processedArgs.state ?: sessionId
+        // The correlation id is the session's persistence key, which the status, request URI and callbacks name it by.
+        val correlationId = processedArgs.correlationId ?: sessionId
 
-        // A caller-selected state is also the persistence key. Never turn create into a blind
+        // The state the wallet echoes back is a random value of its own. The correlation id travels in the request link,
+        // so a state equal to it would let anyone who holds the link answer for the wallet without reading the request.
+        val requestState = newAuthorizationRequestState()
+
+        // A caller-selected correlation id is the persistence key. Never turn create into a blind
         // upsert that replaces another live request's nonce and DCQL query.
-        val correlationIdExists = authorizationSessionStore.exists(effectiveState).getOrElse { return Err(it) }
+        val correlationIdExists = authorizationSessionStore.exists(correlationId).getOrElse { return Err(it) }
         if (processedArgs.operationFingerprint == null &&
-            (effectiveState.startsWith(AuthorizationSessionStore.CLAIMED_CORRELATION_PREFIX) ||
-                effectiveState.startsWith(AuthorizationSessionStore.LEGACY_CLAIMED_CORRELATION_PREFIX))) {
+            (correlationId.startsWith(AuthorizationSessionStore.CLAIMED_CORRELATION_PREFIX) ||
+                correlationId.startsWith(AuthorizationSessionStore.LEGACY_CLAIMED_CORRELATION_PREFIX))) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Reserved claimed-session correlation namespace"))
         }
         if (correlationIdExists && processedArgs.operationFingerprint == null) {
             return Err(
                 IdkError.ALREADY_EXISTS_ERROR(
-                    resource = "oid4vp authorization session:$effectiveState",
-                    message = "Authorization session already exists: $effectiveState",
+                    resource = "oid4vp authorization session:$correlationId",
+                    message = "Authorization session already exists: $correlationId",
                 ),
             )
         }
@@ -300,7 +301,7 @@ class CreateAuthorizationRequestCommandImpl(
 
                 // State for request correlation (OID4VP 1.0 Section 5.1).
                 // The wallet echoes state back in the direct_post response.
-                if (!isDigitalCredentials) state(effectiveState)
+                if (!isDigitalCredentials) state(requestState)
                 if (isDigitalCredentials) {
                     processedArgs.expectedOrigins?.let { origins ->
                         additionalParameter("expected_origins", JsonArray(origins.map { JsonPrimitive(it) }))
@@ -331,7 +332,7 @@ class CreateAuthorizationRequestCommandImpl(
         )
         log.debug("Authorization request created; transaction data entries: ${processedArgs.transactionData?.size ?: 0}")
 
-        // Persist an authorization session keyed by effectiveState (the wallet-echoed correlation key).
+        // Persist an authorization session keyed by its correlation id; the store finds it by its state as well.
         val now = Clock.System.now().toEpochMilliseconds()
         val ttlSeconds = processedArgs.ttlSeconds ?: AuthorizationSessionStore.DEFAULT_TTL_SECONDS
         val expiresAt = authorizationSessionExpiresAt(now, ttlSeconds).getOrElse { return Err(it) }
@@ -339,7 +340,7 @@ class CreateAuthorizationRequestCommandImpl(
             AuthorizationSession(
                 instanceId = instanceId,
                 sessionId = sessionId,
-                correlationId = effectiveState,
+                correlationId = correlationId,
                 queryId = processedArgs.dcqlQueryId,
                 dcqlQuery = processedArgs.dcqlQuery,
                 dcqlQueryId = processedArgs.dcqlQueryId,
@@ -370,7 +371,7 @@ class CreateAuthorizationRequestCommandImpl(
         val persisted = if (operationFingerprint != null) {
             authorizationSessionStore.createClaimedSession(session, operationFingerprint, ttlSeconds).getOrElse { return Err(it) }
         } else {
-            authorizationSessionStore.put(effectiveState, session, ttlSeconds).getOrElse { return Err(it) }
+            authorizationSessionStore.put(correlationId, session, ttlSeconds).getOrElse { return Err(it) }
             session
         }
         pendingHistorySession = persisted

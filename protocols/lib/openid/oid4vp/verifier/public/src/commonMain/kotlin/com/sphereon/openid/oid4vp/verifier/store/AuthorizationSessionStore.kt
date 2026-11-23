@@ -76,6 +76,13 @@ interface AuthorizationSessionStore : Oid4vpStore<String, AuthorizationSession> 
     suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError>
 
     /**
+     * Retrieve the session whose authorization request carries [state], the value a wallet echoes in its response. The
+     * state is a random value of its own, never the correlation id, so a response is matched only by a party that read
+     * the request. Null when no live session carries it.
+     */
+    suspend fun getByState(state: String): IdkResult<AuthorizationSession?, IdkError>
+
+    /**
      * Update session status.
      */
     suspend fun updateStatus(

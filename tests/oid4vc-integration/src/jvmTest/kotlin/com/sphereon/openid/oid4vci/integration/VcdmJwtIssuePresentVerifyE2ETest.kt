@@ -88,7 +88,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issuerV20 = issue(vcdm20Format(), "vcdm20-issuer-key")
             val holderKey = provisionHolder("vcdm-holder-key")
             val query = queryFor(issuerV11.format, issuerV20.format)
-            val original = createRequest(query, nonce = "vcdm-valid-nonce", state = "vcdm-valid-state")
+            val original = createRequest(query, nonce = "vcdm-valid-nonce", correlationId = "vcdm-valid-state")
             val resolved = resolvedRequest(original.request, query)
 
             val response = createResponse(resolved, issuerV11, issuerV20, holderKey)
@@ -128,7 +128,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val holderV11 = provisionHolder("vcdm-distinct-holder-v11", holderV11Controller)
             val holderV20 = provisionHolder("vcdm-distinct-holder-v20", holderV20Controller)
             val query = queryFor(issuerV11.format, issuerV20.format)
-            val original = createRequest(query, nonce = "vcdm-distinct-nonce", state = "vcdm-distinct-state")
+            val original = createRequest(query, nonce = "vcdm-distinct-nonce", correlationId = "vcdm-distinct-state")
             val resolved = resolvedRequest(original.request, query)
 
             val response = createResponse(resolved, issuerV11, issuerV20, holderV11, secondHolder = holderV20)
@@ -168,7 +168,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issued = issue(CredentialFormat.JWT_VC_JSON, "vcdm-tamper-issuer-key")
             val holderKey = provisionHolder("vcdm-tamper-holder-key")
             val query = queryFor(issued.format, null)
-            val original = createRequest(query, nonce = "vcdm-tamper-nonce", state = "vcdm-tamper-state")
+            val original = createRequest(query, nonce = "vcdm-tamper-nonce", correlationId = "vcdm-tamper-state")
             val resolved = resolvedRequest(original.request, query)
             val tampered = issued.copy(credential = tamperSignature(issued.credential))
             val response = createResponse(resolved, tampered, null, holderKey)
@@ -192,7 +192,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issued = issue(CredentialFormat.JWT_VC_JSON, "vcdm-binding-issuer-key")
             val holderKey = provisionHolder("vcdm-binding-holder-key")
             val query = queryFor(issued.format, null)
-            var original = createRequest(query, nonce = "vcdm-binding-nonce", state = "vcdm-binding-state")
+            var original = createRequest(query, nonce = "vcdm-binding-nonce", correlationId = "vcdm-binding-state")
             var resolved = resolvedRequest(original.request, query)
 
             val wrongNonceRequest = resolved.copy(request = resolved.request.copy(nonce = "wrong-nonce"))
@@ -202,7 +202,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             assertTrue(wrongNonce.isOk)
             assertFalse(wrongNonce.value.valid, "a holder VP with a wrong nonce must fail")
 
-            original = createRequest(query, nonce = "vcdm-binding-nonce", state = "vcdm-binding-wrong-audience-state")
+            original = createRequest(query, nonce = "vcdm-binding-nonce", correlationId = "vcdm-binding-wrong-audience-state")
             resolved = resolvedRequest(original.request, query)
             val wrongAudienceRequest =
                 resolved.copy(
@@ -220,7 +220,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issued = issue(CredentialFormat.JWT_VC_JSON, "vcdm-expected-nonce-issuer-key")
             val holderKey = provisionHolder("vcdm-expected-nonce-holder-key")
             val query = queryFor(issued.format, null)
-            val original = createRequest(query, nonce = "vcdm-expected-nonce", state = "vcdm-expected-nonce-state")
+            val original = createRequest(query, nonce = "vcdm-expected-nonce", correlationId = "vcdm-expected-nonce-state")
             val resolved = resolvedRequest(original.request, query)
             val response = createResponse(resolved, issued, null, holderKey)
 
@@ -243,7 +243,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issued = issue(CredentialFormat.JWT_VC_JSON, "vcdm-expected-audience-issuer-key")
             val holderKey = provisionHolder("vcdm-expected-audience-holder-key")
             val query = queryFor(issued.format, null)
-            val original = createRequest(query, nonce = "vcdm-expected-audience-nonce", state = "vcdm-expected-audience-state")
+            val original = createRequest(query, nonce = "vcdm-expected-audience-nonce", correlationId = "vcdm-expected-audience-state")
             val resolved = resolvedRequest(original.request, query)
             val wrongAudienceRequest =
                 resolved.copy(
@@ -270,7 +270,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
             val issued = issue(CredentialFormat.JWT_VC_JSON, "vcdm-replay-issuer-key")
             val holderKey = provisionHolder("vcdm-replay-holder-key")
             val query = queryFor(issued.format, null)
-            val original = createRequest(query, nonce = "vcdm-replay-nonce", state = "vcdm-replay-state")
+            val original = createRequest(query, nonce = "vcdm-replay-nonce", correlationId = "vcdm-replay-state")
             val resolved = resolvedRequest(original.request, query)
             val response = createResponse(resolved, issued, null, holderKey)
             val graph = ctx.session.graph as Oid4vpPresentationTestGraph
@@ -393,7 +393,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
     private suspend fun createRequest(
         query: DcqlQuery,
         nonce: String,
-        state: String
+        correlationId: String
     ) = (ctx.session.graph as Oid4vpPresentationTestGraph)
         .oid4vpVerifierService
         .createAuthorizationRequest(
@@ -404,7 +404,7 @@ class VcdmJwtIssuePresentVerifyE2ETest {
                 responseUri = "$verifier/oid4vp/response",
                 responseMode = ResponseMode.DIRECT_POST,
                 nonce = nonce,
-                state = state,
+                correlationId = correlationId,
                 clientMetadata = jwtClientMetadata(),
             ),
         ).also { assertTrue(it.isOk, "production verifier request command should succeed") }

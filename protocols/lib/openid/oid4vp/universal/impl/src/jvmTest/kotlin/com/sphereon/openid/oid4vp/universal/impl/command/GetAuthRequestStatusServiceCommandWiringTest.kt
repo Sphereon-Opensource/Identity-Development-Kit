@@ -261,6 +261,9 @@ private class SingleSessionAuthorizationSessionStore(
     override suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError> =
         Ok(session.takeIf { candidate -> candidate.correlationId == correlationId })
 
+    override suspend fun getByState(state: String): IdkResult<AuthorizationSession?, IdkError> =
+        Ok(session.takeIf { candidate -> candidate.authorizationRequest.state == state })
+
     override suspend fun updateStatus(
         correlationId: String,
         status: AuthorizationSessionStatus,

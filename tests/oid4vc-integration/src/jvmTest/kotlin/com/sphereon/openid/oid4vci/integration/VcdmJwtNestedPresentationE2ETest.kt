@@ -261,7 +261,7 @@ class VcdmJwtNestedPresentationE2ETest {
     private suspend fun createRequest(
         query: DcqlQuery,
         nonce: String,
-        state: String,
+        correlationId: String,
         format: CredentialFormat
     ) = verifierService()
         .createAuthorizationRequest(
@@ -272,7 +272,7 @@ class VcdmJwtNestedPresentationE2ETest {
                 responseUri = "$verifier/response",
                 responseMode = ResponseMode.DIRECT_POST,
                 nonce = nonce,
-                state = state,
+                correlationId = correlationId,
                 clientMetadata =
                     ClientMetadata(
                         vpFormatsSupported = mapOf(format.value to jwtVcFormatInfo(listOf("ES256"))),

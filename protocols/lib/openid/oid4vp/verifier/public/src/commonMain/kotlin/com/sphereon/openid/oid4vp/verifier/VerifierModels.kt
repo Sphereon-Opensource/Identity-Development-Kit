@@ -54,7 +54,7 @@ import kotlin.native.ObjCName
  * - responseUri: REQUIRED for direct_post - Where to send the response
  * - responseMode: How the wallet should respond (direct_post, fragment, query)
  * - nonce: REQUIRED - Replay protection
- * - state: OPTIONAL - Request correlation
+ * - state: always a fresh random value the verifier generates; it is never the correlation id
  * - clientMetadata: OPTIONAL - Verifier metadata (inline or via client_metadata_uri)
  *
  * @property dcqlQuery The DCQL query for credential selection
@@ -63,7 +63,7 @@ import kotlin.native.ObjCName
  * @property redirectUri The redirect URI (for fragment/query response modes)
  * @property responseMode The response mode (defaults to DIRECT_POST)
  * @property nonce Replay protection nonce (REQUIRED per OpenID4VP)
- * @property state Request correlation state
+ * @property correlationId The key the session is stored and found under; generated when null. It is never sent as `state`.
  * @property clientMetadata Optional client metadata to embed in the request
  * @property clientMetadataUri Optional URI to fetch client metadata from
  * @property clientIdScheme The client ID scheme to use (defaults to REDIRECT_URI)
@@ -92,7 +92,12 @@ data class CreateAuthorizationRequestArgs(
     val directPostResponseRedirectUri: String? = null,
     val responseMode: ResponseMode = ResponseMode.DIRECT_POST,
     val nonce: String,
-    val state: String? = null,
+    /**
+     * The key the authorization session is stored under and the status, request URI and callbacks name it by. Null
+     * generates one. The request's `state` is always a separate random value the verifier generates, because the
+     * correlation id travels in the request link and must not let anyone who holds the link answer for the wallet.
+     */
+    val correlationId: String? = null,
     val clientMetadata: ClientMetadata? = null,
     val clientMetadataUri: String? = null,
     val clientIdScheme: ClientIdScheme = ClientIdScheme.REDIRECT_URI,
@@ -335,7 +340,10 @@ data class ValidateAuthorizationResponseArgs(
     @kotlinx.serialization.Transient
     @JsExportIgnoreCompat
     val iso18013MdocGeneratedNonce: String? = null,
-    /** Server-resolved session key when DC API omits the wire `state` parameter. */
+    /**
+     * The correlation id of the session the response belongs to, as the server resolved it. Null resolves it from the
+     * session whose request carries the original request's `state`.
+     */
     val sessionCorrelationId: String? = null,
 )
 
@@ -731,7 +739,10 @@ data class HandleDirectPostResponseArgs(
     @kotlinx.serialization.Transient
     @JsExportIgnoreCompat
     val iso18013MdocGeneratedNonce: String? = null,
-    /** Server-resolved session key for DC API responses, which have no wire `state`. */
+    /**
+     * The correlation id of the session the response belongs to, as the server resolved it. Null resolves it from the
+     * session whose request carries the original request's `state`.
+     */
     val sessionCorrelationId: String? = null,
 )
 

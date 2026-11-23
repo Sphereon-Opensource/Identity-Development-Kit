@@ -147,7 +147,6 @@ data class AuthorizationSessionCreateArgs(
     val responseUri: String? = null,
     val redirectUri: String? = null,
     val nonce: String,
-    val state: String? = null,
     val verifierId: String? = null,
     val callback: AuthorizationSessionCallbackConfig? = null,
 ) {

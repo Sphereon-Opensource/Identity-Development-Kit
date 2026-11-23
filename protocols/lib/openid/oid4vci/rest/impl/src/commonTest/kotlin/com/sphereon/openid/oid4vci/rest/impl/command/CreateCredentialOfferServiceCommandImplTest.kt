@@ -49,6 +49,9 @@ import com.sphereon.openid.oid4vci.rest.Oid4vciRestConfig
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestConfigProvider
 import com.sphereon.openid.oid4vci.rest.Oid4vciRestErrorCodes
 import com.sphereon.openid.oid4vci.rest.validation.CreateCredentialOfferLimits
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -505,6 +508,29 @@ class CreateCredentialOfferServiceCommandImplTest {
         }
 
     @Test
+    fun shouldGiveBackTheKeyOfAnAttemptWhoseCallerWentAwayBeforeTheIssuerAnswered() =
+        runTest {
+            val fixture = commandFixture(instanceId = issuerInstanceId)
+            fixture.createCommand.hold = CompletableDeferred()
+            val request = CreateCredentialOfferInput(credentialConfigurationIds = listOf("PID"), correlationId = "key-slow")
+
+            val first = launch { fixture.command.execute(request) }
+            fixture.createCommand.entered.await()
+            first.cancelAndJoin()
+
+            assertEquals(OfferRequestState.RELEASED, fixture.store.claims.getValue("key-slow").reservation.state, "no caller holds an offer of the cancelled attempt")
+            assertTrue(fixture.store.created.isEmpty())
+
+            val repeat = fixture.command.execute(request)
+
+            assertTrue(repeat.isOk, "the repeat creates the offer instead of being in doubt: ${repeat.errorOrNull()?.code}")
+            assertEquals(2, fixture.createCommand.calls)
+            assertEquals(OfferRequestState.COMPLETED, fixture.store.claims.getValue("key-slow").reservation.state)
+            assertEquals(repeat.value.offerUri, fixture.command.execute(request).value.offerUri, "and a further repeat is answered with that offer")
+            assertEquals(2, fixture.createCommand.calls)
+        }
+
+    @Test
     fun shouldAnswerTheRefusalAndMarkItWhenReleasingTheClaimFails() =
         runTest {
             val refusal = Err(IdkError.INVALID_STATE(message = "refused").markNothingWritten())
@@ -799,6 +825,10 @@ private class FakeCreateCredentialOfferCommand(
 ) : CreateCredentialOfferCommand {
     var lastArgs: CreateCredentialOfferArgs? = null
     var calls: Int = 0
+
+    /** When set, the next call waits for it before it answers, like a slow issuer; [entered] completes once it waits. */
+    var hold: CompletableDeferred<Unit>? = null
+    val entered: CompletableDeferred<Unit> = CompletableDeferred()
     override val isEnabled: Boolean = true
     override val inputTypeToken: TypeToken<CreateCredentialOfferArgs> = typeToken()
     override val outputTypeToken: TypeToken<CreatedCredentialOffer> = typeToken()
@@ -806,6 +836,11 @@ private class FakeCreateCredentialOfferCommand(
     override suspend fun execute(args: CreateCredentialOfferArgs): IdkResult<CreatedCredentialOffer, IdkError> {
         lastArgs = args
         calls++
+        hold?.let { gate ->
+            hold = null
+            entered.complete(Unit)
+            gate.await()
+        }
         failure?.let { throw it }
         return result
     }

@@ -116,7 +116,7 @@ class CreateIaeVerifierRequestCommandImpl(
             instanceId = target, verifierId = target, dcqlQuery = resolved.dcqlQuery,
             dcqlQueryId = resolved.dcqlQueryId, dcqlQueryVersion = version,
             clientId = binding.clientId, clientIdScheme = ClientIdScheme.OPENID_FEDERATION,
-            responseMode = responseMode, nonce = input.nonce, state = correlationKey, clientMetadata = encryption,
+            responseMode = responseMode, nonce = input.nonce, correlationId = correlationKey,clientMetadata = encryption,
             operationFingerprint = fingerprint, iaeChallengeEndpoint = input.challengeEndpoint,
             expectedOrigins = listOf(challengeOrigin),
         )).getOrElse { return Err(it) }

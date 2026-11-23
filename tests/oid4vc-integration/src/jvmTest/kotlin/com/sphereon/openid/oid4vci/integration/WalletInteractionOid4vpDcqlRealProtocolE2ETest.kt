@@ -668,7 +668,7 @@ class WalletInteractionOid4vpDcqlRealProtocolE2ETest {
             CreateAuthorizationRequestInput(
                 dcqlQuery = dcqlQuery,
                 clientId = verifierClientId,
-                state = "wallet-interaction-e2e-state",
+                correlationId = "wallet-interaction-e2e-state",
                 responseUri = "$verifierClientId/oid4vp/auth/response",
                 qrCodeOptions = QrCodeOptions(),
             )

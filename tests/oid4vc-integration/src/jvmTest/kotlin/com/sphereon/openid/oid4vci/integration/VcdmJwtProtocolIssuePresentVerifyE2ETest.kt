@@ -504,7 +504,7 @@ class VcdmJwtProtocolIssuePresentVerifyE2ETest {
                         ),
                     clientId = VERIFIER,
                     responseUri = "$VERIFIER/oid4vp/auth/response",
-                    state = "vcdm-jwt-protocol-state",
+                    correlationId = "vcdm-jwt-protocol-state",
                 )
             )
         val response =

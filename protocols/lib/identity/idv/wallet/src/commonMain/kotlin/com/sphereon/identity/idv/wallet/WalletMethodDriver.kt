@@ -115,7 +115,6 @@ class WalletMethodDriver(
                         responseUri = work.callbackBaseUrl,
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = nonce,
-                        state = randomId(),
                         clientIdScheme = ClientIdScheme.REDIRECT_URI,
                     ),
                 ).getOrElse { error ->

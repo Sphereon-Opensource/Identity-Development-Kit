@@ -328,12 +328,9 @@ class ValidateAuthorizationResponseCommandImpl(
         applyDuring: (ValidateAuthorizationResponseArgs) -> ValidateAuthorizationResponseArgs,
     ): IdkResult<ValidationResult, IdkError> {
         val correlationId =
-            (args.sessionCorrelationId ?: args.originalRequest.state)?.takeIf(String::isNotBlank)
-                ?: return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(
-                        message = "OID4VP authorization response has no session correlation state",
-                    ),
-                )
+            authorizationSessionStore
+                .correlationIdOfResponse(args.sessionCorrelationId, args.originalRequest.state)
+                .getOrElse { return Err(it) }
         pendingHistorySession =
             authorizationSessionStore.get(correlationId).getOrElse { return Err(it) }
                 ?: return Err(
@@ -361,15 +358,12 @@ class ValidateAuthorizationResponseCommandImpl(
                 if (authorization.isErr) businessAuthorizationError = authorization.error
             }
         }
-        val correlation = args.sessionCorrelationId ?: args.originalRequest.state
-        if (!correlation.isNullOrBlank()) {
-            val previousSession = pendingHistorySession
-            pendingHistorySession = authorizationSessionStore.storeValidationResultDeferred(
-                correlationId = correlation,
-                validationResult = result.getOrElse { return Err(it) },
-            ).getOrElse { return Err(it) }
-            authorizationSessionStore.dispatchDeferredValidation(correlation, previousSession).getOrElse { return Err(it) }
-        }
+        val previousSession = pendingHistorySession
+        pendingHistorySession = authorizationSessionStore.storeValidationResultDeferred(
+            correlationId = correlationId,
+            validationResult = result.getOrElse { return Err(it) },
+        ).getOrElse { return Err(it) }
+        authorizationSessionStore.dispatchDeferredValidation(correlationId, previousSession).getOrElse { return Err(it) }
         businessAuthorizationError?.let { return Err(it) }
         return result
         } finally {
@@ -1342,7 +1336,7 @@ class ValidateAuthorizationResponseCommandImpl(
 
         // Validate state parameter
         if (originalRequest.state != null && parsedResponse.state != originalRequest.state) {
-            errors.add("State mismatch: expected '${originalRequest.state}', got '${parsedResponse.state}'")
+            errors.add("State mismatch: the response state does not match the request state")
         }
 
         // Validate each presentation in the VP token (DCQL format: Map of queryId -> presentations).

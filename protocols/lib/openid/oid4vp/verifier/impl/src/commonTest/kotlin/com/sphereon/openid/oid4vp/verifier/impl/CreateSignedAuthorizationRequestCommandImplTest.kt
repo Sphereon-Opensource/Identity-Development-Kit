@@ -132,7 +132,7 @@ class CreateSignedAuthorizationRequestCommandImplTest {
                     responseUri = "https://verifier.example.com/response",
                     responseMode = ResponseMode.DIRECT_POST,
                     nonce = "nonce12345678",
-                    state = "state123",
+                    correlationId = "state123",
                 )
 
             val args =

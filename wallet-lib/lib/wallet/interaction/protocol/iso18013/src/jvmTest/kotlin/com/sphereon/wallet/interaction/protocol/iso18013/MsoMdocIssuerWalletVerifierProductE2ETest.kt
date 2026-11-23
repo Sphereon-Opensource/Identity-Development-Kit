@@ -886,7 +886,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
                                     responseUri = "https://verifier.example/oid4vp/response",
                                     responseMode = com.sphereon.openid.oid4vp.common.ResponseMode.DIRECT_POST,
                                     nonce = "nonce-$id$suffix",
-                                    state = "state-$id$suffix",
+                                    correlationId = "state-$id$suffix",
                                     credentialStatusPolicies = mapOf("mdoc" to com.sphereon.statuslist.CredentialStatusPolicy(requireStatus = true)),
                                 ),
                             ).getOrElse { fail("create persisted authorization request: $it") }
@@ -1209,7 +1209,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
         val state = args.originalRequest.state ?: fail("negative command fixture has no persisted state")
         val persisted =
             fixture.verifier.authorizationSessionStore
-                .getByCorrelationId(state)
+                .getByState(state)
                 .getOrElse { fail("read persisted negative result: $it") }
                 ?: fail("persisted negative authorization session is missing")
         assertEquals("validation_failed", persisted.error?.code, "the persisted command failure category must remain canonical")
@@ -1237,7 +1237,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
         val state = args.originalRequest.state ?: fail("negative command fixture has no persisted state")
         val persisted =
             fixture.verifier.authorizationSessionStore
-                .getByCorrelationId(state)
+                .getByState(state)
                 .getOrElse {
                     fail("read persisted negative result: $it")
                 } ?: fail("persisted negative authorization session is missing")
@@ -1580,7 +1580,7 @@ class MsoMdocIssuerWalletVerifierProductE2ETest {
                             responseUri = "https://verifier.example/oid4vp/response",
                             responseMode = com.sphereon.openid.oid4vp.common.ResponseMode.DIRECT_POST,
                             nonce = "nonce-$id",
-                            state = "state-$id",
+                            correlationId = "state-$id",
                             credentialStatusPolicies = mapOf("mdoc" to com.sphereon.statuslist.CredentialStatusPolicy(requireStatus = true)),
                         ),
                     ).getOrElse { fail("create persisted authorization request: $it") }

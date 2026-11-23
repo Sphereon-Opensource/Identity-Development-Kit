@@ -430,7 +430,7 @@ class VcdmJwtDidIssuePresentVerifyE2ETest {
                         responseUri = "$verifier/response",
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = "did-vcdm-nonce",
-                        state = "did-vcdm-state-$prefix-${version.name.lowercase()}",
+                        correlationId = "did-vcdm-state-$prefix-${version.name.lowercase()}",
                         clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(version.format.value to jwtVcFormatInfo(listOf("ES256")))),
                     ),
                 ).also {

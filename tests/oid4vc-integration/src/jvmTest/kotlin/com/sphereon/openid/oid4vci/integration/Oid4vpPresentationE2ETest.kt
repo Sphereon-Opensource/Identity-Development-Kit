@@ -35,6 +35,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -101,7 +102,7 @@ class Oid4vpPresentationE2ETest {
                         responseUri = responseUri,
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = "test-nonce-12345",
-                        state = "test-state-abcde",
+                        correlationId = "test-state-abcde",
                     ),
                 )
 
@@ -121,7 +122,9 @@ class Oid4vpPresentationE2ETest {
             val request = created.request
             assertEquals(verifierClientId, request.clientId)
             assertEquals("test-nonce-12345", request.nonce)
-            assertEquals("test-state-abcde", request.state)
+            assertEquals("test-state-abcde", created.sessionId)
+            val requestState = assertNotNull(request.state, "The verifier must generate a request state")
+            assertNotEquals("test-state-abcde", requestState)
         }
 
     // =========================================================================
@@ -359,7 +362,7 @@ class Oid4vpPresentationE2ETest {
                         responseUri = responseUri,
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = "session-test-nonce",
-                        state = "session-test-state",
+                        correlationId = "session-test-state",
                     ),
                 )
 
@@ -375,6 +378,9 @@ class Oid4vpPresentationE2ETest {
             assertNotNull(session, "Session should be retrievable from the store")
             assertEquals(sessionId, session.correlationId)
             assertEquals("session-test-nonce", session.authorizationRequest.nonce)
-            assertEquals("session-test-state", session.authorizationRequest.state)
+            assertEquals("session-test-state", session.correlationId)
+            val requestState = assertNotNull(session.authorizationRequest.state, "The stored request must carry a state")
+            assertNotEquals("session-test-state", requestState)
+            assertEquals(created.request.state, requestState)
         }
 }

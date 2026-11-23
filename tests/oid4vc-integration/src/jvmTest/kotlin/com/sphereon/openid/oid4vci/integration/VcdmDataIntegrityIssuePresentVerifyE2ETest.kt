@@ -93,7 +93,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
             val issuer = generateIssuer()
             val holder = provisionHolder()
             val query = query()
-            val request = createRequest(query, nonce = "vcdm-di-valid-nonce", state = "vcdm-di-valid-state")
+            val request = createRequest(query, nonce = "vcdm-di-valid-nonce", correlationId = "vcdm-di-valid-state")
             val resolved = resolvedRequest(request.request, query)
             val credentials =
                 listOf(
@@ -123,7 +123,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
             val issuer = generateIssuer()
             val holder = provisionHolder()
             val query = query()
-            val request = createRequest(query, nonce = "vcdm-di-tamper-nonce", state = "vcdm-di-tamper-state")
+            val request = createRequest(query, nonce = "vcdm-di-tamper-nonce", correlationId = "vcdm-di-tamper-state")
             val response = createResponse(resolvedRequest(request.request, query), listOf(issue(issuer, holder.did, "Alice"), issue(issuer, holder.did, "Engineering")), holder)
             val tamperedToken = tamperFirstCredential(assertNotNull(response.value.vpToken))
             val tampered =
@@ -142,7 +142,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
             val issuer = generateIssuer()
             val holder = provisionHolder()
             val query = query()
-            var request = createRequest(query, nonce = "vcdm-di-binding-nonce", state = "vcdm-di-binding-state")
+            var request = createRequest(query, nonce = "vcdm-di-binding-nonce", correlationId = "vcdm-di-binding-state")
             var resolved = resolvedRequest(request.request, query)
             val credentials = listOf(issue(issuer, holder.did, "Alice"), issue(issuer, holder.did, "Engineering"))
 
@@ -152,7 +152,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
             assertTrue(wrongNonce.isOk)
             assertFalse(wrongNonce.value.valid, "a holder proof with the wrong challenge must fail")
 
-            request = createRequest(query, nonce = "vcdm-di-binding-nonce", state = "vcdm-di-binding-wrong-domain-state")
+            request = createRequest(query, nonce = "vcdm-di-binding-nonce", correlationId = "vcdm-di-binding-wrong-domain-state")
             resolved = resolvedRequest(request.request, query)
             val wrongDomainRequest = resolved.copy(verifierInfo = resolved.verifierInfo.copy(clientId = "https://wrong-vcdm-di-verifier.example"))
             val wrongDomainResponse = createResponse(wrongDomainRequest, credentials, holder)
@@ -247,7 +247,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
     private suspend fun createRequest(
         query: DcqlQuery,
         nonce: String,
-        state: String
+        correlationId: String
     ) = (ctx.session.graph as Oid4vpPresentationTestGraph)
         .oid4vpVerifierService
         .createAuthorizationRequest(
@@ -258,7 +258,7 @@ class VcdmDataIntegrityIssuePresentVerifyE2ETest {
                 responseUri = "$verifier/response",
                 responseMode = ResponseMode.DIRECT_POST,
                 nonce = nonce,
-                state = state,
+                correlationId = correlationId,
                 clientMetadata = dataIntegrityClientMetadata(),
             ),
         ).also { assertTrue(it.isOk, "production verifier request command must succeed") }

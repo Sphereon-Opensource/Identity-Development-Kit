@@ -73,6 +73,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -113,6 +114,16 @@ class KvAuthorizationSessionStore(
         KvNamespace(
             name = "oid4vp.authorization_session",
             codec = KotlinxSerializationJsonKvCodec(json = json, serializer = AuthorizationSessionEntry.serializer()),
+        )
+
+    /**
+     * The correlation id of the session whose request carries a `state`, keyed by that state. The state is a random value
+     * of its own, so a response that echoes it finds its session here and nowhere else.
+     */
+    private val stateNamespace =
+        KvNamespace(
+            name = "oid4vp.authorization_session.state",
+            codec = KotlinxSerializationJsonKvCodec(json = json, serializer = String.serializer()),
         )
 
     private val storeConfig: KvStoreConfigBase =
@@ -388,7 +399,8 @@ class KvAuthorizationSessionStore(
 
         val dcqlQuery = resolveDcqlQuery(args).getOrElse { return Err(it) }
 
-        val authorizationRequestJson = buildAuthorizationRequestJson(args, dcqlQuery).getOrElse { return Err(it) }
+        val state = newAuthorizationRequestState()
+        val authorizationRequestJson = buildAuthorizationRequestJson(args, dcqlQuery, state).getOrElse { return Err(it) }
 
         val sessionId = generateSecureId()
         val entry =
@@ -410,6 +422,7 @@ class KvAuthorizationSessionStore(
                 expiresAt = expiresAt,
             )
 
+        indexState(state, effectiveCorrelationId, ttlSeconds).getOrElse { return Err(it) }
         return kv
             .put(namespace, effectiveCorrelationId, entry, ttlSeconds.seconds)
             .map {
@@ -422,6 +435,33 @@ class KvAuthorizationSessionStore(
     }
 
     override suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError> = get(correlationId)
+
+    override suspend fun getByState(state: String): IdkResult<AuthorizationSession?, IdkError> {
+        if (state.isBlank()) return Ok(null)
+        val correlationId =
+            kv.get(stateNamespace, state).getOrElse { e ->
+                return Err(IdkError.fromString(message = "Failed to read authorization session state: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR"))
+            } ?: return Ok(null)
+        val session = get(correlationId).getOrElse { return Err(it) } ?: return Ok(null)
+        // The index only points the way; the session's own request decides, so a stale entry never matches another request.
+        return Ok(session.takeIf { it.authorizationRequest.state == state })
+    }
+
+    /**
+     * Records which session [state] belongs to, before the session itself is written, so a stored session is always found
+     * by its state. A write that fails afterwards leaves an entry whose session does not carry the state, which
+     * [getByState] ignores.
+     */
+    private suspend fun indexState(
+        state: String?,
+        correlationId: String,
+        ttlSeconds: Long,
+    ): IdkResult<Unit, IdkError> {
+        if (state.isNullOrBlank()) return Ok(Unit)
+        return kv.put(stateNamespace, state, correlationId, ttlSeconds.seconds).map { }.mapError { e ->
+            IdkError.fromString(message = "Failed to index authorization session state: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR")
+        }
+    }
 
     override suspend fun updateStatus(
         correlationId: String,
@@ -588,6 +628,7 @@ class KvAuthorizationSessionStore(
         if (isClaimed(key)) return updateClaimedSnapshot(key, value)
 
         val entry = toEntry(value, now, expiresAt)
+        indexState(value.authorizationRequest.state, key, ttlSeconds).getOrElse { return Err(it) }
         return kv
             .put(namespace, key, entry, ttlSeconds.seconds)
             .map { putResult ->
@@ -734,6 +775,7 @@ class KvAuthorizationSessionStore(
     private fun buildAuthorizationRequestJson(
         args: AuthorizationSessionCreateArgs,
         dcqlQuery: DcqlQuery,
+        requestState: String,
     ): IdkResult<JsonObject, IdkError> {
         val redirectUri = args.redirectUri ?: args.responseUri ?: args.clientId
 
@@ -758,7 +800,7 @@ class KvAuthorizationSessionStore(
                     args.responseUri?.let { responseUri(it) }
                 }
 
-                args.state?.let { state(it) }
+                state(requestState)
             }
 
         return Ok(
@@ -782,10 +824,10 @@ class KvAuthorizationSessionStore(
                 key.removePrefix(AuthorizationSessionStore.CLAIMED_CORRELATION_PREFIX)
         } else key
 
+    // A repeat of a claimed operation draws its own nonce and state; the original request keeps the ones it was created with.
     private fun comparableClaimRequest(entry: AuthorizationSessionEntry): Map<String, JsonElement> =
-        entry.authorizationRequestJson.filterKeys { it != "nonce" }.mapValues { (name, value) ->
+        entry.authorizationRequestJson.filterKeys { it != "nonce" && it != "state" }.mapValues { (name, value) ->
             when {
-                name == "state" && value is JsonPrimitive && value.isString -> JsonPrimitive(claimedStorageKey(value.content))
                 name == "client_metadata" && value is JsonObject -> comparableClaimMetadata(value, entry.correlationId)
                 else -> value
             }
@@ -833,6 +875,7 @@ class KvAuthorizationSessionStore(
         val now = clock.now().toEpochMilliseconds()
         val expires = authorizationSessionExpiresAt(now, ttlSeconds).getOrElse { return Err(it) }
         val entry = toEntry(session, now, expires).copy(claimFingerprint = fingerprint)
+        indexState(session.authorizationRequest.state, session.correlationId, ttlSeconds).getOrElse { return Err(it) }
         return when (val result = store.append(namespace, claimedStorageKey(session.correlationId), null, entry, ttlSeconds.seconds).getOrElse { return Err(it) }) {
             is KvVersionAppendResult.Applied -> Ok(result.entry.value.toPublic(json))
             is KvVersionAppendResult.Conflict -> {

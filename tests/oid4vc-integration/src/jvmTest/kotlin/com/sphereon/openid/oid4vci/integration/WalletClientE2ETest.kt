@@ -803,7 +803,7 @@ class WalletClientE2ETest {
                         responseUri = "https://verifier.example.com/oid4vp/response",
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = "vp-e2e-nonce-1234",
-                        state = "vp-e2e-state-5678",
+                        correlationId = "vp-e2e-state-5678",
                     ),
                 )
             assertTrue(
@@ -878,6 +878,8 @@ class WalletClientE2ETest {
             assertTrue(createResult.isOk, "Authorization request creation should succeed")
             val correlationId = createResult.value.sessionId
             assertNotNull(correlationId, "correlationId should be present")
+            // The wallet echoes the request's own state, which the verifier generates separately from the correlation id.
+            val requestState = assertNotNull(createResult.value.request.state, "request state should be present")
 
             // Step 2: Wallet submits VP token via MockEngine -> verifier adapter
             val factory = createInProcessFactoryWithVerifier()
@@ -887,7 +889,7 @@ class WalletClientE2ETest {
                 val response =
                     httpClient.post("https://verifier.example.com/oid4vp/auth/response") {
                         contentType(ContentType.Application.FormUrlEncoded)
-                        setBody("vp_token=fake-vp-token&state=$correlationId")
+                        setBody("vp_token=fake-vp-token&state=$requestState")
                     }
                 val statusCode = response.status.value
                 val responseBody = response.bodyAsText()

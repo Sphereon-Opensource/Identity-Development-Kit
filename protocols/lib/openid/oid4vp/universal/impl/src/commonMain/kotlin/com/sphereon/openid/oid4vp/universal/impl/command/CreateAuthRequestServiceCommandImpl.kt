@@ -118,22 +118,11 @@ internal fun validateCreateAuthResponseType(responseType: String?): IdkError? {
     }
 }
 
+/** The caller's correlation id, or a generated one. The request's `state` is a separate random value the verifier draws. */
 internal fun resolveSessionCorrelationId(
     correlationId: String?,
-    state: String?,
     generateId: () -> String,
-): IdkResult<String, IdkError> {
-    val requestedCorrelationId = correlationId?.takeIf { it.isNotBlank() }
-    val requestedState = state?.takeIf { it.isNotBlank() }
-    if (requestedCorrelationId != null && requestedState != null && requestedCorrelationId != requestedState) {
-        return Err(
-            IdkError.ILLEGAL_ARGUMENT_ERROR(
-                message = "correlation_id and state must match when both are provided",
-            ),
-        )
-    }
-    return Ok(requestedCorrelationId ?: requestedState ?: generateId())
-}
+): String = correlationId?.takeIf { it.isNotBlank() } ?: generateId()
 
 internal fun com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession.withUniversalResponseBehavior(
     callback: AuthorizationSessionCallbackConfig?,
@@ -254,11 +243,10 @@ class CreateAuthRequestServiceCommandImpl(
         // uses JWE.kid → correlationId for a direct session lookup (no secondary index in
         // the session store needed).
         //
-        // The response endpoint uses the wallet-echoed state as the session key. A caller may
-        // supply either the Universal API correlation_id or the state extension, but distinct
-        // values cannot both be represented without silently replacing one of them.
+        // The response endpoint finds the session by the wallet-echoed state, a random value of the
+        // request that is never the correlation id.
         val operationId = input.operationId
-        if (operationId != null && (operationId.isBlank() || input.correlationId != null || input.state != null)) {
+        if (operationId != null && (operationId.isBlank() || input.correlationId != null)) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Claimed verification requires a nonblank operation_id and server-derived correlation"))
         }
         val operationFingerprint = operationId?.let {
@@ -266,9 +254,9 @@ class CreateAuthRequestServiceCommandImpl(
         }
         val correlationId = operationId?.let {
             claimedAuthorizationState(it)
-        } ?: resolveSessionCorrelationId(input.correlationId, input.state) {
+        } ?: resolveSessionCorrelationId(input.correlationId) {
                 ByteArray(16).also { Random.nextBytes(it) }.encodeToBase64Url()
-            }.getOrElse { return Err(it) }
+            }
 
         // Resolve the requested client-identifier scheme first — when set, the signing
         // config returns a binding whose JOSE header / prefix match. Same KMS alias /
@@ -470,10 +458,9 @@ class CreateAuthRequestServiceCommandImpl(
                 responseMode = resolvedResponseMode,
                 expectedOrigins = input.expectedOrigins,
                 nonce = nonce,
-                // Use the pre-generated correlationId. CreateAuthorizationRequestCommandImpl
-                // copies state → effectiveState (the AuthorizationSession.correlationId), so
-                // store-by-correlationId == lookup-by-JWE.kid.
-                state = correlationId,
+                // Use the pre-generated correlationId as the session key, so
+                // store-by-correlationId == lookup-by-JWE.kid. The request's state is a separate random value.
+                correlationId = correlationId,
                 clientMetadata = effectiveClientMetadata,
                 clientIdScheme = resolvedScheme,
                 // OID4VP §5.10: surfaces as `&request_uri_method=…` on the outer OAuth2 URL.

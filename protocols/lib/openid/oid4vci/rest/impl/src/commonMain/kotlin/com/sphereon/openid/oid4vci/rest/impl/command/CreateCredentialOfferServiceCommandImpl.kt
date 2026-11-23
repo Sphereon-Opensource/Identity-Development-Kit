@@ -38,6 +38,7 @@ import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciCredentialAuthori
 import com.sphereon.openid.oid4vci.issuer.authorization.Oid4vciIssuerAuthorizationPolicyProvider
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferCommand
+import com.sphereon.openid.oid4vci.issuer.command.CreatedCredentialOffer
 import com.sphereon.openid.oid4vci.issuer.command.nothingWritten
 import com.sphereon.openid.oid4vci.issuer.lifecycle.ambientOfferTrustedContext
 import com.sphereon.openid.oid4vci.issuer.lifecycle.reservedFieldRefusal
@@ -68,6 +69,8 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import io.ktor.http.encodeURLPathPart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -85,7 +88,9 @@ import kotlin.uuid.Uuid
  * attempt whose claim was taken over meanwhile never answers with an offer. A repeat of the same intent is answered from
  * the offer the first attempt recorded, a different intent under the key is refused, an attempt that recorded nothing is
  * in doubt until its offer would have expired, and a key whose offer expired or was deleted never creates another one.
- * The key is released only when the issuer reports that it wrote nothing before refusing, because then no offer exists.
+ * The key is released when the issuer reports that it wrote nothing before refusing, because then no offer exists, and when
+ * the attempt is cancelled before the issuer answered, because then no caller ever holds an offer it may have written. An
+ * offer the issuer did answer with is recorded even when the caller is gone by then, so a repeat is answered with it.
  *
  * The claim protocol is written against the session store's own atomic operations, because this module cannot depend on
  * the platform's idempotency store. A deployment that wants that store behind the claim supplies a
@@ -186,10 +191,33 @@ class CreateCredentialOfferServiceCommandImpl(
                     is RequestOutcome.Claimed -> outcome.claim
                 }
             }
+        val (prepared, created) =
+            try {
+                issueOffer(input, instanceId, claim).getOrElse { return Err(it) }
+            } catch (cancelled: CancellationException) {
+                // The caller is gone before the issuer answered, for instance because its deadline passed. This attempt never
+                // hands out an offer, so nobody holds the link or the code of one the issuer may have written meanwhile, and
+                // nobody can redeem it. The key is given back, so a repeat creates the offer instead of being in doubt until
+                // this attempt's offer would have expired.
+                if (claim != null) withContext(NonCancellable) { releaseAbandonedClaim(claim) }
+                throw cancelled
+            }
+        // From here an offer exists. It is recorded even when the caller is gone meanwhile, so a repeat is answered with it.
+        return withContext(NonCancellable) { recordOffer(input, claim, prepared, created, ttl) }
+    }
+
+    /**
+     * Prepares and creates the offer. A refusal that wrote nothing gives the claim back; any other failure keeps it, because it
+     * may have left an offer behind.
+     */
+    private suspend fun issueOffer(
+        input: CreateCredentialOfferInput,
+        instanceId: String,
+        claim: OfferRequestClaim?,
+    ): IdkResult<Pair<PreparedOffer, CreatedCredentialOffer>, IdkError> {
         if (claim != null) {
             rejectIdOfUnclaimedSession(claim.reservation.key)?.let { return Err(releaseClaim(claim, it)) }
         }
-
         val prepared = prepareOffer(input, instanceId).getOrElse { refusal -> return Err(releaseClaim(claim, refusal)) }
         val issued =
             try {
@@ -205,7 +233,18 @@ class CreateCredentialOfferServiceCommandImpl(
                 // Only a refusal that says it wrote nothing frees the key. Any other failure may have left an offer behind.
                 return Err(if (error.nothingWritten) releaseClaim(claim, error) else error)
             }
+        return Ok(prepared to created)
+    }
 
+    /** Records the offer the issuer created on the claim and in its session, and answers with it. */
+    private suspend fun recordOffer(
+        input: CreateCredentialOfferInput,
+        claim: OfferRequestClaim?,
+        prepared: PreparedOffer,
+        created: CreatedCredentialOffer,
+        ttl: Long,
+    ): IdkResult<CreateCredentialOfferOutput, IdkError> {
+        val suppliedId = input.correlationId
         val correlationId = suppliedId ?: generateCorrelationId()
         val now = Clock.System.now().toEpochMilliseconds()
         val offerExpiresAt = now + (ttl * 1000)
@@ -569,6 +608,20 @@ class CreateCredentialOfferServiceCommandImpl(
             return refusal.withMeta(CORRELATION_ID_CLAIMED_META, true)
         }
         return refusal
+    }
+
+    /** Gives back the claim of an attempt whose caller went away before an offer was handed out; see [createOffer]. */
+    private suspend fun releaseAbandonedClaim(claim: OfferRequestClaim) {
+        val key = claim.reservation.key
+        credentialOfferSessionStore.releaseRequest(claim).fold(
+            success = { released ->
+                if (released) log.info("Correlation id '$key' is free again: its attempt ended before an offer was handed out")
+                else log.warn("Correlation id '$key' stays claimed after its attempt ended: another attempt holds it by now")
+            },
+            failure = { failure ->
+                log.warn("Correlation id '$key' stays claimed after its attempt ended, because releasing it failed: ${failure.message.defaultMessage}")
+            },
+        )
     }
 
     private fun IdkError.withMeta(

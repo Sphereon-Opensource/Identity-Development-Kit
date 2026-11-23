@@ -122,14 +122,10 @@ class CreateAuthRequestServiceCommandImplTest {
     }
 
     @Test
-    fun correlationAndStateMustIdentifyTheSameSession() {
-        assertEquals("business-1", assertIs<Ok<String>>(resolveSessionCorrelationId("business-1", null) { "generated" }).value)
-        assertEquals("state-1", assertIs<Ok<String>>(resolveSessionCorrelationId(null, "state-1") { "generated" }).value)
-        assertEquals("same", assertIs<Ok<String>>(resolveSessionCorrelationId("same", "same") { "generated" }).value)
-        assertEquals("generated", assertIs<Ok<String>>(resolveSessionCorrelationId(null, null) { "generated" }).value)
-
-        val mismatch = resolveSessionCorrelationId("business-1", "state-1") { "generated" }
-        assertEquals("ILLEGAL_ARGUMENT_ERROR", assertIs<Err<IdkError>>(mismatch).error.code)
+    fun theCallersCorrelationIdIsTheSessionKeyAndOtherwiseOneIsGenerated() {
+        assertEquals("business-1", resolveSessionCorrelationId("business-1") { "generated" })
+        assertEquals("generated", resolveSessionCorrelationId(null) { "generated" })
+        assertEquals("generated", resolveSessionCorrelationId(" ") { "generated" })
     }
 
     @Test

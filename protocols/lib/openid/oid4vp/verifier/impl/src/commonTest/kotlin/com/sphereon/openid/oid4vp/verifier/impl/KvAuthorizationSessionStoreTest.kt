@@ -64,6 +64,7 @@ import com.sphereon.openid.oid4vp.verifier.CredentialValidationRejection
 import com.sphereon.openid.oid4vp.verifier.CredentialValidationRejectionReason
 import com.sphereon.openid.oid4vp.verifier.ValidationResult
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionCreateArgs
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -77,6 +78,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -698,6 +700,57 @@ class KvAuthorizationSessionStoreTest {
         assertIs<Err<*>>(store.touch(key, 1200))
         assertIs<Err<*>>(store.delete(key))
         assertEquals(first.authorizationRequest, store.createClaimedSession(proposal, "fingerprint", 600).value.authorizationRequest)
+    }
+
+    @Test
+    fun aSessionIsFoundByItsStateAndNeverByItsCorrelationIdAsAState() = runTest {
+        val store = createStore()
+        val key = "zorgshop-employee-elm-selective-1"
+        val state = newAuthorizationRequestState()
+        val stored = session(null, key).let { it.copy(authorizationRequest = it.authorizationRequest.copy(state = state)) }
+        assertEquals(true, store.put(key, stored, 600).isOk)
+
+        assertEquals(key, store.getByState(state).value?.correlationId, "the request's state finds the session")
+        assertEquals(null, store.getByState(key).value, "the correlation id from the request link is not a state")
+        assertEquals(null, store.getByState(newAuthorizationRequestState()).value, "another state finds nothing")
+    }
+
+    @Test
+    fun aCreatedSessionCarriesARandomStateOfItsOwn() = runTest {
+        val store = createStore()
+        val created =
+            store.createSession(
+                correlationId = "created-correlation",
+                args =
+                    AuthorizationSessionCreateArgs(
+                        instanceId = "verifier-instance-kv-store-templateid",
+                        dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(id = "identity_credential", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:identity")))),
+                        clientId = "https://verifier.example.com",
+                        responseUri = "https://verifier.example.com/response",
+                        nonce = "nonce12345678",
+                    ),
+            ).getOrElse { error(it.toString()) }
+
+        val state = requireNotNull(created.authorizationRequest.state)
+        assertTrue(state != created.correlationId && state.length * 6 >= 128, "a random state of at least 128 bits")
+        assertEquals("created-correlation", store.getByState(state).value?.correlationId)
+    }
+
+    @Test
+    fun aClaimedReplayKeepsTheOriginalStateAndOnlyThatStateFindsTheSession() = runTest {
+        val store = createStore(claimed = true)
+        val key = AuthorizationSessionStore.CLAIMED_CORRELATION_PREFIX + "state-operation"
+        fun proposal(state: String) = session("template-a", key).let { it.copy(authorizationRequest = it.authorizationRequest.copy(state = state)) }
+        val firstState = newAuthorizationRequestState()
+        val first = store.createClaimedSession(proposal(firstState), "fingerprint", 600).getOrElse { error(it.toString()) }
+        val repeatState = newAuthorizationRequestState()
+        val replay = store.createClaimedSession(proposal(repeatState), "fingerprint", 600).getOrElse { error(it.toString()) }
+
+        assertEquals(first, replay, "a repeat with its own state is answered with the original request")
+        assertEquals(firstState, replay.authorizationRequest.state)
+        assertEquals(key, store.getByState(firstState).value?.correlationId)
+        assertEquals(null, store.getByState(repeatState).value, "the repeat's own state names no session")
+        assertEquals(null, store.getByState(key).value)
     }
 
     @Test

@@ -74,7 +74,7 @@ internal class TestAuthorizationSessionStore : AuthorizationSessionStore {
                     com.sphereon.oauth2.common.model.AuthorizationRequest(
                         clientId = args.clientId,
                         redirectUri = args.redirectUri ?: args.responseUri ?: args.clientId,
-                        state = args.state,
+                        state = newAuthorizationRequestState(),
                     ),
                 status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED,
                 createdAt = clock.now().toEpochMilliseconds(),
@@ -85,6 +85,9 @@ internal class TestAuthorizationSessionStore : AuthorizationSessionStore {
     }
 
     override suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError> = get(correlationId)
+
+    override suspend fun getByState(state: String): IdkResult<AuthorizationSession?, IdkError> =
+        entries.values.firstOrNull { it.value.authorizationRequest.state == state }?.let { get(it.value.correlationId) } ?: Ok(null)
 
     override suspend fun updateStatus(
         correlationId: String,

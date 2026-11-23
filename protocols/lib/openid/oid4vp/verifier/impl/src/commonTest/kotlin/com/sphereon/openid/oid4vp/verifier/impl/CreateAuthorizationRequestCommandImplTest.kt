@@ -40,6 +40,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -51,6 +52,7 @@ class CreateAuthorizationRequestCommandImplTest {
     private val testContext = Oid4vpVerifierTestContext("create-auth-req-test", this)
     private val sessionStore = TestAuthorizationSessionStore()
     private val command = createTestCommand(sessionStore)
+    private val BASE64URL = Regex("^[A-Za-z0-9_-]+$")
 
     @Test
     fun claimedReplayReturnsPersistedCorrelationAndOriginalRequest() = runTest {
@@ -63,7 +65,7 @@ class CreateAuthorizationRequestCommandImplTest {
                 ttlSeconds: Long,
             ): IdkResult<AuthorizationSession, IdkError> {
                 assertEquals(urlSafe, session.correlationId)
-                assertEquals(urlSafe, session.authorizationRequest.state)
+                assertNotEquals(urlSafe, session.authorizationRequest.state, "the state is never the correlation id")
                 return Ok(session.copy(correlationId = legacy,
                     authorizationRequest = session.authorizationRequest.copy(state = legacy, nonce = "originalNonce123")))
             }
@@ -77,7 +79,7 @@ class CreateAuthorizationRequestCommandImplTest {
             responseUri = "https://verifier.example.com/response",
             responseMode = ResponseMode.DIRECT_POST,
             nonce = "replacementNonce123",
-            state = urlSafe,
+            correlationId = urlSafe,
             operationFingerprint = "fingerprint",
         ))
         assertIs<Ok<*>>(result)
@@ -98,7 +100,7 @@ class CreateAuthorizationRequestCommandImplTest {
                 responseMode = ResponseMode.DC_API_JWT,
                 expectedOrigins = listOf("https://verifier.example.com"),
                 nonce = "nonce12345678",
-                state = "private-correlation-id",
+                correlationId = "private-correlation-id",
             ),
         )
 
@@ -155,7 +157,7 @@ class CreateAuthorizationRequestCommandImplTest {
                     responseUri = "https://verifier.example.com/response",
                     responseMode = ResponseMode.DIRECT_POST,
                     nonce = "nonce12345678",
-                    state = "state123",
+                    correlationId = "state123",
                 )
 
             // When: Creating the authorization request
@@ -169,8 +171,9 @@ class CreateAuthorizationRequestCommandImplTest {
             assertEquals("vp_token", createdRequest.request.responseType)
             assertEquals("nonce12345678", createdRequest.request.nonce)
             assertEquals("direct_post", createdRequest.request.responseMode)
-            assertEquals("state123", createdRequest.request.state)
+            assertNotEquals("state123", createdRequest.request.state, "the caller's key is the correlation id, never the state")
             val createdSessionId = assertNotNull(createdRequest.sessionId)
+            assertEquals("state123", createdSessionId)
             assertNotNull(createdRequest.request.dcqlQuery)
 
             val storedSession = sessionStore.get(createdSessionId)
@@ -194,7 +197,7 @@ class CreateAuthorizationRequestCommandImplTest {
                     responseUri = "https://verifier.example.com/response",
                     responseMode = ResponseMode.DIRECT_POST,
                     nonce = "nonce12345678",
-                    state = "state-template-a",
+                    correlationId = "state-template-a",
                     verifierId = "verifier-a",
                     templateId = "template-a",
                 )
@@ -224,7 +227,7 @@ class CreateAuthorizationRequestCommandImplTest {
                     responseUri = "https://verifier.example.com/response",
                     responseMode = ResponseMode.DIRECT_POST,
                     nonce = "nonce12345678",
-                    state = "state-no-template",
+                    correlationId = "state-no-template",
                 )
 
             val result = command.createAuthorizationRequest(args)
@@ -646,7 +649,7 @@ class CreateAuthorizationRequestCommandImplTest {
                             responseUri = "https://verifier.example.com/response",
                             responseMode = ResponseMode.DIRECT_POST,
                             nonce = "nonce12345678",
-                            state = "invalid-ttl-$index",
+                            correlationId = "invalid-ttl-$index",
                             ttlSeconds = ttlSeconds,
                         ),
                     )
@@ -672,7 +675,7 @@ class CreateAuthorizationRequestCommandImplTest {
                     responseUri = "https://verifier.example.com/response",
                     responseMode = ResponseMode.DIRECT_POST,
                     nonce = "firstNonce123",
-                    state = "shared-business-key",
+                    correlationId = "shared-business-key",
                 )
 
             assertIs<Ok<*>>(command.createAuthorizationRequest(firstArgs))
@@ -697,6 +700,40 @@ class CreateAuthorizationRequestCommandImplTest {
                     .single()
                     .id,
             )
+        }
+
+    @Test
+    fun theStateIsAFreshRandomValueIndependentOfTheCorrelationId() =
+        runTest {
+            val store = TestAuthorizationSessionStore()
+            val command = createTestCommand(store)
+            val args =
+                CreateAuthorizationRequestArgs(
+                    instanceId = "verifier-instance-random-state",
+                    dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(id = "c", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:credential")))),
+                    clientId = "https://verifier.example.com",
+                    responseUri = "https://verifier.example.com/response",
+                    responseMode = ResponseMode.DIRECT_POST,
+                    nonce = "nonce12345678",
+                )
+
+            val namedResult = command.createAuthorizationRequest(args.copy(correlationId = "zorgshop-query-1"))
+            assertIs<Ok<*>>(namedResult)
+            val named = namedResult.value
+            val generatedResult = command.createAuthorizationRequest(args)
+            assertIs<Ok<*>>(generatedResult)
+            val generated = generatedResult.value
+
+            for (created in listOf(named, generated)) {
+                val state = assertNotNull(created.request.state)
+                assertNotEquals(created.sessionId, state, "the state is never the correlation id")
+                assertTrue(state.matches(BASE64URL), "the state is base64url: $state")
+                assertTrue(state.length * 6 >= 128, "the state carries at least 128 bits")
+                assertEquals(created.sessionId, store.getByState(state).getOrNull()?.correlationId, "the session is found by its state")
+            }
+            assertEquals("zorgshop-query-1", named.sessionId)
+            assertNotEquals(named.request.state, generated.request.state, "every request draws its own state")
+            assertNull(store.getByState("zorgshop-query-1").getOrNull(), "the correlation id does not name a session as a state")
         }
 
     /** Helper: read client_id_scheme back out of the serialised request, because the

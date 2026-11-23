@@ -30,6 +30,11 @@ data class GovernedCredentialTransformContext(
  * issuer authority, identifiers, dates, status or proofs: the issuer refuses a result whose `issuer`, `id`, validity
  * dates (`validFrom`, `validUntil`, `issuanceDate`, `expirationDate`) differ from the input, or that adds
  * `credentialStatus` or `proof`. The transformed document must still be a valid credential of the configured profile.
+ *
+ * A refusal with the category [com.sphereon.core.api.error.ErrorCategory.VALIDATION] or
+ * [com.sphereon.core.api.error.ErrorCategory.UNPROCESSABLE_ENTITY] says the offer's data can never produce the document.
+ * The issuer then ends the offer: its issuance session fails, so whoever follows the offer's status learns of the refusal at
+ * once. Any other category leaves the offer open for another credential request.
  */
 interface PreparedGovernedCredentialTransformer {
     suspend fun transform(unsigned: JsonObject, context: GovernedCredentialTransformContext): IdkResult<JsonObject, IdkError>

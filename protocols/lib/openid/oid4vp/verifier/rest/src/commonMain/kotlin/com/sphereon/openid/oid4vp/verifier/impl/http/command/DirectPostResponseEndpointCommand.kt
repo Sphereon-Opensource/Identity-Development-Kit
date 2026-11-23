@@ -153,27 +153,31 @@ class DirectPostResponseEndpointCommandImpl(
         }
 
         // Identify the session. Two response shapes per OID4VP §8.4:
-        //   - direct_post: form has plaintext fields including `state` (the correlationId).
+        //   - direct_post: form has plaintext fields including `state`, a random value of the
+        //     request that only a party who read the request knows. It is never the correlation id.
         //   - direct_post.jwt: form has only `response=<JWE>`. State lives INSIDE the
         //     encrypted JWT payload — we can't read it without first decrypting. To find
         //     the right decryption key without that chicken-and-egg, we use the JWE
         //     header's `kid` parameter, which the wallet MUST copy from the JWK's `kid`
         //     it selected (OID4VP §8.3). The universal command sets that kid equal to
-        //     the session correlationId so a single store lookup suffices.
-        val correlationId =
-            responseParams["state"]?.takeIf { it.isNotBlank() }
-                ?: responseParams["response"]?.let { jwe -> extractKidFromJweHeader(jwe) }
-                ?: return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(
-                        message = "Cannot identify session: form body lacks `state` and the JWE in `response` carries no `kid` header.",
-                    ),
-                )
+        //     the session correlationId so a single store lookup suffices; the state inside
+        //     the decrypted response must still match the request's.
+        val state = responseParams["state"]?.takeIf { it.isNotBlank() }
+        val kid = if (state == null) responseParams["response"]?.let { jwe -> extractKidFromJweHeader(jwe) } else null
+        if (state == null && kid == null) {
+            return Err(
+                IdkError.ILLEGAL_ARGUMENT_ERROR(
+                    message = "Cannot identify session: form body lacks `state` and the JWE in `response` carries no `kid` header.",
+                ),
+            )
+        }
 
         // Look up the authorization session to get the original request
         val session =
-            authorizationSessionStore.getByCorrelationId(correlationId).getOrNull()
-                ?: federationSession(responseParams["response"], correlationId)
-                ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Authorization session not found: $correlationId"))
+            (if (state != null) authorizationSessionStore.getByState(state).getOrNull() else null)
+                ?: kid?.let { authorizationSessionStore.getByCorrelationId(it).getOrNull() ?: federationSession(responseParams["response"], it) }
+                ?: return Err(IdkError.NOT_FOUND_ERROR(message = "Authorization session not found"))
+        val correlationId = session.correlationId
 
         // In DC API the browser receives the response and relays only the encrypted JWT.
         // `state` is not a DC API wire parameter (OID4VP Appendix A.2); the JWE kid
@@ -199,6 +203,7 @@ class DirectPostResponseEndpointCommandImpl(
                     HandleDirectPostResponseArgs(
                         responseParams = responseParams,
                         originalRequest = session.authorizationRequest,
+                        sessionCorrelationId = correlationId,
                         dcqlQuery = session.dcqlQuery,
                         redirectUri = sessionRedirectUri,
                         verifierId = session.verifierId,
@@ -358,8 +363,7 @@ class DirectPostResponseEndpointCommandImpl(
             HandleDirectPostResponseArgs(
                 responseParams = responseParams,
                 originalRequest = session.authorizationRequest,
-                sessionCorrelationId =
-                    if (session.authorizationRequest.responseMode == ResponseMode.DC_API_JWT.value) session.correlationId else null,
+                sessionCorrelationId = correlationId,
                 dcqlQuery = session.dcqlQuery,
                 redirectUri = sessionRedirectUri,
                 jarmDecryptionKey = jarmDecryptionKey,
@@ -445,7 +449,7 @@ class DirectPostResponseEndpointCommandImpl(
         val payload = runCatching { json.parseToJsonElement(payloadJson) as? JsonObject }.getOrNull() ?: return null
         val state =
             (payload["state"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() } ?: return null
-        val session = authorizationSessionStore.getByCorrelationId(state).getOrNull() ?: return null
+        val session = authorizationSessionStore.getByState(state).getOrNull() ?: return null
         if (session.instanceId != instanceId) return null
         if (ClientIdScheme.fromClientId(session.authorizationRequest.clientId) != ClientIdScheme.OPENID_FEDERATION) return null
         return session

@@ -269,7 +269,7 @@ class ParseAuthorizationResponseCommandImpl(
         if (originalRequest != null) {
             val expectedState = originalRequest.state
             if (expectedState != null && state != expectedState) {
-                log.warn("State mismatch: expected '$expectedState', got '$state'")
+                log.warn("State mismatch: the response state does not match the request state")
                 return Err(
                     IdkError.ILLEGAL_ARGUMENT_ERROR(
                         message = "State mismatch: response state does not match request state",

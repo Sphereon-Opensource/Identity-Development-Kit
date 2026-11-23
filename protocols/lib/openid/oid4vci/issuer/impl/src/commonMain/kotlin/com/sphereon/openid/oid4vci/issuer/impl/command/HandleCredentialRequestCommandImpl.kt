@@ -971,7 +971,10 @@ class HandleCredentialRequestCommandImpl(
                         bindHolderToCredentialSubject = contributedBindHolder,
                     ),
                     signingClaim,
-                ).getOrElse { return Err(it) }
+                ).getOrElse { refusal ->
+                    failOfferEndedBy(sessionStore, session?.sessionId, refusal)
+                    return Err(refusal)
+                }
         val issued =
             when (outcome) {
                 CredentialIssuanceOutcome.Deferred ->

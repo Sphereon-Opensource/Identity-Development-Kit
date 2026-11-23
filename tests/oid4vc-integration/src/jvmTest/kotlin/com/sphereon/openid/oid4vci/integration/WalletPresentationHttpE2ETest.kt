@@ -16,6 +16,7 @@
 
 package com.sphereon.openid.oid4vci.integration
 
+import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.HttpAdapter
 import com.sphereon.openid.oid4vc.common.QrCodeOptions
@@ -101,19 +102,35 @@ class WalletPresentationHttpE2ETest {
         )
 
     // =========================================================================
+    // Helper: read the state a wallet echoes from the fetched request object
+    // (a signed JAR or a plain JSON authorization request)
+    // =========================================================================
+
+    private fun requestObjectState(body: String): String {
+        val trimmed = body.trim()
+        val claims =
+            if (trimmed.startsWith("{")) {
+                json.parseToJsonElement(trimmed).jsonObject
+            } else {
+                json.parseToJsonElement(trimmed.split('.')[1].decodeFromBase64Url().decodeToString()).jsonObject
+            }
+        return assertNotNull(claims["state"]?.jsonPrimitive?.content, "The request object must carry a state")
+    }
+
+    // =========================================================================
     // Helper: create an authorization request via the backend API and return output
     // =========================================================================
 
     private suspend fun createAuthorizationRequestViaBackend(
         dcqlQuery: DcqlQuery = defaultDcqlQuery(),
         clientId: String = "https://verifier.example.com",
-        state: String? = null,
+        correlationId: String? = null,
     ): CreateAuthorizationRequestOutput {
         val input =
             CreateAuthorizationRequestInput(
                 dcqlQuery = dcqlQuery,
                 clientId = clientId,
-                state = state,
+                correlationId = correlationId,
                 qrCodeOptions = QrCodeOptions(),
             )
 
@@ -246,7 +263,7 @@ class WalletPresentationHttpE2ETest {
                 CreateAuthorizationRequestInput(
                     dcqlQuery = defaultDcqlQuery(),
                     clientId = "https://verifier.example.com",
-                    state = "backend-test-state",
+                    correlationId = "backend-test-state",
                     qrCodeOptions = QrCodeOptions(),
                 )
 
@@ -318,7 +335,7 @@ class WalletPresentationHttpE2ETest {
     @Test
     fun fullDirectPostFlowViaHttp() =
         runTest {
-            val output = createAuthorizationRequestViaBackend(state = "direct-post-test-state")
+            val output = createAuthorizationRequestViaBackend(correlationId = "direct-post-test-state")
             val correlationId = output.correlationId
 
             // Step 2: Wallet fetches the authorization request
@@ -329,10 +346,12 @@ class WalletPresentationHttpE2ETest {
                 )
             val fetchResponse = ctx.dispatchInProcessHttp(fetchRequest)
             assertEquals(200, fetchResponse.statusCode, "Request fetch should return 200. Body: ${fetchResponse.body}")
+            val requestState = requestObjectState(assertNotNull(fetchResponse.body, "Request object body should not be null"))
+            assertTrue(requestState != correlationId, "The request state must be generated separately from the correlation id")
 
             // Step 3: Wallet submits VP token via direct_post
-            // The state parameter is the correlationId (used to look up the session)
-            val directPostBody = "vp_token=fake-vp-token-for-testing&state=$correlationId"
+            // The wallet echoes the request object's state, which the verifier uses to find the session
+            val directPostBody = "vp_token=fake-vp-token-for-testing&state=$requestState"
 
             val directPostRequest =
                 GenericHttpRequest(

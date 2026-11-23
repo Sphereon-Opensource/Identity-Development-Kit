@@ -78,6 +78,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
@@ -178,7 +179,7 @@ class UniversalOid4vpE2ETest {
                 CreateAuthorizationRequestInput(
                     dcqlQuery = dcqlQuery,
                     clientId = "https://verifier.example.com",
-                    state = "test-state-123",
+                    correlationId = "test-state-123",
                     qrCodeOptions = QrCodeOptions(),
                 )
 
@@ -458,7 +459,7 @@ class UniversalOid4vpE2ETest {
                 CreateAuthorizationRequestInput(
                     dcqlQuery = dcqlQuery,
                     clientId = "https://verifier.example.com",
-                    state = "test-state-e2e",
+                    correlationId = "test-state-e2e",
                     // Note: nonce is generated internally by the Universal OID4VP implementation
                 )
 
@@ -482,6 +483,9 @@ class UniversalOid4vpE2ETest {
             val sessionResult = rpService.authorizationSessionStore.getByCorrelationId(correlationId).getOrThrow()
             assertNotNull(sessionResult)
             val authRequest = sessionResult.authorizationRequest
+            assertEquals("test-state-e2e", correlationId)
+            val requestState = assertNotNull(authRequest.state)
+            assertNotEquals("test-state-e2e", requestState)
 
             // ====== HOLDER SETUP ======
             val holderContext = app.userContextManager.getAnonymous()
@@ -613,7 +617,7 @@ class UniversalOid4vpE2ETest {
             val responseParams =
                 mapOf(
                     "vp_token" to vpTokenJson,
-                    "state" to "test-state-e2e",
+                    "state" to requestState,
                 )
 
             val handleResult =
@@ -669,7 +673,7 @@ class UniversalOid4vpE2ETest {
                         ),
                     ).getOrThrow()
 
-            assertEquals("test-state-e2e", retrievedResponse.state)
+            assertEquals(requestState, retrievedResponse.state)
             assertEquals(1, retrievedResponse.parsedResponse.vpToken.presentations.size, "Should have one VP presentation")
 
             // Clean up - delete session
@@ -757,7 +761,7 @@ class UniversalOid4vpE2ETest {
                 CreateAuthorizationRequestInput(
                     dcqlQuery = dcqlQuery,
                     clientId = "https://verifier.example.com",
-                    state = "test-state-jarm",
+                    correlationId = "test-state-jarm",
                 )
 
             val createRequest =
@@ -780,6 +784,9 @@ class UniversalOid4vpE2ETest {
             val sessionResult = rpService.authorizationSessionStore.getByCorrelationId(correlationId).getOrThrow()
             assertNotNull(sessionResult)
             val authRequest = sessionResult.authorizationRequest
+            assertEquals("test-state-jarm", correlationId)
+            val requestState = assertNotNull(authRequest.state)
+            assertNotEquals("test-state-jarm", requestState)
 
             // ====== HOLDER SETUP ======
             val holderContext = app.userContextManager.getAnonymous()
@@ -908,7 +915,7 @@ class UniversalOid4vpE2ETest {
 
             val jarmArgs = CreateJarmResponseArgs(
                 responseParameters = responseParameters,
-                state = "test-state-jarm",
+                state = requestState,
                 issuer = "https://holder.example.com",
                 audience = "https://verifier.example.com",
                 encryptionRecipient = encryptionRecipient,
@@ -947,7 +954,7 @@ class UniversalOid4vpE2ETest {
             val payload = decryptPayload(jarmJwt)
             assertIs<JsonObject>(payload["vp_token"], "Final encrypted responses contain the DCQL map, not a serialized JSON string")
             assertEquals(vpToken.toJson(), payload["vp_token"])
-            assertEquals("test-state-jarm", payload["state"]?.jsonPrimitive?.content)
+            assertEquals(requestState, payload["state"]?.jsonPrimitive?.content)
             for (claim in listOf("iss", "aud", "exp", "iat")) {
                 assertFalse(payload.containsKey(claim), "Response-parameter envelopes must not synthesize $claim")
             }
@@ -979,7 +986,7 @@ class UniversalOid4vpE2ETest {
             // Verify the parsed response contains the correct data
             assertNotNull(parsedResponse.vpToken)
             assertEquals(1, parsedResponse.vpToken.presentations.size, "Should have one VP presentation")
-            assertEquals("test-state-jarm", parsedResponse.state)
+            assertEquals(requestState, parsedResponse.state)
             assertEquals(JarmMode.ENCRYPTED, parsedResponse.jarmMode, "Should be encrypted mode")
 
             // Verify the presentation can be extracted

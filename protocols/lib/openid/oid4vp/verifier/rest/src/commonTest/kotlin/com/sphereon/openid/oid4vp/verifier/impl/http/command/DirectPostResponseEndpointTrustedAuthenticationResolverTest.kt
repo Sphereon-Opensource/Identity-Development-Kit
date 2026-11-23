@@ -326,7 +326,7 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
     fun walletErrorResponseSkipsTrustResolutionAndAnswersSuccessWithTheSessionRedirect() = runTest {
         val fixture = fixture(session = testSession().copy(directPostResponseRedirectUri = "https://verifier.example/callback"))
 
-        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = "session-correlation"))
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = REQUEST_STATE))
 
         assertTrueOk(result)
         assertEquals(200, result.value.statusCode)
@@ -335,7 +335,8 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
         assertEquals(1, fixture.handle.invocations)
         val forwarded = fixture.handle.lastArgs!!
         assertEquals("access_denied", forwarded.responseParams["error"])
-        assertEquals("session-correlation", forwarded.responseParams["state"])
+        assertEquals(REQUEST_STATE, forwarded.responseParams["state"])
+        assertEquals("session-correlation", forwarded.sessionCorrelationId)
         assertEquals(fixture.session.authorizationRequest, forwarded.originalRequest)
         assertTrue(forwarded.trustedAuthentications.isEmpty())
         assertEquals(null, forwarded.jarmDecryptionKey)
@@ -344,11 +345,34 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
     @Test
     fun walletErrorResponseWithoutConfiguredRedirectAnswersAnEmptySuccessBody() = runTest {
         val fixture = fixture()
-        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = "session-correlation"))
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = REQUEST_STATE))
 
         assertTrueOk(result)
         assertEquals(200, result.value.statusCode)
         assertEquals("{}", result.value.body)
+    }
+
+    @Test
+    fun aResponseWithTheRequestsStateIsMatchedToItsSession() = runTest {
+        val fixture = fixture()
+        val result = fixture.endpoint(untouchedResolver()).execute(errorRequest(state = REQUEST_STATE))
+
+        assertTrueOk(result)
+        assertEquals(1, fixture.handle.invocations)
+        assertEquals("session-correlation", fixture.handle.lastArgs?.sessionCorrelationId)
+    }
+
+    @Test
+    fun aResponseThatNamesTheCorrelationIdAsStateIsRefused() = runTest {
+        // The correlation id travels in the request link; holding the link must not let anyone answer for the wallet.
+        for (request in listOf(errorRequest(state = "session-correlation"), request(state = "session-correlation"))) {
+            val fixture = fixture()
+            val result = fixture.endpoint(untouchedResolver()).execute(request)
+
+            assertFalse(result.isOk)
+            assertEquals(IdkError.NOT_FOUND_ERROR(message = "probe").code, result.error.code)
+            assertEquals(0, fixture.handle.invocations, "no response is handled for a state the request never carried")
+        }
     }
 
     @Test
@@ -373,6 +397,11 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
                 error("issuer trust resolved for an error response")
         }
 
+    private companion object {
+        /** The request's own random state, which differs from the session's correlation id. */
+        const val REQUEST_STATE: String = "q7Vb3mXcR0pKzT9wYhN2sLdA6fJ8uEiG1oWnBvCxZkM"
+    }
+
     private fun errorRequest(state: String): GenericHttpRequest =
         GenericHttpRequest.withTextBody(
             method = "POST",
@@ -390,11 +419,11 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
         )
     }
 
-    private fun request(): GenericHttpRequest =
+    private fun request(state: String = REQUEST_STATE): GenericHttpRequest =
         GenericHttpRequest.withTextBody(
             method = "POST",
             path = "/auth/response",
-            body = "state=session-correlation&vp_token=opaque-vp-token",
+            body = "state=$state&vp_token=opaque-vp-token",
             headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
         ).copy(resolvedTenantId = "attacker-supplied-tenant")
 
@@ -448,7 +477,7 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
                 AuthorizationRequest(
                     clientId = "https://verifier.example",
                     redirectUri = "https://verifier.example/callback",
-                    state = "session-correlation",
+                    state = REQUEST_STATE,
                     nonce = "request-nonce",
                 ),
             status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED,
@@ -496,6 +525,9 @@ class DirectPostResponseEndpointTrustedAuthenticationResolverTest {
     ) : AuthorizationSessionStore {
         override suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError> =
             Ok(session.takeIf { it.correlationId == correlationId })
+
+        override suspend fun getByState(state: String): IdkResult<AuthorizationSession?, IdkError> =
+            Ok(session.takeIf { it.authorizationRequest.state == state })
 
         override suspend fun createSession(
             correlationId: String?,

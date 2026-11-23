@@ -279,7 +279,7 @@ class VcdmJwtX509IdentifierNeutralE2ETest {
                         responseUri = "$verifier/response",
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = NONCE,
-                        state = "x509-vcdm-state-$aliasPrefix-${version.name.lowercase()}",
+                        correlationId = "x509-vcdm-state-$aliasPrefix-${version.name.lowercase()}",
                         clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(version.format.value to jwtVcFormatInfo(listOf("ES256")))),
                     ),
                 ).also {

@@ -131,7 +131,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
                                 responseUri = "$verifier/response",
                                 responseMode = ResponseMode.DIRECT_POST,
                                 nonce = "jwks-vcdm-nonce",
-                                state = "jwks-vcdm-state-${version.name.lowercase()}",
+                                correlationId = "jwks-vcdm-state-${version.name.lowercase()}",
                                 clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(version.format.value to jwtVcFormatInfo(listOf("ES256")))),
                             ),
                         ).also {
@@ -239,7 +239,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
                             responseUri = "$verifier/response",
                             responseMode = ResponseMode.DIRECT_POST,
                             nonce = "jwks-vcdm-negative-nonce",
-                            state = "jwks-vcdm-negative-state",
+                            correlationId = "jwks-vcdm-negative-state",
                             clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(JwtVersion.V20.format.value to jwtVcFormatInfo(listOf("ES256")))),
                         ),
                     ).also {
@@ -320,7 +320,7 @@ class VcdmJwtJwksIdentifierNeutralE2ETest {
                             responseUri = "$verifier/response",
                             responseMode = ResponseMode.DIRECT_POST,
                             nonce = "jwks-vcdm-negative-nonce",
-                            state = "jwks-vcdm-unconfigured-state",
+                            correlationId = "jwks-vcdm-unconfigured-state",
                             clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(JwtVersion.V20.format.value to jwtVcFormatInfo(listOf("ES256")))),
                         ),
                     ).getOrThrow()

@@ -175,7 +175,7 @@ class VcdmJwtConfiguredInlineJwkE2ETest {
                         responseUri = "$verifier/response",
                         responseMode = ResponseMode.DIRECT_POST,
                         nonce = NONCE,
-                        state = "configured-jwk-state-$aliasPrefix-${version.name.lowercase()}",
+                        correlationId = "configured-jwk-state-$aliasPrefix-${version.name.lowercase()}",
                         clientMetadata = ClientMetadata(vpFormatsSupported = mapOf(version.format.value to jwtVcFormatInfo(listOf("ES256")))),
                     ),
                 ).also {
