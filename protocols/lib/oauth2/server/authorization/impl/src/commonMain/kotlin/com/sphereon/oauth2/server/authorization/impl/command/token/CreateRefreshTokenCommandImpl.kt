@@ -169,6 +169,7 @@ class CreateRefreshTokenCommandImpl(
                 loginSessionId = args.loginSessionId,
                 additionalData = emptyMap(),
                 federationClaims = args.federationClaims,
+                authorizationDetails = args.authorizationDetails,
             )
 
         // Store token

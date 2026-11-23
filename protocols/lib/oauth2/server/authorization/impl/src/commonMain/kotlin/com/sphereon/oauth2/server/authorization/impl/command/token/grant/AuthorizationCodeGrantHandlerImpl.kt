@@ -45,7 +45,18 @@ import com.sphereon.oauth2.server.authorization.command.token.GrantHandlerKeys
 import com.sphereon.oauth2.server.authorization.impl.command.token.executeWithTrustedClientAuthorization
 import com.sphereon.oauth2.server.authorization.impl.command.token.issueForVerifiedAuthorizationCode
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.claims.TokenClaimsTarget
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.OpenIdCredentialAuthorizationDetailsHandler
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.decodeGranted
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.issueForToken
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
+import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
+import com.sphereon.oauth2.server.authorization.impl.claims.putContributedAccessTokenClaims
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
+import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapperImpl
 import com.sphereon.oauth2.server.authorization.impl.command.putClaims
 import com.sphereon.oauth2.server.authorization.model.FederationTokenMetadata
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
@@ -61,8 +72,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 /**
  * RFC 6749 §4.1.3 / OIDC Core 1.0 §3.1.3.3 / OID4VCI 1.1 §7.2 authorization-code grant handler.
@@ -86,7 +95,9 @@ class AuthorizationCodeGrantHandlerImpl(
     private val createTokenResponse: CreateTokenResponseCommand,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val log: SessionLogService,
-    private val scopeClaimsMapper: OidcScopeClaimsMapper? = null,
+    private val scopeClaimsMapper: OidcScopeClaimsMapper = OidcScopeClaimsMapperImpl(),
+    private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.AUTHORIZATION_CODE
 
@@ -169,17 +180,46 @@ class AuthorizationCodeGrantHandlerImpl(
         val boundJkt = proofJkt ?: committedJkt
 
         val credentialConfigurationIds =
-            (verified.additionalData["credential_configuration_ids"] as? List<*>)
+            (verified.additionalData[CREDENTIAL_CONFIGURATION_IDS_KEY] as? List<*>)
                 ?.filterIsInstance<String>()
-                ?.ifEmpty { null }
+                .orEmpty()
         val issuerState =
             (verified.additionalData["issuer_state"] as? String)
                 ?.takeIf(String::isNotBlank)
-        val authCodeAuthorizationDetails =
-            buildAuthorizationCodeCredentialAuthorizationDetails(
-                credentialConfigurationIds = credentialConfigurationIds,
-                issuanceSessionId = issuerState,
-            )
+        val grantedScopes = verified.scope?.split(" ")?.filter(String::isNotBlank)?.toSet() ?: emptySet()
+        val accessTokenAudience =
+            verified.codeData.admittedAudiences
+                ?: verified.resource
+                    .ifEmpty { listOfNotNull(verified.defaultAccessTokenAudience) }
+                    .ifEmpty { credentialIssuerAudienceResolver.boundCredentialIssuers().map { it.audience } }
+
+        // RFC 9396 sections 6, 7 and 9: the details granted with the code, plus an openid_credential detail for each
+        // credential configuration authorized through a scope (OID4VCI 1.0 section 5.1.2), narrowed to what the token
+        // request asks for, issued for this token and filtered to its audience.
+        val grantedAuthorizationDetails =
+            decodeGranted(verified.additionalData[AUTHORIZATION_DETAILS] as? String)
+                .getOrElse { error -> return errOf(error) }
+        val authorizationDetails =
+            authorizationDetailsProcessor
+                .issueForToken(
+                    granted = OpenIdCredentialAuthorizationDetailsHandler.withConfigurations(grantedAuthorizationDetails, credentialConfigurationIds),
+                    requested = authParams.authorizationDetails,
+                    context =
+                        AuthorizationDetailsGrantContext(
+                            tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" },
+                            serverId = tokenClaims.serverId(),
+                            clientId = clientId,
+                            subject = verified.subject,
+                            subjectKind = TokenSubjectKind.USER,
+                            grantType = grantType,
+                            scopes = grantedScopes,
+                            audience = accessTokenAudience,
+                            attributes = issuerState?.let { mapOf(OpenIdCredentialAuthorizationDetailsHandler.ISSUER_STATE_ATTRIBUTE to it) }.orEmpty(),
+                        ),
+                ).getOrElse { error ->
+                    logTokenRefusal(log, "Authorization code grant refused stage=authorization-details")
+                    return errOf(error)
+                }
 
         // Access token: no identity claims (RFC 9068). The OIDC `claims` request parameter
         // (§5.5) carries through `additionalData` so /userinfo can union the requested per-
@@ -190,33 +230,39 @@ class AuthorizationCodeGrantHandlerImpl(
         val federationClaims = FederationTokenMetadata.fromUserClaims(buildJsonObject {
             putClaims(verified.userClaims)
         })
+        // Access-token claims from the contributors (RFC 9068 section 2.2.3.1 `roles`, deployment claims). Each
+        // contributor marks per claim whether it belongs in access tokens; identity claims stay out.
+        val contributedAccessTokenClaims =
+            tokenClaims
+                .resolve(
+                    tokenClaims.context(
+                        target = TokenClaimsTarget.ACCESS_TOKEN,
+                        tenantId = context.tenantId,
+                        subject = verified.subject,
+                        subjectKind = TokenSubjectKind.USER,
+                        clientId = clientId,
+                        grantType = grantType,
+                        grantedScopes = grantedScopes,
+                        subjectClaims = verified.userClaims,
+                        authorizationDetails = authorizationDetails.assigned,
+                    ),
+                ).getOrElse { error ->
+                    logTokenRefusal(log, "Authorization code grant refused stage=access-token-claims")
+                    return Err(error)
+                }
         val accessTokenAdditional =
             buildMap<String, Any> {
+                // Contributed claims go first so the server's own entries below always win a name clash.
+                putContributedAccessTokenClaims(contributedAccessTokenClaims)
                 federationClaims?.let { put(FederationTokenMetadata.KEY, it) }
                 (verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_USERINFO] as? List<*>)
                     ?.filterIsInstance<String>()
                     ?.takeIf { it.isNotEmpty() }
                     ?.let { put(SESSION_KEY_OIDC_CLAIMS_USERINFO, it) }
 
-                // RFC 9068 §2.2.3.1 authorization claims: `roles` is a REGISTERED claim for
-                // JWT access tokens (sourced from RFC 7643 §4.1.2), unlike the identity
-                // claims this token deliberately omits. When the authenticated user carries
-                // a `roles` string collection (the local user provider surfaces it via
-                // UserInfo.attributes -> userClaims; federated providers may surface it as a
-                // JsonArray of string primitives), embed it so resource servers can make
-                // role-based authorization decisions from the bearer token alone.
-                val roles =
-                    when (val raw = verified.userClaims[ROLES_CLAIM]) {
-                        is JsonArray -> raw.mapNotNull { element -> (element as? JsonPrimitive)?.takeIf { it.isString }?.content }
-                        is Collection<*> -> raw.filterIsInstance<String>()
-                        else -> emptyList()
-                    }
-                if (roles.isNotEmpty()) {
-                    put(ROLES_CLAIM, roles)
-                }
-
                 context.walletInstanceAttestation?.let { putAll(it.accessTokenClaims()) }
-                authCodeAuthorizationDetails?.let { put("authorization_details", it) }
+                // RFC 9396 section 9.1: top-level claim, filtered to the token's audience.
+                authorizationDetails.accessTokenClaim?.let { put(AUTHORIZATION_DETAILS, it) }
                 // Internal AS -> credential-issuer correlation for scope-based OID4VCI
                 // authorization requests. Stored token metadata retains this value for
                 // introspection while the access-token JWT excludes the internal namespace.
@@ -232,11 +278,7 @@ class AuthorizationCodeGrantHandlerImpl(
                         subject = verified.subject,
                         clientId = clientId,
                         scope = verified.scope,
-                        audience =
-                            verified.codeData.admittedAudiences
-                                ?: verified.resource
-                                .ifEmpty { listOfNotNull(verified.defaultAccessTokenAudience) }
-                                .ifEmpty { credentialIssuerAudienceResolver.boundCredentialIssuers().map { it.audience } },
+                        audience = accessTokenAudience,
                         dpopJkt = boundJkt,
                         certificateThumbprintS256 = certThumbprint,
                         authTime = verified.codeData.authTime,
@@ -266,20 +308,44 @@ class AuthorizationCodeGrantHandlerImpl(
         )
 
         // Issue ID token when OIDC is enabled and openid scope is granted
-        val grantedScopes = verified.scope?.split(" ")?.toSet() ?: emptySet()
         val oidcEnabled = context.serverConfig.oidc.isEnabled
         val idToken =
             if (oidcEnabled && "openid" in grantedScopes) {
-                // Scope-based claim filtering for id_token:
-                // Standard OIDC claims are scope-filtered; custom claims pass through
+                val requestedIdTokenClaims =
+                    (verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_ID_TOKEN] as? List<*>)
+                        ?.filterIsInstance<String>()
+                        ?.toSet()
+                        ?: emptySet()
+                // Contributed ID-token claims, released by a granted scope or asked for by name (OIDC Core 5.5).
+                val contributedIdTokenClaims: Map<String, Any> =
+                    tokenClaims
+                        .resolve(
+                            tokenClaims.context(
+                                target = TokenClaimsTarget.ID_TOKEN,
+                                tenantId = context.tenantId,
+                                subject = verified.subject,
+                                subjectKind = TokenSubjectKind.USER,
+                                clientId = clientId,
+                                grantType = grantType,
+                                grantedScopes = grantedScopes,
+                                requestedClaims = requestedIdTokenClaims,
+                                subjectClaims = verified.userClaims,
+                            ),
+                        ).getOrElse { error ->
+                            logTokenRefusal(log, "Authorization code grant refused stage=id-token-claims")
+                            return Err(error)
+                        }
+                // Scope-based claim filtering for id_token: scope-gated claims (the OIDC scopes plus the scopes
+                // contributors declare) are filtered by the granted scopes; other custom claims pass through.
+                // Contributed claims replace a provider claim of the same name.
                 val idTokenClaims =
-                    if (scopeClaimsMapper != null && verified.userClaims.isNotEmpty()) {
+                    if (verified.userClaims.isNotEmpty()) {
                         val scopeFiltered = scopeClaimsMapper.filterClaims(verified.userClaims, grantedScopes)
                         val standardClaimKeys = scopeClaimsMapper.allStandardClaimKeys()
                         val customClaims = verified.userClaims.filterKeys { it !in standardClaimKeys }
-                        scopeFiltered + customClaims
+                        scopeFiltered + customClaims + contributedIdTokenClaims
                     } else {
-                        verified.userClaims
+                        contributedIdTokenClaims
                     }
 
                 // OIDC Core §5.5 — explicit `claims.id_token` request parameter. The
@@ -292,14 +358,9 @@ class AuthorizationCodeGrantHandlerImpl(
                 // CreateIdTokenArgs.additionalClaims, which CreateIdTokenCommandImpl
                 // unconditionally embeds into the id_token (regardless of the
                 // server-level `embed-userinfo-claims-in-id-token` knob).
-                val requestedIdTokenClaims =
-                    (verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_ID_TOKEN] as? List<*>)
-                        ?.filterIsInstance<String>()
-                        ?.toSet()
-                        ?: emptySet()
                 val explicitIdTokenClaims =
-                    if (requestedIdTokenClaims.isNotEmpty() && verified.userClaims.isNotEmpty()) {
-                        verified.userClaims.filterKeys { it in requestedIdTokenClaims }
+                    if (requestedIdTokenClaims.isNotEmpty()) {
+                        (verified.userClaims + contributedIdTokenClaims).filterKeys { it in requestedIdTokenClaims }
                     } else {
                         emptyMap()
                     }
@@ -336,19 +397,21 @@ class AuthorizationCodeGrantHandlerImpl(
                 refreshToken = refreshToken.value,
                 scope = verified.scope,
                 idToken = idToken,
-                authorizationDetails = authCodeAuthorizationDetails,
+                // RFC 9396 section 7: the details assigned to this access token.
+                authorizationDetails = authorizationDetails.tokenResponseMember,
             ),
         )
     }
 
     private companion object {
-        /** RFC 9068 §2.2.3.1 / RFC 7643 §4.1.2 authorization claim name. */
-        private const val ROLES_CLAIM = "roles"
         private const val INTERNAL_OID4VCI_ISSUER_STATE_CLAIM = "oid4vci.internal.issuer_state"
     }
 }
 
-@OptIn(ExperimentalUuidApi::class)
+/**
+ * `openid_credential` details with fresh `credential_identifiers` for the pre-authorized code grant, which has no
+ * authorization request and therefore no granted details to run through the RFC 9396 registry.
+ */
 internal fun buildAuthorizationCodeCredentialAuthorizationDetails(
     credentialConfigurationIds: List<String>?,
     issuanceSessionId: String? = null,
@@ -359,14 +422,7 @@ internal fun buildAuthorizationCodeCredentialAuthorizationDetails(
             configIds.map { configId ->
                 val identifier =
                     credentialIdentifierProvider?.invoke(configId)
-                        ?: buildString {
-                            append("urn:vdx:oid4vci:credential:")
-                            issuanceSessionId?.takeIf(String::isNotBlank)?.let {
-                                append(it)
-                                append(':')
-                            }
-                            append(Uuid.random())
-                        }
+                        ?: OpenIdCredentialAuthorizationDetailsHandler.newCredentialIdentifier(issuanceSessionId)
                 buildJsonObject {
                     put("type", JsonPrimitive("openid_credential"))
                     put("credential_configuration_id", JsonPrimitive(configId))

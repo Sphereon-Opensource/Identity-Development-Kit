@@ -700,6 +700,35 @@ class TokenExchangeJourneyCommandImplTest {
             }
         }
 
+    @Test
+    fun exchangedTokenKeepsTheSubjectAuthorizationDetailsAndAProfileCannotReplaceThem() =
+        runTest {
+            val grant =
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("type", "example_limit")
+                            put("identifier", "unit-a")
+                        },
+                    ),
+                )
+            val widened = buildJsonObject { put("authorization_details", JsonArray(emptyList())) }
+
+            val limited = Recorder()
+            val subject = jwt(buildJsonObject { put("sub", "alice"); put("authorization_details", grant) })
+            val issued = journey(limited, parameters(subject), profile(limited, claims = widened)).execute(rawRequest)
+            assertTrue(issued.isOk, if (issued.isErr) issued.error.message.defaultMessage else "")
+            assertEquals(grant, assertNotNull(limited.mintedArgs).additionalClaims["authorization_details"])
+            assertEquals(grant, payloadOf(assertNotNull(limited.response).accessToken)["authorization_details"])
+
+            val unlimited = Recorder()
+            val plain = jwt(buildJsonObject { put("sub", "alice") })
+            val added = buildJsonObject { put("authorization_details", grant) }
+            val unlimitedResult = journey(unlimited, parameters(plain), profile(unlimited, claims = added)).execute(rawRequest)
+            assertTrue(unlimitedResult.isOk)
+            assertFalse("authorization_details" in assertNotNull(unlimited.mintedArgs).additionalClaims, "a profile cannot invent a grant")
+        }
+
     private fun authorizeWith(decide: suspend (AuthorizeTokenExchangeInput) -> IdkResult<TokenExchangeAuthorization, AuthorizationServerError>): AuthorizeTokenExchangeCommand =
         object : AuthorizeTokenExchangeCommand {
             override suspend fun execute(args: AuthorizeTokenExchangeInput) = decide(args)

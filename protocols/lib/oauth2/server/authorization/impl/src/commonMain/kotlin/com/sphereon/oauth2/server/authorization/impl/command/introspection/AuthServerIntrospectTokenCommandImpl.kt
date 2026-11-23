@@ -35,6 +35,8 @@ import com.sphereon.oauth2.common.model.TokenIntrospectionResponse
 import com.sphereon.oauth2.server.authorization.command.IntrospectTokenArgs
 import com.sphereon.oauth2.server.authorization.command.IntrospectTokenCommand
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.impl.claims.contributedAccessTokenClaims
+import com.sphereon.oauth2.server.authorization.impl.command.putClaimValue
 import com.sphereon.oauth2.server.authorization.impl.command.putClaims
 import com.sphereon.oauth2.server.authorization.model.AccessTokenData
 import com.sphereon.oauth2.server.authorization.model.RefreshTokenData
@@ -329,13 +331,21 @@ class AuthServerIntrospectTokenCommandImpl(
                         iss = tokenData.issuer,
                         jti = null,
                         cnf = buildJwtConfirmation(tokenData.dpopJkt, tokenData.certificateThumbprintS256),
+                        // RFC 7662 section 2.2 allows further members. The claims that token claim contributors
+                        // put into this access token are returned to every caller that may introspect it, exactly
+                        // as they were minted; internal resource servers also receive the stored token metadata.
                         additionalClaims =
                             if (isInternalClient) {
                                 buildJsonObject {
                                     putClaims(iaeClaimsForIntrospection(tokenData.additionalData, includeIaeGrant), reservedClaims = emptySet())
                                 }
                             } else {
-                                emptyMap()
+                                buildJsonObject {
+                                    putClaims(contributedAccessTokenClaims(tokenData.additionalData))
+                                    // RFC 9396 section 9.2: top-level member, as stored with the access token (already
+                                    // filtered to the token's audience).
+                                    tokenData.additionalData[AUTHORIZATION_DETAILS_MEMBER]?.let { putClaimValue(AUTHORIZATION_DETAILS_MEMBER, it) }
+                                }
                             },
                     ),
                 )
@@ -420,6 +430,8 @@ class AuthServerIntrospectTokenCommandImpl(
 }
 
 private val iaeGrantClaims = setOf(IAE_GRANT_ID, IAE_VERIFIED_CREDENTIAL_DIGEST)
+
+private const val AUTHORIZATION_DETAILS_MEMBER = "authorization_details"
 
 /** Stored token metadata for an internal caller, without the Interactive Authorization grant facts unless [authorized]. */
 internal fun iaeClaimsForIntrospection(input: Map<String, Any>, authorized: Boolean): Map<String, Any> =

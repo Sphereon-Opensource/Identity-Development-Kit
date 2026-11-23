@@ -18,9 +18,19 @@ package com.sphereon.oauth2.common.model
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.jose.Jwk
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 
 /**
  * JWT Confirmation (cnf) claim for proof-of-possession.
@@ -89,11 +99,12 @@ data class TokenIntrospectionRequest(
  * @property iss Issuer of the token.
  * @property jti JWT ID - unique identifier for the token.
  * @property cnf Confirmation claim for proof-of-possession (RFC 7800).
- * @property additionalClaims Additional claims for extensions.
+ * @property additionalClaims Extension members. RFC 7662 Section 2.2 puts them at the top level of the
+ *                            response, next to the standard members, so they are written and read there.
  */
 @JsExportCompat
 @Suppress("NON_EXPORTABLE_TYPE")
-@Serializable
+@Serializable(with = TokenIntrospectionResponseSerializer::class)
 data class TokenIntrospectionResponse(
     val active: Boolean,
     val scope: String? = null,
@@ -112,8 +123,97 @@ data class TokenIntrospectionResponse(
     val jti: String? = null,
     // Proof-of-possession confirmation
     val cnf: JwtConfirmation? = null,
-    // Extension support - manually populated, not auto-captured from unknown JSON fields
-    // NOTE: To auto-capture unknown fields, would need custom serializer like IdTokenPayload
-    // See: https://github.com/Kotlin/kotlinx.serialization/issues/1978
     val additionalClaims: Map<String, JsonElement> = emptyMap(),
 )
+
+/** The standard members of [TokenIntrospectionResponse], in the shape the generated serializer handles. */
+@Serializable
+private data class TokenIntrospectionStandardMembers(
+    val active: Boolean,
+    val scope: String? = null,
+    @SerialName("client_id") val clientId: String? = null,
+    val username: String? = null,
+    @SerialName("token_type") val tokenType: String? = null,
+    val exp: Long? = null,
+    val iat: Long? = null,
+    val nbf: Long? = null,
+    val sub: String? = null,
+    @Serializable(with = AudienceSerializer::class)
+    val aud: List<String>? = null,
+    val iss: String? = null,
+    val jti: String? = null,
+    val cnf: JwtConfirmation? = null,
+)
+
+/**
+ * Writes [TokenIntrospectionResponse.additionalClaims] as top-level members of the response and reads
+ * every member that is not a standard one back into it (RFC 7662 Section 2.2). An extension member never
+ * replaces a standard member. JSON only, like [AudienceSerializer].
+ */
+@OptIn(ExperimentalSerializationApi::class)
+internal object TokenIntrospectionResponseSerializer : KSerializer<TokenIntrospectionResponse> {
+    private val standard = TokenIntrospectionStandardMembers.serializer()
+
+    private val standardMemberNames =
+        setOf("active", "scope", "client_id", "username", "token_type", "exp", "iat", "nbf", "sub", "aud", "iss", "jti", "cnf")
+
+    override val descriptor: SerialDescriptor =
+        SerialDescriptor("com.sphereon.oauth2.common.model.TokenIntrospectionResponse", standard.descriptor)
+
+    override fun serialize(
+        encoder: Encoder,
+        value: TokenIntrospectionResponse,
+    ) {
+        require(encoder is JsonEncoder) { "TokenIntrospectionResponseSerializer only works with JSON format" }
+        val members =
+            encoder.json.encodeToJsonElement(
+                standard,
+                TokenIntrospectionStandardMembers(
+                    active = value.active,
+                    scope = value.scope,
+                    clientId = value.clientId,
+                    username = value.username,
+                    tokenType = value.tokenType,
+                    exp = value.exp,
+                    iat = value.iat,
+                    nbf = value.nbf,
+                    sub = value.sub,
+                    aud = value.aud,
+                    iss = value.iss,
+                    jti = value.jti,
+                    cnf = value.cnf,
+                ),
+            ).jsonObject
+        encoder.encodeJsonElement(
+            buildJsonObject {
+                members.forEach { (name, member) -> put(name, member) }
+                value.additionalClaims.forEach { (name, member) ->
+                    if (name !in standardMemberNames) put(name, member)
+                }
+            },
+        )
+    }
+
+    override fun deserialize(decoder: Decoder): TokenIntrospectionResponse {
+        require(decoder is JsonDecoder) { "TokenIntrospectionResponseSerializer only works with JSON format" }
+        val response = decoder.decodeJsonElement().jsonObject
+        val members =
+            decoder.json.decodeFromJsonElement(standard, JsonObject(response.filterKeys { it in standardMemberNames }))
+        return TokenIntrospectionResponse(
+            active = members.active,
+            scope = members.scope,
+            clientId = members.clientId,
+            username = members.username,
+            tokenType = members.tokenType,
+            exp = members.exp,
+            iat = members.iat,
+            nbf = members.nbf,
+            sub = members.sub,
+            aud = members.aud,
+            iss = members.iss,
+            jti = members.jti,
+            cnf = members.cnf,
+            additionalClaims = response.filterKeys { it !in standardMemberNames },
+        )
+    }
+}

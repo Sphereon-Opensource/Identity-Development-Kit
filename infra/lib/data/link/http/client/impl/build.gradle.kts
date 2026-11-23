@@ -58,8 +58,8 @@ kotlin {
                 api(libs.bundles.app.platform.di)
                 api(sphereonlib.software.amazon.app.platform.metro.public)
                 implementation(sphereonlib.software.amazon.app.platform.metro.impl)
-                // Metro 1.5.2 annotation API; do not let older App Platform transitively win.
-                api("dev.zacsweers.metro:runtime:1.5.2")
+                // Metro 1.6.0 annotation API; do not let older App Platform transitively win.
+                api("dev.zacsweers.metro:runtime:1.6.0")
             }
         }
         val commonTest by getting {

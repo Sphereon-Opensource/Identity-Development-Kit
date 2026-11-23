@@ -68,6 +68,7 @@ internal object ClientRegistrationSerializer : KSerializer<ClientRegistration> {
             "access_token_lifetime",
             "refresh_token_lifetime",
             "authorization_code_lifetime",
+            "authorization_details_types",
         )
 
     override fun serialize(
@@ -104,6 +105,7 @@ internal object ClientRegistrationSerializer : KSerializer<ClientRegistration> {
                 put("access_token_lifetime", JsonPrimitive(value.accessTokenLifetime))
                 value.refreshTokenLifetime?.let { put("refresh_token_lifetime", JsonPrimitive(it)) }
                 put("authorization_code_lifetime", JsonPrimitive(value.authorizationCodeLifetime))
+                value.authorizationDetailsTypes?.let { put("authorization_details_types", encoder.json.encodeToJsonElement(it)) }
 
                 value.additionalParameters.forEach { (key, jsonValue) ->
                     put(key, jsonValue)
@@ -177,6 +179,8 @@ internal object ClientRegistrationSerializer : KSerializer<ClientRegistration> {
                 jsonObject["authorization_code_lifetime"]?.let {
                     decoder.json.decodeFromJsonElement(it)
                 } ?: 600,
+            authorizationDetailsTypes =
+                jsonObject["authorization_details_types"]?.let { decoder.json.decodeFromJsonElement<List<String>>(it) },
             additionalParameters = additionalParameters,
         )
     }
@@ -235,6 +239,9 @@ data class ClientRegistration(
     val refreshTokenLifetime: Int? = null,
     @SerialName("authorization_code_lifetime")
     val authorizationCodeLifetime: Int = 600,
+    /** RFC 9396 section 10: the authorization details types the client uses; null when the client did not say. */
+    @SerialName("authorization_details_types")
+    val authorizationDetailsTypes: List<String>? = null,
     val additionalParameters: Map<String, JsonElement> = emptyMap(),
 )
 

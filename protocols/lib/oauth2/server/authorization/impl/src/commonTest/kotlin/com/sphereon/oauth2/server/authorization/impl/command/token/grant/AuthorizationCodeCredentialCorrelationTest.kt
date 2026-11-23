@@ -5,6 +5,10 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.token.grant
 
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.OpenIdCredentialAuthorizationDetailsHandler
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -58,15 +62,30 @@ class AuthorizationCodeCredentialCorrelationTest {
     }
 
     @Test
-    fun refreshTokenResponsesRemintCredentialIdentifiers() {
-        fun identifier() =
-            buildRefreshedCredentialAuthorizationDetails(listOf("mdl"))!![0]
-                .jsonObject["credential_identifiers"]!!
-                .jsonArray.single().jsonPrimitive.content
+    fun refreshTokenResponsesRemintCredentialIdentifiers() =
+        runTest {
+            // Every access token, refreshed ones included, is issued anew through the openid_credential handler.
+            val handler = OpenIdCredentialAuthorizationDetailsHandler()
+            val context =
+                AuthorizationDetailsGrantContext(
+                    tenantId = null,
+                    serverId = null,
+                    clientId = "client-1",
+                    subject = "user-1",
+                    subjectKind = TokenSubjectKind.USER,
+                    grantType = "refresh_token",
+                    scopes = emptySet(),
+                )
 
-        val firstAccessTokenIdentifier = identifier()
-        val refreshedAccessTokenIdentifier = identifier()
+            suspend fun identifier() =
+                handler
+                    .issue(OpenIdCredentialAuthorizationDetailsHandler.forConfiguration("mdl"), context)
+                    .value["credential_identifiers"]!!
+                    .jsonArray.single().jsonPrimitive.content
 
-        assertNotEquals(firstAccessTokenIdentifier, refreshedAccessTokenIdentifier)
-    }
+            val firstAccessTokenIdentifier = identifier()
+            val refreshedAccessTokenIdentifier = identifier()
+
+            assertNotEquals(firstAccessTokenIdentifier, refreshedAccessTokenIdentifier)
+        }
 }

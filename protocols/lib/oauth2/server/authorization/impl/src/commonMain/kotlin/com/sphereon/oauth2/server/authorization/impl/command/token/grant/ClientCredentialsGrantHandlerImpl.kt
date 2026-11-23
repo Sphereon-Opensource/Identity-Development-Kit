@@ -21,6 +21,14 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.model.TokenResponse
+import com.sphereon.oauth2.server.authorization.claims.TokenClaimsTarget
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.issueForToken
+import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
+import com.sphereon.oauth2.server.authorization.impl.claims.putContributedAccessTokenClaims
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.command.CreateTokenResponseArgs
@@ -53,6 +61,8 @@ class ClientCredentialsGrantHandlerImpl(
     private val verifyClientCredentialsGrant: VerifyClientCredentialsGrantCommand,
     private val createAccessToken: CreateAccessTokenCommand,
     private val createTokenResponse: CreateTokenResponseCommand,
+    private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.CLIENT_CREDENTIALS
 
@@ -87,9 +97,54 @@ class ClientCredentialsGrantHandlerImpl(
                         clientId = clientId,
                         requestedScope = ccParams.scope,
                         requestedAudience = ccParams.audiences,
+                        requestedAuthorizationDetails = ccParams.authorizationDetails,
                     ),
                     clientAuthorization,
                 ).getOrElse { error -> return Err(error) }
+        val grantedScopes = verified.scope?.split(" ")?.filter(String::isNotBlank)?.toSet() ?: emptySet()
+
+        // RFC 9396 sections 6, 7 and 9: the verifier granted the requested details under the client's policy; they
+        // are issued for this token and filtered to its audience.
+        val authorizationDetails =
+            authorizationDetailsProcessor
+                .issueForToken(
+                    granted = verified.authorizationDetails,
+                    requested = null,
+                    context =
+                        AuthorizationDetailsGrantContext(
+                            tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" },
+                            serverId = tokenClaims.serverId(),
+                            clientId = clientId,
+                            subject = verified.subject,
+                            subjectKind = TokenSubjectKind.CLIENT,
+                            grantType = grantType,
+                            scopes = grantedScopes,
+                            audience = verified.audience,
+                        ),
+                ).getOrElse { error -> return errOf(error) }
+
+        // Client-bound contributed claims. The subject is the client itself; the registration-sourced claims of the
+        // verified grant (tenant_id, roles) are applied after them and win a name clash.
+        val contributedAccessTokenClaims =
+            tokenClaims
+                .resolve(
+                    tokenClaims.context(
+                        target = TokenClaimsTarget.ACCESS_TOKEN,
+                        tenantId = context.tenantId,
+                        subject = verified.subject,
+                        subjectKind = TokenSubjectKind.CLIENT,
+                        clientId = clientId,
+                        grantType = grantType,
+                        grantedScopes = grantedScopes,
+                        authorizationDetails = authorizationDetails.assigned,
+                    ),
+                ).getOrElse { error -> return Err(error) }
+        val accessTokenAdditional =
+            buildMap<String, Any> {
+                putContributedAccessTokenClaims(contributedAccessTokenClaims)
+                putAll(verified.additionalClaims)
+                authorizationDetails.accessTokenClaim?.let { put(AUTHORIZATION_DETAILS, it) }
+            }
 
         // RFC 9449 section 10.1: client_credentials carries no prior commitment, so the
         // proof presented at this first issuance establishes the binding. The
@@ -106,7 +161,7 @@ class ClientCredentialsGrantHandlerImpl(
                         dpopJkt = proofJkt,
                         certificateThumbprintS256 = certThumbprint,
                         baseUrlOverride = applied.baseUrlOverride,
-                        additionalClaims = verified.additionalClaims,
+                        additionalClaims = accessTokenAdditional,
                     ),
                 ).getOrElse { error -> return Err(error) }
 
@@ -115,6 +170,7 @@ class ClientCredentialsGrantHandlerImpl(
                 accessToken = accessToken.value,
                 tokenType = tokenTypeFor(proofJkt),
                 scope = verified.scope,
+                authorizationDetails = authorizationDetails.tokenResponseMember,
             ),
         )
     }

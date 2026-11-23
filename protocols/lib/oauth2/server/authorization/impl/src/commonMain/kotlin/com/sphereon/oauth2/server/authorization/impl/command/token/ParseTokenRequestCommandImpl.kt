@@ -198,8 +198,13 @@ class ParseTokenRequestCommandImpl(
             redirectUri = redirectUri,
             codeVerifier = codeVerifier,
             resource = resource,
+            authorizationDetails = requestBody.authorizationDetailsParameter(),
         )
     }
+
+    /** RFC 9396 section 6: the raw `authorization_details` token request parameter; validated by the grant handler. */
+    private fun Map<String, List<String>>.authorizationDetailsParameter(): String? =
+        this["authorization_details"]?.firstOrNull()?.takeIf { it.isNotBlank() }
 
     /**
      * Parse refresh_token grant request (RFC 6749 Section 6)
@@ -213,6 +218,7 @@ class ParseTokenRequestCommandImpl(
             refreshToken = refreshToken,
             scope = scope,
             resource = resource,
+            authorizationDetails = requestBody.authorizationDetailsParameter(),
         )
     }
 
@@ -226,6 +232,7 @@ class ParseTokenRequestCommandImpl(
         return GrantParameters.ClientCredentials(
             scope = scope,
             audiences = audiences,
+            authorizationDetails = requestBody.authorizationDetailsParameter(),
         )
     }
 

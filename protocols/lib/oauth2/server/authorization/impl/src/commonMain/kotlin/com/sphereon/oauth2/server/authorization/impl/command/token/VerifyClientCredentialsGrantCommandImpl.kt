@@ -24,7 +24,18 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.di.session.SessionScope
+import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
+import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.model.GrantType
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsEndpoint
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsRequestContext
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.config.NoActiveServerInstance
+import com.sphereon.oauth2.server.authorization.impl.config.UnconfiguredServersConfigProvider
+import com.sphereon.oauth2.server.authorization.impl.config.activeServerKey
+import kotlinx.serialization.json.JsonObject
 import com.sphereon.oauth2.server.authorization.command.VerifiedClientCredentialsGrant
 import com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthorization
 import com.sphereon.oauth2.server.authorization.command.VerifyClientCredentialsGrantArgs
@@ -66,6 +77,9 @@ import dev.zacsweers.metro.ExposeImplBinding
 class VerifyClientCredentialsGrantCommandImpl(
     execution: SessionExecution,
     private val clientRegistry: ClientRegistry,
+    private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider = NoActiveServerInstance,
+    private val configProvider: OAuth2ServersConfigProvider = UnconfiguredServersConfigProvider,
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : TypedServiceCommandAdapter<VerifyClientCredentialsGrantArgs, VerifiedClientCredentialsGrant, IdkError>(
         commandId = VerifyClientCredentialsGrantCommand.COMMAND_ID,
         execution = execution,
@@ -189,6 +203,12 @@ class VerifyClientCredentialsGrantCommandImpl(
                 if (principalRoles.isNotEmpty()) put(ROLES_CLAIM, principalRoles)
             }
 
+        // RFC 9396 section 6: without an authorization request, the client's policy decides. The details are
+        // validated against the client registration and then authorized for the client as the subject.
+        val authorizationDetails =
+            grantAuthorizationDetails(args.requestedAuthorizationDetails, clientId, grantedScope, grantedAudience)
+                .getOrElse { return Err(it) }
+
         // Return verified grant
         // Note: subject is the client_id itself (no user involved)
         return Ok(
@@ -198,6 +218,51 @@ class VerifyClientCredentialsGrantCommandImpl(
                 scope = grantedScope,
                 audience = grantedAudience,
                 additionalClaims = additionalClaims,
+                authorizationDetails = authorizationDetails,
+            ),
+        )
+    }
+
+    private suspend fun grantAuthorizationDetails(
+        raw: String?,
+        clientId: String,
+        grantedScope: String?,
+        audience: List<String>,
+    ): IdkResult<List<JsonObject>, AuthorizationServerError> {
+        if (raw.isNullOrBlank()) return Ok(emptyList())
+        val registration =
+            clientRegistry
+                .getClient(clientId)
+                .getOrElse { error -> return Err(AuthorizationServerError.ServerError(details = "Failed to retrieve client registration: $error")) }
+                ?: return Err(AuthorizationServerError.InvalidClient(details = "Client not found"))
+        val tenantId = runCatching { execution.tenantId }.getOrNull()?.takeIf { it.isNotBlank() && it != "anonymous" }
+        val serverId = activeServerKey(asInstanceIdProvider, configProvider)
+        val scopes = grantedScope?.split(" ")?.filter(String::isNotBlank)?.toSet().orEmpty()
+        val requested =
+            authorizationDetailsProcessor
+                .validateRequest(
+                    raw,
+                    AuthorizationDetailsRequestContext(
+                        endpoint = AuthorizationDetailsEndpoint.TOKEN,
+                        tenantId = tenantId,
+                        serverId = serverId,
+                        client = registration,
+                        grantType = GrantType.CLIENT_CREDENTIALS.value,
+                        scopes = scopes,
+                        resources = audience,
+                    ),
+                ).getOrElse { return Err(it) }
+        return authorizationDetailsProcessor.authorize(
+            requested,
+            AuthorizationDetailsGrantContext(
+                tenantId = tenantId,
+                serverId = serverId,
+                clientId = clientId,
+                subject = clientId,
+                subjectKind = TokenSubjectKind.CLIENT,
+                grantType = GrantType.CLIENT_CREDENTIALS.value,
+                scopes = scopes,
+                audience = audience,
             ),
         )
     }

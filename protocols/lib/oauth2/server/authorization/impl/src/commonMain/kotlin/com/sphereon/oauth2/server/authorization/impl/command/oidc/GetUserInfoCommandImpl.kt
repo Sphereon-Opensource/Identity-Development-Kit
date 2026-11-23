@@ -27,7 +27,10 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.server.authorization.command.GetUserInfoArgs
 import com.sphereon.oauth2.server.authorization.command.GetUserInfoCommand
 import com.sphereon.oauth2.server.authorization.command.UserInfoResponse
+import com.sphereon.oauth2.server.authorization.claims.TokenClaimsTarget
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_USERINFO
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
@@ -82,6 +85,7 @@ class GetUserInfoCommandImpl(
     private val tokenStorage: TokenStorage,
     private val userAuthenticationProvider: UserAuthenticationProvider,
     private val scopeClaimsMapper: OidcScopeClaimsMapper,
+    private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
 ) : TypedServiceCommandAdapter<GetUserInfoArgs, UserInfoResponse, IdkError>(
         commandId = GetUserInfoCommand.COMMAND_ID,
         execution = execution,
@@ -142,10 +146,19 @@ class GetUserInfoCommandImpl(
             )
         }
 
-        // Build the canonical claim set, with server-owned claims taking precedence over
+        // OIDC Core §5.5 — `claims.userinfo.<name>` request entries union with the scope-
+        // derived allowed set. Names came from `claims` parsed at /authorize, threaded through
+        // session → code → access token's additionalData under SESSION_KEY_OIDC_CLAIMS_USERINFO.
+        val explicitUserinfoClaims =
+            (tokenData.additionalData[SESSION_KEY_OIDC_CLAIMS_USERINFO] as? List<*>)
+                ?.filterIsInstance<String>()
+                ?.toSet()
+                .orEmpty()
+
+        // Build the provider claim set, with server-owned claims taking precedence over
         // provider attributes. Map<String, Any> is used only transiently so the existing
         // scope mapper API keeps working; the result is converted to JSON below.
-        val allClaims =
+        val providerClaims =
             buildMap<String, Any> {
                 putAll(safeAttributes)
                 put("sub", userInfo.userId)
@@ -157,21 +170,34 @@ class GetUserInfoCommandImpl(
                 userInfo.phoneNumberVerified?.let { put("phone_number_verified", it) }
             }
 
-        // OIDC Core §5.5 — `claims.userinfo.<name>` request entries union with the scope-
-        // derived allowed set. Names came from `claims` parsed at /authorize, threaded through
-        // session → code → access token's additionalData under SESSION_KEY_OIDC_CLAIMS_USERINFO.
-        val explicitUserinfoClaims =
-            (tokenData.additionalData[SESSION_KEY_OIDC_CLAIMS_USERINFO] as? List<*>)
-                ?.filterIsInstance<String>()
-                ?.toSet()
-                .orEmpty()
+        // Contributed claims, resolved for the token's subject and client, released by a granted scope or asked
+        // for by name. They replace a provider attribute of the same name; `sub` is protected and stays the
+        // provider's. A contributor failure fails the request instead of answering with fewer claims.
+        val contributedClaims =
+            tokenClaims
+                .resolve(
+                    tokenClaims.context(
+                        target = TokenClaimsTarget.USERINFO,
+                        tenantId = runCatching { execution.tenantId }.getOrNull(),
+                        subject = tokenData.subject,
+                        subjectKind = TokenSubjectKind.USER,
+                        clientId = tokenData.clientId,
+                        grantType = null,
+                        grantedScopes = scopes,
+                        requestedClaims = explicitUserinfoClaims,
+                        subjectClaims = providerClaims,
+                    ),
+                ).getOrElse { error ->
+                    return Err(AuthorizationServerError.ServerError(details = "Claim resolution failed: ${error.message.defaultMessage}", exception = null))
+                }
         val scopeAllowed = scopeClaimsMapper.claimsForScopes(scopes)
         val effectiveAllowed = scopeAllowed + explicitUserinfoClaims
-        val filteredClaims =
+        // Contributed claims were released by the resolver already, so they join after the scope filter.
+        val filteredClaims: Map<String, Any> =
             if (effectiveAllowed.isEmpty()) {
-                emptyMap()
+                contributedClaims
             } else {
-                allClaims.filterKeys { it in effectiveAllowed }
+                providerClaims.filterKeys { it in effectiveAllowed } + contributedClaims
             }
 
         // Emit `sub` first for readability of the wire form; remaining standard claims follow.

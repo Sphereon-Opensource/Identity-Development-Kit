@@ -87,4 +87,9 @@ internal fun refreshTokenArgsForVerifiedCode(
     nonce = verified.codeData.nonce,
     loginSessionId = verified.codeData.sessionId,
     federationClaims = FederationTokenMetadata.fromUserClaims(buildJsonObject { putClaims(verified.userClaims) })?.toString(),
+    // RFC 9396 section 6: the chain keeps the full grant of the code, not a subset the token request asked for.
+    authorizationDetails = (verified.additionalData[GRANTED_AUTHORIZATION_DETAILS_KEY] as? String)?.takeIf(String::isNotBlank),
 )
+
+/** Key under which an authorization code carries its granted RFC 9396 authorization details (JSON array). */
+internal const val GRANTED_AUTHORIZATION_DETAILS_KEY = "authorization_details"

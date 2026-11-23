@@ -262,7 +262,6 @@ class AuthorizationCodeGrantRolesClaimTest {
     ): AuthorizationCodeGrantHandlerImpl =
         AuthorizationCodeGrantHandlerImpl(
             authorizationCodeStorage = InMemoryAuthorizationCodeStorageImpl(InMemoryOAuth2BackingStorageImpl()),
-            scopeClaimsMapper = null,
             verifyAuthorizationCodeGrant = commands.verifyAuthorizationCodeGrant,
             createAccessToken = commands.createAccessToken,
             createRefreshToken = lazy { commands.createRefreshToken },
@@ -460,7 +459,7 @@ class AuthorizationCodeGrantRolesClaimTest {
                     ),
                 )
             assertEquals(
-                listOf("tenant-admin", "platform-admin"),
+                JsonArray(listOf(JsonPrimitive("tenant-admin"), JsonPrimitive("platform-admin"))),
                 args.additionalClaims["roles"],
                 "roles must reach the access-token mint as an RFC 9068 §2.2.3.1 authorization claim",
             )
@@ -760,9 +759,9 @@ class AuthorizationCodeGrantRolesClaimTest {
                     ),
                 )
             assertEquals(
-                listOf("tenant-admin", "auditor"),
+                JsonArray(listOf(JsonPrimitive("tenant-admin"), JsonPrimitive("auditor"))),
                 args.additionalClaims["roles"],
-                "JsonArray-encoded roles (federated claim bags) must normalize to a string list",
+                "JsonArray-encoded roles (federated claim bags) must reach the access token as a string array",
             )
         }
 

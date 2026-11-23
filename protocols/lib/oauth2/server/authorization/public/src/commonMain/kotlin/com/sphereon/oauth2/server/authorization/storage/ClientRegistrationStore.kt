@@ -168,6 +168,8 @@ data class DynamicClientRegistrationMetadata(
     val responseTypes: List<ResponseType> = emptyList(),
     val redirectUris: List<String> = emptyList(),
     val allowedScopes: List<String>? = null,
+    /** RFC 9396 section 10 `authorization_details_types`; null leaves the client free to use every supported type. */
+    val authorizationDetailsTypes: Set<String>? = null,
     val defaultAccessTokenAudience: String? = null,
     val allowedAccessTokenAudiences: Set<String> = emptySet(),
     /** Roles minted as the `roles` claim on client_credentials access tokens. */

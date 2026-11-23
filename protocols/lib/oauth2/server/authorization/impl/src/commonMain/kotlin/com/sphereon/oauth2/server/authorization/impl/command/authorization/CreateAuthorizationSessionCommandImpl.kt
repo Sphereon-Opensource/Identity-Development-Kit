@@ -34,11 +34,7 @@ import com.sphereon.oauth2.server.authorization.provider.ClientApplicationResolv
 import com.sphereon.oauth2.server.authorization.storage.SessionStorage
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 import kotlin.time.Clock
@@ -185,19 +181,10 @@ class CreateAuthorizationSessionCommandImpl(
                         // OID4VCI authorization-code correlation. This is the issuance session ID
                         // supplied in the credential offer and must reach the token grant intact.
                         request.request.additionalParameters["issuer_state"]?.let { put("issuer_state", it) }
-                        // Carry authorization_details through the session
-                        request.request.additionalParameters["authorization_details"]?.let { ad ->
-                            put("authorization_details", ad)
-                            // Also extract credential_configuration_ids for token response
-                            try {
-                                val details = Json.parseToJsonElement(ad).jsonArray
-                                val configIds = details.mapNotNull { it.jsonObject["credential_configuration_id"]?.jsonPrimitive?.content }
-                                if (configIds.isNotEmpty()) {
-                                    put("credential_configuration_ids", configIds)
-                                }
-                            } catch (expected: Exception) {
-                                execution.log.debug("Failed to parse authorization_details JSON: ${expected.message}")
-                            }
+                        // RFC 9396: the verifier replaced the raw parameter with the validated details (a JSON array).
+                        // They wait in the session until the subject is known; code issuance authorizes them.
+                        request.request.additionalParameters[AUTHORIZATION_DETAILS]?.let { validated ->
+                            put(AUTHORIZATION_DETAILS, validated)
                         }
                         // OIDC Core §5.5 — `claims` request parameter. Stash the userinfo and
                         // id_token claim-name lists so downstream userinfo/id_token assembly can
@@ -231,4 +218,8 @@ class CreateAuthorizationSessionCommandImpl(
      * 32 bytes (256 bits) of entropy, base64url encoded with an `authz_` prefix.
      */
     private suspend fun generateSecureSessionId(): String = "authz_" + secureRandom.newToken()
+
+    private companion object {
+        const val AUTHORIZATION_DETAILS = "authorization_details"
+    }
 }

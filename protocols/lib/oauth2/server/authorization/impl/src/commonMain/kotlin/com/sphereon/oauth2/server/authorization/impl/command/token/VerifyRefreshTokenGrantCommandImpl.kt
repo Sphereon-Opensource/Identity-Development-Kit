@@ -243,6 +243,7 @@ class VerifyRefreshTokenGrantCommandImpl(
                 nonce = tokenData.nonce,
                 loginSessionId = tokenData.loginSessionId,
                 federationClaims = tokenData.federationClaims,
+                authorizationDetails = tokenData.authorizationDetails,
             ),
         )
     }

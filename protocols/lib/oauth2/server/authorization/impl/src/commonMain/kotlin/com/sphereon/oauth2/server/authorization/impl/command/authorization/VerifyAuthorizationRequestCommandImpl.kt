@@ -44,12 +44,14 @@ import com.sphereon.oauth2.server.authorization.model.ClientType
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.provider.UnregisteredClientAdmissionRule
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsEndpoint
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsRequestContext
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.withAuthorizationDetails
+import com.sphereon.oauth2.server.authorization.impl.config.activeServerKey
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -86,6 +88,7 @@ class VerifyAuthorizationRequestCommandImpl(
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
     private val actualAsSelection: com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider,
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : TypedServiceCommandAdapter<AuthorizationRequestData, VerifiedAuthorizationRequest, IdkError>(
         commandId = VerifyAuthorizationRequestCommand.COMMAND_ID,
         execution = execution,
@@ -290,40 +293,24 @@ class VerifyAuthorizationRequestCommandImpl(
                 emptyList()
             }
 
-        // RFC 9396 §6 + §10: validate each authorization_details entry's credential_configuration_id
-        // against the client's registered allow-list. null = grandfathered (pre-S2-3 clients).
-        val allowList = client.credentialConfigurationIds
-        if (allowList != null) {
-            val raw = request.additionalParameters["authorization_details"]
-            if (!raw.isNullOrBlank()) {
-                val parsedCcids =
-                    try {
-                        Json
-                            .parseToJsonElement(raw)
-                            .jsonArray
-                            .mapNotNull { it.jsonObject["credential_configuration_id"]?.jsonPrimitive?.content }
-                    } catch (expected: Exception) {
-                        return Err(
-                            AuthorizationServerError.InvalidAuthorizationDetails(
-                                details = "Malformed authorization_details JSON: ${expected.message}",
-                                clientId = request.clientId,
-                            ),
-                        )
-                    }
-                val disallowed = parsedCcids.firstOrNull { it !in allowList }
-                if (disallowed != null) {
-                    return Err(
-                        AuthorizationServerError.InvalidAuthorizationDetails(
-                            details =
-                                "client '${request.clientId}' is not authorized for " +
-                                    "credential_configuration_id '$disallowed'",
-                            credentialConfigurationId = disallowed,
-                            clientId = request.clientId,
-                        ),
-                    )
-                }
-            }
-        }
+        // RFC 9396 sections 2, 5 and 10: every authorization_details entry must be of a supported type the client
+        // may use and conform to its type definition; the normalised details replace the raw parameter so the
+        // session and the code carry exactly what was validated.
+        val authorizationDetails =
+            authorizationDetailsProcessor
+                .validateRequest(
+                    request.additionalParameters[AUTHORIZATION_DETAILS],
+                    AuthorizationDetailsRequestContext(
+                        endpoint = AuthorizationDetailsEndpoint.AUTHORIZATION,
+                        tenantId = runCatching { execution.tenantId }.getOrNull(),
+                        serverId = activeServerKey(actualAsSelection, serversConfigProvider),
+                        client = client,
+                        grantType = GrantType.AUTHORIZATION_CODE.value,
+                        scopes = grantedScopes.toSet(),
+                        resources = request.resource.orEmpty(),
+                    ),
+                ).getOrElse { return Err(it) }
+        val normalizedRequest = request.withAuthorizationDetails(authorizationDetails)
 
         // ── response_mode semantic checks ──────────────────────────────────
         // resolvedResponseMode was already computed by resolveTrustedRedirect (so unknown values
@@ -396,7 +383,7 @@ class VerifyAuthorizationRequestCommandImpl(
         // Return verified request
         return Ok(
             VerifiedAuthorizationRequest(
-                request = request.copy(authorizationEvidence = null),
+                request = normalizedRequest.copy(authorizationEvidence = null),
                 clientId = request.clientId,
                 redirectUri = finalRedirectUri,
                 grantedScopes = grantedScopes,

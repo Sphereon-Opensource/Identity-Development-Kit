@@ -72,6 +72,13 @@ data class ClientRegistration(
      */
     val allowedScopes: List<String>? = null,
     /**
+     * RFC 9396 section 10 client metadata `authorization_details_types`: the authorization details types this
+     * client uses. When set, a request carrying any other type is refused with `invalid_authorization_details`.
+     * Null leaves the client free to use every type the server supports, as [allowedScopes] null does for scopes:
+     * RFC 9396 leaves the registration of types out of scope, so absence is not treated as a refusal.
+     */
+    val authorizationDetailsTypes: Set<String>? = null,
+    /**
      * Exact audience used for access tokens when an authorization request does not carry an RFC
      * 8707 resource indicator. This is configured by the AS client registration; it is never
      * derived from the client id or a request-local non-standard parameter.

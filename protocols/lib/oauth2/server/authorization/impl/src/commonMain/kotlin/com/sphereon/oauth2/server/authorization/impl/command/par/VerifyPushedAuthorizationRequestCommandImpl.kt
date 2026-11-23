@@ -30,7 +30,15 @@ import com.sphereon.oauth2.server.authorization.command.VerifiedAuthorizationReq
 import com.sphereon.oauth2.server.authorization.command.VerifyPushedAuthorizationRequestArgs
 import com.sphereon.oauth2.server.authorization.command.VerifyPushedAuthorizationRequestCommand
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsEndpoint
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsRequestContext
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.withAuthorizationDetails
 import com.sphereon.oauth2.server.authorization.impl.command.authorization.matchesRegisteredRedirectUri
+import com.sphereon.oauth2.server.authorization.impl.config.NoActiveServerInstance
+import com.sphereon.oauth2.server.authorization.impl.config.activeServerKey
 import com.sphereon.oauth2.server.authorization.model.ClientType
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.provider.UnregisteredClientAdmissionRule
@@ -76,6 +84,8 @@ class VerifyPushedAuthorizationRequestCommandImpl(
     private val configProvider: com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
+    private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider = NoActiveServerInstance,
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : TypedServiceCommandAdapter<VerifyPushedAuthorizationRequestArgs, VerifiedAuthorizationRequest, IdkError>(
         commandId = VerifyPushedAuthorizationRequestCommand.COMMAND_ID,
         execution = execution,
@@ -240,10 +250,28 @@ class VerifyPushedAuthorizationRequestCommandImpl(
                 emptyList()
             }
 
+        // RFC 9396: a pushed request is validated like a front-channel one, and the redeem path uses the stored
+        // verified request, so the validated details must be stored here. A JAR pushed to this endpoint has already
+        // been merged into the request parameters, so its authorization_details are covered too.
+        val authorizationDetails =
+            authorizationDetailsProcessor
+                .validateRequest(
+                    request.additionalParameters[AUTHORIZATION_DETAILS],
+                    AuthorizationDetailsRequestContext(
+                        endpoint = AuthorizationDetailsEndpoint.PUSHED_AUTHORIZATION,
+                        tenantId = runCatching { execution.tenantId }.getOrNull(),
+                        serverId = activeServerKey(asInstanceIdProvider, configProvider),
+                        client = client,
+                        grantType = GrantType.AUTHORIZATION_CODE.value,
+                        scopes = grantedScopes.toSet(),
+                        resources = request.resource.orEmpty(),
+                    ),
+                ).getOrElse { return Err(it) }
+
         // Return verified request
         return Ok(
             VerifiedAuthorizationRequest(
-                request = request,
+                request = request.withAuthorizationDetails(authorizationDetails),
                 clientId = request.clientId,
                 redirectUri = finalRedirectUri,
                 grantedScopes = grantedScopes,

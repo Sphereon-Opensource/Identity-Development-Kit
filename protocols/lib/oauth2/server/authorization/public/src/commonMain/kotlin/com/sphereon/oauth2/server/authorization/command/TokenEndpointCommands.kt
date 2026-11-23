@@ -25,6 +25,7 @@ import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.server.authorization.model.AuthorizationCodeData
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 // ============================================================================
 // ParseTokenRequestCommand
@@ -147,6 +148,8 @@ data class VerifyClientCredentialsGrantArgs(
     val clientId: String,
     val requestedScope: String? = null,
     val requestedAudience: List<String> = emptyList(),
+    /** RFC 9396 section 6 `authorization_details` token request parameter (raw JSON); checked against client policy. */
+    val requestedAuthorizationDetails: String? = null,
 )
 
 /**
@@ -272,6 +275,8 @@ data class CreateRefreshTokenArgs(
     val loginSessionId: String? = null,
     /** Serialized private federation metadata; never a public token-response claim. */
     val federationClaims: String? = null,
+    /** RFC 9396 authorization details granted to the chain, as a JSON array; null when none were granted. */
+    val authorizationDetails: String? = null,
 )
 
 /**
@@ -376,6 +381,8 @@ sealed interface GrantParameters {
         val redirectUri: String,
         val codeVerifier: String? = null,
         val resource: List<String> = emptyList(),
+        /** RFC 9396 section 6 `authorization_details` token request parameter (raw JSON), limiting the grant. */
+        val authorizationDetails: String? = null,
     ) : GrantParameters
 
     /**
@@ -385,6 +392,8 @@ sealed interface GrantParameters {
         val refreshToken: String,
         val scope: String? = null,
         val resource: List<String> = emptyList(),
+        /** RFC 9396 section 6 `authorization_details` token request parameter (raw JSON), a subset of the chain's grant. */
+        val authorizationDetails: String? = null,
     ) : GrantParameters
 
     /**
@@ -393,6 +402,8 @@ sealed interface GrantParameters {
     data class ClientCredentials(
         val scope: String? = null,
         val audiences: List<String> = emptyList(),
+        /** RFC 9396 section 6 `authorization_details` token request parameter (raw JSON), checked against client policy. */
+        val authorizationDetails: String? = null,
     ) : GrantParameters
 
     /**
@@ -539,6 +550,8 @@ data class VerifiedRefreshTokenGrant(
     val loginSessionId: String? = null,
     /** Private federation metadata retained from the original refresh-token row. */
     val federationClaims: String? = null,
+    /** RFC 9396 authorization details granted to the chain, as a JSON array; null when none were granted. */
+    val authorizationDetails: String? = null,
 )
 
 /**
@@ -561,4 +574,6 @@ data class VerifiedClientCredentialsGrant(
     val audience: List<String> = emptyList(),
     /** Claims copied only from the authenticated client's server-side registration. */
     val additionalClaims: Map<String, Any> = emptyMap(),
+    /** RFC 9396 authorization details granted to the client for this token. */
+    val authorizationDetails: List<JsonObject> = emptyList(),
 )

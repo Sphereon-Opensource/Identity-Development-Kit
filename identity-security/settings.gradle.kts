@@ -28,7 +28,7 @@ pluginManagement {
 
     settings.extra["gbsUseLocalGradleBuildSupport"] = false
 
-    // GBS TOML emits id="software.amazon.app.platform"; Nexus has gradle-plugin:0.0.16SPH
+    // GBS TOML emits id="software.amazon.app.platform"; Nexus has gradle-plugin:0.0.17SPH
     // but the plugin marker POM was only published through 0.0.15SPH. Map id -> module.
     resolutionStrategy {
         eachPlugin {

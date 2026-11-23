@@ -15,7 +15,7 @@ kiwa = "0.1.0-SNAPSHOT"
 # Fallback only when platform-version.properties is not found by walking parents.
 # settings.gradle.kts overrides these from that file when present.
 sphereon-plugin = "0.10.0-SNAPSHOT"
-app-platform = "0.0.16SPH-SNAPSHOT"
+app-platform = "0.0.17SPH-SNAPSHOT"
 kotlin = "2.4.20"
 sphereon-idk = "0.26.0-SNAPSHOT"
 spring-boot = "3.5.13"

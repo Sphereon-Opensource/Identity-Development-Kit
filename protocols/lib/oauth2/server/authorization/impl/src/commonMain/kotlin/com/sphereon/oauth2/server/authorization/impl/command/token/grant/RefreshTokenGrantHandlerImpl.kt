@@ -40,7 +40,17 @@ import com.sphereon.oauth2.server.authorization.command.VerifyRefreshTokenGrantC
 import com.sphereon.oauth2.server.authorization.command.token.GrantContext
 import com.sphereon.oauth2.server.authorization.command.token.GrantHandler
 import com.sphereon.oauth2.server.authorization.command.token.GrantHandlerKeys
+import com.sphereon.oauth2.server.authorization.claims.TokenClaimsTarget
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.OpenIdCredentialAuthorizationDetailsHandler
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.decodeGranted
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.issueForToken
+import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
+import com.sphereon.oauth2.server.authorization.impl.claims.putContributedAccessTokenClaims
 import com.sphereon.oauth2.server.authorization.impl.command.token.VerifyRefreshTokenGrantCommandImpl
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
 import com.sphereon.oauth2.server.authorization.model.FederationTokenMetadata
@@ -73,6 +83,8 @@ class RefreshTokenGrantHandlerImpl(
     private val createIdToken: Lazy<CreateIdTokenCommand>,
     private val createTokenResponse: CreateTokenResponseCommand,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
+    private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.REFRESH_TOKEN
 
@@ -176,23 +188,67 @@ class RefreshTokenGrantHandlerImpl(
         // back to the stored binding when no proof was presented (which only reaches here
         // for non-DPoP refresh-token chains since the previous block returned).
         val refreshBoundJkt = proofJkt ?: storedJkt
-        // Every refreshed access token gets a newly minted set of opaque credential identifiers.
-        // The refresh token stores only the authorized configuration ids, never old identifiers,
-        // so identifiers cannot accidentally outlive or drift away from the access token that
-        // carries them.
-        val refreshedAuthorizationDetails =
-            buildRefreshedCredentialAuthorizationDetails(
-                credentialConfigurationIds = verified.credentialConfigurationIds,
-                issuanceSessionId = verified.oid4vciIssuerState,
-            )
         val federationClaims = verified.federationClaims?.let {
             FederationTokenMetadata.decode(it)
                 ?: return Err(IdkError.INVALID_STATE(message = "Stored refresh-token federation metadata is invalid"))
         }
+        val refreshGrantedScopes = verified.scope?.split(" ")?.filter(String::isNotBlank)?.toSet() ?: emptySet()
+        val accessTokenAudience =
+            verified.resource
+                .ifEmpty { listOfNotNull(verified.defaultAccessTokenAudience) }
+                .ifEmpty { credentialIssuerAudienceResolver.boundCredentialIssuers().map { it.audience } }
+
+        // RFC 9396 section 6: a refresh request may ask for a subset of the chain's grant; without the parameter the
+        // new token gets the whole grant. The refresh token itself keeps the full grant. Every refreshed access token
+        // is issued anew, so per-token values (openid_credential credential_identifiers) never outlive their token:
+        // the chain stores only granted details and configuration ids, never issued identifiers.
+        val grantedAuthorizationDetails =
+            decodeGranted(verified.authorizationDetails).getOrElse { error -> return errOf(error) }
+        val authorizationDetails =
+            authorizationDetailsProcessor
+                .issueForToken(
+                    granted = OpenIdCredentialAuthorizationDetailsHandler.withConfigurations(grantedAuthorizationDetails, verified.credentialConfigurationIds),
+                    requested = rtParams.authorizationDetails,
+                    context =
+                        AuthorizationDetailsGrantContext(
+                            tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" },
+                            serverId = tokenClaims.serverId(),
+                            clientId = clientId,
+                            subject = verified.subject,
+                            subjectKind = TokenSubjectKind.USER,
+                            grantType = grantType,
+                            scopes = refreshGrantedScopes,
+                            audience = accessTokenAudience,
+                            attributes =
+                                verified.oid4vciIssuerState
+                                    ?.let { mapOf(OpenIdCredentialAuthorizationDetailsHandler.ISSUER_STATE_ATTRIBUTE to it) }
+                                    .orEmpty(),
+                        ),
+                ).getOrElse { error -> return errOf(error) }
+
+        // Contributed claims are resolved again on every refresh, so a change of the underlying data reaches the
+        // refreshed tokens. The refresh grant has no authenticated user claims, so claims derived from them
+        // (`roles`) are not carried over.
+        val contributedAccessTokenClaims =
+            tokenClaims
+                .resolve(
+                    tokenClaims.context(
+                        target = TokenClaimsTarget.ACCESS_TOKEN,
+                        tenantId = context.tenantId,
+                        subject = verified.subject,
+                        subjectKind = TokenSubjectKind.USER,
+                        clientId = clientId,
+                        grantType = grantType,
+                        grantedScopes = refreshGrantedScopes,
+                        authorizationDetails = authorizationDetails.assigned,
+                    ),
+                ).getOrElse { error -> return Err(error) }
         val refreshedAccessTokenClaims =
             buildMap<String, Any> {
+                // Contributed claims go first so the server's own entries below always win a name clash.
+                putContributedAccessTokenClaims(contributedAccessTokenClaims)
                 federationClaims?.let { put(FederationTokenMetadata.KEY, it) }
-                refreshedAuthorizationDetails?.let { put("authorization_details", it) }
+                authorizationDetails.accessTokenClaim?.let { put(AUTHORIZATION_DETAILS, it) }
                 verified.oid4vciIssuerState?.let { put(INTERNAL_OID4VCI_ISSUER_STATE_CLAIM, it) }
             }
 
@@ -204,10 +260,7 @@ class RefreshTokenGrantHandlerImpl(
                         subject = verified.subject,
                         clientId = clientId,
                         scope = verified.scope,
-                        audience =
-                            verified.resource
-                                .ifEmpty { listOfNotNull(verified.defaultAccessTokenAudience) }
-                                .ifEmpty { credentialIssuerAudienceResolver.boundCredentialIssuers().map { it.audience } },
+                        audience = accessTokenAudience,
                         dpopJkt = refreshBoundJkt,
                         certificateThumbprintS256 = certThumbprint,
                         authTime = verified.authTime,
@@ -243,6 +296,8 @@ class RefreshTokenGrantHandlerImpl(
                                     nonce = verified.nonce,
                                     loginSessionId = verified.loginSessionId,
                                     federationClaims = federationClaims?.toString(),
+                                    // The successor keeps the chain's full grant, not the subset this request took.
+                                    authorizationDetails = verified.authorizationDetails,
                                 ),
                             ).getOrElse { error -> return Err(error) }
                             .value
@@ -266,10 +321,24 @@ class RefreshTokenGrantHandlerImpl(
         // reissue an id_token on refresh. We do so with the preserved authentication
         // context (auth_time / acr / amr / nonce / sid) so the refreshed id_token is
         // bound to the same authentication event as the original.
-        val refreshGrantedScopes = verified.scope?.split(" ")?.toSet() ?: emptySet()
         val refreshOidcEnabled = serverConfig.oidc.isEnabled
         val refreshedIdToken =
             if (refreshOidcEnabled && "openid" in refreshGrantedScopes) {
+                // Scope-released contributed claims, resolved again. The refresh token keeps no `claims` request
+                // parameter, so only scopes release them; they follow the same OIDC Core 5.4 placement rule.
+                val contributedIdTokenClaims =
+                    tokenClaims
+                        .resolve(
+                            tokenClaims.context(
+                                target = TokenClaimsTarget.ID_TOKEN,
+                                tenantId = context.tenantId,
+                                subject = verified.subject,
+                                subjectKind = TokenSubjectKind.USER,
+                                clientId = clientId,
+                                grantType = grantType,
+                                grantedScopes = refreshGrantedScopes,
+                            ),
+                        ).getOrElse { error -> return Err(error) }
                 createIdToken.value
                     .execute(
                         CreateIdTokenArgs(
@@ -280,6 +349,7 @@ class RefreshTokenGrantHandlerImpl(
                             acr = verified.acr,
                             amr = verified.amr,
                             accessToken = accessToken.value,
+                            userClaims = contributedIdTokenClaims,
                             sessionId = verified.loginSessionId,
                             baseUrlOverride = applied.baseUrlOverride,
                         ),
@@ -296,7 +366,8 @@ class RefreshTokenGrantHandlerImpl(
                 refreshToken = responseRefreshToken,
                 scope = verified.scope,
                 idToken = refreshedIdToken,
-                authorizationDetails = refreshedAuthorizationDetails,
+                // RFC 9396 section 7: the details assigned to this access token.
+                authorizationDetails = authorizationDetails.tokenResponseMember,
             ),
         )
     }
@@ -305,13 +376,3 @@ class RefreshTokenGrantHandlerImpl(
         const val INTERNAL_OID4VCI_ISSUER_STATE_CLAIM = "oid4vci.internal.issuer_state"
     }
 }
-
-/** Rebuilds token-response authorization details so refresh never reuses prior access-token handles. */
-internal fun buildRefreshedCredentialAuthorizationDetails(
-    credentialConfigurationIds: List<String>,
-    issuanceSessionId: String? = null,
-) =
-    buildAuthorizationCodeCredentialAuthorizationDetails(
-        credentialConfigurationIds = credentialConfigurationIds,
-        issuanceSessionId = issuanceSessionId,
-    )

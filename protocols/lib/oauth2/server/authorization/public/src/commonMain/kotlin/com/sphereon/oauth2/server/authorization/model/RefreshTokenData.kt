@@ -122,4 +122,9 @@ data class RefreshTokenData(
     val additionalData: Map<String, @Contextual Any> = emptyMap(),
     /** Typed storage-only JSON; default preserves compatibility with pre-federation rows. */
     val federationClaims: String? = null,
+    /**
+     * RFC 9396 authorization details granted to this refresh-token chain, as a JSON array. A refresh request may ask
+     * for a subset (section 6); the chain keeps the full grant. Null when nothing was granted.
+     */
+    val authorizationDetails: String? = null,
 )

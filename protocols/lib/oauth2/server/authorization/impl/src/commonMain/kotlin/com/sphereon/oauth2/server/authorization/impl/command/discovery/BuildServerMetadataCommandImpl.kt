@@ -38,6 +38,9 @@ import com.sphereon.oauth2.server.authorization.command.BuildServerMetadataArgs
 import com.sphereon.oauth2.server.authorization.command.BuildServerMetadataCommand
 import com.sphereon.oauth2.server.authorization.command.token.GrantHandler
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
+import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapperImpl
 import com.sphereon.oauth2.server.authorization.signing.AsServerSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.signing.AsSigningRequirement
 import com.sphereon.oauth2.server.authorization.signing.CapturedAsServerConfig
@@ -98,6 +101,10 @@ class BuildServerMetadataCommandImpl(
     private val grantHandlers: Map<String, Lazy<GrantHandler>>,
     private val kmsProviderRegistry: KmsProviderRegistry,
     private val buildSignedMetadata: com.sphereon.oauth2.server.authorization.command.BuildSignedAuthorizationServerMetadataCommand,
+    /** Supplies the scopes and claims that token claim contributors declare. */
+    private val scopeClaimsMapper: OidcScopeClaimsMapper = OidcScopeClaimsMapperImpl(),
+    /** Supplies `authorization_details_types_supported` from the registered type handlers. */
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(configProvider = configProvider),
 ) : TypedServiceCommandAdapter<BuildServerMetadataArgs, AuthorizationServerMetadata, IdkError>(
         commandId = BuildServerMetadataCommand.COMMAND_ID,
         execution = execution,
@@ -298,8 +305,15 @@ class BuildServerMetadataCommandImpl(
                         }
                     },
                 responseTypesSupported = config.responseTypesSupported.toList(),
-                scopesSupported = config.scopesSupported,
-                authorizationDetailsTypesSupported = config.authorizationDetailsTypesSupported,
+                // Contributor scopes join a configured list. Without a configured list the field stays absent,
+                // because listing only the contributor scopes would misstate what the server supports.
+                scopesSupported =
+                    config.scopesSupported?.let { configured ->
+                        (configured + scopeClaimsMapper.contributedScopes().sorted()).distinct()
+                    },
+                // RFC 9396 section 10: the registered authorization details types, narrowed to the configured list
+                // when the server has one. Absent when no type is supported.
+                authorizationDetailsTypesSupported = authorizationDetailsProcessor.supportedTypes().ifEmpty { null },
                 // RFC 8705 §5: extend the advertised list with the mTLS auth methods when the
                 // mTLS feature is enabled, so clients discover that `tls_client_auth` and
                 // `self_signed_tls_client_auth` are accepted at the (mTLS) token endpoint.
@@ -361,9 +375,12 @@ class BuildServerMetadataCommandImpl(
                 // OIDC Discovery §3 — full standard claim set across all five OIDC scopes
                 // (openid + profile + email + address + phone). Operators can override via
                 // config.claimsSupported when they expose a narrower or wider set.
+                // Claims released by contributor scopes are appended to either list.
                 claimsSupported =
                     config.oidc.whenEnabled {
-                        config.claimsSupported ?: listOf(
+                        val contributedClaims =
+                            scopeClaimsMapper.claimsForScopes(scopeClaimsMapper.contributedScopes()).sorted()
+                        val baseClaims = config.claimsSupported ?: listOf(
                             "sub",
                             "name",
                             "given_name",
@@ -385,6 +402,7 @@ class BuildServerMetadataCommandImpl(
                             "phone_number",
                             "phone_number_verified",
                         )
+                        (baseClaims + contributedClaims).distinct()
                     },
                 // OIDC Discovery §3 — the AS honors OIDC Core §5.5 `claims` request parameter
                 // (claim names listed under `claims.userinfo` are returned from /userinfo even

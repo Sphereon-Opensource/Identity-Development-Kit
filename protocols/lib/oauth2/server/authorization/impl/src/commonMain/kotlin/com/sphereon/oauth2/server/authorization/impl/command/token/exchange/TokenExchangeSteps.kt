@@ -77,6 +77,7 @@ private const val CLAIM_EMAIL = "email"
 private const val CLAIM_ACT = "act"
 private const val CLAIM_MAY_ACT = "may_act"
 private const val CLAIM_CNF = "cnf"
+private const val CLAIM_AUTHORIZATION_DETAILS = "authorization_details"
 private const val SUBJECT_ROLE = "subject"
 private const val ACTOR_ROLE = "actor"
 private const val PLATFORM_TENANT_ID = "platform"
@@ -86,10 +87,11 @@ internal val RESERVED_ACTOR_CLAIMS: Set<String> = setOf(CLAIM_SUBJECT, CLAIM_ISS
 
 /**
  * Issued-token names owned by the standard steps: identity, audience/target, sender constraint,
- * lifetime, delegation and authentication context taken from the verified subject.
+ * lifetime, delegation, authentication context and the RFC 9396 grant taken from the verified subject.
  */
 internal val RESERVED_ISSUED_TOKEN_CLAIMS: Set<String> =
     setOf(
+        CLAIM_AUTHORIZATION_DETAILS,
         CLAIM_ISSUER,
         CLAIM_SUBJECT,
         CLAIM_AUDIENCE,
@@ -568,10 +570,22 @@ internal class TokenExchangeStepCommands(
 
     private suspend fun mapIssuedClaims(bounded: TargetBoundedExchange): IdkResult<ClaimsMappedExchange, AuthorizationServerError> {
         val mapping = profile.mapClaims.execute(bounded.bounded).getOrElse { return Err(it) }
+        // RFC 9396 grants limit what a token may do. The exchanged token keeps the verified subject's grant unchanged,
+        // so a token limited by `authorization_details` never turns into an unlimited one by passing through an exchange.
+        // A profile can neither drop nor replace it: the name is reserved.
+        val subjectAuthorizationDetails = bounded.authorized.principals.subject.claims[CLAIM_AUTHORIZATION_DETAILS]
         return Ok(
             ClaimsMappedExchange(
                 bounded = bounded,
-                additionalClaims = JsonObject(mapping.claims.filterKeys { it !in RESERVED_ISSUED_TOKEN_CLAIMS }.mapValues { (_, value) -> deepCopy(value) }),
+                additionalClaims =
+                    JsonObject(
+                        buildMap {
+                            mapping.claims
+                                .filterKeys { it !in RESERVED_ISSUED_TOKEN_CLAIMS }
+                                .forEach { (key, value) -> put(key, deepCopy(value)) }
+                            subjectAuthorizationDetails?.let { put(CLAIM_AUTHORIZATION_DETAILS, deepCopy(it)) }
+                        },
+                    ),
             ),
         )
     }

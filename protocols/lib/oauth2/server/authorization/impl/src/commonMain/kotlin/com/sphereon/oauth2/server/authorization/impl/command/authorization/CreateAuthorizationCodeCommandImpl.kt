@@ -18,6 +18,16 @@ package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
+import com.sphereon.oauth2.server.authorization.authzdetails.AuthorizationDetailsGrantContext
+import com.sphereon.oauth2.server.authorization.claims.TokenSubjectKind
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AUTHORIZATION_DETAILS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.CREDENTIAL_CONFIGURATION_IDS
+import com.sphereon.oauth2.server.authorization.impl.authzdetails.OpenIdCredentialAuthorizationDetailsHandler
+import com.sphereon.oauth2.server.authorization.impl.config.NoActiveServerInstance
+import com.sphereon.oauth2.server.authorization.impl.config.activeServerKey
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
@@ -99,6 +109,8 @@ class CreateAuthorizationCodeCommandImpl(
     private val clientRegistry: ClientRegistry,
     private val requiredActionEvaluators: Set<RequiredActionEvaluator>,
     @param:Named(OAUTH2_ARTIFACT_CLOCK) private val artifactClock: Clock = Clock.System,
+    private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider = NoActiveServerInstance,
+    private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
 ) : TypedServiceCommandAdapter<CreateAuthorizationCodeArgs, StringResult, IdkError>(
         commandId = CreateAuthorizationCodeCommand.COMMAND_ID,
         execution = execution,
@@ -244,6 +256,10 @@ class CreateAuthorizationCodeCommandImpl(
             }
         }
 
+        // RFC 9396: the subject is known now, so each type decides what it grants this subject (accept, narrow,
+        // enrich, refuse). The code carries the granted details; the requested ones stay on the session only.
+        val codeAdditionalData = grantAuthorizationDetails(session, userId).getOrElse { return Err(it) }
+
         // Generate cryptographically secure random authorization code
         // 256 bits = 32 bytes, encoded as base64url
         val code = generateSecureCode()
@@ -281,7 +297,7 @@ class CreateAuthorizationCodeCommandImpl(
                 acr = effectiveAcr,
                 amr = amr,
                 userClaims = userClaims,
-                additionalData = session.additionalData,
+                additionalData = codeAdditionalData,
                 // Prefer the cookie-keyed OIDC login session id over the pending-authorization
                 // session id so the redeemed code propagates the same `sid` value the AS will
                 // emit on the id_token (and use as the [OidcLoginSession] lookup key when the
@@ -301,6 +317,46 @@ class CreateAuthorizationCodeCommandImpl(
                     exception = null,
                 )
             }.map { code }
+    }
+
+    /**
+     * The code's additional data: the session's, with the requested authorization details replaced by the ones granted
+     * to [userId], and the OID4VCI credential configurations of the granted `openid_credential` details recorded.
+     */
+    private suspend fun grantAuthorizationDetails(
+        session: AuthorizationSession,
+        userId: String,
+    ): IdkResult<Map<String, Any>, AuthorizationServerError> {
+        val stored = session.additionalData[AUTHORIZATION_DETAILS] as? String
+        if (stored.isNullOrBlank()) return Ok(session.additionalData)
+        val requested =
+            AuthorizationDetailsProcessor.decode(stored)
+                ?: return Err(AuthorizationServerError.ServerError(details = "Stored authorization_details of the session are invalid"))
+        val granted =
+            authorizationDetailsProcessor
+                .authorize(
+                    requested,
+                    AuthorizationDetailsGrantContext(
+                        tenantId = runCatching { execution.tenantId }.getOrNull()?.takeIf { it.isNotBlank() && it != "anonymous" },
+                        serverId = activeServerKey(asInstanceIdProvider, configProvider),
+                        clientId = session.clientId,
+                        subject = userId,
+                        subjectKind = TokenSubjectKind.USER,
+                        grantType = GrantType.AUTHORIZATION_CODE.value,
+                        scopes = session.scope?.split(" ")?.filter(String::isNotBlank)?.toSet().orEmpty(),
+                        audience = session.resource,
+                    ),
+                ).getOrElse { return Err(it) }
+        return Ok(
+            buildMap {
+                putAll(session.additionalData - AUTHORIZATION_DETAILS)
+                AuthorizationDetailsProcessor.encode(granted)?.let { put(AUTHORIZATION_DETAILS, it) }
+                granted
+                    .mapNotNull(OpenIdCredentialAuthorizationDetailsHandler::configurationIdOf)
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { put(CREDENTIAL_CONFIGURATION_IDS, it) }
+            },
+        )
     }
 
     /**

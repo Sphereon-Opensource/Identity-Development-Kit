@@ -392,6 +392,7 @@ class OAuth2ClientsConfigBinder(
             responseTypes = responseTypes,
             redirectUris = readStringList(properties, "redirectUris").orEmpty(),
             allowedScopes = readStringList(properties, "allowedScopes"),
+            authorizationDetailsTypes = readStringList(properties, "authorizationDetailsTypes")?.toSet(),
             defaultAccessTokenAudience = readString(properties, "defaultAccessTokenAudience"),
             allowedAccessTokenAudiences = readStringList(properties, "allowedAccessTokenAudiences")?.toSet().orEmpty(),
             principalRoles = readStringList(properties, "principalRoles").orEmpty(),
