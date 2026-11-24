@@ -92,11 +92,16 @@ class WalletStoreOid4vpCredentialResolver(
 
         for (query in queries) {
             for (credentialRecordId in selectedCredentialIdsByRequirement[query.id].orEmpty().distinct()) {
-                // The envelope picks the copy; only the copy that is presented is opened.
+                // The envelope picks the copy; only the copy that is presented is opened. This runs right before the
+                // presentation (prepare and submit), so the record and that copy are read with every store check: a copy
+                // that fails one is not presented and the presentation fails. Matching reads above stay ordinary reads.
                 val envelope = credentialStore.requireEnvelope(context.walletUnitId, credentialRecordId)
                 val candidateInstance =
-                    if (query.normalizedTrustedAuthorities == null) envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope))
-                    else eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher)
+                    if (query.normalizedTrustedAuthorities == null) {
+                        envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified = true))
+                    } else {
+                        eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher, verified = true)
+                    }
                 val selectedInstance = candidateInstance ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
                 val instance = selectedInstance.instance
                 val holderVerificationMethod =
@@ -295,12 +300,13 @@ class WalletStoreOid4vpCredentialResolver(
         envelope: CredentialRecord,
         now: kotlin.time.Instant,
         operationMatcher: Oid4vpCredentialAuthorityMatcher?,
+        verified: Boolean = false,
     ): OpenedOid4vpInstance? {
         val matcher = operationMatcher ?: return null
         val typeConstrained = w3cTypeValuesMatcher.constrains(query)
         // The newest copy that passes every check is the one presented, so copies are opened newest first and the
         // search stops at the first that passes; an older copy is opened only when every newer one failed a check.
-        return envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope)) accepts@{ opened ->
+        return envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified)) accepts@{ opened ->
             val instance = opened.instance
             if (typeConstrained && !w3cTypeValuesMatcher.matches(query, instance)) return@accepts false
             if (query.claims != null) {
@@ -313,12 +319,17 @@ class WalletStoreOid4vpCredentialResolver(
         }
     }
 
-    /** Opens the record with the body of one instance, for [openPresentableOid4vpInstance]. */
+    /**
+     * Opens the record with the body of one instance, for [openPresentableOid4vpInstance]. [verified] reads with every
+     * store check ([WalletCredentialStore.getVerifiedCredentialWithInstanceBody]); only the read of the copy to be
+     * presented asks for it.
+     */
     private fun opener(
         walletUnitId: String,
         envelope: CredentialRecord,
+        verified: Boolean = false,
     ): suspend (com.sphereon.wallet.credential.CredentialInstance) -> CredentialRecord =
-        { instance -> credentialStore.requireCredentialWithInstanceBody(walletUnitId, envelope.id, instance.id) }
+        { instance -> credentialStore.requireCredentialWithInstanceBody(walletUnitId, envelope.id, instance.id, verified) }
 
     private suspend fun WalletCredentialStore.requireEnvelope(
         walletUnitId: String,
@@ -333,8 +344,14 @@ class WalletStoreOid4vpCredentialResolver(
         walletUnitId: String,
         credentialRecordId: String,
         credentialInstanceId: String,
+        verified: Boolean,
     ): CredentialRecord {
-        val result = getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
+        val result =
+            if (verified) {
+                getVerifiedCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
+            } else {
+                getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
+            }
         if (result.isErr) error("Failed to open wallet credential '$credentialRecordId': ${result.error.code}")
         return result.value ?: error("Wallet credential '$credentialRecordId' was not found")
     }

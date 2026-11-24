@@ -69,6 +69,13 @@ class StorageProfileRoutingWalletCredentialStore(
     ): IdkResult<CredentialRecord?, IdkError> =
         delegateFor(walletUnitId).flatMap { it.getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId) }
 
+    override suspend fun getVerifiedCredentialWithInstanceBody(
+        walletUnitId: String,
+        credentialRecordId: String,
+        credentialInstanceId: String?,
+    ): IdkResult<CredentialRecord?, IdkError> =
+        delegateFor(walletUnitId).flatMap { it.getVerifiedCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId) }
+
     override suspend fun updateCredentialEnvelope(
         walletUnitId: String,
         credentialRecordId: String,

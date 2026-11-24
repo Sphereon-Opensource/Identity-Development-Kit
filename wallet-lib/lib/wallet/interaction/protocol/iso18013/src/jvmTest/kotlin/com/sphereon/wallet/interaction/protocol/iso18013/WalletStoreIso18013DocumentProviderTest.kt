@@ -185,6 +185,51 @@ class WalletStoreIso18013DocumentProviderTest {
             assertEquals(listOf("presented"), store.bodyOpens)
             assertEquals(listOf("mdl-record"), store.envelopeReads)
             assertEquals(0, store.fullReads)
+            // Building the device response is the presentation, so the presented copy is read verified.
+            assertEquals(listOf<String?>("presented"), store.verifiedOpens)
+        }
+
+    @Test
+    fun candidateListingReadsNoCopyVerified() =
+        runTest {
+            val codec = IssuerSignedCborCodecImpl()
+            val store =
+                RecordingWalletCredentialStore(
+                    credentialRecord(id = "mdl-record", docType = MDL_DOCTYPE, raw = buildTestMdocCredential(MDL_DOCTYPE, codec), holderKeyAlias = "holder-mdl-key"),
+                )
+            val provider =
+                WalletStoreIso18013DocumentProvider(
+                    credentialStore = store,
+                    walletUnitId = WALLET_UNIT_ID,
+                    issuerSignedCborCodec = codec,
+                    mobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl(),
+                )
+
+            assertEquals(mapOf(MDL_DOCTYPE to listOf("mdl-record")), provider.candidateCredentialIds(setOf(MDL_DOCTYPE)))
+            assertEquals(emptyList(), store.verifiedOpens)
+            assertEquals(emptyList(), store.bodyOpens)
+        }
+
+    @Test
+    fun aFailedVerificationRefusesThePresentation() =
+        runTest {
+            val codec = IssuerSignedCborCodecImpl()
+            val store =
+                RecordingWalletCredentialStore(
+                    credentialRecord(id = "mdl-record", docType = MDL_DOCTYPE, raw = buildTestMdocCredential(MDL_DOCTYPE, codec), holderKeyAlias = "holder-mdl-key"),
+                ).apply { failVerifiedReads = true }
+            val provider =
+                WalletStoreIso18013DocumentProvider(
+                    credentialStore = store,
+                    walletUnitId = WALLET_UNIT_ID,
+                    issuerSignedCborCodec = codec,
+                    mobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl(),
+                )
+
+            val failure = runCatching { provider.getDocuments(Iso18013DocumentSelectorData(setOf(MDL_DOCTYPE))) }.exceptionOrNull()
+            kotlin.test.assertIs<IllegalStateException>(failure)
+            assertEquals(1, store.verifiedOpens.size)
+            assertEquals(emptyList(), store.bodyOpens)
         }
 
     @Test
@@ -401,6 +446,20 @@ class WalletStoreIso18013DocumentProviderTest {
             val opened = records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.keepingOnlyBodyOf(credentialInstanceId)
             opened?.instances?.filter { it.raw != null }?.forEach { bodyOpens += it.id }
             return Ok(opened)
+        }
+
+        /** The copies read with every store check; [failVerifiedReads] makes such a read fail as a failed check would. */
+        val verifiedOpens: MutableList<String?> = mutableListOf()
+        var failVerifiedReads: Boolean = false
+
+        override suspend fun getVerifiedCredentialWithInstanceBody(
+            walletUnitId: String,
+            credentialRecordId: String,
+            credentialInstanceId: String?,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            verifiedOpens += credentialInstanceId
+            if (failVerifiedReads) return com.sphereon.core.api.Err(IdkError.fromString(message = "content MAC mismatch", code = "INTEGRITY_FAILURE"))
+            return getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
         }
 
         override suspend fun getMetadata(

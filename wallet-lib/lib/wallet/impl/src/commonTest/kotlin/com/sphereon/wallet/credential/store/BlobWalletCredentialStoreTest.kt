@@ -1578,6 +1578,28 @@ class BlobWalletCredentialStoreTest {
         }
 
     @Test
+    fun storageProfileRouterForwardsAVerifiedReadAsAVerifiedRead() =
+        runTest {
+            val local = RecordingWalletCredentialStore()
+            val remote = RecordingWalletCredentialStore()
+            val hybrid = RecordingWalletCredentialStore()
+            val router =
+                StorageProfileRoutingWalletCredentialStore(
+                    storageProfileResolver =
+                        TestStorageProfileResolver(mapOf("wallet-remote" to storageProfile("wallet-remote", WalletStorageMode.REMOTE))),
+                    localStore = local,
+                    remoteStore = remote,
+                    hybridStore = hybrid,
+                )
+            assertTrue(router.putCredential("wallet-remote", makeRecord("record-remote", "wallet-remote")).isOk)
+
+            assertTrue(router.getVerifiedCredentialWithInstanceBody("wallet-remote", "record-remote", "copy-1").isOk)
+
+            assertEquals(listOf("put:wallet-remote:record-remote", "verified-get:wallet-remote:record-remote:copy-1"), remote.calls)
+            assertEquals(emptyList(), local.calls + hybrid.calls)
+        }
+
+    @Test
     fun managedHybridProfileAndCredentialSurviveStoreRecreation() =
         runTest {
             val walletUnitId = "wallet-profile-employee"
@@ -2047,6 +2069,15 @@ private class RecordingWalletCredentialStore :
         credentialRecordId: String,
     ): IdkResult<CredentialRecord?, IdkError> {
         calls += "get:$walletUnitId:$credentialRecordId"
+        return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId })
+    }
+
+    override suspend fun getVerifiedCredentialWithInstanceBody(
+        walletUnitId: String,
+        credentialRecordId: String,
+        credentialInstanceId: String?,
+    ): IdkResult<CredentialRecord?, IdkError> {
+        calls += "verified-get:$walletUnitId:$credentialRecordId:$credentialInstanceId"
         return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId })
     }
 

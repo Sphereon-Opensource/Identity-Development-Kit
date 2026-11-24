@@ -69,6 +69,28 @@ interface WalletCredentialStore {
         getCredential(walletUnitId, credentialRecordId).map { record -> record?.keepingOnlyBodyOf(credentialInstanceId) }
 
     /**
+     * [getCredentialWithInstanceBody] with every integrity check the store has, for the record and
+     * the one copy it opens.
+     *
+     * A stored credential is checked in full at two moments only: right before a copy is presented,
+     * for that copy, and when the holder opens one credential in full detail, for the copy shown.
+     * Callers at those two moments use this read; the decision belongs to the code that presents or
+     * shows the credential, never to a value from a request. Every other read method of this
+     * interface is an ordinary read: a store may leave out checks there that it applies here (a
+     * store whose content is integrity-protected under a separate key, for example, checks that
+     * protection here only), while the content is still authenticated when it is decrypted.
+     *
+     * A store with a single read level reads as [getCredentialWithInstanceBody]; that is the default.
+     * A store that forwards to another store must forward this read as well.
+     */
+    suspend fun getVerifiedCredentialWithInstanceBody(
+        walletUnitId: String,
+        credentialRecordId: String,
+        credentialInstanceId: String?,
+    ): IdkResult<CredentialRecord?, IdkError> =
+        getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
+
+    /**
      * Updates presentation-history metadata without requiring callers to open credential bodies.
      * The transform may be retried by stores that use optimistic concurrency and therefore must
      * be deterministic and side-effect free. Implementations without an envelope-write primitive

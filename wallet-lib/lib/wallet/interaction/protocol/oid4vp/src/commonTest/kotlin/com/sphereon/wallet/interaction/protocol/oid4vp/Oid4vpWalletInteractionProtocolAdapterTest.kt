@@ -1476,6 +1476,73 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
 
             assertEquals(mapOf("mdl" to listOf("mdl-record")), candidates)
             assertEquals(listOf("mdl-record"), store.credentialReads)
+            assertEquals(emptyList(), store.verifiedReads)
+        }
+
+    @Test
+    fun walletStoreResolverReadsOnlyThePresentedCopyVerified() =
+        runTest {
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "mdl-record",
+                        format = CredentialFormat.MSO_MDOC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.MSO_MDOC, CredentialTypeRefKind.MDOC_DOCTYPE, "org.iso.18013.5.1.mDL")),
+                        raw = mdocCredential("2020-01-20T12:00:00Z", "2099-12-31T23:59:59Z"),
+                    ),
+                )
+            val resolver = WalletStoreOid4vpCredentialResolver(store)
+            val resolved =
+                resolvedRequest(
+                    DcqlCredentialQuery(
+                        id = "mdl",
+                        format = "mso_mdoc",
+                        meta = buildJsonObject { put("doctype_value", JsonPrimitive("org.iso.18013.5.1.mDL")) },
+                    ),
+                )
+
+            // Matching opens the copy it checks with an ordinary read.
+            assertEquals(mapOf("mdl" to listOf("mdl-record")), resolver.candidateCredentialIds(walletContext(), resolved))
+            assertEquals(emptyList(), store.verifiedReads)
+
+            // Prepare and submit both resolve the selection; each reads the presented copy verified.
+            val state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true))
+            repeat(2) {
+                val selected = resolver.resolveSelectedCredentials(walletContext(), state, resolved, mapOf("mdl" to listOf("mdl-record")))
+                assertEquals(listOf("mdl-record-instance"), selected.map { it.credentialId })
+            }
+            assertEquals(listOf<Pair<String, String?>>("mdl-record" to "mdl-record-instance", "mdl-record" to "mdl-record-instance"), store.verifiedReads)
+        }
+
+    @Test
+    fun walletStoreResolverRefusesThePresentationWhenTheVerifiedReadFails() =
+        runTest {
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "mdl-record",
+                        format = CredentialFormat.MSO_MDOC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.MSO_MDOC, CredentialTypeRefKind.MDOC_DOCTYPE, "org.iso.18013.5.1.mDL")),
+                        raw = mdocCredential("2020-01-20T12:00:00Z", "2099-12-31T23:59:59Z"),
+                    ),
+                ).apply { failVerifiedReads = true }
+            val resolver = WalletStoreOid4vpCredentialResolver(store)
+            val resolved =
+                resolvedRequest(
+                    DcqlCredentialQuery(
+                        id = "mdl",
+                        format = "mso_mdoc",
+                        meta = buildJsonObject { put("doctype_value", JsonPrimitive("org.iso.18013.5.1.mDL")) },
+                    ),
+                )
+            val state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true))
+
+            // Matching is unaffected: it never asks for a verified read.
+            assertEquals(mapOf("mdl" to listOf("mdl-record")), resolver.candidateCredentialIds(walletContext(), resolved))
+            kotlin.test.assertFailsWith<IllegalStateException> {
+                resolver.resolveSelectedCredentials(walletContext(), state, resolved, mapOf("mdl" to listOf("mdl-record")))
+            }
+            assertEquals(listOf<Pair<String, String?>>("mdl-record" to "mdl-record-instance"), store.verifiedReads)
         }
 
     @Test
@@ -3451,6 +3518,20 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         ): IdkResult<CredentialRecord?, IdkError> {
             credentialReads += credentialRecordId
             return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.keepingOnlyBodyOf(credentialInstanceId)).asResult()
+        }
+
+        /** The copies read with every store check, by record and copy; [failVerifiedReads] fails such a read as a failed check would. */
+        val verifiedReads: MutableList<Pair<String, String?>> = mutableListOf()
+        var failVerifiedReads: Boolean = false
+
+        override suspend fun getVerifiedCredentialWithInstanceBody(
+            walletUnitId: String,
+            credentialRecordId: String,
+            credentialInstanceId: String?,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            verifiedReads += credentialRecordId to credentialInstanceId
+            if (failVerifiedReads) return com.sphereon.core.api.Err(IdkError.fromString(message = "content MAC mismatch", code = "INTEGRITY_FAILURE"))
+            return getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
         }
 
         override suspend fun getMetadata(

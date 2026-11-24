@@ -133,7 +133,9 @@ class WalletStoreIso18013DocumentProvider(
                 ?.instances
                 ?.firstOrNull { it.isPresentableMdoc(now) }
                 ?: return null
-        val recordResult = credentialStore.getCredentialWithInstanceBody(walletUnitId, credentialRecordId, chosen.id)
+        // This read builds the device response, right before the presentation, so the record and the chosen copy are
+        // read with every store check; a copy that fails one is not presented. Candidate listing opens no body.
+        val recordResult = credentialStore.getVerifiedCredentialWithInstanceBody(walletUnitId, credentialRecordId, chosen.id)
         if (recordResult.isErr) error("Failed to open mdoc wallet credential '$credentialRecordId': ${recordResult.error.code}")
         val record = recordResult.value ?: return null
         val instance =
