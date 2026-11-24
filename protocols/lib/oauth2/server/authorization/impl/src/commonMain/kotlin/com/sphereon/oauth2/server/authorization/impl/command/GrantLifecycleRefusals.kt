@@ -14,18 +14,25 @@ import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 
-/** A grant lifecycle hook's refusal of the authorization code: FORBIDDEN is `access_denied`, anything else `server_error`. */
+/**
+ * A grant lifecycle hook's refusal of the authorization code: FORBIDDEN is `access_denied` with the hook's own reason,
+ * anything else `server_error`. A failure that is not a deliberate refusal may describe an internal system, so its
+ * message stays on the server and the client gets a fixed text.
+ */
 internal fun IdkError.toGrantRefusal(): AuthorizationServerError =
     if (category == ErrorCategory.FORBIDDEN) {
         AuthorizationServerError.AccessDenied(reason = message.defaultMessage)
     } else {
-        AuthorizationServerError.ServerError(details = "Authorization grant step failed: ${message.defaultMessage}", exception = null)
+        AuthorizationServerError.ServerError(details = "Authorization grant step failed", exception = null)
     }
 
-/** A grant lifecycle hook's refusal of the token: FORBIDDEN is `invalid_grant`, anything else `server_error`. */
+/**
+ * A grant lifecycle hook's refusal of the token: FORBIDDEN is `invalid_grant` with the hook's own reason, anything else
+ * `server_error` with a fixed text.
+ */
 internal fun IdkError.toTokenRefusal(): AuthorizationServerError =
     if (category == ErrorCategory.FORBIDDEN) {
         AuthorizationServerError.InvalidGrant(details = message.defaultMessage)
     } else {
-        AuthorizationServerError.ServerError(details = "Token grant step failed: ${message.defaultMessage}", exception = null)
+        AuthorizationServerError.ServerError(details = "Token grant step failed", exception = null)
     }
