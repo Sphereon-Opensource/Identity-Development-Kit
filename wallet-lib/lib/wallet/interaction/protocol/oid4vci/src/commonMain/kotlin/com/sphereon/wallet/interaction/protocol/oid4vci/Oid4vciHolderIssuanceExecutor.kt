@@ -725,6 +725,11 @@ class Oid4vciHolderIssuanceExecutor(
      * credential configuration binds credentials to `did:jwk`. Without it only JWK binding is offered.
      */
     private val holderVerificationMethodResolver: WalletHolderVerificationMethodResolver? = null,
+    /**
+     * Sends `credential_accepted` and `credential_failure` notifications after the step returns. The step never
+     * waits for them; see [Oid4vciIssuerNotificationDispatcher].
+     */
+    private val notificationDispatcher: Oid4vciIssuerNotificationDispatcher = Oid4vciIssuerNotificationDispatcher.shared,
 ) : Oid4vciIssuanceExecutor {
     override suspend fun requestCredential(
         context: WalletInteractionContext,
@@ -1042,7 +1047,7 @@ class Oid4vciHolderIssuanceExecutor(
             }
             return failed(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_REQUEST_FAILED, "wallet.interaction.error.oid4vci_credential_request_failed", credential.error)
         }
-        return handleCredentialResponse(context, state, resolvedOffer, credential.value, options.isDpopBound())
+        return handleCredentialResponse(context, state, resolvedOffer, credential.value, options.isDpopBound(), notificationOptions = options)
     }
 
     /**
@@ -1537,7 +1542,7 @@ class Oid4vciHolderIssuanceExecutor(
         if (answered.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_DEFERRED_REQUEST_FAILED, "wallet.interaction.error.oid4vci_deferred_request_failed", answered.error, retryable = true)
         }
-        return handleCredentialResponse(context, state, resolved.value, answered.value, options.isDpopBound())
+        return handleCredentialResponse(context, state, resolved.value, answered.value, options.isDpopBound(), notificationOptions = options)
     }
 
     /**
@@ -1599,12 +1604,13 @@ class Oid4vciHolderIssuanceExecutor(
     override suspend fun notifyCredentialAccepted(
         context: WalletInteractionContext,
         state: WalletInteractionState,
-    ): Oid4vciIssuerNotificationResult = notifyIssuer(context, state, CredentialNotificationEvent.CREDENTIAL_ACCEPTED)
+    ): Oid4vciIssuerNotificationResult = dispatchIssuerNotification(context, state, CredentialNotificationEvent.CREDENTIAL_ACCEPTED)
 
     override suspend fun notifyCredentialDeclined(
         context: WalletInteractionContext,
         state: WalletInteractionState,
-    ): Oid4vciIssuerNotificationResult = notifyIssuer(context, state, CredentialNotificationEvent.CREDENTIAL_FAILURE, eventDescription = "credential_declined")
+    ): Oid4vciIssuerNotificationResult =
+        dispatchIssuerNotification(context, state, CredentialNotificationEvent.CREDENTIAL_FAILURE, eventDescription = "credential_declined")
 
     override suspend fun prepareInteractiveAuthorizationPresentation(
         context: WalletInteractionContext,
@@ -2896,6 +2902,12 @@ class Oid4vciHolderIssuanceExecutor(
         received: ReceivedCredentialResponse,
         /** Whether the access token is DPoP-bound; persisted on a deferral for unattended checks. */
         dpopBound: Boolean = false,
+        /**
+         * The options the credential was requested with. When set, the issuer is told the outcome (OID4VCI 1.0
+         * Section 11) after the credential is stored or refused, without the step waiting for it. A refresh passes
+         * none and sends no `credential_accepted`.
+         */
+        notificationOptions: Oid4vciHolderIssuanceOptions? = null,
     ): Oid4vciIssuanceExecutionResult {
         val credentialResponse = received.response
         val notificationId = credentialResponse.notificationId
@@ -3009,7 +3021,7 @@ class Oid4vciHolderIssuanceExecutor(
             } catch (expected: Exception) {
                 // The wallet stored nothing: tell the issuer, so its issuance does not stay reported as issued
                 // (OID4VCI 1.0 Section 11). Best effort; the receive failure is the outcome either way.
-                notifyReceiveFailure(context, state)
+                notifyReceiveFailure(context, state, resolvedOffer, notificationOptions)
                 return failed(
                     code = WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED,
                     messageKey = "wallet.interaction.error.oid4vci_credential_receiver_failed",
@@ -3021,40 +3033,95 @@ class Oid4vciHolderIssuanceExecutor(
                         ),
                 )
             }
+        if (notificationOptions != null) {
+            // The credential is stored, which is the success. The issuer cannot rely on the notification, so the
+            // step returns without waiting for it and its outcome never changes the receipt.
+            val notification =
+                dispatchIssuerNotification(
+                    context = context,
+                    state = state,
+                    event = CredentialNotificationEvent.CREDENTIAL_ACCEPTED,
+                    resolvedOffer = resolvedOffer,
+                    options = notificationOptions,
+                )
+            logNotificationNotDispatched(context, CredentialNotificationEvent.CREDENTIAL_ACCEPTED, notification)
+        }
         return Oid4vciIssuanceExecutionResult.Received(credentialPreview = previews)
     }
 
     /**
      * Sends `credential_failure` with the description [CREDENTIAL_RECEIVE_FAILED_DESCRIPTION] when the issuer offered a
-     * notification endpoint for the received credential. A notification that cannot be sent is recorded in the
-     * diagnostics and changes nothing else.
+     * notification endpoint for the received credential. The step does not wait for it; a notification that cannot be
+     * sent is recorded in the diagnostics and changes nothing else.
      */
     private suspend fun notifyReceiveFailure(
         context: WalletInteractionContext,
         state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        options: Oid4vciHolderIssuanceOptions?,
     ) {
         val result =
-            try {
-                notifyIssuer(context, state, CredentialNotificationEvent.CREDENTIAL_FAILURE, eventDescription = CREDENTIAL_RECEIVE_FAILED_DESCRIPTION)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                notificationFailed("notification_exception")
-            }
+            dispatchIssuerNotification(
+                context = context,
+                state = state,
+                event = CredentialNotificationEvent.CREDENTIAL_FAILURE,
+                eventDescription = CREDENTIAL_RECEIVE_FAILED_DESCRIPTION,
+                resolvedOffer = resolvedOffer.takeIf { options != null },
+                options = options,
+            )
+        logNotificationNotDispatched(context, CredentialNotificationEvent.CREDENTIAL_FAILURE, result)
+    }
+
+    /** Records a notification that could not even be handed to the dispatcher. */
+    private fun logNotificationNotDispatched(
+        context: WalletInteractionContext,
+        event: CredentialNotificationEvent,
+        result: Oid4vciIssuerNotificationResult,
+    ) {
         if (result is Oid4vciIssuerNotificationResult.Failed) {
             context.diagnostics.warn(
-                event = "oid4vci.credential_failure_notification.failed",
+                event = "oid4vci.${event.value}_notification.failed",
                 sessionId = context.sessionId,
                 details = mapOf("code" to result.code, "providerErrorCode" to (result.arguments["providerErrorCode"] ?: "")),
             )
         }
     }
 
-    private suspend fun notifyIssuer(
+    /**
+     * Hands an issuer notification (OID4VCI 1.0 Section 11) to [notificationDispatcher] and returns without waiting for it.
+     *
+     * The endpoint, notification id and access token are read from this interaction's private state now, while the
+     * step still runs: the interaction's private state is removed once it ends, and the session that ran the step may
+     * close before the send. They are held only by the send. [resolvedOffer] and [options] are the ones the credential
+     * was requested with; without them they are resolved again from the interaction, as for an explicit report.
+     *
+     * Returns [Oid4vciIssuerNotificationResult.NotSupported] when the issuer gave no notification id or endpoint,
+     * [Oid4vciIssuerNotificationResult.Failed] when the inputs cannot be read, and otherwise
+     * [Oid4vciIssuerNotificationResult.Dispatched]. Never throws.
+     */
+    private suspend fun dispatchIssuerNotification(
         context: WalletInteractionContext,
         state: WalletInteractionState,
         event: CredentialNotificationEvent,
         eventDescription: String? = null,
+        resolvedOffer: ResolvedCredentialOffer? = null,
+        options: Oid4vciHolderIssuanceOptions? = null,
+    ): Oid4vciIssuerNotificationResult =
+        try {
+            prepareAndDispatchIssuerNotification(context, state, event, eventDescription, resolvedOffer, options)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            notificationFailed("notification_exception")
+        }
+
+    private suspend fun prepareAndDispatchIssuerNotification(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        event: CredentialNotificationEvent,
+        eventDescription: String?,
+        knownResolvedOffer: ResolvedCredentialOffer?,
+        knownOptions: Oid4vciHolderIssuanceOptions?,
     ): Oid4vciIssuerNotificationResult {
         val sessionState = context.oid4vciState()
         val notificationEndpoint = sessionState.notification?.notificationEndpoint.orEmpty()
@@ -3063,19 +3130,57 @@ class Oid4vciHolderIssuanceExecutor(
         if (notificationEndpoint.isBlank() || accessToken.isBlank() || notificationId.isBlank()) {
             return Oid4vciIssuerNotificationResult.NotSupported
         }
-        val rawOffer = sessionState.entryPointRaw?.takeIf { it.isNotBlank() } ?: return notificationFailed("credential_offer_missing")
-        val offer = context.parseOfferOnce(holder, rawOffer)
-        if (offer.isErr) return notificationFailed(offer.error.code)
-        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
-        if (resolved.isErr) return notificationFailed(resolved.error.code)
-        val options =
-            try {
-                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
-            } catch (_: Exception) {
-                return notificationFailed("options_unavailable")
-            }
+        val resolvedOffer: ResolvedCredentialOffer
+        val options: Oid4vciHolderIssuanceOptions
+        if (knownResolvedOffer != null && knownOptions != null) {
+            resolvedOffer = knownResolvedOffer
+            options = knownOptions
+        } else {
+            val rawOffer = sessionState.entryPointRaw?.takeIf { it.isNotBlank() } ?: return notificationFailed("credential_offer_missing")
+            val offer = context.parseOfferOnce(holder, rawOffer)
+            if (offer.isErr) return notificationFailed(offer.error.code)
+            val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
+            if (resolved.isErr) return notificationFailed(resolved.error.code)
+            resolvedOffer = resolved.value
+            options =
+                try {
+                    restoreManagedOptions(context, state, resolvedOffer, optionsProvider.options(context, state, resolvedOffer))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return notificationFailed("options_unavailable")
+                }
+        }
+        notificationDispatcher.dispatch(context, event) {
+            sendIssuerNotification(
+                context = context,
+                state = state,
+                resolvedOffer = resolvedOffer,
+                options = options,
+                notificationEndpoint = notificationEndpoint,
+                accessToken = accessToken,
+                notificationId = notificationId,
+                event = event,
+                eventDescription = eventDescription,
+            )
+        }
+        return Oid4vciIssuerNotificationResult.Dispatched
+    }
+
+    /** Sends one notification, repeating it once with a fresh DPoP proof when the endpoint asks for a DPoP nonce. */
+    private suspend fun sendIssuerNotification(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedOffer: ResolvedCredentialOffer,
+        options: Oid4vciHolderIssuanceOptions,
+        notificationEndpoint: String,
+        accessToken: String,
+        notificationId: String,
+        event: CredentialNotificationEvent,
+        eventDescription: String?,
+    ): Oid4vciIssuerNotificationResult {
         val initialDpop =
-            notificationEndpointDpopProof(context, state, resolved.value, options, notificationEndpoint, accessToken)
+            notificationEndpointDpopProof(context, state, resolvedOffer, options, notificationEndpoint, accessToken)
                 .getOrElse { return notificationFailed(it.code) }
         val initial =
             holder.sendNotification(
@@ -3092,7 +3197,7 @@ class Oid4vciHolderIssuanceExecutor(
                 initial
             } else {
                 val retryDpop =
-                    notificationEndpointDpopProof(context, state, resolved.value, options, notificationEndpoint, accessToken, nonce)
+                    notificationEndpointDpopProof(context, state, resolvedOffer, options, notificationEndpoint, accessToken, nonce)
                         .getOrElse { return notificationFailed(it.code) }
                         ?: return notificationFailed(initial.error.code)
                 holder.sendNotification(

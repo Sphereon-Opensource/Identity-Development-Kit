@@ -989,16 +989,8 @@ class Oid4vciWalletInteractionProtocolAdapter(
                         message = WalletDisplayMessage(titleKey = result.titleKey),
                         error = null,
                     )
-                // The credential is stored. Telling the issuer (OID4VCI 1.0 Section 11) is an optional extra step: the
-                // issuer cannot rely on it, so a report that does not go through leaves the receipt complete.
-                val notification = issuanceExecutor.notifyCredentialAccepted(this, received)
-                if (notification is Oid4vciIssuerNotificationResult.Failed) {
-                    diagnostics.warn(
-                        event = "oid4vci.credential_accepted_notification.failed",
-                        sessionId = sessionId,
-                        details = mapOf("code" to notification.code, "providerErrorCode" to (notification.arguments["providerErrorCode"] ?: "")),
-                    )
-                }
+                // The credential is stored, which is the success. The executor tells the issuer (OID4VCI 1.0
+                // Section 11) after this step returns; the receipt never waits for that report or depends on it.
                 received.next(
                     status = WalletInteractionStatus.Completed,
                     terminal = true,

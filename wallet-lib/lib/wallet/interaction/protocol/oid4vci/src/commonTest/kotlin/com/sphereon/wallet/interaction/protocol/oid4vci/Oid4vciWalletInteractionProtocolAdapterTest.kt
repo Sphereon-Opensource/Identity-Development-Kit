@@ -132,6 +132,10 @@ import com.sphereon.wallet.interaction.validateFor
 import com.sphereon.wallet.interaction.WalletSecurityOperation
 import com.sphereon.wallet.interaction.WalletTrustPolicy
 import com.sphereon.wallet.interaction.WalletTrustStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -1328,6 +1332,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                             refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
                             keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
                             tokenEndpointProofsProvider = dpopProofsProvider,
+                            notificationDispatcher = testNotificationDispatcher(),
                         ),
                 )
             val context =
@@ -1341,6 +1346,8 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
 
             val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
             val encoded = Json.encodeToString(next)
+            // The notification runs after the step returned.
+            advanceUntilIdle()
 
             assertEquals(WalletInteractionStatus.Completed, next.status)
             assertEquals(null, holder.exchangedTxCode)
@@ -1442,6 +1449,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                                 refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
                                 keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
                                 tokenEndpointProofsProvider = RecordingDeferredDpopProofsProvider(),
+                                notificationDispatcher = testNotificationDispatcher(),
                             ),
                     )
                 val context =
@@ -1454,6 +1462,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                 val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
 
                 val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+                advanceUntilIdle()
 
                 assertEquals(WalletInteractionStatus.Completed, next.status, "notification event $event")
                 assertNull(next.error)
@@ -1480,6 +1489,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                             refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
                             keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
                             tokenEndpointProofsProvider = RecordingDeferredDpopProofsProvider(),
+                            notificationDispatcher = testNotificationDispatcher(),
                         ),
                 )
             val context =
@@ -1492,12 +1502,147 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
 
             val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+            // The failure report runs after the step returned, like the accepted one.
+            advanceUntilIdle()
 
             assertEquals(WalletInteractionStatus.Failed, next.status)
             assertEquals(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_RECEIVER_FAILED, next.error?.code)
             assertEquals(CredentialNotificationEvent.CREDENTIAL_FAILURE, holder.notificationEvent)
             assertEquals("credential_receive_failed", holder.notificationEventDescription)
         }
+
+    @Test
+    fun theIssuanceStepReturnsBeforeAHeldOpenAcceptedNotificationCompletes() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val holder = RecordingOid4vciHolderService(notificationGate = gate)
+            val receiver = RecordingCredentialResponseReceiver()
+            val adapter = notificationTestAdapter(holder, receiver, testNotificationDispatcher())
+            val context = notificationTestContext()
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+            // The issuer has not answered the notification, and never will until the gate opens.
+            val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+            assertEquals(WalletInteractionStatus.Completed, next.status)
+            assertNull(next.error)
+            assertEquals("credential-secret", receiver.receivedCredentialValue)
+            runCurrent()
+            assertEquals("notification-secret", holder.notificationId, "the notification started after the step returned")
+            assertEquals(0, holder.notificationsAnswered, "the step returned while the notification was still open")
+
+            gate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(1, holder.notificationsAnswered)
+            assertEquals("https://issuer.example/notification", holder.notificationEndpointCalled)
+            assertEquals("notification-secret", holder.notificationId)
+            assertEquals(CredentialNotificationEvent.CREDENTIAL_ACCEPTED, holder.notificationEvent)
+            assertNull(holder.notificationEventDescription)
+        }
+
+    @Test
+    fun aFailingOrHangingAcceptedNotificationLeavesTheResultAndTheStoredCredentialUnchanged() =
+        runTest {
+            val baselineHolder =
+                RecordingOid4vciHolderService(
+                    credentialResponse = CredentialResponse(credentials = listOf(CredentialResponseItem(JsonPrimitive("credential-secret")))),
+                )
+            val baselineReceiver = RecordingCredentialResponseReceiver()
+            val baselineAdapter = notificationTestAdapter(baselineHolder, baselineReceiver, testNotificationDispatcher())
+            val baselineContext = notificationTestContext()
+            val baselineSession = baselineAdapter.start(baselineContext, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+            val baseline = baselineAdapter.handle(baselineContext, baselineSession.state, baselineSession.state.acceptOfferAction())
+            advanceUntilIdle()
+            assertNull(baselineHolder.notificationId)
+
+            val outcomes =
+                listOf(
+                    RecordingOid4vciHolderService(notificationEndpointError = "server_error") to "server_error",
+                    RecordingOid4vciHolderService(notificationGate = CompletableDeferred()) to "notification_timeout",
+                )
+            for ((holder, providerErrorCode) in outcomes) {
+                val receiver = RecordingCredentialResponseReceiver()
+                val diagnostics = RecordingDiagnostics()
+                val adapter = notificationTestAdapter(holder, receiver, testNotificationDispatcher())
+                val context = notificationTestContext(diagnostics)
+                val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+                val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+                assertEquals(baseline.status, next.status, providerErrorCode)
+                assertEquals(baseline.terminal, next.terminal, providerErrorCode)
+                assertEquals(baseline.error, next.error, providerErrorCode)
+                assertEquals(baseline.message, next.message, providerErrorCode)
+                assertEquals(baseline.credentialPreview, next.credentialPreview, providerErrorCode)
+                assertEquals(baseline.receivedCredentialPreview, next.receivedCredentialPreview, providerErrorCode)
+                assertEquals(baselineReceiver.receivedCredentialValue, receiver.receivedCredentialValue, providerErrorCode)
+
+                // Let the notification fail, or run into its timeout.
+                advanceUntilIdle()
+
+                assertEquals("notification-secret", holder.notificationId, providerErrorCode)
+                assertEquals("credential-secret", receiver.receivedCredentialValue, providerErrorCode)
+                val failure = diagnostics.events.single { it.event == "oid4vci.credential_accepted_notification.failed" }
+                assertEquals(WalletInteractionFailureCodes.OID4VCI_NOTIFICATION_FAILED, failure.details["code"])
+                assertEquals(providerErrorCode, failure.details["providerErrorCode"])
+                assertFalse(diagnostics.events.toString().contains("access-token-secret"), "diagnostics never carry the access token")
+            }
+        }
+
+    @Test
+    fun noNotificationIsSentWhenTheIssuerGaveNoNotificationId() =
+        runTest {
+            val holder =
+                RecordingOid4vciHolderService(
+                    credentialResponse = CredentialResponse(credentials = listOf(CredentialResponseItem(JsonPrimitive("credential-secret")))),
+                )
+            val diagnostics = RecordingDiagnostics()
+            val adapter = notificationTestAdapter(holder, RecordingCredentialResponseReceiver(), testNotificationDispatcher())
+            val context = notificationTestContext(diagnostics)
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+            val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+            advanceUntilIdle()
+
+            assertEquals(WalletInteractionStatus.Completed, next.status)
+            assertNull(holder.notificationId)
+            assertNull(holder.notificationEvent)
+            assertEquals(0, holder.notificationsAnswered)
+            assertTrue(diagnostics.events.none { it.event.endsWith("_notification.failed") })
+        }
+
+    private fun notificationTestAdapter(
+        holder: RecordingOid4vciHolderService,
+        receiver: RecordingCredentialResponseReceiver,
+        dispatcher: Oid4vciIssuerNotificationDispatcher,
+    ): Oid4vciWalletInteractionProtocolAdapter =
+        Oid4vciWalletInteractionProtocolAdapter(
+            holder = holder,
+            issuanceExecutor =
+                Oid4vciHolderIssuanceExecutor(
+                    holder = holder,
+                    credentialRequestProofProvider = HolderServiceOid4vciCredentialRequestProofProvider(holder),
+                    optionsProvider = StaticIssuanceOptionsProvider(),
+                    credentialReceiver = receiver,
+                    nestedPresentationExecutor = WalletNestedPresentationExecutor.notConfigured,
+                    credentialStore = RecordingWalletCredentialStore(existingRecord = null),
+                    issuanceSessionStore = RecordingWalletIssuanceSessionStore(refreshToken = null),
+                    refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
+                    keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
+                    tokenEndpointProofsProvider = RecordingDeferredDpopProofsProvider(),
+                    notificationDispatcher = dispatcher,
+                ),
+        )
+
+    private fun notificationTestContext(diagnostics: WalletInteractionDiagnostics = WalletInteractionDiagnostics.none): WalletInteractionContext =
+        WalletInteractionContext(
+            sessionId = WalletInteractionSessionId("s1"),
+            walletUnitId = "wallet",
+            executionOwner = ProtocolExecutionOwner.WALLET_APP,
+            privateSessionStore = RecordingPrivateSessionStore(),
+            diagnostics = diagnostics,
+        )
 
     @Test
     fun wrongTransactionCodeReturnsToTheCodeStepAndTheRetryIssues() =
@@ -2546,6 +2691,7 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                             keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
                             tokenEndpointProofsProvider = dpopProofsProvider,
                             nestedPresentationExecutor = WalletNestedPresentationExecutor.notConfigured,
+                            notificationDispatcher = testNotificationDispatcher(),
                         ),
                 )
             val context =
@@ -2564,6 +2710,8 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
                     deferred,
                     WalletInteractionAction.retryDeferredRetrieval(),
                 )
+            // The credential_accepted notification runs after the retrieval step returned.
+            advanceUntilIdle()
             val deferredEncoded = Json.encodeToString(deferred)
             val retrievedEncoded = Json.encodeToString(retrieved)
 
@@ -3887,6 +4035,8 @@ private class RecordingOid4vciHolderService(
     private val notificationEndpointDpopNonceChallenge: String? = null,
     /** When set, the notification endpoint refuses every notification with this error code. */
     private val notificationEndpointError: String? = null,
+    /** When set, the notification endpoint answers only once this completes; a gate that never completes is a hanging endpoint. */
+    private val notificationGate: CompletableDeferred<Unit>? = null,
     /** OAuth error codes the token endpoint answers with, one per call, before it succeeds. */
     private val tokenEndpointErrors: MutableList<String> = mutableListOf(),
     private val credentialResponse: CredentialResponse =
@@ -3931,6 +4081,9 @@ private class RecordingOid4vciHolderService(
     var notificationEvent: CredentialNotificationEvent? = null
     var notificationEventDescription: String? = null
     val notificationDpopProofJwtHistory = mutableListOf<String?>()
+    var notificationId: String? = null
+    var notificationEndpointCalled: String? = null
+    var notificationsAnswered: Int = 0
     var lastInitiateIaeArgs: InitiateIaeArgs? = null
     var lastFollowUpIaeArgs: FollowUpIaeArgs? = null
     var authorizationRequestUsePar: Boolean? = null
@@ -4202,6 +4355,10 @@ private class RecordingOid4vciHolderService(
         notificationEvent = event
         notificationEventDescription = eventDescription
         notificationDpopProofJwtHistory += dpopProofJwt
+        this.notificationId = notificationId
+        notificationEndpointCalled = notificationEndpoint
+        notificationGate?.await()
+        notificationsAnswered++
         if (notificationEndpointError != null) {
             return Err(
                 IdkError(
@@ -4455,6 +4612,13 @@ private class LazyHolderKeyOptionsProvider(
         return List(options.batchSize) { index -> "lazy-key-${holderKeyCalls + index}" }
     }
 }
+
+/**
+ * Runs issuer notifications on the test scheduler, after the step returned: a test sees them once it advances the
+ * scheduler, and their timeout runs in virtual time. The sends are foreground work of the test scope on purpose:
+ * `advanceUntilIdle` does not run `backgroundScope` work, and `runTest` waits for every send to end.
+ */
+private fun TestScope.testNotificationDispatcher(): Oid4vciIssuerNotificationDispatcher = Oid4vciIssuerNotificationDispatcher(scope = this)
 
 private class RecordingDiagnostics : WalletInteractionDiagnostics {
     data class Event(

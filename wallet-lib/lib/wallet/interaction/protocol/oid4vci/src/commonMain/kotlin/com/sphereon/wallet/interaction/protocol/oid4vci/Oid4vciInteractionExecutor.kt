@@ -46,6 +46,10 @@ interface Oid4vciIssuanceExecutor {
             retryable = true,
         )
 
+    /**
+     * Reports `credential_accepted` to the issuer (OID4VCI 1.0 Section 11) without waiting for the send. An executor
+     * that stores credentials reports this itself once [requestCredential] stored them; the adapter does not call it.
+     */
     suspend fun notifyCredentialAccepted(
         context: WalletInteractionContext,
         state: WalletInteractionState,
@@ -153,6 +157,9 @@ sealed class Oid4vciIssuerNotificationResult {
     data object Sent : Oid4vciIssuerNotificationResult()
 
     data object NotSupported : Oid4vciIssuerNotificationResult()
+
+    /** The notification was handed to [Oid4vciIssuerNotificationDispatcher]; its outcome is never reported back to the step. */
+    data object Dispatched : Oid4vciIssuerNotificationResult()
 
     data class Failed(
         val code: String,
