@@ -21,6 +21,9 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
+import com.sphereon.core.api.cache.DefaultCacheManager
+import com.sphereon.core.api.cache.DefaultCacheService
+import com.sphereon.core.api.cache.MapCacheBackend
 import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
@@ -614,6 +617,139 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
             assertEquals("software", kms.lastDecryptProviderId, "decryption must use the key's recorded provider")
             assertTrue("tenant-hsm" in listKeys.requestedProviders, "the configured provider is asked first")
             assertTrue(null in listKeys.requestedProviders, "the key reference index is searched across providers")
+        }
+
+    /** Counts every key lookup and MAC that crosses the KMS access boundary, per tenant. */
+    private class CountingKeyAccess(
+        private val kms: InMemoryAesGcmKms,
+    ) : IdentifierProtectionKeyAccess {
+        val lookups = mutableListOf<String>()
+        val macs = mutableListOf<String>()
+
+        override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
+            lookups += tenantId
+            return MapBackedListKeysCommand(kms).execute(args)
+        }
+
+        override suspend fun generateMac(tenantId: String, args: GenerateMacArgs): IdkResult<GenerateMacResult, IdkError> {
+            macs += tenantId
+            return MapBackedGenerateMacCommand(kms).execute(args)
+        }
+    }
+
+    private fun sharedKeyReferenceCache(): IdentifierKeyReferenceCache {
+        val manager = DefaultCacheManager()
+        manager.registerBackend(MapCacheBackend())
+        return IdentifierKeyReferenceCache(DefaultCacheService(manager))
+    }
+
+    private fun sessionProtector(
+        kms: InMemoryAesGcmKms,
+        access: IdentifierProtectionKeyAccess,
+        shared: IdentifierKeyReferenceCache?,
+        keyVersion: String = "v1",
+    ): KmsBackedIdentifierProtector =
+        KmsBackedIdentifierProtector(
+            generateKeyCommand = MapBackedGenerateKeyCommand(kms),
+            listKeysCommand = MapBackedListKeysCommand(kms),
+            generateMacCommand = MapBackedGenerateMacCommand(kms),
+            encryptCommand = MapBackedEncryptCommand(kms),
+            decryptCommand = MapBackedDecryptCommand(kms),
+            providerId = "software",
+            keyVersion = keyVersion,
+            keyAccess = access,
+            sharedKeyReferences = shared,
+        )
+
+    @Test
+    fun sharedKeyReferenceCacheSkipsKeyLookupInLaterSessions() =
+        runTest {
+            val kms = InMemoryAesGcmKms()
+            provision(kms)
+            val access = CountingKeyAccess(kms)
+            val shared = sharedKeyReferenceCache()
+
+            val first = sessionProtector(kms, access, shared).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+            val lookupsAfterFirstSession = access.lookups.size
+            // A new session gets a new protector instance; only the application-wide memory survives.
+            val second = sessionProtector(kms, access, shared).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+
+            assertTrue(first.isOk && second.isOk)
+            assertEquals(first.value, second.value)
+            assertTrue(lookupsAfterFirstSession > 0, "the first session resolves the key")
+            assertEquals(lookupsAfterFirstSession, access.lookups.size, "a later session must not list the key again")
+            assertEquals(2, access.macs.size, "every blind index still runs its MAC through the access boundary")
+        }
+
+    @Test
+    fun withoutSharedCacheEverySessionListsTheKeyAgain() =
+        runTest {
+            val kms = InMemoryAesGcmKms()
+            provision(kms)
+            val access = CountingKeyAccess(kms)
+
+            sessionProtector(kms, access, shared = null).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+            val afterFirst = access.lookups.size
+            sessionProtector(kms, access, shared = null).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+
+            assertEquals(afterFirst * 2, access.lookups.size)
+        }
+
+    @Test
+    fun sharedKeyReferencesArePartitionedByTenant() =
+        runTest {
+            val kms = InMemoryAesGcmKms()
+            provision(kms, tenantId = "tenant-a")
+            provision(kms, tenantId = "tenant-b")
+            val access = CountingKeyAccess(kms)
+            val shared = sharedKeyReferenceCache()
+
+            val a = sessionProtector(kms, access, shared).blindIndex("tenant-a", emailType, "owner@example.com", emailPolicy)
+            val lookupsForA = access.lookups.toList()
+            val b = sessionProtector(kms, access, shared).blindIndex("tenant-b", emailType, "owner@example.com", emailPolicy)
+
+            assertTrue(a.isOk && b.isOk)
+            assertTrue(lookupsForA.all { it == "tenant-a" })
+            assertTrue("tenant-b" in access.lookups, "another tenant resolves its own key")
+            assertTrue(a.value != b.value, "tenants derive different blind indexes from their own keys")
+        }
+
+    @Test
+    fun refusedMacForgetsTheSharedKeyReference() =
+        runTest {
+            val kms = InMemoryAesGcmKms()
+            provision(kms)
+            val access = CountingKeyAccess(kms)
+            val shared = sharedKeyReferenceCache()
+            assertTrue(sessionProtector(kms, access, shared).blindIndex(tenant, emailType, "owner@example.com", emailPolicy).isOk)
+            val lookupsBefore = access.lookups.size
+
+            // The key disappears from the KMS: the MAC is refused and the remembered reference dropped.
+            kms.storedKeys.remove("idfr:bi:$tenant")
+            assertTrue(sessionProtector(kms, access, shared).blindIndex(tenant, emailType, "owner@example.com", emailPolicy).isErr)
+            assertEquals(lookupsBefore, access.lookups.size, "the refused attempt used the remembered reference")
+            val third = sessionProtector(kms, access, shared).blindIndex(tenant, emailType, "owner@example.com", emailPolicy)
+
+            assertTrue(third.isErr)
+            assertTrue(access.lookups.size > lookupsBefore, "after a refusal the key is resolved again, not served from memory")
+        }
+
+    @Test
+    fun blindIndexKeyIdentityNamesAliasProviderAndVersionWithoutMac() =
+        runTest {
+            val kms = InMemoryAesGcmKms()
+            provision(kms)
+            val access = CountingKeyAccess(kms)
+            val shared = sharedKeyReferenceCache()
+
+            val v1 = sessionProtector(kms, access, shared).blindIndexKeyIdentity(tenant)
+            val v2 = sessionProtector(kms, access, shared, keyVersion = "v2").blindIndexKeyIdentity(tenant)
+
+            assertTrue(v1.isOk && v2.isOk)
+            assertTrue(v1.value.startsWith("idfr:bi:$tenant|software|"))
+            assertTrue(v1.value.endsWith("|v1"))
+            assertTrue(v1.value != v2.value, "a new key version yields a new key identity")
+            assertEquals(0, access.macs.size, "the key identity never needs a MAC")
         }
 }
 

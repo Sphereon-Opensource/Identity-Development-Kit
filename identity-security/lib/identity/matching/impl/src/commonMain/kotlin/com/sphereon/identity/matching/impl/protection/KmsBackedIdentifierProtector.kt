@@ -45,6 +45,7 @@ import com.sphereon.crypto.core.kms.command.ListKeysCommand
 import com.sphereon.data.store.party.model.IdentifierProtectionMode
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.data.store.party.model.ProtectedIdentifierValue
+import com.sphereon.identity.matching.protection.IdentifierBlindIndexKeyIdentity
 import com.sphereon.identity.matching.protection.IdentifierProtectionErrors
 import com.sphereon.identity.matching.protection.IdentifierProtectionKeyAccess
 import com.sphereon.identity.matching.protection.IdentifierProtectionKeyProvisioner
@@ -103,7 +104,12 @@ class KmsBackedIdentifierProtector(
     private val keyVersion: String = "v1",
     private val valueEncryption: IdentifierValueEncryption? = null,
     private val keyAccess: IdentifierProtectionKeyAccess? = null,
-) : IdentifierProtector, IdentifierProtectionKeyProvisioner {
+    /**
+     * Application-wide key-reference memory shared by every session's protector, so a new session
+     * does not list the tenant's identifier keys again. Null keeps the per-instance memory only.
+     */
+    private val sharedKeyReferences: IdentifierKeyReferenceCache? = null,
+) : IdentifierProtector, IdentifierProtectionKeyProvisioner, IdentifierBlindIndexKeyIdentity {
     private val keyReferenceCacheMutex = Mutex()
     private val keyReferenceCache = mutableMapOf<TenantKeyCacheKey, ManagedKeyReference>()
 
@@ -296,6 +302,15 @@ class KmsBackedIdentifierProtector(
     }
 
     /**
+     * Alias, recorded provider, key id and version label of the tenant's blind-index key. Resolved
+     * from key metadata (remembered per tenant), never through a MAC.
+     */
+    override suspend fun blindIndexKeyIdentity(tenantId: String): IdkResult<String, IdkError> {
+        val key = resolveTenantKey(BI_KEY_PREFIX + tenantId, BI_LABEL, tenantId).getOrElse { return Err(it) }
+        return Ok(listOf(key.alias, key.providerId, key.kid.orEmpty(), keyVersion).joinToString("|"))
+    }
+
+    /**
      * Resolve-or-provision a per-tenant identifier key under [alias]. Only [provisionKeys] calls
      * this. Idempotent and concurrency-tolerant: a key created by a racing caller is treated as
      * success, and a key recorded under any provider is never replaced.
@@ -425,14 +440,24 @@ class KmsBackedIdentifierProtector(
         return Ok(reference)
     }
 
-    private suspend fun cachedKeyReference(key: TenantKeyCacheKey): ManagedKeyReference? =
-        keyReferenceCacheMutex.withLock { keyReferenceCache[key] }
+    private suspend fun cachedKeyReference(key: TenantKeyCacheKey): ManagedKeyReference? {
+        keyReferenceCacheMutex.withLock { keyReferenceCache[key] }?.let { return it }
+        val shared = sharedKeyReferences?.get(key.tenantId, key.alias, providerId) ?: return null
+        keyReferenceCacheMutex.withLock { keyReferenceCache[key] = shared }
+        return shared
+    }
 
     private suspend fun cacheKeyReference(
         key: TenantKeyCacheKey,
         reference: ManagedKeyReference,
     ) {
         keyReferenceCacheMutex.withLock { keyReferenceCache[key] = reference }
+        sharedKeyReferences?.put(key.tenantId, key.alias, providerId, reference)
+    }
+
+    private suspend fun forgetKeyReference(key: TenantKeyCacheKey) {
+        keyReferenceCacheMutex.withLock { keyReferenceCache.remove(key) }
+        sharedKeyReferences?.remove(key.tenantId, key.alias, providerId)
     }
 
     private data class TenantKeyCacheKey(
@@ -486,6 +511,8 @@ class KmsBackedIdentifierProtector(
         val result = keyAccess?.generateMac(tenantId, args) ?: generateMacCommand.execute(args)
         if (result.isErr) {
             Log.app().withTag("IdentifierProtection").warn("IDENTIFIER_PROTECTION_REFUSED stage=blind-index-mac code=${result.error.code}")
+            // A refused MAC may mean the key was removed or replaced: resolve it again next time.
+            forgetKeyReference(TenantKeyCacheKey(tenantId, keyAlias))
         }
         val macResult = result.getOrNull() ?: return Err(result.errorOrNull() ?: unknown("MAC generation failed"))
         return Ok(macResult.macMultibase)

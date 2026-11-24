@@ -73,6 +73,7 @@ interface IdentifierProtectionModule {
         execution: SessionExecution,
         valueEncryption: IdentifierValueEncryption,
         keyAccess: IdentifierProtectionKeyAccess,
+        sharedKeyReferences: IdentifierKeyReferenceCache,
     ): IdentifierProtector {
         // Resolve each command from the session registry at construction time so config-based
         // LOCAL/SERVER selection is honored. This matters in wallet-unit: its WSCD still needs
@@ -94,6 +95,7 @@ interface IdentifierProtectionModule {
             providerId = identifierProtectionProviderId(execution.tenantId, applicationTenantId),
             valueEncryption = valueEncryption,
             keyAccess = keyAccess,
+            sharedKeyReferences = sharedKeyReferences,
         )
     }
 

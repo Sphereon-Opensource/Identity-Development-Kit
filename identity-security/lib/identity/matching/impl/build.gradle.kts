@@ -49,6 +49,8 @@ kotlin {
                 // Kottage-backed KvStore for persistence tests
                 implementation(if (rootProject.findProperty("idk.consumeInfrastructureAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-kv-impl-kottage:$version" else project(":lib-data-store-kv-impl-kottage"))
                 implementation(sphereonlib.io.github.irgaly.kottage.kottage)
+                // In-memory cache backend for the application-wide key-reference cache tests
+                implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-default:$version" else project(":lib-core-api-default"))
             }
         }
     }
