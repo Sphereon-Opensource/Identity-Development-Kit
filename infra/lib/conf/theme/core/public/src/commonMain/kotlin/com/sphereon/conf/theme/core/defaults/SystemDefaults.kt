@@ -804,6 +804,17 @@ object SystemDefaults {
         spacing(TokenKeyConstants.COMP_BUTTON_PRIMARY_PADDING_Y, "{spacing.stack.sm}")
         dimension(TokenKeyConstants.COMP_BUTTON_PRIMARY_HEIGHT, "42dp")
 
+        // Button sizes. sm, md and lg read these; they equal what the sizes rendered before they were tokens.
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_SM_HEIGHT, "34dp")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_SM_FONT_SIZE, "0.8125rem")
+        spacing(TokenKeyConstants.COMP_BUTTON_SIZE_SM_PADDING_Y, "{spacing.2}")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_MD_HEIGHT, "{comp.button.primary.height}")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_MD_FONT_SIZE, "1rem")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_LG_HEIGHT, "{comp.button.primary.height}")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_LG_FONT_SIZE, "1.125rem")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_LG_PADDING_Y, "10.8dp")
+        dimension(TokenKeyConstants.COMP_BUTTON_SIZE_LG_PADDING_X, "21.6dp")
+
         // Button — secondary (outlined)
         color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND, "transparent")
         color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND_HOVER, "{palette.brand.50}")
@@ -829,7 +840,7 @@ object SystemDefaults {
         color(TokenKeyConstants.COMP_INPUT_BORDER_ERROR, "{color.error}")
         color(TokenKeyConstants.COMP_INPUT_PLACEHOLDER, "{color.text.disabled}")
         dimension(TokenKeyConstants.COMP_INPUT_RADIUS, "{shape.radius.2}")
-        dimension(TokenKeyConstants.COMP_INPUT_MIN_HEIGHT, "56dp")
+        dimension(TokenKeyConstants.COMP_INPUT_MIN_HEIGHT, "42dp")
         spacing(TokenKeyConstants.COMP_INPUT_PADDING_X, "{spacing.inline.sm}")
         spacing(TokenKeyConstants.COMP_INPUT_PADDING_Y, "{spacing.stack.xs}")
 
@@ -1169,7 +1180,7 @@ object SystemDefaults {
         color(TokenKeyConstants.COMP_FORMINPUT_BORDER_FOCUS, "{color.primary}")
         color(TokenKeyConstants.COMP_FORMINPUT_BORDER_READONLY, "transparent")
         dimension(TokenKeyConstants.COMP_FORMINPUT_RADIUS, "{shape.radius.md}")
-        spacing(TokenKeyConstants.COMP_FORMINPUT_PADDING, "{spacing.3} {spacing.3_5}")
+        spacing(TokenKeyConstants.COMP_FORMINPUT_PADDING, "{spacing.2} {spacing.3_5}")
         dimension(TokenKeyConstants.COMP_FORMINPUT_FONT_SIZE, "{text.style.subtitle1.desktop.fontSize}")
 
         // Emptystate
