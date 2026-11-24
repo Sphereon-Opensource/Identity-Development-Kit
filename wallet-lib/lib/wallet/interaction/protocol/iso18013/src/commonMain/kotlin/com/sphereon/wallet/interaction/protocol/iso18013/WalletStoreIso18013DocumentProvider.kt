@@ -125,12 +125,20 @@ class WalletStoreIso18013DocumentProvider(
     }
 
     private suspend fun CredentialMetadata.toWalletDocument(now: Instant): DocumentWithKeyAlias? {
-        val recordResult = credentialStore.getCredential(walletUnitId, credentialRecordId)
+        // The copy is chosen from stored fields only, so the envelope picks it and only that copy's body is opened.
+        val envelopeResult = credentialStore.getCredentialEnvelope(walletUnitId, credentialRecordId)
+        if (envelopeResult.isErr) error("Failed to open mdoc wallet credential '$credentialRecordId': ${envelopeResult.error.code}")
+        val chosen =
+            envelopeResult.value
+                ?.instances
+                ?.firstOrNull { it.isPresentableMdoc(now) }
+                ?: return null
+        val recordResult = credentialStore.getCredentialWithInstanceBody(walletUnitId, credentialRecordId, chosen.id)
         if (recordResult.isErr) error("Failed to open mdoc wallet credential '$credentialRecordId': ${recordResult.error.code}")
         val record = recordResult.value ?: return null
         val instance =
             record.instances
-                .firstOrNull { it.isPresentableMdoc(now) }
+                .firstOrNull { it.id == chosen.id && it.isPresentableMdoc(now) }
                 ?: return null
         val docType =
             (record.credentialTypeRefs + credentialTypeRefs)

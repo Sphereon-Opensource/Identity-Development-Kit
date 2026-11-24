@@ -92,12 +92,13 @@ class WalletStoreOid4vpCredentialResolver(
 
         for (query in queries) {
             for (credentialRecordId in selectedCredentialIdsByRequirement[query.id].orEmpty().distinct()) {
-                val record = credentialStore.requireCredential(context.walletUnitId, credentialRecordId)
+                // The envelope picks the copy; only the copy that is presented is opened.
+                val envelope = credentialStore.requireEnvelope(context.walletUnitId, credentialRecordId)
                 val candidateInstance =
-                    if (query.normalizedTrustedAuthorities == null) record.presentableOid4vpInstance(now, query)
-                    else eligibleInstance(context, resolvedRequest, query, record, now, operationMatcher)
+                    if (query.normalizedTrustedAuthorities == null) envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope))
+                    else eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher)
                 val selectedInstance = candidateInstance ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
-                val instance = selectedInstance
+                val instance = selectedInstance.instance
                 val holderVerificationMethod =
                     if (instance.format.isHolderBoundVcdm()) {
                         val resolver = holderVerificationMethodResolver
@@ -256,27 +257,29 @@ class WalletStoreOid4vpCredentialResolver(
         for (candidate in metadata) {
             if (!candidate.isPresentationCandidate()) continue
             if (query.normalizedTrustedAuthorities != null) {
-                val record = credentialStore.requireCredential(walletUnitId, candidate.credentialRecordId)
-                if (eligibleInstance(context, resolvedRequest, query, record, now, operationMatcher) != null) candidates += candidate
+                val envelope = credentialStore.requireEnvelope(walletUnitId, candidate.credentialRecordId)
+                if (eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher) != null) candidates += candidate
                 continue
             }
-            val record = if (candidate.format.isMdoc || query.claims != null || typeConstrained) {
-                credentialStore.requireCredential(walletUnitId, candidate.credentialRecordId)
+            // Matching reads a body only for an mdoc (its signed validity), for claims and for W3C type_values, and then
+            // only the body of the copy that would be presented: the checks below apply to that copy alone.
+            val presentable = if (candidate.format.isMdoc || query.claims != null || typeConstrained) {
+                val envelope = credentialStore.requireEnvelope(walletUnitId, candidate.credentialRecordId)
+                envelope.openPresentableOid4vpInstance(now, query, opener(walletUnitId, envelope))
             } else {
                 null
             }
-            val presentableInstance = record?.presentableOid4vpInstance(now, query)
+            val presentableInstance = presentable?.instance
             if (typeConstrained && !w3cTypeValuesMatcher.matches(query, presentableInstance)) continue
             if (candidate.format.isMdoc) {
                 if (presentableInstance == null) continue
             }
             if (query.claims != null) {
                 val claimResolver = credentialClaimValuesResolver ?: continue
-                val recordValue = requireNotNull(record)
-                val instance = presentableInstance ?: recordValue.presentableOid4vpInstance(now, query) ?: continue
+                val opened = presentable ?: continue
                 val matchesOption =
                     resolvedRequest.credentialDisclosurePathOptionsOrEmpty(query.id).any { option ->
-                        option.all { path -> claimResolver.containsDisclosurePath(recordValue, instance.id, path) }
+                        option.all { path -> claimResolver.containsDisclosurePath(opened.record, opened.instance.id, path) }
                     }
                 if (!matchesOption) continue
             }
@@ -289,32 +292,49 @@ class WalletStoreOid4vpCredentialResolver(
         context: WalletInteractionContext,
         request: ResolvedOid4vpRequest,
         query: DcqlCredentialQuery,
-        record: CredentialRecord,
+        envelope: CredentialRecord,
         now: kotlin.time.Instant,
         operationMatcher: Oid4vpCredentialAuthorityMatcher?,
-    ): com.sphereon.wallet.credential.CredentialInstance? {
+    ): OpenedOid4vpInstance? {
         val matcher = operationMatcher ?: return null
-        val eligible = mutableListOf<com.sphereon.wallet.credential.CredentialInstance>()
-        for (instance in record.instances) {
-            val single = record.copy(instances = listOf(instance))
-            if (single.presentableOid4vpInstance(now, query) == null) continue
-            if (w3cTypeValuesMatcher.constrains(query) && !w3cTypeValuesMatcher.matches(query, instance)) continue
+        val typeConstrained = w3cTypeValuesMatcher.constrains(query)
+        // The newest copy that passes every check is the one presented, so copies are opened newest first and the
+        // search stops at the first that passes; an older copy is opened only when every newer one failed a check.
+        return envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope)) accepts@{ opened ->
+            val instance = opened.instance
+            if (typeConstrained && !w3cTypeValuesMatcher.matches(query, instance)) return@accepts false
             if (query.claims != null) {
-                val claims = credentialClaimValuesResolver ?: continue
+                val claims = credentialClaimValuesResolver ?: return@accepts false
                 if (!request.credentialDisclosurePathOptionsOrEmpty(query.id).any { option ->
-                        option.all { claims.containsDisclosurePath(record, instance.id, it) }
-                    }) continue
+                        option.all { claims.containsDisclosurePath(opened.record, instance.id, it) }
+                    }) return@accepts false
             }
-            if (matcher.matches(context, instance, query)) eligible += instance
+            matcher.matches(context, instance, query)
         }
-        return record.copy(instances = eligible).presentableOid4vpInstance(now, query)
     }
 
-    private suspend fun WalletCredentialStore.requireCredential(
+    /** Opens the record with the body of one instance, for [openPresentableOid4vpInstance]. */
+    private fun opener(
+        walletUnitId: String,
+        envelope: CredentialRecord,
+    ): suspend (com.sphereon.wallet.credential.CredentialInstance) -> CredentialRecord =
+        { instance -> credentialStore.requireCredentialWithInstanceBody(walletUnitId, envelope.id, instance.id) }
+
+    private suspend fun WalletCredentialStore.requireEnvelope(
         walletUnitId: String,
         credentialRecordId: String,
     ): CredentialRecord {
-        val result = getCredential(walletUnitId, credentialRecordId)
+        val result = getCredentialEnvelope(walletUnitId, credentialRecordId)
+        if (result.isErr) error("Failed to open wallet credential '$credentialRecordId': ${result.error.code}")
+        return result.value ?: error("Wallet credential '$credentialRecordId' was not found")
+    }
+
+    private suspend fun WalletCredentialStore.requireCredentialWithInstanceBody(
+        walletUnitId: String,
+        credentialRecordId: String,
+        credentialInstanceId: String,
+    ): CredentialRecord {
+        val result = getCredentialWithInstanceBody(walletUnitId, credentialRecordId, credentialInstanceId)
         if (result.isErr) error("Failed to open wallet credential '$credentialRecordId': ${result.error.code}")
         return result.value ?: error("Wallet credential '$credentialRecordId' was not found")
     }

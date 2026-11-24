@@ -1189,7 +1189,9 @@ class Oid4vciHolderIssuanceExecutor(
         credentialRecordId: String,
         credentialInstanceId: String?,
     ): Oid4vciIssuanceExecutionResult {
-        val recordResult = credentialStore.getCredential(context.walletUnitId, credentialRecordId)
+        // A refresh reads the refresh state, provenance and the instances' lifecycle and holder keys, all of which the
+        // envelope holds; no stored body is needed to ask the issuer for new copies.
+        val recordResult = credentialStore.getCredentialEnvelope(context.walletUnitId, credentialRecordId)
         if (recordResult.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_REFRESH_RECORD_LOOKUP_FAILED, "wallet.interaction.error.oid4vci_refresh_record_lookup_failed", recordResult.error, retryable = true)
         }

@@ -33,15 +33,19 @@ internal fun CredentialRecord.presentableOid4vpInstance(now: Instant): Credentia
         .maxWithOrNull(compareBy<CredentialInstance>({ it.issuedAt ?: Instant.DISTANT_PAST }, { it.storedAt }))
 
 internal fun CredentialInstance.isPresentableOid4vpInstance(now: Instant): Boolean {
-    if (lifecycleState != CredentialLifecycleState.ACTIVE) return false
-    if (!format.isMdoc) {
-        val state = validity.stateAt(now)
-        return state != CredentialValidityState.NOT_YET_VALID && state != CredentialValidityState.EXPIRED
-    }
-    val storedState = validity.stateAt(now)
-    if (storedState == CredentialValidityState.NOT_YET_VALID || storedState == CredentialValidityState.EXPIRED) return false
-
+    if (!mayBePresentableOid4vpInstance(now)) return false
+    if (!format.isMdoc) return true
     return mdocValidityStateAt(now) == CredentialValidityState.VALID
+}
+
+/**
+ * The part of [isPresentableOid4vpInstance] that needs no body: the stored lifecycle and validity. For every format but
+ * mdoc this is the whole check; an mdoc must also carry a signed validity that holds, which only its body can tell.
+ */
+internal fun CredentialInstance.mayBePresentableOid4vpInstance(now: Instant): Boolean {
+    if (lifecycleState != CredentialLifecycleState.ACTIVE) return false
+    val state = validity.stateAt(now)
+    return state != CredentialValidityState.NOT_YET_VALID && state != CredentialValidityState.EXPIRED
 }
 
 private fun CredentialInstance.mdocValidityStateAt(now: Instant): CredentialValidityState? =

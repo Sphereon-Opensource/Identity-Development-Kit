@@ -20,6 +20,8 @@ import com.sphereon.wallet.credential.CredentialTypeRefKind
 import com.sphereon.wallet.credential.CredentialTypeRefSource
 import com.sphereon.wallet.credential.IdentifierRef
 import com.sphereon.wallet.credential.KeyRef
+import com.sphereon.wallet.credential.keepingOnlyBodyOf
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -69,6 +71,75 @@ class Oid4vpQueryInstanceSelectionTest {
         assertEquals("typed-v2", mixed.presentableOid4vpInstance(now, query(v2))?.id, "an instance that answers by type wins")
     }
 
+    @Test
+    fun openingOneCopyAtATimePicksTheSameInstanceAsReadingEveryBody() =
+        runTest {
+            val many = record(
+                instance("v2-a", v2, issuedAt = Instant.fromEpochSeconds(1_790_000_000)),
+                instance("v2-newest", v2, issuedAt = Instant.fromEpochSeconds(1_799_000_000)),
+                instance("v2-b", v2, issuedAt = Instant.fromEpochSeconds(1_780_000_000)),
+                instance("v1-old", v1, issuedAt = Instant.fromEpochSeconds(1_700_000_000)),
+                instance("v2-retired", v2, issuedAt = Instant.fromEpochSeconds(1_799_500_000), lifecycleState = CredentialLifecycleState.SUPERSEDED),
+            )
+            for (vcts in listOf(listOf(v2), listOf(v1), listOf(v1, v2))) {
+                val query = query(*vcts.toTypedArray())
+                assertEquals(many.presentableOid4vpInstance(now, query)?.id, openOneByOne(many, query).first, "$vcts")
+            }
+            assertEquals("v2-newest" to listOf("v2-newest"), openOneByOne(many, query(v2)), "the newest copy answers, so it is the only one opened")
+            assertEquals(
+                "v1-old" to listOf("v2-newest", "v2-a", "v2-b", "v1-old"),
+                openOneByOne(many, query(v1)),
+                "copies of another type are passed over newest first; a superseded copy is never opened",
+            )
+
+            val mixed = record(
+                instance("opaque", vct = null, issuedAt = Instant.fromEpochSeconds(1_795_000_000)),
+                instance("typed-v2", v2, issuedAt = Instant.fromEpochSeconds(1_700_000_000)),
+            )
+            assertEquals("typed-v2", openOneByOne(mixed, query(v2)).first, "an instance that answers by type wins over the fallback")
+            assertEquals("opaque", openOneByOne(record(instance("opaque", vct = null)), query(v2)).first)
+            assertNull(openOneByOne(record(instance("old-v1", v1)), query(v2)).first)
+        }
+
+    @Test
+    fun equallyNewCopiesResolveToTheStoredFirstAsTheFullSelectionDoes() =
+        runTest {
+            val tied = record(instance("first", v2), instance("second", v2), instance("third", v2))
+            assertEquals("first", tied.presentableOid4vpInstance(now, query(v2))?.id)
+            assertEquals("first" to listOf("first"), openOneByOne(tied, query(v2)))
+        }
+
+    @Test
+    fun anAcceptCheckThatRefusesTheNewestCopyFallsBackToTheNextNewest() =
+        runTest {
+            val many = record(
+                instance("v2-old", v2, issuedAt = Instant.fromEpochSeconds(1_780_000_000)),
+                instance("v2-new", v2, issuedAt = Instant.fromEpochSeconds(1_790_000_000)),
+            )
+            val opened = mutableListOf<String>()
+            val selected = many.withoutBodies().openPresentableOid4vpInstance(
+                now,
+                query(v2),
+                open = { instance -> opened += instance.id; many.keepingOnlyBodyOf(instance.id) },
+                accepts = { it.instance.id != "v2-new" },
+            )
+            assertEquals("v2-old", selected?.instance?.id)
+            assertEquals(many.instances.first { it.id == "v2-old" }.raw, selected?.instance?.raw, "the selected copy carries its body")
+            assertEquals(listOf("v2-new", "v2-old"), opened)
+        }
+
+    /** The selected instance id and the ids of the copies opened, in order, when [record] is read one copy at a time. */
+    private suspend fun openOneByOne(record: CredentialRecord, query: DcqlCredentialQuery): Pair<String?, List<String>> {
+        val opened = mutableListOf<String>()
+        val selected = record.withoutBodies().openPresentableOid4vpInstance(now, query, open = { instance ->
+            opened += instance.id
+            record.keepingOnlyBodyOf(instance.id)
+        })
+        return selected?.instance?.id to opened
+    }
+
+    private fun CredentialRecord.withoutBodies() = copy(instances = instances.map { it.withoutRaw() })
+
     private fun query(vararg vcts: String) = DcqlCredentialQuery(
         id = "adl_achievement",
         format = "dc+sd-jwt",
@@ -100,7 +171,12 @@ class Oid4vpQueryInstanceSelectionTest {
         updatedAt = now,
     )
 
-    private fun instance(id: String, vct: String?, issuedAt: Instant? = null) = CredentialInstance(
+    private fun instance(
+        id: String,
+        vct: String?,
+        issuedAt: Instant? = null,
+        lifecycleState: CredentialLifecycleState = CredentialLifecycleState.ACTIVE,
+    ) = CredentialInstance(
         id = id,
         walletUnitId = "wallet",
         credentialRecordId = "record",
@@ -108,7 +184,7 @@ class Oid4vpQueryInstanceSelectionTest {
         raw = sdJwt(vct),
         holderKeyRef = KeyRef(alias = "key-$id"),
         bodyStorageRef = BodyStorageRef(BodyStorageKind.WALLET_STORE, "wallet/$id/body"),
-        lifecycleState = CredentialLifecycleState.ACTIVE,
+        lifecycleState = lifecycleState,
         issuedAt = issuedAt,
         storedAt = now,
         updatedAt = now,

@@ -68,6 +68,7 @@ import com.sphereon.wallet.credential.KeyRef
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.credential.WalletHolderIdentifierKind
 import com.sphereon.wallet.credential.WalletHolderVerificationMethod
+import com.sphereon.wallet.credential.keepingOnlyBodyOf
 import com.sphereon.wallet.WalletHolderIdentityResolver
 import com.sphereon.wallet.WalletHolderVerificationMethodResolver
 import com.sphereon.wallet.interaction.WalletClaimDescriptor
@@ -3413,6 +3414,7 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         val metadataQueries: MutableList<CredentialMetadataFilter> = mutableListOf()
         val typeRefQueries: MutableList<CredentialTypeRef> = mutableListOf()
         val credentialReads: MutableList<String> = mutableListOf()
+        val envelopeReads: MutableList<String> = mutableListOf()
         val putRecords: MutableList<CredentialRecord> = mutableListOf()
 
         override suspend fun putCredential(
@@ -3430,6 +3432,25 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         ): IdkResult<CredentialRecord?, IdkError> {
             credentialReads += credentialRecordId
             return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }).asResult()
+        }
+
+        /** Opens no body, so it is not a credential read. */
+        override suspend fun getCredentialEnvelope(
+            walletUnitId: String,
+            credentialRecordId: String,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            envelopeReads += credentialRecordId
+            return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.let { record -> record.copy(instances = record.instances.map { it.withoutRaw() }) }).asResult()
+        }
+
+        /** Opens one body, so it counts as one credential read. */
+        override suspend fun getCredentialWithInstanceBody(
+            walletUnitId: String,
+            credentialRecordId: String,
+            credentialInstanceId: String?,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            credentialReads += credentialRecordId
+            return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.keepingOnlyBodyOf(credentialInstanceId)).asResult()
         }
 
         override suspend fun getMetadata(

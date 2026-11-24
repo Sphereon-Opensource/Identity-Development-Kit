@@ -50,9 +50,18 @@ import com.sphereon.wallet.credential.CredentialValidityWindow
 import com.sphereon.wallet.credential.IdentifierRef
 import com.sphereon.wallet.credential.KeyRef
 import com.sphereon.wallet.credential.WalletCredentialStore
+import com.sphereon.wallet.credential.WalletHolderIdentifierKind
+import com.sphereon.wallet.credential.WalletHolderVerificationMethod
+import com.sphereon.wallet.credential.keepingOnlyBodyOf
+import com.sphereon.wallet.WalletHolderIdentityResolver
+import com.sphereon.wallet.WalletHolderVerificationMethodResolver
+import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
+import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.WalletInteractionStatus
+import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletProtocolExecutor
 import com.sphereon.wallet.interaction.WalletSecurityGate
 import kotlinx.coroutines.test.runTest
@@ -69,6 +78,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 /**
  * DCQL matching of an Open Badges 3.0 credential (VCDM 2.0, Data Integrity eddsa-rdfc-2022) in the wallet store, with
@@ -292,10 +303,83 @@ class Oid4vpOpenBadgeDcqlMatchingTest {
             assertFalse(EddsaRdfc2022Cryptosuite.hashData(processor, unsecured, proof.copy(domain = "x509_san_dns:other.example")).contentEquals(signed))
         }
 
-    private fun resolver(loader: LinkedDataDocumentLoader = issuerContextLoader): WalletStoreOid4vpCredentialResolver {
+    @Test
+    fun matchingAndPreparingACardWithSeveralCopiesOpensOnlyTheCopyThatIsPresented() =
+        runTest {
+            // A card holds a copy per issued instance. Matching this query needs the body twice over (the expanded types
+            // of B.1.1 and the claim path), and both checks apply to the copy that would be presented, so only that copy
+            // is opened: the newest one, which is not the last stored.
+            val issued = Clock.System.now()
+            val copies =
+                listOf(3, 1, 8, 2, 5, 4, 7, 6).map { age -> badgeCopy("copy-$age", issuedAt = issued - age.minutes) }
+            val card = record().copy(instances = copies)
+            val newest = "copy-1"
+            assertEquals(newest, card.presentableOid4vpInstance(Clock.System.now(), queryAsSent)?.id, "the copy the full selection picks")
+            val store = SingleRecordStore(card)
+            val resolver = resolver(store = store)
+
+            assertEquals(mapOf("ob3" to listOf(RECORD_ID)), resolver.candidateCredentialIds(walletContext(), request(queryAsSent)))
+            assertEquals(listOf(newest), store.bodyOpens, "matching opens one copy")
+
+            store.bodyOpens.clear()
+            val selected =
+                resolver.resolveSelectedCredentials(
+                    context = walletContext(),
+                    state =
+                        WalletInteractionState(
+                            sessionId = WalletInteractionSessionId("s1"),
+                            walletUnitId = "wallet",
+                            status = WalletInteractionStatus.CredentialSelection,
+                            protocol = WalletProtocol.OID4VP,
+                        ),
+                    resolvedRequest = request(queryAsSent),
+                    selectedCredentialIdsByRequirement = mapOf("ob3" to listOf(RECORD_ID)),
+                ).single()
+            assertEquals(listOf(newest), store.bodyOpens, "preparing opens only the presented copy")
+            assertEquals(newest, selected.credentialId)
+            assertEquals(json.parseToJsonElement(credentialJson), selected.presentation)
+            assertEquals(0, store.fullReads, "no read opens every copy")
+        }
+
+    @Test
+    fun aCardWhoseNewestCopyIsSupersededMatchesOnTheNewestActiveCopy() =
+        runTest {
+            // Copies that cannot be presented by their stored lifecycle are never opened; the copy chosen is the same as
+            // when every body is read.
+            val issued = Clock.System.now()
+            val card =
+                record().copy(
+                    instances =
+                        listOf(
+                            badgeCopy("superseded", issuedAt = issued, lifecycleState = CredentialLifecycleState.SUPERSEDED),
+                            badgeCopy("older", issuedAt = issued - 2.minutes),
+                            badgeCopy("current", issuedAt = issued - 1.minutes),
+                        ),
+                )
+            assertEquals("current", card.presentableOid4vpInstance(Clock.System.now(), queryAsSent)?.id)
+            val store = SingleRecordStore(card)
+
+            assertEquals(mapOf("ob3" to listOf(RECORD_ID)), resolver(store = store).candidateCredentialIds(walletContext(), request(queryAsSent)))
+            assertEquals(listOf("current"), store.bodyOpens)
+        }
+
+    private fun resolver(
+        loader: LinkedDataDocumentLoader = issuerContextLoader,
+        store: WalletCredentialStore = SingleRecordStore(record()),
+    ): WalletStoreOid4vpCredentialResolver {
         val claimResolvers: Set<CredentialClaimResolver> = setOf(W3cVcClaimResolver())
         return WalletStoreOid4vpCredentialResolver(
-            credentialStore = SingleRecordStore(record()),
+            credentialStore = store,
+            holderIdentityResolver = WalletHolderIdentityResolver { _, _ -> "did:example:holder" },
+            holderVerificationMethodResolver =
+                WalletHolderVerificationMethodResolver { _, keyRef ->
+                    WalletHolderVerificationMethod(
+                        value = requireNotNull(keyRef.kid),
+                        controller = "did:example:holder",
+                        kind = WalletHolderIdentifierKind.DID_VERIFICATION_METHOD,
+                        signingAlgorithm = SignatureAlgorithm.ED25519,
+                    )
+                },
             credentialClaimValuesResolver =
                 WalletCredentialClaimValuesResolver(
                     claimsMappingService = ClaimsMappingServiceImpl(claimResolvers),
@@ -304,6 +388,13 @@ class Oid4vpOpenBadgeDcqlMatchingTest {
             w3cTypeContextLoader = loader,
         )
     }
+
+    private fun badgeCopy(
+        id: String,
+        issuedAt: Instant,
+        lifecycleState: CredentialLifecycleState = CredentialLifecycleState.ACTIVE,
+    ): CredentialInstance =
+        record().instances.single().copy(id = id, lifecycleState = lifecycleState, issuedAt = issuedAt, storedAt = issuedAt, updatedAt = issuedAt)
 
     private fun record(): CredentialRecord {
         val now = Clock.System.now()
@@ -378,11 +469,35 @@ class Oid4vpOpenBadgeDcqlMatchingTest {
     private class SingleRecordStore(
         private val record: CredentialRecord,
     ) : WalletCredentialStore {
+        /** Reads that open every copy of the card. */
+        var fullReads = 0
+
+        /** The copies whose body was opened, in order. */
+        val bodyOpens = mutableListOf<String>()
+
         override suspend fun putCredential(walletUnitId: String, record: CredentialRecord): IdkResult<CredentialRecord, IdkError> =
             error("read-only store")
 
-        override suspend fun getCredential(walletUnitId: String, credentialRecordId: String): IdkResult<CredentialRecord?, IdkError> =
-            Ok(record.takeIf { it.walletUnitId == walletUnitId && it.id == credentialRecordId }).asResult()
+        override suspend fun getCredential(walletUnitId: String, credentialRecordId: String): IdkResult<CredentialRecord?, IdkError> {
+            fullReads += 1
+            return Ok(stored(walletUnitId, credentialRecordId)).asResult()
+        }
+
+        override suspend fun getCredentialEnvelope(walletUnitId: String, credentialRecordId: String): IdkResult<CredentialRecord?, IdkError> =
+            Ok(stored(walletUnitId, credentialRecordId)?.let { it.copy(instances = it.instances.map { instance -> instance.withoutRaw() }) }).asResult()
+
+        override suspend fun getCredentialWithInstanceBody(
+            walletUnitId: String,
+            credentialRecordId: String,
+            credentialInstanceId: String?,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            val opened = stored(walletUnitId, credentialRecordId)?.keepingOnlyBodyOf(credentialInstanceId)
+            opened?.instances?.filter { it.raw != null }?.forEach { bodyOpens += it.id }
+            return Ok(opened).asResult()
+        }
+
+        private fun stored(walletUnitId: String, credentialRecordId: String): CredentialRecord? =
+            record.takeIf { it.walletUnitId == walletUnitId && it.id == credentialRecordId }
 
         override suspend fun getMetadata(walletUnitId: String, credentialRecordId: String): IdkResult<CredentialMetadata?, IdkError> =
             Ok(metadata(walletUnitId).firstOrNull { it.credentialRecordId == credentialRecordId }).asResult()

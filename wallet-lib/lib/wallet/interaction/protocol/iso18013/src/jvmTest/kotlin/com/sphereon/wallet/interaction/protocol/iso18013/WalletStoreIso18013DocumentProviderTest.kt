@@ -49,6 +49,7 @@ import com.sphereon.wallet.credential.CredentialValidityWindow
 import com.sphereon.wallet.credential.IdentifierRef
 import com.sphereon.wallet.credential.KeyRef
 import com.sphereon.wallet.credential.WalletCredentialStore
+import com.sphereon.wallet.credential.keepingOnlyBodyOf
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
@@ -138,6 +139,52 @@ class WalletStoreIso18013DocumentProviderTest {
             assertEquals(1, documents.size)
             assertEquals(DocType(MDL_DOCTYPE), documents.single().document.docType)
             assertEquals(listOf("list:$WALLET_UNIT_ID", "get:$WALLET_UNIT_ID:mdl-record"), store.calls)
+        }
+
+    @Test
+    fun providerOpensOnlyTheCopyItPresentsFromACardWithSeveralCopies() =
+        runTest {
+            // The copy is chosen from stored lifecycle, validity and status: the first presentable copy in stored order,
+            // as before. Only that copy's body is opened; the others are never read.
+            val codec = IssuerSignedCborCodecImpl()
+            val single =
+                credentialRecord(
+                    id = "mdl-record",
+                    docType = MDL_DOCTYPE,
+                    raw = buildTestMdocCredential(MDL_DOCTYPE, codec),
+                    holderKeyAlias = "holder-mdl-key",
+                )
+            val template = single.instances.single()
+            val card =
+                single.copy(
+                    instances =
+                        listOf(
+                            template.copy(id = "retired", lifecycleState = CredentialLifecycleState.SUPERSEDED, holderKeyRef = KeyRef(alias = "key-retired")),
+                            template.copy(
+                                id = "revoked",
+                                status = CredentialStatusSnapshot(status = "revoked", checkedAt = NOW, source = "https://status.example"),
+                                holderKeyRef = KeyRef(alias = "key-revoked"),
+                            ),
+                            template.copy(id = "presented", holderKeyRef = KeyRef(alias = "key-presented")),
+                            template.copy(id = "later-1", holderKeyRef = KeyRef(alias = "key-later-1")),
+                            template.copy(id = "later-2", holderKeyRef = KeyRef(alias = "key-later-2")),
+                        ),
+                )
+            val store = RecordingWalletCredentialStore(card)
+            val provider =
+                WalletStoreIso18013DocumentProvider(
+                    credentialStore = store,
+                    walletUnitId = WALLET_UNIT_ID,
+                    issuerSignedCborCodec = codec,
+                    mobileSecurityObjectCborCodec = MobileSecurityObjectCborCodecImpl(),
+                )
+
+            val document = provider.getDocuments(Iso18013DocumentSelectorData(setOf(MDL_DOCTYPE))).single()
+
+            assertEquals("key-presented", document.keyAlias)
+            assertEquals(listOf("presented"), store.bodyOpens)
+            assertEquals(listOf("mdl-record"), store.envelopeReads)
+            assertEquals(0, store.fullReads)
         }
 
     @Test
@@ -312,6 +359,9 @@ class WalletStoreIso18013DocumentProviderTest {
         constructor(vararg initialRecords: CredentialRecord) : this(initialRecords.toList())
 
         val calls: MutableList<String> = mutableListOf()
+        val envelopeReads: MutableList<String> = mutableListOf()
+        val bodyOpens: MutableList<String> = mutableListOf()
+        var fullReads: Int = 0
         private val records = initialRecords.associateBy { it.id }.toMutableMap()
 
         override suspend fun putCredential(
@@ -328,7 +378,29 @@ class WalletStoreIso18013DocumentProviderTest {
             credentialRecordId: String,
         ): IdkResult<CredentialRecord?, IdkError> {
             calls += "get:$walletUnitId:$credentialRecordId"
+            fullReads += 1
             return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId })
+        }
+
+        /** Opens no body, so it is not recorded as a get. */
+        override suspend fun getCredentialEnvelope(
+            walletUnitId: String,
+            credentialRecordId: String,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            envelopeReads += credentialRecordId
+            return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.let { record -> record.copy(instances = record.instances.map { it.withoutRaw() }) })
+        }
+
+        /** Opens one copy's body: recorded as the get that opens the document, and by copy in [bodyOpens]. */
+        override suspend fun getCredentialWithInstanceBody(
+            walletUnitId: String,
+            credentialRecordId: String,
+            credentialInstanceId: String?,
+        ): IdkResult<CredentialRecord?, IdkError> {
+            calls += "get:$walletUnitId:$credentialRecordId"
+            val opened = records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.keepingOnlyBodyOf(credentialInstanceId)
+            opened?.instances?.filter { it.raw != null }?.forEach { bodyOpens += it.id }
+            return Ok(opened)
         }
 
         override suspend fun getMetadata(
