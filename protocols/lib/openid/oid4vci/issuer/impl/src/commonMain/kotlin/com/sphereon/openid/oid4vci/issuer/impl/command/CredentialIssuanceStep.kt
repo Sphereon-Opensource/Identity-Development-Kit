@@ -110,6 +110,12 @@ internal data class CredentialIssuanceInput(
     val holderDid: String? = null,
     val mode: IssuanceMode = IssuanceMode.IMMEDIATE,
     val beforeSigning: (suspend () -> IdkResult<Boolean, IdkError>)? = null,
+    /**
+     * The lifecycle correlation of a wallet-initiated request, whose pipeline session was created at the credential
+     * request because there is no issuance session; with [protocolSessionId] it records `PRE_ISSUE` for it.
+     */
+    val lifecycleCorrelationId: String? = null,
+    val protocolSessionId: String? = null,
 )
 
 /** Which caller runs the signing step. */
@@ -196,11 +202,35 @@ internal class CredentialIssuanceStep(
             prepareGovernedTransformer(credentialDesignService, input.designSelection, tenantId, format, governedCredentialTransformerFactory)
                 .getOrElse { return Err(it) }
 
+        val businessMode = businessModeProvider()
+        if (businessMode != "ordinary" && businessMode != "required") {
+            return Err(IdkError.FORBIDDEN_ERROR(message = "issuer_business_policy_not_configured"))
+        }
+        authorizeIssuerBusinessAction(
+            required = businessMode == "required",
+            args =
+                Oid4vciBusinessAuthorizationArgs(
+                    input.issuerInstanceId,
+                    session?.sessionId,
+                    session?.lifecycleCorrelationId,
+                    configId,
+                ),
+            hook = lifecycleHook,
+        ).getOrElse { return Err(it) }
+
+        // PRE_ISSUE runs right before signing, after the credential request, and the claims its connectors add are
+        // mapped into this credential: every claim check and the signature below see them. It adds claims; a claim the
+        // credential request already settled (an owner's or the offer's claim included) keeps its value. A prepared
+        // credential is complete content, so nothing is merged into it.
+        val preIssueClaims = recordPreIssue(input).getOrElse { return Err(it) }
+        val attributes =
+            if (input.preparedCredential != null) input.attributes else preIssueClaims.filterKeys { it !in input.attributes } + input.attributes
+
         val designClaims = resolvedDesign?.design?.claims.orEmpty()
         val typedSd = format == CredentialFormat.SD_JWT_VC.value
         val sdPolicies: Map<String, SdPolicy> =
             if (typedSd && designClaims.isNotEmpty()) {
-                typedSdPolicyProjection(designClaims, input.attributes)
+                typedSdPolicyProjection(designClaims, attributes)
                     ?: return if (polling) {
                         Ok(CredentialIssuanceOutcome.Unissuable(DeferredCredentialFailureCode.UNSUPPORTED_TYPED_SD_POLICY))
                     } else {
@@ -222,16 +252,16 @@ internal class CredentialIssuanceStep(
                     input.credentialSubjects.ifEmpty {
                         // Mandatory claims of a prepared credential are checked against its credentialSubject only.
                         input.preparedCredential?.let { preparedCredentialSubjects(it) ?: listOf(JsonObject(emptyMap())) }
-                            ?: listOf(JsonObject(input.attributes))
+                            ?: listOf(JsonObject(attributes))
                     }
                 subjects.flatMap { subject ->
                     missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, subject).map { it.toString() }
                 }
             } else {
-                missingMandatoryClaimPaths(mandatoryClaims, input.attributes)
+                missingMandatoryClaimPaths(mandatoryClaims, attributes)
             }
-        if (typedSd && input.attributes.containsKey("ld") &&
-            missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, input.attributes).isNotEmpty()
+        if (typedSd && attributes.containsKey("ld") &&
+            missingMandatoryTypedClaimPaths(designClaims.filter { it.mandatory }.map { it.path }, attributes).isNotEmpty()
         ) {
             return Err(IdkError.fromString(code = Oid4vciErrors.INVALID_CREDENTIAL_REQUEST, message = "missing mandatory VCLD claims"))
         }
@@ -276,24 +306,6 @@ internal class CredentialIssuanceStep(
         val federationEntityIdentifier =
             resolveIssuerFederationEntityIdentifier(federationEntityResolver, input.expectedAudience).getOrElse { return Err(it) }
 
-        val businessMode = businessModeProvider()
-        if (businessMode != "ordinary" && businessMode != "required") {
-            return Err(IdkError.FORBIDDEN_ERROR(message = "issuer_business_policy_not_configured"))
-        }
-        authorizeIssuerBusinessAction(
-            required = businessMode == "required",
-            args =
-                Oid4vciBusinessAuthorizationArgs(
-                    input.issuerInstanceId,
-                    session?.sessionId,
-                    session?.lifecycleCorrelationId,
-                    configId,
-                ),
-            hook = lifecycleHook,
-        ).getOrElse { return Err(it) }
-
-        recordPreIssue(session, input.preIssueFields).getOrElse { return Err(it) }
-
         val handler =
             formatHandlers.firstOrNull { it.canHandle(input.request, input.configuration) }
                 ?: return Err(IdkError.fromString(code = "unsupported_credential_format", message = "No format handler for format: ${input.configuration.format}"))
@@ -305,7 +317,7 @@ internal class CredentialIssuanceStep(
         }
 
         // Attributes handed to the format handler; a prepared credential carries its own content.
-        var issuanceAttributes: Map<String, JsonElement> = if (input.preparedCredential != null) emptyMap() else input.attributes
+        var issuanceAttributes: Map<String, JsonElement> = if (input.preparedCredential != null) emptyMap() else attributes
         var handlerValidator: PreparedGovernedContentValidator? = governedValidation
         if (polling) {
             // A poll signs a frozen copy, and validates governed SD-JWT content before the non-retryable signing boundary
@@ -423,22 +435,27 @@ internal class CredentialIssuanceStep(
         return Ok(CredentialIssuanceOutcome.Issued(envelopes, reservationId))
     }
 
-    private suspend fun recordPreIssue(
-        session: IssuanceSession?,
-        fields: Map<String, JsonElement>,
-    ): IdkResult<Unit, IdkError> {
-        val correlationId = session?.lifecycleCorrelationId ?: return Ok(Unit)
-        val hook = lifecycleHook ?: return Ok(Unit)
-        hook
-            .recordPhase(
-                Oid4vciPhaseLifecycleArgs(
-                    correlationId = correlationId,
-                    protocolSessionId = session.sessionId,
-                    phase = Oid4vciIssuancePhase.PRE_ISSUE,
-                    fields = fields,
-                ),
-            ).getOrElse { return Err(it) }
-        return Ok(Unit)
+    /**
+     * Records `PRE_ISSUE` for the issuance session, or for the pipeline session a wallet-initiated request created, and
+     * returns the claims of this credential the lifecycle mapped from every connector output so far.
+     */
+    private suspend fun recordPreIssue(input: CredentialIssuanceInput): IdkResult<Map<String, JsonElement>, IdkError> {
+        val session = input.session
+        val correlationId = session?.lifecycleCorrelationId ?: input.lifecycleCorrelationId ?: return Ok(emptyMap())
+        val protocolSessionId = session?.sessionId ?: input.protocolSessionId ?: return Ok(emptyMap())
+        val hook = lifecycleHook ?: return Ok(emptyMap())
+        val result =
+            hook
+                .recordPhase(
+                    Oid4vciPhaseLifecycleArgs(
+                        correlationId = correlationId,
+                        protocolSessionId = protocolSessionId,
+                        phase = Oid4vciIssuancePhase.PRE_ISSUE,
+                        credentialConfigurationId = input.configId,
+                        fields = input.preIssueFields,
+                    ),
+                ).getOrElse { return Err(it) }
+        return Ok(result.attributes)
     }
 }
 

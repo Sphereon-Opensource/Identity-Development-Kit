@@ -21,6 +21,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.OptionalBinding
+import kotlinx.serialization.json.JsonElement
 
 /**
  * What is known about an authorization request just before it is created: the resolved request settings,
@@ -38,12 +39,26 @@ data class AuthorizationRequestCreationContext(
 )
 
 /**
+ * What a creation hook produced for one authorization request: [creationFields] are named values the hook derived
+ * before the request existed. The command stores them on the authorization session, so processing after the
+ * response is validated can read them. They may hold personal data; they are never logged.
+ */
+data class AuthorizationRequestCreationResult(
+    val creationFields: Map<String, JsonElement> = emptyMap(),
+) {
+    companion object {
+        val NONE: AuthorizationRequestCreationResult = AuthorizationRequestCreationResult()
+    }
+}
+
+/**
  * Extension point of the create-authorization-request command. It runs once per created request, after the
  * request settings are validated and before the request exists, so it sees every way a request is created.
- * A failure refuses the request. Assemblies that bind nothing get no behaviour.
+ * A failure refuses the request; the fields of a success are stored on the session. Assemblies that bind
+ * nothing get no behaviour.
  */
 interface AuthorizationRequestCreationHook {
-    suspend fun beforeCreate(context: AuthorizationRequestCreationContext): IdkResult<Unit, IdkError>
+    suspend fun beforeCreate(context: AuthorizationRequestCreationContext): IdkResult<AuthorizationRequestCreationResult, IdkError>
 }
 
 /**

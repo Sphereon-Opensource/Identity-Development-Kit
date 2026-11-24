@@ -53,7 +53,9 @@ security:
 
 tags:
   - name: ConnectorTypes
-    description: Discover immutable descriptors for connector runtimes installed in this service.
+    description: Discover the connector types installed in this service and those registered remote runtimes serve.
+  - name: ConnectorRuntimes
+    description: Register, renew, inspect and retire external connector runtimes that run connector work out of process.
   - name: Connectors
     description: Register connector instances as durable Party-backed integration endpoints.
   - name: ConnectorIdentities
@@ -68,6 +70,10 @@ tags:
     description: Bind resource fields and connector resources to semantic model references.
   - name: ConnectorInvocationBindings
     description: Bind product and protocol invocation stages to persisted connector routes, operations, logical context, and governance defaults.
+  - name: ConnectorAttachments
+    description: Attach one connector binding to many issuers, credential configurations, templates, batches, verifiers and queries, at the stage or gate where it runs.
+  - name: ConnectorLegalHolds
+    description: Hold connector business data in a vault so retention keeps it, and release the hold.
   - name: LogicalConnectionBindings
     description: Scope physical connector instances to tenant, organization, brand, channel, and caller-specific logical usage contexts.
   - name: RouteExposures
@@ -85,24 +91,166 @@ paths:
   /connector-types:
     get:
       operationId: listConnectorTypeDescriptors
-      summary: List installed connector type descriptors
+      summary: List connector type descriptors
       description: |
-        Lists immutable descriptors contributed by connector runtimes installed in this service.
-        Persisted remote runtime registrations are not advertised by this catalog.
+        Lists the connector type catalog: the descriptors of runtimes installed in this service (HOSTED) and the
+        descriptors registered remote runtimes serve (REMOTE) while one of their runtimes is ACTIVE or STALE.
+        Each entry carries its execution tier, source, lifecycle, family and the number of active remote runtimes.
       tags: [ConnectorTypes]
       parameters:
         - $ref: './connector-components.yml#/components/parameters/ConnectorType'
+        - name: executionTier
+          in: query
+          required: false
+          schema:
+            $ref: './connector-components.yml#/components/schemas/ConnectorExecutionTier'
+        - name: family
+          in: query
+          required: false
+          schema:
+            $ref: './connector-components.yml#/components/schemas/ConnectorTypeFamily'
         - $ref: './common-components.yml#/components/parameters/Page'
         - $ref: './common-components.yml#/components/parameters/Size'
       responses:
         '200':
-          description: Paged installed connector type descriptors.
+          description: Paged connector type catalog.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConnectorTypeDescriptorPage'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
+
+  /runtimes:
+    get:
+      operationId: listConnectorRuntimes
+      summary: List registered connector runtimes
+      description: Lists external connector runtimes of the tenant. Expired leases are reported STALE.
+      tags: [ConnectorRuntimes]
+      parameters:
+        - name: connectorTypeId
+          in: query
+          required: false
+          schema:
+            $ref: './connector-components.yml#/components/schemas/ConnectorType'
+        - name: lifecycleStatus
+          in: query
+          required: false
+          schema:
+            $ref: './connector-components.yml#/components/schemas/ConnectorLifecycleStatus'
+        - name: transport
+          in: query
+          required: false
+          schema:
+            type: string
+          example: nats
+        - $ref: './common-components.yml#/components/parameters/Page'
+        - $ref: './common-components.yml#/components/parameters/Size'
+      responses:
+        '200':
+          description: Paged connector runtimes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorRuntimeRegistrationPage'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+    post:
+      operationId: registerConnectorRuntime
+      summary: Register an external connector runtime
+      description: |
+        Registers the calling runtime, or renews and replaces its registration when it registers again. The caller
+        must be an authenticated workload or service; that identity owns the runtime id. Needs the connector-remote
+        license feature.
+      tags: [ConnectorRuntimes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectorRuntimeRegistrationRequest'
+      responses:
+        '201':
+          description: Runtime registered with a fresh lease.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorRuntimeRegistration'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /runtimes/{runtimeId}:
+    get:
+      operationId: getConnectorRuntime
+      summary: Get a registered connector runtime
+      tags: [ConnectorRuntimes]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/RuntimeId'
+      responses:
+        '200':
+          description: Connector runtime.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorRuntimeRegistration'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      operationId: retireConnectorRuntime
+      summary: Retire a connector runtime
+      description: |
+        Administrator action: the runtime takes no more work and cannot register again under this id. A runtime
+        cannot retire itself. The registration stays readable as RETIRED.
+      tags: [ConnectorRuntimes]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/RuntimeId'
+      responses:
+        '200':
+          description: Retired connector runtime.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorRuntimeRegistration'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /runtimes/{runtimeId}/heartbeat:
+    put:
+      operationId: renewConnectorRuntimeHeartbeat
+      summary: Renew a runtime lease
+      description: Renews the lease of the calling runtime. Only the owning service identity may renew it; a retired runtime cannot.
+      tags: [ConnectorRuntimes]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/RuntimeId'
+      responses:
+        '200':
+          description: Runtime with its renewed lease.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorRuntimeRegistration'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
 
   /connectors:
     get:
@@ -153,7 +301,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConnectorInstance'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
 
@@ -184,7 +332,7 @@ paths:
       summary: Update a connector instance
       description: |
         Updates connector instance metadata, lifecycle state, supported operations, and default
-        policies. Use lifecycleStatus=SUSPENDED to stop new route runs without deleting durable
+        policies. Use lifecycleStatus=STALE to stop new route runs without deleting durable
         configuration or Party identity information.
       tags: [Connectors]
       parameters:
@@ -203,7 +351,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ConnectorInstance'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
@@ -225,6 +373,45 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+
+  /connectors/{connectorInstanceId}/postgresqlcredential:
+    post:
+      operationId: provisionPostgresConnectorCredential
+      summary: Provision a PostgreSQL connector password
+      description: |
+        Central platform operator endpoint. The caller must have platform authority for the
+        authenticated tenant. Supply the password as raw UTF-8 bytes over TLS; its maximum size
+        is 4096 bytes. Reuse the same idempotency key and password when retrying a request.
+      tags: [Connectors]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/ConnectorInstanceId'
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '204':
+          description: Credential provisioned.
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '413':
+          description: Credential exceeds the request body limit.
 
   /connectors/{connectorInstanceId}/identities:
     get:
@@ -335,7 +522,7 @@ paths:
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
+          $ref: './connector-components.yml#/components/responses/ConnectorProbeUnavailable'
 
   /connectors/{connectorInstanceId}/healthchecks:
     post:
@@ -364,7 +551,7 @@ paths:
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
+          $ref: './connector-components.yml#/components/responses/ConnectorProbeUnavailable'
 
   /resource/descriptors:
     get:
@@ -532,6 +719,7 @@ paths:
       tags: [OperationBindings]
       parameters:
         - $ref: './connector-components.yml#/components/parameters/ConnectorType'
+        - $ref: './connector-components.yml#/components/parameters/ConnectorInstanceIdQuery'
         - $ref: './connector-components.yml#/components/parameters/OperationKind'
         - $ref: './connector-components.yml#/components/parameters/Role'
         - $ref: './common-components.yml#/components/parameters/Page'
@@ -569,7 +757,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/OperationBinding'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
 
@@ -618,7 +806,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/OperationBinding'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
@@ -645,13 +833,20 @@ paths:
       operationId: listSemanticConnectorBindings
       summary: List semantic connector bindings
       description: |
-        Lists semantic bindings for connector resources and fields. These bindings let the platform
-        understand that an external field represents an employee email, SSN, customer id, supplier
-        relationship, policy classification, or other semantic concept.
+        Lists semantic bindings for connector resources and fields: which information model element (layers 1 to 4)
+        an external field or resource carries. With referenceId it answers which connectors, resources and fields use
+        a model element: asking for an L1 business term also returns the bindings made at higher layers whose element
+        resolves to the term; asking for a higher-layer element also returns the bindings of its L1 term.
       tags: [SemanticBindings]
       parameters:
         - $ref: './connector-components.yml#/components/parameters/ConnectorType'
         - $ref: './connector-components.yml#/components/parameters/ResourceKind'
+        - $ref: './connector-components.yml#/components/parameters/ConnectorInstanceIdQuery'
+        - $ref: './connector-components.yml#/components/parameters/ResourceDescriptorIdQuery'
+        - $ref: './connector-components.yml#/components/parameters/FieldDescriptorIdQuery'
+        - $ref: './connector-components.yml#/components/parameters/SemanticReferenceTypeQuery'
+        - $ref: './connector-components.yml#/components/parameters/SemanticReferenceIdQuery'
+        - $ref: './connector-components.yml#/components/parameters/SemanticModelLayerQuery'
         - $ref: './common-components.yml#/components/parameters/Page'
         - $ref: './common-components.yml#/components/parameters/Size'
       responses:
@@ -669,9 +864,11 @@ paths:
       operationId: createSemanticConnectorBinding
       summary: Create a semantic connector binding
       description: |
-        Creates a semantic binding for a connector resource or field. This is the link that allows
-        validation, documentation, mapping, and future policy checks to reason over external data
-        using the same semantic model as credential designs, forms, parties, and relationships.
+        Creates and validates a semantic binding for a connector resource or field. The response carries the
+        validation (resolved element: layer, term, value type, format, unit; issues with codes). A refused binding
+        answers CONNECTOR_VALIDATION_FAILED with the issue codes per field path; without semantic modelling the
+        answer is SEMANTIC_MODELLING_NOT_ENABLED. The element usage is recorded in the semantic model, so the
+        model lists the connector among the element's usages.
       tags: [SemanticBindings]
       requestBody:
         required: true
@@ -687,9 +884,99 @@ paths:
               schema:
                 $ref: '#/components/schemas/SemanticConnectorBinding'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /semantic/bindings/suggestions:
+    post:
+      operationId: suggestSemanticConnectorBindings
+      summary: Suggest semantic bindings for the fields of a resource descriptor
+      description: |
+        Ranks candidate information model elements for each field of a resource descriptor: the field name and
+        display name against the element's label, term path and alternative labels, then the value type (an equal
+        type ranks above one that converts, and far above one that does not). Each candidate lists its reasons.
+        Read-only: accepting a candidate is a create.
+      tags: [SemanticBindings]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SemanticBindingSuggestionRequest'
+      responses:
+        '200':
+          description: Ranked candidates per field.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SemanticBindingSuggestions'
+        '400':
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /semantic/bindings/{semanticBindingId}:
+    parameters:
+      - $ref: './connector-components.yml#/components/parameters/SemanticBindingId'
+    get:
+      operationId: getSemanticConnectorBinding
+      summary: Get a semantic connector binding
+      description: The binding with the validation of its last create or update.
+      tags: [SemanticBindings]
+      responses:
+        '200':
+          description: The semantic connector binding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SemanticConnectorBinding'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    put:
+      operationId: updateSemanticConnectorBinding
+      summary: Update a semantic connector binding
+      description: |
+        Replaces the bound element, the validation mode and the metadata, validates the binding again and records
+        the new element usage. The connector, resource, field and kind do not change.
+      tags: [SemanticBindings]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SemanticConnectorBindingUpdateRequest'
+      responses:
+        '200':
+          description: The updated binding.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SemanticConnectorBinding'
+        '400':
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      operationId: deleteSemanticConnectorBinding
+      summary: Delete a semantic connector binding
+      description: Deletes the binding and removes its element usage from the semantic model.
+      tags: [SemanticBindings]
+      responses:
+        '204':
+          description: Semantic connector binding deleted.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
 
   /invocation/bindings:
     get:
@@ -787,15 +1074,369 @@ paths:
         - $ref: './connector-components.yml#/components/parameters/InvocationBindingId'
       responses:
         '200':
-          description: Connector invocation binding.
+          description: Connector invocation binding with the revision an update or delete names in If-Match.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ConnectorInvocationBinding'
+                $ref: '#/components/schemas/ConnectorInvocationBindingResource'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+    put:
+      operationId: updateConnectorInvocationBinding
+      summary: Update a connector invocation binding
+      description: |
+        Replaces the binding when its stored revision equals If-Match; the binding id of the body must equal the
+        id of the path. A stale revision is a conflict and changes nothing. Attachments that pin the binding by
+        digest stop resolving until they are re-pinned.
+      tags: [ConnectorInvocationBindings]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/InvocationBindingId'
+        - name: If-Match
+          in: header
+          required: true
+          description: The revision read with the binding, as a number or an entity tag.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectorInvocationBindingUpdateRequest'
+      responses:
+        '200':
+          description: Connector invocation binding updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorInvocationBindingResource'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+    delete:
+      operationId: deleteConnectorInvocationBinding
+      summary: Delete a connector invocation binding
+      description: |
+        Deletes the binding when its stored revision equals If-Match and no attachment uses it. A used binding
+        is a conflict: remove its attachments first.
+      tags: [ConnectorInvocationBindings]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/InvocationBindingId'
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Connector invocation binding deleted.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /invocation/attachments:
+    get:
+      operationId: listConnectorAttachments
+      summary: List connector attachments
+      description: |
+        Lists the tenant's attachments of connector bindings to scopes. Filter by binding to see everywhere
+        one connector is used, or by scope to see every connector attached to one issuer, configuration,
+        template, batch, verifier or query.
+      tags: [ConnectorAttachments]
+      parameters:
+        - name: invocationBindingId
+          in: query
+          required: false
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorInvocationBindingId' }
+        - name: scopeKind
+          in: query
+          required: false
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentScopeKind' }
+        - name: scopeReference
+          in: query
+          required: false
+          schema: { type: string }
+        - name: scopeQualifier
+          in: query
+          required: false
+          schema: { type: string }
+        - name: stage
+          in: query
+          required: false
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorInvocationStage' }
+        - name: gate
+          in: query
+          required: false
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentGate' }
+        - $ref: './common-components.yml#/components/parameters/Page'
+        - $ref: './common-components.yml#/components/parameters/Size'
+      responses:
+        '200':
+          description: Paged connector attachments.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentPage' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+    post:
+      operationId: createConnectorAttachment
+      summary: Attach a connector binding to a scope
+      description: |
+        Creates an attachment. The binding must exist in the tenant and its role must fit the attachment's
+        purpose; a binding is attached at most once per scope and stage. The tenant comes from the request,
+        never from the body.
+      tags: [ConnectorAttachments]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachment' }
+      responses:
+        '201':
+          description: Connector attachment created.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentRecord' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /invocation/attachments/{attachmentId}:
+    parameters:
+      - $ref: './connector-components.yml#/components/parameters/ConnectorAttachmentId'
+    get:
+      operationId: getConnectorAttachment
+      summary: Get a connector attachment
+      tags: [ConnectorAttachments]
+      responses:
+        '200':
+          description: Connector attachment.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentRecord' }
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    put:
+      operationId: updateConnectorAttachment
+      summary: Update a connector attachment
+      description: Replaces the attachment when its stored revision equals If-Match. A stale revision is a conflict.
+      tags: [ConnectorAttachments]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachment' }
+      responses:
+        '200':
+          description: Connector attachment updated.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentRecord' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+    delete:
+      operationId: deleteConnectorAttachment
+      summary: Detach a connector binding
+      description: Deletes the attachment when its stored revision equals If-Match. The binding itself stays.
+      tags: [ConnectorAttachments]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Connector attachment deleted.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /invocation/attachments/effective:
+    post:
+      operationId: previewConnectorAttachmentEffectiveSet
+      summary: Preview the attachments that run for an exchange
+      description: |
+        Resolves which attachments would run for an exchange in the given scopes at one stage or gate: the
+        active attachments at those scopes, at most one per binding, the most specific scope winning. Returns
+        the configuration conflict instead when a binding is attached twice at one specificity. Unsaved drafts
+        (attachments and invocation bindings without ids) are planned together with the saved ones and marked
+        draft in the flow plan, so the order of the steps can be previewed while authoring; nothing is stored.
+      tags: [ConnectorAttachments]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentEffectiveSetRequest' }
+      responses:
+        '200':
+          description: The effective attachment set.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorAttachmentEffectiveSet' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+
+  /invocation/stages:
+    get:
+      operationId: getConnectorStageCatalog
+      summary: List the stages connector bindings can be attached at
+      description: |
+        The stages grouped by protocol in the order the exchange runs them, each with the scope kinds that may carry
+        an attachment at it (most specific first) and the purposes it may run for, plus the gates. Attachment
+        validation applies the same table, so an attachment the catalog does not allow is refused. The console
+        reads it to offer only valid stage and scope combinations.
+      tags: [ConnectorAttachments]
+      parameters:
+        - name: protocol
+          in: query
+          required: false
+          description: Only the stages of this protocol; the gates are always returned.
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorStageProtocol' }
+      responses:
+        '200':
+          description: The stage catalog.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorStageCatalog' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+
+  /retention/legalholds:
+    get:
+      operationId: listConnectorLegalHolds
+      summary: List legal holds
+      description: Lists the tenant's legal holds on connector business data, optionally for one vault or status.
+      tags: [ConnectorLegalHolds]
+      parameters:
+        - name: vaultId
+          in: query
+          required: false
+          schema: { type: string }
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHoldStatus' }
+      responses:
+        '200':
+          description: Legal holds.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHolds' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+    post:
+      operationId: applyConnectorLegalHold
+      summary: Place a legal hold on connector business data
+      description: |
+        Places a hold on everything at or below a path in a vault. While the hold is active, retention removes
+        nothing there, whatever its retention period. The acting principal and time are recorded; the reason and
+        case reference stay in the hold and are never written to logs or audit records.
+      tags: [ConnectorLegalHolds]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHoldRequest' }
+      responses:
+        '201':
+          description: Legal hold placed.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHold' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+
+  /retention/legalholds/{holdId}:
+    parameters:
+      - $ref: './connector-components.yml#/components/parameters/ConnectorLegalHoldId'
+    get:
+      operationId: getConnectorLegalHold
+      summary: Get a legal hold
+      tags: [ConnectorLegalHolds]
+      responses:
+        '200':
+          description: Legal hold.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHold' }
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /retention/legalholds/{holdId}/release:
+    parameters:
+      - $ref: './connector-components.yml#/components/parameters/ConnectorLegalHoldId'
+    post:
+      operationId: releaseConnectorLegalHold
+      summary: Release a legal hold
+      description: |
+        Releases an active hold when its stored revision equals If-Match. The hold is kept as a record with its
+        release; retention applies again from the next run. A stale revision or a released hold is a conflict.
+      tags: [ConnectorLegalHolds]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHoldRelease' }
+      responses:
+        '200':
+          description: Legal hold released.
+          content:
+            application/json:
+              schema: { $ref: './connector-components.yml#/components/schemas/ConnectorLegalHold' }
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
 
   /logical/bindings:
     get:
@@ -887,6 +1528,48 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+    put:
+      operationId: updateLogicalConnectionBinding
+      summary: Replace a logical connection binding
+      description: Replaces the binding. The id in the path wins over the id in the body; the result is validated like a new binding.
+      tags: [LogicalConnectionBindings]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/LogicalConnectionBindingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogicalConnectionBindingUpdateRequest'
+      responses:
+        '200':
+          description: Logical connection binding replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogicalConnectionBinding'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      operationId: deleteLogicalConnectionBinding
+      summary: Delete a logical connection binding
+      description: Soft deletes the binding. Refused while an invocation binding, route exposure or data product still uses it.
+      tags: [LogicalConnectionBindings]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/LogicalConnectionBindingId'
+      responses:
+        '204':
+          description: Logical connection binding deleted.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
 
   /route/exposures:
     get:
@@ -1261,7 +1944,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TransformationDefinition'
         '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
 
@@ -1309,6 +1992,54 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TransformationDefinition'
+        '400':
+          $ref: './connector-components.yml#/components/responses/ConnectorValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      operationId: deleteTransformation
+      summary: Delete a transformation
+      description: Soft deletes the transformation. Refused while an operation binding or route still uses it.
+      tags: [Transformations]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/TransformationId'
+      responses:
+        '204':
+          description: Transformation deleted.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /transformations/{transformationId}/dryruns:
+    post:
+      operationId: dryRunTransformation
+      summary: Dry run a transformation on a sample record
+      description: |
+        Runs the stored transformation's steps with the deterministic executor on a caller-supplied sample record
+        and returns the transformed record, or the record-scoped error of the step that refused it (status FAILED,
+        still 200). Nothing is read from a connector and nothing is stored, so authors can try every step type,
+        CONVERT included, while they edit.
+      tags: [Transformations]
+      parameters:
+        - $ref: './connector-components.yml#/components/parameters/TransformationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransformationDryRunRequest'
+      responses:
+        '200':
+          description: The dry-run outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransformationDryRunResult'
         '400':
           $ref: './common-components.yml#/components/responses/ValidationError'
         '401':
@@ -1623,6 +2354,20 @@ components:
       $ref: './connector-components.yml#/components/schemas/ConnectorInstancePage'
     ConnectorTypeDescriptorPage:
       $ref: './connector-components.yml#/components/schemas/ConnectorTypeDescriptorPage'
+    ConnectorTypeCatalogEntry:
+      $ref: './connector-components.yml#/components/schemas/ConnectorTypeCatalogEntry'
+    ConnectorRuntimeRegistration:
+      $ref: './connector-components.yml#/components/schemas/ConnectorRuntimeRegistration'
+    ConnectorRuntimeRegistrationRequest:
+      $ref: './connector-components.yml#/components/schemas/ConnectorRuntimeRegistrationRequest'
+    ConnectorRuntimeRegistrationPage:
+      $ref: './connector-components.yml#/components/schemas/ConnectorRuntimeRegistrationPage'
+    ConnectorNatsConnectionConfig:
+      $ref: './connector-components.yml#/components/schemas/ConnectorNatsConnectionConfig'
+    ConnectorNatsOperationConfig:
+      $ref: './connector-components.yml#/components/schemas/ConnectorNatsOperationConfig'
+    LogicalConnectionBindingUpdateRequest:
+      $ref: './connector-components.yml#/components/schemas/LogicalConnectionBindingUpdateRequest'
     ConnectorIdentity:
       $ref: './connector-components.yml#/components/schemas/ConnectorIdentity'
     ConnectorIdentityPage:
@@ -1661,8 +2406,18 @@ components:
       $ref: './connector-components.yml#/components/schemas/SemanticConnectorBinding'
     SemanticConnectorBindingPage:
       $ref: './connector-components.yml#/components/schemas/SemanticConnectorBindingPage'
+    SemanticConnectorBindingUpdateRequest:
+      $ref: './connector-components.yml#/components/schemas/SemanticConnectorBindingUpdateRequest'
+    SemanticBindingSuggestionRequest:
+      $ref: './connector-components.yml#/components/schemas/SemanticBindingSuggestionRequest'
+    SemanticBindingSuggestions:
+      $ref: './connector-components.yml#/components/schemas/SemanticBindingSuggestions'
     ConnectorInvocationBindingCreateRequest:
       $ref: './connector-components.yml#/components/schemas/ConnectorInvocationBindingCreateRequest'
+    ConnectorInvocationBindingUpdateRequest:
+      $ref: './connector-components.yml#/components/schemas/ConnectorInvocationBindingUpdateRequest'
+    ConnectorInvocationBindingResource:
+      $ref: './connector-components.yml#/components/schemas/ConnectorInvocationBindingResource'
     ConnectorInvocationBinding:
       $ref: './connector-components.yml#/components/schemas/ConnectorInvocationBinding'
     ConnectorInvocationBindingPage:
@@ -1755,6 +2510,10 @@ components:
       $ref: './connector-components.yml#/components/schemas/TransformationDefinition'
     TransformationPage:
       $ref: './connector-components.yml#/components/schemas/TransformationPage'
+    TransformationDryRunRequest:
+      $ref: './connector-components.yml#/components/schemas/TransformationDryRunRequest'
+    TransformationDryRunResult:
+      $ref: './connector-components.yml#/components/schemas/TransformationDryRunResult'
     ConnectorRouteCreateRequest:
       $ref: './connector-components.yml#/components/schemas/ConnectorRouteCreateRequest'
     ConnectorRouteUpdateRequest:

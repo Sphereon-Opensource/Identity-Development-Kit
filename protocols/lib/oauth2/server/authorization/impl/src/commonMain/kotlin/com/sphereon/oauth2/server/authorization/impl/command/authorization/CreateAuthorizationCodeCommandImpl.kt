@@ -39,6 +39,12 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.model.PkceMethod
 import com.sphereon.oauth2.common.model.GrantType
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantEvent
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantLifecycleHook
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantStep
+import com.sphereon.oauth2.server.authorization.impl.command.putClaims
+import com.sphereon.oauth2.server.authorization.impl.command.toGrantRefusal
+import kotlinx.serialization.json.buildJsonObject
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationCodeArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationCodeCommand
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
@@ -111,6 +117,7 @@ class CreateAuthorizationCodeCommandImpl(
     @param:Named(OAUTH2_ARTIFACT_CLOCK) private val artifactClock: Clock = Clock.System,
     private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider = NoActiveServerInstance,
     private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
+    private val grantLifecycleHook: AuthorizationGrantLifecycleHook? = null,
 ) : TypedServiceCommandAdapter<CreateAuthorizationCodeArgs, StringResult, IdkError>(
         commandId = CreateAuthorizationCodeCommand.COMMAND_ID,
         execution = execution,
@@ -259,6 +266,27 @@ class CreateAuthorizationCodeCommandImpl(
         // RFC 9396: the subject is known now, so each type decides what it grants this subject (accept, narrow,
         // enrich, refuse). The code carries the granted details; the requested ones stay on the session only.
         val codeAdditionalData = grantAuthorizationDetails(session, userId).getOrElse { return Err(it) }
+
+        // The deployment's grant lifecycle hook sees the authenticated authorization before the code exists and may
+        // refuse it. It sees what the code will carry: the granted authorization details and their configurations.
+        grantLifecycleHook?.let { hook ->
+            val event =
+                AuthorizationGrantEvent(
+                    step = AuthorizationGrantStep.AUTHORIZATION_CODE,
+                    clientId = session.clientId,
+                    subject = userId,
+                    scope = consent.grantedScopes?.joinToString(" ") ?: session.scope,
+                    authorizationDetails = (codeAdditionalData[AUTHORIZATION_DETAILS] as? String)?.takeIf(String::isNotBlank),
+                    issuerState = (codeAdditionalData["issuer_state"] as? String)?.takeIf(String::isNotBlank),
+                    credentialConfigurationIds =
+                        (codeAdditionalData[CREDENTIAL_CONFIGURATION_IDS] as? List<*>)?.filterIsInstance<String>().orEmpty(),
+                    userClaims = buildJsonObject { putClaims(userClaims) },
+                    acr = effectiveAcr,
+                    amr = amr,
+                    authTime = session.authTime,
+                )
+            hook.onGrantStep(event).getOrElse { refusal -> return Err(refusal.toGrantRefusal()) }
+        }
 
         // Generate cryptographically secure random authorization code
         // 256 bits = 32 bytes, encoded as base64url

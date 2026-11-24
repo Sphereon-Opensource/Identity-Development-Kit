@@ -6,12 +6,12 @@ info:
   # OpenAPI contract can drift-check against static ServiceCommandContract license descriptors.
   description: |
     Connect existing records to concepts defined by data domains and object models. The records
-    are the parties in the directory (people, organizations, and systems),
-    the relationships between them, the services that act on them, and the external data sources
-    they read from. A binding annotates a record in place; it does not copy or restructure the
-    record, so data-domain governance and interoperability rules apply wherever the data is held.
+    are the parties in the directory (people, organizations, and systems), the relationships between
+    them, and the services that act on them. A binding annotates a record in place; it does not copy
+    or restructure the record, so data-domain governance and interoperability rules apply wherever
+    the data is held.
 
-    Five kinds of binding are managed through this API:
+    Four kinds of binding are managed through this API:
 
       - **Party-type bindings** declare that a kind of record (a party type, optionally a subtype)
         stands for a particular data-domain or object-model concept, so every record of that type inherits
@@ -23,10 +23,9 @@ info:
         a governed relation type) to an object-model relationship, which gives it its use-case meaning.
       - **Service capabilities** record which concepts, object models, data products, and channels a service can
         work with.
-      - **Source bindings** connect a registered data source (a system or service that holds
-        business-term data) to the terms of a version-pinned data domain, so the source's fields inherit
-        those terms' governance rules. The values are either copied in or only referenced in
-        place (see `MaterializationPolicy`).
+
+    A connector's fields are bound to business terms on the connector itself, through the semantic
+    connector bindings of the connector registry API.
 
     All changes require the `semantic-modeling.v1` enterprise entitlement.
 servers:
@@ -43,8 +42,6 @@ tags:
     description: Map a relationship between two records to an object-model relationship.
   - name: ServiceCapabilities
     description: Declare which concepts, object models, data products, and channels a service can work with.
-  - name: SourceBindings
-    description: Bind a registered data source to business terms in a version-pinned data domain.
 paths:
   /partytypebindings:
     post:
@@ -621,156 +618,6 @@ paths:
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
-  /sourcebindings:
-    post:
-      tags: [SourceBindings]
-      summary: Bind a registered connector to data-domain business terms
-      operationId: createSemanticSourceBinding
-      x-license-protection:
-        entitlementKey: vdx.semantic.binding.create-source-binding
-        deploymentShapePredicates: [packaging=container, environment=production]
-        protectionMode: licensed
-      description: |
-        Binds a registered connector/software party carrying a `CONNECTOR`
-        capability to business terms in a version-pinned data domain. The connector's native fields map onto
-        business-term paths and inherit those terms' governance overlays; whether the resolved
-        values are stored or only referenced is controlled by `materialization`. The id, tenant and
-        timestamps are assigned by the command (tenant from the session).
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateSemanticSourceBindingInput'
-      responses:
-        '201':
-          description: Source binding created.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SemanticSourceBinding'
-        '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-    get:
-      tags: [SourceBindings]
-      summary: List semantic source bindings
-      operationId: listSemanticSourceBindings
-      x-license-protection:
-        entitlementKey: vdx.semantic.binding.list-source-bindings
-        deploymentShapePredicates: [packaging=container, environment=production]
-        protectionMode: licensed
-      description: |
-        Returns a page of source bindings in the calling tenant, optionally scoped to a source party
-        and/or the bound data domain. Pagination accepts both `limit`/`offset` and OpenAPI-style
-        `page`/`size`; `limit` is clamped to `[1, 100]` (default `20`). Default sort is `createdAt DESC`.
-      parameters:
-        - name: sourcePartyId
-          in: query
-          description: Restrict to bindings whose connector is this exact software/server party.
-          schema:
-            type: string
-            format: uuid
-        - name: catalogId
-          in: query
-          description: Restrict to bindings whose bound data domain has this exact id.
-          schema:
-            type: string
-            format: uuid
-        - $ref: './common-components.yml#/components/parameters/Limit'
-        - $ref: './common-components.yml#/components/parameters/Offset'
-        - $ref: './common-components.yml#/components/parameters/Page'
-        - $ref: './common-components.yml#/components/parameters/Size'
-        - $ref: './common-components.yml#/components/parameters/Sort'
-        - $ref: './common-components.yml#/components/parameters/SortDirection'
-      responses:
-        '200':
-          description: Page of source bindings.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SemanticSourceBindingPageResponse'
-        '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-
-  /sourcebindings/{id}:
-    parameters:
-      - $ref: '#/components/parameters/BindingId'
-    get:
-      tags: [SourceBindings]
-      summary: Get one semantic source binding
-      operationId: getSemanticSourceBinding
-      x-license-protection:
-        entitlementKey: vdx.semantic.binding.get-source-binding
-        deploymentShapePredicates: [packaging=container, environment=production]
-        protectionMode: licensed
-      responses:
-        '200':
-          description: Source binding.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SemanticSourceBinding'
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-    put:
-      tags: [SourceBindings]
-      summary: Update a semantic source binding
-      operationId: updateSemanticSourceBinding
-      x-license-protection:
-        entitlementKey: vdx.semantic.binding.update-source-binding
-        deploymentShapePredicates: [packaging=container, environment=production]
-        protectionMode: licensed
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateSemanticSourceBindingInput'
-      responses:
-        '200':
-          description: Updated source binding.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SemanticSourceBinding'
-        '400':
-          $ref: './common-components.yml#/components/responses/ValidationError'
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-    delete:
-      tags: [SourceBindings]
-      summary: Soft-delete a semantic source binding
-      operationId: deleteSemanticSourceBinding
-      x-license-protection:
-        entitlementKey: vdx.semantic.binding.delete-source-binding
-        deploymentShapePredicates: [packaging=container, environment=production]
-        protectionMode: licensed
-      responses:
-        '204':
-          description: Source binding soft-deleted.
-        '401':
-          $ref: './common-components.yml#/components/responses/Unauthorized'
-        '404':
-          $ref: './common-components.yml#/components/responses/NotFound'
-        '500':
-          $ref: './common-components.yml#/components/responses/Error'
-
 components:
   # Shared parameters (TenantId), pagination params (Limit/Offset/Page/Size/Sort/SortDirection),
   # error responses (NotFound/ValidationError/Unauthorized/Forbidden/Error), and the
@@ -1077,110 +924,6 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SemanticServiceCapability'
-        pagination:
-          $ref: './common-components.yml#/components/schemas/PageMeta'
-
-    # ---- Source binding --------------------------------------------------
-    MaterializationPolicy:
-      $ref: './semantic-binding-components.yml#/components/schemas/MaterializationPolicy'
-    DataDomainRef:
-      $ref: './semantic-binding-components.yml#/components/schemas/DataDomainRef'
-    AttributeTransformKind:
-      $ref: './semantic-binding-components.yml#/components/schemas/AttributeTransformKind'
-    AttributeTransform:
-      $ref: './semantic-binding-components.yml#/components/schemas/AttributeTransform'
-    SourceFieldMapping:
-      $ref: './semantic-binding-components.yml#/components/schemas/SourceFieldMapping'
-    SourceEntityBinding:
-      $ref: './semantic-binding-components.yml#/components/schemas/SourceEntityBinding'
-    SemanticSourceBinding:
-      $ref: './semantic-binding-components.yml#/components/schemas/SemanticSourceBinding'
-
-    CreateSemanticSourceBindingInput:
-      type: object
-      description: |
-        Input for creating a source binding. The id, tenant and timestamps are assigned by the command
-        (tenant from the session). The nested entity/field-mapping structure is persisted as JSON.
-      required: [name, sourcePartyId, capabilityId, catalogRef]
-      example:
-        name: "HR system - employee attributes"
-        sourcePartyId: "6d9c2a1b-3e44-4f12-9a0b-1c2d3e4f5a6b"
-        capabilityId: "b1e2c3d4-5f60-4a71-8b92-0c1d2e3f4a5b"
-        catalogRef:
-          dataDomainId: "9f2c1b3e-7a44-4c1e-8b0a-2d6f5e9c1a77"
-          dataDomainVersion: 3
-        materialization: REFERENCE_ONLY
-        entityBindings:
-          - entity: "Employee"
-            fieldMappings:
-              - sourceField: "emp_given_name"
-                attributePath: "givenName"
-              - sourceField: "emp_dept"
-                attributePath: "department"
-                transform:
-                  kind: RENAME_ONLY
-      properties:
-        name:
-          type: string
-          description: Human-readable binding name; must be non-blank.
-        sourcePartyId:
-          type: string
-          format: uuid
-          description: The software/server party that carries the `CONNECTOR` capability.
-        capabilityId:
-          type: string
-          format: uuid
-          description: The `CONNECTOR` capability id on that party.
-        catalogRef:
-          $ref: '#/components/schemas/DataDomainRef'
-        entityBindings:
-          type: array
-          description: Per-object-type field mappings from source-native fields onto business terms.
-          default: []
-          items:
-            $ref: '#/components/schemas/SourceEntityBinding'
-        materialization:
-          allOf:
-            - $ref: '#/components/schemas/MaterializationPolicy'
-          default: REFERENCE_ONLY
-          description: Whether resolved values are stored or only referenced for governance overlay.
-
-    UpdateSemanticSourceBindingInput:
-      type: object
-      description: |
-        Input for updating the mutable fields of a source binding. The path `{id}` identifies the
-        record and overrides any `id` in the body.
-      required: [name, sourcePartyId, capabilityId, catalogRef]
-      properties:
-        name:
-          type: string
-        sourcePartyId:
-          type: string
-          format: uuid
-        capabilityId:
-          type: string
-          format: uuid
-        catalogRef:
-          $ref: '#/components/schemas/DataDomainRef'
-        entityBindings:
-          type: array
-          default: []
-          items:
-            $ref: '#/components/schemas/SourceEntityBinding'
-        materialization:
-          allOf:
-            - $ref: '#/components/schemas/MaterializationPolicy'
-          default: REFERENCE_ONLY
-
-    SemanticSourceBindingPageResponse:
-      type: object
-      description: Paged list of source bindings.
-      required: [data, pagination]
-      properties:
-        data:
-          type: array
-          items:
-            $ref: '#/components/schemas/SemanticSourceBinding'
         pagination:
           $ref: './common-components.yml#/components/schemas/PageMeta'
 

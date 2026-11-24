@@ -69,8 +69,84 @@ enum class TransformationStepType {
     REDACT,
     HASH,
     LOOKUP,
+
+    /**
+     * Reads [TransformationStep.sourcePath], converts the value as described by [TransformationStep.conversion]
+     * and writes the result to [TransformationStep.targetPath]. Lossy or impossible conversions fail the
+     * transformation with [TransformationError.ConversionFailed].
+     */
+    CONVERT,
     CUSTOM,
 }
+
+/**
+ * The value types a [ValueConversion] converts between. The constant names equal the OCA capture-base
+ * type names (`Text`, `Numeric`, `Boolean`, `Binary`, `DateTime`, `Reference`) so a data model that uses
+ * those names can map to this enum by name. Arrays are not a conversion type: convert the element, not the list.
+ *
+ * Only [Text], [Numeric], [Boolean] and [DateTime] can be converted. [Binary] and [Reference] are
+ * part of the vocabulary but a conversion naming them fails as unsupported.
+ */
+@JsExportCompat
+@Serializable
+enum class ConversionValueType {
+    /** A JSON string. */
+    Text,
+
+    /** A JSON number. Integer or decimal is chosen by [ValueConversion.targetFormat] (`integer` or `decimal`). */
+    Numeric,
+
+    /** A JSON boolean. */
+    Boolean,
+
+    /** Binary data. Not convertible. */
+    Binary,
+
+    /** A JSON string holding a date, a time or a date-time. Precision and layout come from the format. */
+    DateTime,
+
+    /** A compound value. Not convertible. */
+    Reference,
+}
+
+/**
+ * How a [TransformationStepType.CONVERT] step converts one scalar value.
+ *
+ * Formats:
+ * - [ConversionValueType.Numeric] target: `integer` (the value must be whole) or `decimal` (the default).
+ * - [ConversionValueType.DateTime] source or target: null or `iso` is ISO 8601 (`2026-11-23`,
+ *   `2026-11-23T10:15:30.5+01:00`); otherwise a pattern made of `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`,
+ *   `SSS` (milliseconds), `XXX` (`Z` or `+HH:mm`), literal characters and single-quoted literal text.
+ *   A target that cannot hold a component of the source value (for example a date pattern for a value
+ *   with a time) is a lossy conversion and fails.
+ *
+ * [entryCodes] maps source codes to target codes: the source content is looked up first and the mapped
+ * text then continues as a [ConversionValueType.Text] value. A code without an entry fails.
+ *
+ * [unitFactor] multiplies a numeric value. It is exact decimal text (`1000`, `0.01`), so scaling never goes
+ * through binary floating point; a result that cannot be held exactly fails as lossy. [sourceUnit] and
+ * [targetUnit] name the units; when both are given and differ, [unitFactor] is required.
+ */
+@JsExportCompat
+@Serializable
+data class ValueConversion(
+    @SerialName("sourceType")
+    val sourceType: ConversionValueType,
+    @SerialName("targetType")
+    val targetType: ConversionValueType,
+    @SerialName("sourceFormat")
+    val sourceFormat: String? = null,
+    @SerialName("targetFormat")
+    val targetFormat: String? = null,
+    @SerialName("sourceUnit")
+    val sourceUnit: String? = null,
+    @SerialName("targetUnit")
+    val targetUnit: String? = null,
+    @SerialName("unitFactor")
+    val unitFactor: String? = null,
+    @SerialName("entryCodes")
+    val entryCodes: Map<String, String> = emptyMap(),
+)
 
 @JsExportCompat
 @Serializable
@@ -103,6 +179,9 @@ data class TransformationStep(
      */
     @SerialName("allowMissing")
     val allowMissing: Boolean = false,
+    /** The conversion a [TransformationStepType.CONVERT] step applies. Required for that step type. */
+    @SerialName("conversion")
+    val conversion: ValueConversion? = null,
     @SerialName("metadata")
     val metadata: Map<String, String> = emptyMap(),
 )

@@ -67,9 +67,8 @@ class OfferLifecycleInitializer(
         if (args.preAuthorizedCodeGrant) {
             recordOfferPhase(args, correlationId, protocolSessionId, Oid4vciIssuancePhase.PRE_AUTHORIZED)
         }
-        if (args.authorizationCodeGrant) {
-            recordOfferPhase(args, correlationId, protocolSessionId, Oid4vciIssuancePhase.AUTHORIZATION)
-        }
+        // AUTHORIZATION is not an offer phase: it is recorded when the authorization server is about to issue the
+        // authorization code for this offer, with the authenticated subject.
         return Ok(correlationId)
     }
 

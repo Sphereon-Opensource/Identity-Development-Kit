@@ -27,6 +27,7 @@ import com.sphereon.openid.oid4vp.verifier.ValidationResult
 import com.sphereon.statuslist.CredentialStatusPolicy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -261,6 +262,11 @@ data class AuthorizationSession(
     val updatedAt: Long,
     val expiresAt: Long,
     val templateRevision: String? = null,
+    /**
+     * Named values the request's creation hook derived before the request existed, pinned for the session's
+     * lifetime so processing after the response is validated can read them. Never part of the wallet request.
+     */
+    val creationFields: Map<String, JsonElement> = emptyMap(),
 ) {
     init {
         Oid4vpSessionIdentity.requireCanonical("instanceId", instanceId)

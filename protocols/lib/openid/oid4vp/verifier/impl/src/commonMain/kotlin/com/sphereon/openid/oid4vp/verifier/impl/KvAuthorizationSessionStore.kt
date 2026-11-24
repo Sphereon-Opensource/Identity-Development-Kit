@@ -330,6 +330,7 @@ class KvAuthorizationSessionStore(
         val expiresAt: Long,
         val claimFingerprint: String? = null,
         val templateRevision: String? = null,
+        val creationFields: Map<String, JsonElement> = emptyMap(),
     ) {
         fun toPublic(json: Json): AuthorizationSession {
             val authorizationRequest =
@@ -368,6 +369,7 @@ class KvAuthorizationSessionStore(
                 createdAt = createdAt,
                 updatedAt = updatedAt,
                 expiresAt = expiresAt,
+                creationFields = creationFields,
             )
         }
     }
@@ -692,6 +694,7 @@ class KvAuthorizationSessionStore(
                 createdAt = value.createdAt,
                 updatedAt = now,
                 expiresAt = expiresAt,
+                creationFields = value.creationFields,
             )
 
         return entry

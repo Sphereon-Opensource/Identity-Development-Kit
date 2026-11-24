@@ -29,6 +29,8 @@ import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.core.api.IdkResult
 import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationContext
 import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationHook
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationResult
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -83,9 +85,9 @@ class CreateAuthRequestServiceCommandImplTest {
 
     private val creationContext = AuthorizationRequestCreationContext(tenantId = "t1", queryId = "q1", correlationId = "c1")
 
-    private class RecordingHook(private val answer: IdkResult<Unit, IdkError>) : AuthorizationRequestCreationHook {
+    private class RecordingHook(private val answer: IdkResult<AuthorizationRequestCreationResult, IdkError>) : AuthorizationRequestCreationHook {
         val seen = mutableListOf<AuthorizationRequestCreationContext>()
-        override suspend fun beforeCreate(context: AuthorizationRequestCreationContext): IdkResult<Unit, IdkError> {
+        override suspend fun beforeCreate(context: AuthorizationRequestCreationContext): IdkResult<AuthorizationRequestCreationResult, IdkError> {
             seen += context
             return answer
         }
@@ -93,17 +95,24 @@ class CreateAuthRequestServiceCommandImplTest {
 
     @Test
     fun creationHookRunsOnceWithTheContextAndNoHookIsANoOp() = runTest {
-        assertNull(runCreationHook(null, creationContext))
-        val hook = RecordingHook(Ok(Unit))
-        assertNull(runCreationHook(hook, creationContext))
+        assertEquals(AuthorizationRequestCreationResult.NONE, runCreationHook(null, creationContext).value)
+        val hook = RecordingHook(Ok(AuthorizationRequestCreationResult.NONE))
+        assertTrue(runCreationHook(hook, creationContext).isOk)
         assertEquals(listOf(creationContext), hook.seen)
+    }
+
+    @Test
+    fun creationHookFieldsAreReturnedForTheSession() = runTest {
+        val fields = mapOf("employee.id" to JsonPrimitive("E-7"))
+        val hook = RecordingHook(Ok(AuthorizationRequestCreationResult(fields)))
+        assertEquals(fields, runCreationHook(hook, creationContext).value.creationFields)
     }
 
     @Test
     fun aFailingCreationHookRefusesTheRequest() = runTest {
         val refusal = IdkError.ILLEGAL_ARGUMENT_ERROR(message = "required connector failed")
         val hook = RecordingHook(Err(refusal))
-        assertEquals(refusal, runCreationHook(hook, creationContext))
+        assertEquals(refusal, runCreationHook(hook, creationContext).error)
     }
 
     private class TestInstanceProvider(private var id: String? = null) : MutableOid4vpVerifierInstanceIdProvider {

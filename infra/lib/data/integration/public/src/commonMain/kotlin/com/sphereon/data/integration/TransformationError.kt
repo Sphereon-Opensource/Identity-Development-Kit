@@ -29,6 +29,24 @@ enum class TransformationPathShape {
     NON_OBJECT_PARENT,
 }
 
+/** Why a CONVERT step failed. */
+enum class ConversionFailureReason {
+    /** The step configuration is invalid: missing conversion, bad pattern, unit without factor. */
+    INVALID_CONVERSION,
+
+    /** No conversion exists between the two types. */
+    UNSUPPORTED_CONVERSION,
+
+    /** The source value is not a valid value of the declared source type or format. */
+    INVALID_SOURCE_VALUE,
+
+    /** The conversion would lose information (fraction dropped, time dropped, precision, overflow). */
+    LOSSY,
+
+    /** The source code has no entry in the step's code table. */
+    UNMAPPED_ENTRY_CODE,
+}
+
 /**
  * Typed failures the deterministic transformation executor raises for a single step. Each case names
  * the step index and the offending path so a caller can pinpoint the misconfigured step, while the
@@ -98,6 +116,50 @@ sealed interface TransformationError : IdkErrorType {
             override val causes: List<IdkErrorType> = emptyList(),
             override val meta: Map<String, Any?> =
                 mapOf("stepIndex" to stepIndex, "path" to path, "field" to fieldName),
+        ) : TransformationError {
+            override val category: ErrorCategory get() = ErrorCategory.VALIDATION
+        }
+
+    /**
+     * A CONVERT step could not convert the value at [path]. The reason names the failure class; the
+     * error never carries the value itself, so it is safe to persist or log.
+     */
+    data class ConversionFailed
+        @JvmOverloads
+        constructor(
+            override val stepIndex: Int,
+            override val path: String,
+            val sourceType: ConversionValueType,
+            val targetType: ConversionValueType,
+            val reason: ConversionFailureReason,
+            val detail: String,
+            override val code: String = "data.transformation.conversion_failed",
+            override val message: IdkError.Message =
+                IdkError.Message(
+                    i18nKey = "data.transformation.error.conversion_failed",
+                    i18nParams =
+                        mapOf(
+                            "stepIndex" to stepIndex,
+                            "path" to path,
+                            "sourceType" to sourceType.name,
+                            "targetType" to targetType.name,
+                            "reason" to reason.name,
+                        ),
+                    defaultMessage =
+                        "Transformation step $stepIndex could not convert '$path' from ${sourceType.name} to " +
+                            "${targetType.name}: ${reason.name} ($detail).",
+                ),
+            override val severity: IdkError.Severity = IdkError.Severity.ERROR,
+            override val exception: Throwable? = null,
+            override val causes: List<IdkErrorType> = emptyList(),
+            override val meta: Map<String, Any?> =
+                mapOf(
+                    "stepIndex" to stepIndex,
+                    "path" to path,
+                    "sourceType" to sourceType.name,
+                    "targetType" to targetType.name,
+                    "reason" to reason.name,
+                ),
         ) : TransformationError {
             override val category: ErrorCategory get() = ErrorCategory.VALIDATION
         }

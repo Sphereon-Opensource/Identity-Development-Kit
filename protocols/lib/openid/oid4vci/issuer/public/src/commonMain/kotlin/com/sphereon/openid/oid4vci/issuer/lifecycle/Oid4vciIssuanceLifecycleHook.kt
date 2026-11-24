@@ -62,6 +62,20 @@ data class Oid4vciOfferLifecycleResult(
     val correlationId: String? = null,
 )
 
+/**
+ * A credential request the wallet started without an offer: there is no issuance session, so the lifecycle may create
+ * its own correlation for it. [protocolSessionId] is the request's protocol session, derived from the access token
+ * and so bound to the authenticated [subject]; with [credentialConfigurationId] it identifies the issuance.
+ */
+@JsExportCompat
+@Serializable
+data class Oid4vciWalletInitiatedLifecycleArgs(
+    val issuerInstanceId: String,
+    val protocolSessionId: String,
+    val subject: String,
+    val credentialConfigurationId: String,
+)
+
 @JsExportCompat
 @Serializable
 data class Oid4vciPhaseLifecycleArgs(
@@ -122,6 +136,15 @@ interface Oid4vciIssuanceLifecycleHook {
 
     @JsExportIgnoreCompat
     suspend fun initializeOffer(args: Oid4vciOfferLifecycleArgs): IdkResult<Oid4vciOfferLifecycleResult, IdkError> = Ok(Oid4vciOfferLifecycleResult())
+
+    /**
+     * Called for a wallet-initiated credential request before its phases are recorded. A returned correlation id
+     * is used for the request's phases from `TOKEN` on (the offer phases never happen); null records none. Calling it
+     * again for the same request returns the same correlation.
+     */
+    @JsExportIgnoreCompat
+    suspend fun initializeWalletInitiated(args: Oid4vciWalletInitiatedLifecycleArgs): IdkResult<Oid4vciOfferLifecycleResult, IdkError> =
+        Ok(Oid4vciOfferLifecycleResult())
 
     @JsExportIgnoreCompat
     suspend fun recordPhase(args: Oid4vciPhaseLifecycleArgs): IdkResult<Oid4vciPhaseLifecycleResult, IdkError> = Ok(Oid4vciPhaseLifecycleResult())

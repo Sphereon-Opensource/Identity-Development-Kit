@@ -6,6 +6,15 @@ info:
 
 components:
   parameters:
+    RuntimeId:
+      name: runtimeId
+      in: path
+      description: Id of a registered external connector runtime.
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]{1,191}$'
+      example: hr-sql-worker-eu-1
     ConnectorInstanceId:
       name: connectorInstanceId
       in: path
@@ -70,6 +79,19 @@ components:
       schema:
         $ref: '#/components/schemas/ConnectorInvocationBindingId'
       example: issuer-config-1:post-issuance:proof-vault
+    ConnectorLegalHoldId:
+      name: holdId
+      in: path
+      required: true
+      schema: { type: string }
+    ConnectorAttachmentId:
+      name: attachmentId
+      in: path
+      description: Stable identifier of a connector attachment.
+      required: true
+      schema:
+        $ref: '#/components/schemas/ConnectorAttachmentId'
+      example: kw1c-adl:invitation:student-directory
     LogicalConnectionBindingId:
       name: logicalConnectionBindingId
       in: path
@@ -151,7 +173,7 @@ components:
     ConnectorInstanceIdQuery:
       name: connectorInstanceId
       in: query
-      description: Filters connector executions by the registry connector instance id.
+      description: Filters by the registry connector instance id.
       required: false
       schema:
         $ref: '#/components/schemas/ConnectorInstanceId'
@@ -204,8 +226,116 @@ components:
       schema:
         type: string
       example: route-correlation-1
+    SemanticBindingId:
+      name: semanticBindingId
+      in: path
+      description: Stable identifier of a semantic connector binding.
+      required: true
+      schema:
+        $ref: '#/components/schemas/SemanticBindingId'
+      example: 20392e94-3b35-4a77-afc2-5e552a0a4023
+    ResourceDescriptorIdQuery:
+      name: resourceDescriptorId
+      in: query
+      description: Filters by resource descriptor.
+      required: false
+      schema:
+        $ref: '#/components/schemas/ResourceDescriptorId'
+      example: 41436f49-040c-4f5f-9c7f-657f43762e2b
+    FieldDescriptorIdQuery:
+      name: fieldDescriptorId
+      in: query
+      description: Filters by field descriptor.
+      required: false
+      schema:
+        $ref: '#/components/schemas/FieldDescriptorId'
+      example: f00b9edc-5498-483f-9b91-a42ef080b909
+    SemanticReferenceTypeQuery:
+      name: referenceType
+      in: query
+      description: Filters by the type of the bound information model element.
+      required: false
+      schema:
+        $ref: '#/components/schemas/SemanticReferenceType'
+      example: BUSINESS_TERM
+    SemanticReferenceIdQuery:
+      name: referenceId
+      in: query
+      description: >-
+        Lists the bindings that use an information model element: the bindings of that element; for an L1 business term
+        also the bindings made at higher layers (object model, data product or channel elements) whose element resolves
+        to the term; for an element of a higher layer also the bindings of the L1 term it resolves to. This is the
+        "used by connectors" view of a model element.
+      required: false
+      schema:
+        type: string
+      example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+    SemanticModelLayerQuery:
+      name: layer
+      in: query
+      description: Filters by the layer of the bound element.
+      required: false
+      schema:
+        $ref: '#/components/schemas/SemanticModelLayer'
+      example: L3_DATA_PRODUCT
+
+  responses:
+    ConnectorValidationError:
+      description: >-
+        The connector configuration was refused. A save-time validation refusal has error.code
+        CONNECTOR_VALIDATION_FAILED and error.details maps each offending field path of the request to what is
+        wrong with it. Paths use dots for objects and [index] for list items, relative to the request body:
+        natsConnection.authentication, endpoints, credentials, supportedRoles,
+        operationBindings[0].natsOperation.subject, operationBindings[0].sqlLookup on an instance request;
+        natsOperation.subject, keyContract, transferMode, sqlSetQuery on an operation binding request;
+        steps[1].conversion on a transformation request.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConnectorErrorResponse'
+          example:
+            error:
+              code: CONNECTOR_VALIDATION_FAILED
+              message: 'natsConnection.authentication: A CUSTOMER NATS connector states its authentication mode.'
+              category: VALIDATION
+              details:
+                natsConnection.authentication: A CUSTOMER NATS connector states its authentication mode.
+    ConnectorProbeUnavailable:
+      description: >-
+        The connector was not found, or no runtime probe in this service supports its type. The latter has
+        error.code CONNECTOR_PROBE_UNAVAILABLE with details.connectorType and details.operation (discovery or
+        health); registry metadata is never returned as a live result instead.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConnectorErrorResponse'
+          example:
+            error:
+              code: CONNECTOR_PROBE_UNAVAILABLE
+              message: No runtime probe supports connector 'c1' of type 'rest.json', so health is not available for it.
+              category: NOT_FOUND
+              details:
+                connectorType: rest.json
+                operation: health
 
   schemas:
+    ConnectorErrorCode:
+      type: string
+      description: >-
+        Stable connector error codes in error.code. CONNECTOR_VALIDATION_FAILED: save-time validation refused the
+        configuration; details map field paths to messages. CONNECTOR_PROBE_UNAVAILABLE: discovery or a health check
+        asked for a connector type without a runtime probe in this service. Other codes are the platform's generic
+        codes (for example NOT_FOUND_ERROR, ILLEGAL_ARGUMENT_ERROR).
+      enum:
+        - CONNECTOR_VALIDATION_FAILED
+        - CONNECTOR_PROBE_UNAVAILABLE
+    ConnectorErrorResponse:
+      type: object
+      description: The error envelope of a refused connector request.
+      required: [error]
+      properties:
+        error:
+          $ref: './common-components.yml#/components/schemas/ApiError'
     ConnectorInstanceId:
       type: string
       format: uuid
@@ -326,20 +456,56 @@ components:
         - STALE
         - RETIRED
       example: ACTIVE
-    ConnectorManagementMode:
-      type: string
-      description: Indicates whether the platform manages connector runtime/configuration or references an externally managed system. Runtime placement is described separately by executionTier.
-      enum:
-        - MANAGED
-        - EXTERNAL
-      example: EXTERNAL
     ConnectorExecutionTier:
       type: string
-      description: Indicates where execution happens when a connector operation is invoked.
+      description: |
+        Where a connector operation runs. HOSTED runs on a runtime installed in this service; REMOTE runs on a
+        registered external connector runtime. An instance's tier always equals its descriptor's tier.
       enum:
         - HOSTED
         - REMOTE
       example: REMOTE
+    ConnectorRuntimeCapability:
+      type: string
+      description: What a registered runtime serves for its descriptor.
+      enum:
+        - SOURCE
+        - DESTINATION
+        - PROBE
+      example: SOURCE
+    ConnectorTypeDescriptorSource:
+      type: string
+      description: HOSTED_CATALOG for a runtime installed in this service, REMOTE_RUNTIME for a descriptor an external runtime registered.
+      enum:
+        - HOSTED_CATALOG
+        - REMOTE_RUNTIME
+      example: HOSTED_CATALOG
+    ConnectorNatsHosting:
+      type: string
+      description: PRODUCT is the platform's own NATS (subjects and streams stay in the tenant namespace); CUSTOMER is a NATS server the customer operates, reached through the instance endpoint and credential references.
+      enum:
+        - PRODUCT
+        - CUSTOMER
+    ConnectorNatsDeliverPolicy:
+      type: string
+      description: Where a JetStream pull consumer starts when it is first created.
+      enum:
+        - ALL
+        - NEW
+        - LAST
+    ConnectorNatsPayloadMode:
+      type: string
+      description: How a record payload maps to NATS message bytes and back.
+      enum:
+        - JSON
+        - TEXT
+        - BASE64
+    ConnectorNatsInteraction:
+      type: string
+      description: Whether a core NATS destination publishes or performs a request-reply.
+      enum:
+        - PUBLISH
+        - REQUEST
     ConnectorInteractionPattern:
       type: string
       description: Shape of request and response traffic supported by a connector descriptor.
@@ -391,7 +557,16 @@ components:
       example: OID4VCI
     ConnectorInvocationStage:
       type: string
-      description: Product or protocol lifecycle stage at which a connector invocation can run.
+      description: >-
+        Product or protocol lifecycle stage at which a connector invocation can run. OID4VCI_START runs when an offer
+        is created, OID4VCI_PRE_AUTHORIZED for a pre-authorized offer, OID4VCI_AUTHORIZATION when the hosted
+        authorization server is about to issue the authorization code for an offer (it can refuse the authorization),
+        OID4VCI_TOKEN once per issuance when the token is issued (hosted authorization server) or first reaches the
+        issuer (external authorization server), OID4VCI_CREDENTIAL_REQUEST at the credential request,
+        OID4VCI_DEFERRED when a deferred credential is retried, OID4VCI_PRE_ISSUE right before signing (its outputs
+        feed the claim mapping), OID4VCI_POST_ISSUANCE after issuance and OID4VCI_NOTIFICATION_RECEIPT on a wallet
+        notification. A wallet-initiated issuance runs from OID4VCI_TOKEN on. GET /invocation/stages lists which scope
+        kinds and purposes each stage accepts.
       enum:
         - OID4VCI_START
         - OID4VCI_AUTHORIZATION
@@ -404,12 +579,8 @@ components:
         - OID4VCI_NOTIFICATION_RECEIPT
         - OID4VP_AFTER_VALIDATION
         - OID4VP_PRE_REQUEST_ENRICHMENT
-        - FORM_LIFECYCLE
-        - FORM_ACTION_START
-        - FORM_ACTION_COMPLETE
         - FORM_FIELD_LOOKUP
         - FORM_SUBMIT
-        - PORTAL_FLOW
         - WORKFLOW_STEP_EXECUTION
       example: OID4VCI_CREDENTIAL_REQUEST
     ConnectorInvocationRole:
@@ -539,6 +710,7 @@ components:
         - KAFKA
         - AMQP
         - MQTT
+        - NATS
         - OIDC
         - DIDCOMM
         - VAULT
@@ -737,10 +909,144 @@ components:
             $ref: '#/components/schemas/AccessProtocol'
         metadata:
           $ref: '#/components/schemas/StringMap'
+        family:
+          $ref: '#/components/schemas/ConnectorTypeFamily'
+
+    ConnectorTypeFamily:
+      type: string
+      pattern: '^[a-z][a-z0-9-]{0,31}$'
+      description: |
+        Group a console shows a connector type under. Known families are http, sql, storage, tabular, messaging,
+        identity, interaction, workflow, internal and custom; a remote runtime may declare its own lower-case family,
+        which a console groups as custom.
+      example: messaging
+
+    ConnectorTypeCatalogEntry:
+      type: object
+      description: |
+        One connector type in the catalog: every descriptor field plus where it comes from, its lifecycle and how
+        many registered remote runtimes serve it now. Hosted descriptors are always ACTIVE with activeRuntimeCount 0.
+        A remote descriptor is ACTIVE while one of its runtimes is ACTIVE with an unexpired lease, STALE while only
+        lapsed runtimes remain, and leaves the catalog once every runtime serving it is retired.
+      required: [descriptorKey, displayName, executionTier, interactionPatterns, source, lifecycleStatus, activeRuntimeCount]
+      properties:
+        descriptorKey:
+          $ref: '#/components/schemas/ConnectorTypeDescriptorKey'
+        displayName:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        executionTier:
+          $ref: '#/components/schemas/ConnectorExecutionTier'
+        interactionPatterns:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ConnectorInteractionPattern'
+        supportedRoles:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataFlowRole'
+        supportedOperations:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/OperationKind'
+        supportedAccessProtocols:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/AccessProtocol'
+        metadata:
+          $ref: '#/components/schemas/StringMap'
+        family:
+          $ref: '#/components/schemas/ConnectorTypeFamily'
+        source:
+          $ref: '#/components/schemas/ConnectorTypeDescriptorSource'
+        lifecycleStatus:
+          $ref: '#/components/schemas/ConnectorLifecycleStatus'
+        activeRuntimeCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Registered remote runtimes serving the descriptor that are ACTIVE with an unexpired lease.
+        firstRegisteredAt:
+          type: string
+          format: date-time
+          description: Remote descriptors only. When a runtime first registered the descriptor.
+        lastSeenAt:
+          type: string
+          format: date-time
+          description: Remote descriptors only. Last registration or heartbeat that kept the descriptor active.
+
+    ConnectorRuntimeRegistrationRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        What an external connector runtime registers. The caller must be an authenticated workload or service; its
+        principal is the owning service identity, and only that identity can register the runtime id again or renew
+        its lease. Registering again is idempotent: it renews the lease and replaces the content. The descriptor is
+        stored per tenant and natural key; an additive change keeps the version, a change that removes a role,
+        operation, interaction pattern or access protocol, or changes the tier, needs a new descriptor version.
+      required: [runtimeId, descriptor, transport, protocolVersion, capabilities]
+      properties:
+        runtimeId:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,191}$'
+          example: hr-sql-worker-eu-1
+        descriptor:
+          $ref: '#/components/schemas/ConnectorTypeDescriptor'
+        transport:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,128}$'
+          description: Transport the platform reaches the runtime over.
+          example: nats
+        protocolVersion:
+          type: string
+          description: Remote connector protocol version the runtime speaks. The registry accepts the version it speaks itself.
+          example: '1'
+        capabilities:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ConnectorRuntimeCapability'
+        runtimeImplementationId:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{1,128}$'
+          description: Worker-side runtime implementation that serves the descriptor.
+          example: connector.source.sql.postgresql.lookup
+        endpoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorEndpoint'
+        routingMetadata:
+          type: object
+          description: Display-safe routing labels only. Credential, secret, token, authorization, password and key material is forbidden; ownerServiceIdentityId is server-owned.
+          additionalProperties:
+            type: string
+            maxLength: 256
+
+    ConnectorRuntimeRegistrationPage:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorRuntimeRegistration'
+        pagination:
+          $ref: '#/components/schemas/Page'
 
     ConnectorRuntimeRegistration:
       type: object
-      description: Service-identity-authenticated runtime registration renewed by TTL heartbeat. Construction rejects endpoint user-info, query parameters, fragments, and credential-bearing routing metadata.
+      description: |
+        An external connector runtime as registered, renewed by its lease heartbeat. An ACTIVE registration whose
+        lease expired turns STALE; RETIRED is final. routingMetadata.ownerServiceIdentityId names the owning
+        service identity.
       required: [descriptorKey, runtimeId, executionTier, lifecycleStatus, heartbeatAt, leaseExpiresAt]
       properties:
         descriptorKey:
@@ -769,6 +1075,259 @@ components:
           additionalProperties:
             type: string
             maxLength: 256
+        transport:
+          type: string
+          example: nats
+        runtimeImplementationId:
+          type: string
+        capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ConnectorRuntimeCapability'
+        descriptor:
+          $ref: '#/components/schemas/ConnectorTypeDescriptor'
+        protocolVersion:
+          type: string
+          example: '1'
+
+    ConnectorNatsConnectionConfig:
+      type: object
+      additionalProperties: false
+      description: >-
+        Connection settings of a NATS connector instance; required for a nats.* connector type. Never carries secret
+        material. A PRODUCT connector uses the platform NATS from configuration and states nothing else: no NATS
+        endpoint, authentication, tls, inboxPrefix or NATS credential. A CUSTOMER connector reaches the servers of
+        its NATS endpoints (the nats:// or tls:// URIs in endpoints, the one place server addresses live) and
+        states its authentication; every mode except NONE reads exactly one opaque credential reference from
+        credentials, the one whose credentialType is the mode's type (NKEY nats.nkey, CREDENTIALS_FILE nats.creds,
+        USER_PASSWORD nats.user-password). Save-time validation reports violations with field paths such as
+        natsConnection.authentication, endpoints and credentials.
+      required:
+        - hosting
+      properties:
+        hosting:
+          $ref: '#/components/schemas/ConnectorNatsHosting'
+        authentication:
+          $ref: '#/components/schemas/ConnectorNatsAuthentication'
+        tls:
+          $ref: '#/components/schemas/ConnectorNatsTlsConfig'
+        inboxPrefix:
+          type: string
+          pattern: '^[A-Za-z0-9_.-]{1,128}$'
+          description: CUSTOMER only. Prefix of the reply inboxes, for accounts whose permissions name an inbox prefix.
+          example: _INBOX.acme
+      example:
+        hosting: CUSTOMER
+        authentication: NKEY
+        tls:
+          caPem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
+
+    ConnectorNatsAuthentication:
+      type: string
+      description: >-
+        How a CUSTOMER NATS connector authenticates. NKEY reads a credential of type nats.nkey (an nkey seed),
+        CREDENTIALS_FILE one of type nats.creds (a .creds file: user JWT and nkey seed), USER_PASSWORD one of type
+        nats.user-password (username:password). NONE references no credential and is accepted only by a development
+        deployment.
+      enum:
+        - NKEY
+        - CREDENTIALS_FILE
+        - USER_PASSWORD
+        - NONE
+
+    ConnectorNatsTlsConfig:
+      type: object
+      additionalProperties: false
+      description: >-
+        CUSTOMER only. caPem is an additional public trust anchor for the server certificate, trusted next to the
+        platform's default anchors. clientTlsIdentity presents a client certificate through the connector TLS identity
+        model: the credential of the instance that holds the certificate, the NATS hosts it may be presented to and the
+        pinned identity revision.
+      properties:
+        caPem:
+          type: string
+          description: PEM encoded X.509 CA certificate. Public material only.
+        clientTlsIdentity:
+          $ref: '#/components/schemas/ConnectorClientTlsIdentityProfile'
+
+    ConnectorNatsOperationConfig:
+      type: object
+      description: Typed NATS settings of one operation binding. Every field is optional; the runtime applies its default for an omitted one.
+      properties:
+        stream:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,128}$'
+          description: JetStream stream. Defaults to the resource's external name for a JetStream resource.
+        subject:
+          type: string
+          description: Literal subject without wildcards. Defaults to the resource's external name for a core resource.
+        durableConsumer:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,128}$'
+          description: Durable consumer name. Omitted derives a deterministic, tenant-scoped name from the binding.
+        deliverPolicy:
+          $ref: '#/components/schemas/ConnectorNatsDeliverPolicy'
+        batchSize:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 1000
+        fetchTimeoutMillis:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 60000
+        ackWaitMillis:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 3600000
+          description: How long the server waits for an acknowledgement before it redelivers.
+        maxDeliver:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000
+          description: Deliveries of one message before the server stops redelivering it. Omitted means unlimited.
+        publishTimeoutMillis:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 120000
+        requestTimeoutMillis:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 120000
+        payload:
+          $ref: '#/components/schemas/ConnectorNatsPayloadMode'
+        interaction:
+          $ref: '#/components/schemas/ConnectorNatsInteraction'
+        recoveryMaxAgeMillis:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 86400000
+          description: How long after a publish attempt a recovery may still rely on the stream's duplicate window.
+
+    ConnectorObjectFormat:
+      type: string
+      description: File format of an object a blob or vault binding reads or writes. XLSX is written, never read.
+      enum: [CSV, JSON, NDJSON, XLSX]
+
+    ConnectorObjectWriteLayout:
+      type: string
+      description: OBJECT_PER_RECORD writes one JSON object per record (JSON only); OBJECT_PER_BATCH writes one object per delivered batch.
+      enum: [OBJECT_PER_RECORD, OBJECT_PER_BATCH]
+
+    ConnectorObjectOperationConfig:
+      type: object
+      description: Typed settings of a blob or vault binding. Without them a binding reads CSV and writes one JSON object per record.
+      required: [format]
+      properties:
+        format:
+          $ref: '#/components/schemas/ConnectorObjectFormat'
+        layout:
+          allOf:
+            - $ref: '#/components/schemas/ConnectorObjectWriteLayout'
+          default: OBJECT_PER_BATCH
+          description: Destination only.
+        columns:
+          type: array
+          description: Destination only. Header order of CSV and XLSX; empty uses the sorted union of the batch's record fields.
+          items:
+            type: string
+        sheetName:
+          type: string
+          maxLength: 31
+          description: Destination only. Worksheet name of an XLSX object.
+
+    ConnectorTabularWriteMode:
+      type: string
+      description: APPEND inserts unless the business key exists; UPSERT inserts or replaces the row with the same business key.
+      enum: [APPEND, UPSERT]
+
+    ConnectorColumnMapping:
+      type: object
+      required: [column, sourceField]
+      properties:
+        column:
+          type: string
+          minLength: 1
+        sourceField:
+          type: string
+          minLength: 1
+
+    ConnectorTabularWriteConfig:
+      type: object
+      description: Typed settings of a tabular destination. Every business key column of the dataset must be filled from the record.
+      properties:
+        mode:
+          allOf:
+            - $ref: '#/components/schemas/ConnectorTabularWriteMode'
+          default: UPSERT
+        columnMappings:
+          type: array
+          description: Column fills. Empty fills every dataset column from the record field of the same name.
+          items:
+            $ref: '#/components/schemas/ConnectorColumnMapping'
+
+    SqlWriteMode:
+      type: string
+      description: INSERT adds a row; UPSERT inserts or updates the row with the same key columns; UPDATE updates it, a missing row is a failed record.
+      enum: [INSERT, UPSERT, UPDATE]
+
+    SqlWriteColumnMapping:
+      type: object
+      required: [column, sourceField, type]
+      properties:
+        column: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_$]{0,62}$' }
+        sourceField: { type: string, minLength: 1 }
+        type:
+          $ref: '#/components/schemas/SqlScalarType'
+        nullable: { type: boolean, default: false }
+
+    SqlWriteLimits:
+      type: object
+      description: Bounds of one write. A batch or a record over a bound is refused, never truncated.
+      properties:
+        maxBatchRows: { type: integer, minimum: 1, maximum: 5000, default: 500 }
+        maxRowBytes: { type: integer, format: int64, minimum: 1, maximum: 1048576, default: 262144 }
+        timeoutMillis: { type: integer, format: int64, minimum: 1, maximum: 120000, default: 30000 }
+
+    SqlPostgresWriteConfig:
+      type: object
+      description: |
+        Trusted, administrator-owned PostgreSQL destination. Table and columns are checked against the discovered
+        schema before a statement runs; identifiers are quoted and values are bound parameters. keyColumns identify
+        the row; commitKeyColumn, when set, also stores the destination commit key so a lost write can be resolved.
+        Needs an outbound WRITE binding on a PostgreSQL connector with accessProtocol JDBC and a pinned egress policy.
+      required: [host, port, database, username, schema, table, mode, columns, keyColumns]
+      properties:
+        host: { type: string, minLength: 1, maxLength: 253 }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        database: { type: string, minLength: 1, maxLength: 63 }
+        username: { type: string, minLength: 1, maxLength: 63 }
+        schema: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_$]{0,62}$' }
+        table: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_$]{0,62}$' }
+        mode:
+          $ref: '#/components/schemas/SqlWriteMode'
+        columns:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/SqlWriteColumnMapping'
+        keyColumns:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        commitKeyColumn:
+          type: string
+        limits:
+          $ref: '#/components/schemas/SqlWriteLimits'
 
     ConnectorInstanceCreateRequest:
       type: object
@@ -789,10 +1348,11 @@ components:
           example: Reads employee profile attributes used for employee credential issuance.
         descriptorKey:
           $ref: '#/components/schemas/ConnectorTypeDescriptorKey'
-        managementMode:
-          $ref: '#/components/schemas/ConnectorManagementMode'
-        executionTier:
-          $ref: '#/components/schemas/ConnectorExecutionTier'
+        lifecycleStatus:
+          allOf:
+            - $ref: '#/components/schemas/ConnectorLifecycleStatus'
+          default: ACTIVE
+          description: Register as STALE while installing endpoint trust, then update to ACTIVE. The ACTIVE transition validates the persisted endpoint and governed TLS material before any execution.
         supportedRoles:
           type: array
           minItems: 1
@@ -827,6 +1387,15 @@ components:
           $ref: '#/components/schemas/MaterializationPolicy'
         httpSecurityProfile:
           $ref: '#/components/schemas/ConnectorHttpSecurityProfile'
+        runtimeId:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,191}$'
+          description: |
+            Only for a descriptor that runs on registered remote runtimes: pins the instance to this registered
+            runtime. Omitted lets dispatch choose among the runtimes that are active for the descriptor. The
+            execution tier is never sent; it is the tier of the descriptor.
+        natsConnection:
+          $ref: '#/components/schemas/ConnectorNatsConnectionConfig'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
@@ -836,8 +1405,6 @@ components:
           scope: tenant:acme
           connectorTypeId: http.openapi
           descriptorVersion: '2026-08-23'
-        managementMode: EXTERNAL
-        executionTier: REMOTE
         supportedRoles: [SOURCE, PROCESSOR]
         supportedOperations: [READ, QUERY, DISCOVER]
         endpoints:
@@ -870,10 +1437,6 @@ components:
           example: Reads employee profile attributes through the regional HR integration.
         lifecycleStatus:
           $ref: '#/components/schemas/ConnectorLifecycleStatus'
-        managementMode:
-          $ref: '#/components/schemas/ConnectorManagementMode'
-        executionTier:
-          $ref: '#/components/schemas/ConnectorExecutionTier'
         supportedRoles:
           type: array
           uniqueItems: true
@@ -886,6 +1449,31 @@ components:
             $ref: '#/components/schemas/OperationKind'
         defaultAccessProtocol:
           $ref: '#/components/schemas/AccessProtocol'
+        runtimeId:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{1,191}$'
+          description: Pins the remote instance to this registered runtime; omitted keeps the current pin.
+        unpinRuntime:
+          type: boolean
+          default: false
+          description: True removes the runtime pin, so dispatch chooses among the active runtimes again.
+        natsConnection:
+          $ref: '#/components/schemas/ConnectorNatsConnectionConfig'
+        endpoints:
+          type: array
+          description: Non-null replaces the endpoints of the instance (for example a new base URI); omitted keeps them. Endpoint changes go through the same egress and activation security checks as registration.
+          items:
+            $ref: '#/components/schemas/ConnectorEndpointInput'
+        credentials:
+          type: array
+          description: Non-null replaces the credential references (secret handles, never secret values); omitted keeps them. A plaintext secret in any field is refused.
+          items:
+            $ref: '#/components/schemas/ConnectorCredentialRef'
+        configBindings:
+          type: array
+          description: Non-null replaces the platform settings bindings; omitted keeps them.
+          items:
+            $ref: '#/components/schemas/ConnectorConfigBindingRef'
         defaultEgressPolicy:
           $ref: '#/components/schemas/EgressPolicy'
         defaultMaterializationPolicy:
@@ -909,6 +1497,7 @@ components:
         - displayName
         - descriptorKey
         - lifecycleStatus
+        - executionTier
         - createdAt
         - updatedAt
       properties:
@@ -926,10 +1515,15 @@ components:
           $ref: '#/components/schemas/ConnectorTypeDescriptorKey'
         lifecycleStatus:
           $ref: '#/components/schemas/ConnectorLifecycleStatus'
-        managementMode:
-          $ref: '#/components/schemas/ConnectorManagementMode'
         executionTier:
-          $ref: '#/components/schemas/ConnectorExecutionTier'
+          allOf:
+            - $ref: '#/components/schemas/ConnectorExecutionTier'
+          description: The tier of the instance's descriptor. Set by the registry, never by the caller.
+        runtimeId:
+          type: string
+          description: The registered runtime a remote instance is pinned to, if any.
+        natsConnection:
+          $ref: '#/components/schemas/ConnectorNatsConnectionConfig'
         defaultAccessProtocol:
           $ref: '#/components/schemas/AccessProtocol'
         supportedRoles:
@@ -981,8 +1575,7 @@ components:
           connectorTypeId: http.openapi
           descriptorVersion: '2026-08-23'
         lifecycleStatus: ACTIVE
-        managementMode: EXTERNAL
-        executionTier: REMOTE
+        executionTier: HOSTED
         defaultAccessProtocol: HTTPS
         supportedRoles: [SOURCE, PROCESSOR]
         supportedOperations: [READ, QUERY, DISCOVER]
@@ -1346,16 +1939,16 @@ components:
         fields:
           - fieldPath: employee_id
             displayName: Employee id
-            valueType: string
+            valueType: Text
             required: true
           - fieldPath: email
             displayName: Work email
-            valueType: string
+            valueType: Text
             required: true
             semanticAttributeId: 3cb996ce-9d68-4959-b8c4-c97e39258fae
           - fieldPath: license_type
             displayName: License type
-            valueType: string
+            valueType: Text
             required: true
         metadata:
           domain: employee-licensing
@@ -1430,7 +2023,7 @@ components:
           - fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
             fieldPath: email
             displayName: Work email
-            valueType: string
+            valueType: Text
             required: true
             multiValued: false
             semanticAttributeId: 3cb996ce-9d68-4959-b8c4-c97e39258fae
@@ -1445,20 +2038,29 @@ components:
       description: Field definition for a resource descriptor. A field can carry semantic meaning, validation hints, sensitivity, and retention metadata.
       required:
         - fieldPath
-        - valueType
       properties:
         fieldPath:
           type: string
           description: Path or column name within the resource representation.
           example: email
+        canonicalFieldPath:
+          type: string
+          description: Stable dot-separated address of the field that mappings, selectors and record coordinates use. Defaults to fieldPath and stays the same when the external shape is renamed.
+          example: person.email
         displayName:
           type: string
           description: Human-readable field name.
           example: Work email
         valueType:
+          $ref: '#/components/schemas/ConversionValueType'
+        format:
           type: string
-          description: Logical value type, for example string, number, boolean, date, datetime, object, array, or binary.
-          example: string
+          description: Value format in the transformation vocabulary. Numbers use integer or decimal; date-times use iso or a pattern of yyyy, MM, dd, HH, mm, ss, SSS and XXX.
+          example: yyyy-MM-dd
+        unit:
+          type: string
+          description: Unit symbol of a numeric value, for example cm, kg or s.
+          example: cm
         required:
           type: boolean
           description: Whether the field is required for validation and mapping.
@@ -1484,8 +2086,9 @@ components:
           $ref: '#/components/schemas/StringMap'
       example:
         fieldPath: email
+        canonicalFieldPath: person.email
         displayName: Work email
-        valueType: string
+        valueType: Text
         required: true
         multiValued: false
         semanticAttributeId: 3cb996ce-9d68-4959-b8c4-c97e39258fae
@@ -1509,12 +2112,103 @@ components:
       example:
         fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
         fieldPath: email
+        canonicalFieldPath: person.email
         displayName: Work email
-        valueType: string
+        valueType: Text
         required: true
         multiValued: false
         semanticAttributeId: 3cb996ce-9d68-4959-b8c4-c97e39258fae
         sensitivity: personal-data
+
+    ConversionValueType:
+      type: string
+      description: Value type of a field, in the vocabulary of the CONVERT transformation step. The names equal the OCA capture-base types. Integer versus decimal is the format.
+      enum:
+        - Text
+        - Numeric
+        - Boolean
+        - Binary
+        - DateTime
+        - Reference
+      example: Text
+
+    SemanticModelLayer:
+      type: string
+      description: Layer of the information model an element belongs to.
+      enum:
+        - L1_DATA_DOMAIN
+        - L2_OBJECT_MODEL
+        - L3_DATA_PRODUCT
+        - L4_CHANNEL
+      example: L1_DATA_DOMAIN
+
+    ConnectorSemanticCoordinate:
+      type: object
+      description: Where one field of a record sits and, when the field is bound to an information model element, what it means. The canonical path is always present; the semantic fields are set only when semantic modelling resolved the bound element.
+      required:
+        - canonicalFieldPath
+      properties:
+        canonicalFieldPath:
+          type: string
+          description: Stable address of the field from its field descriptor. The record root of a resource level binding is $.
+          example: person.email
+        fieldPath:
+          type: string
+          description: Path of the field in the source payload when it differs from the canonical path.
+          example: mail
+        fieldDescriptorId:
+          $ref: '#/components/schemas/FieldDescriptorId'
+        valueType:
+          $ref: '#/components/schemas/ConversionValueType'
+        format:
+          type: string
+          example: yyyy-MM-dd
+        unit:
+          type: string
+          example: cm
+        referenceType:
+          type: string
+          description: Type of the bound element (OBJECT_TYPE, BUSINESS_TERM, OBJECT_MODEL_ATTRIBUTE, DATA_PRODUCT_ATTRIBUTE, CHANNEL_FIELD).
+          example: BUSINESS_TERM
+        referenceId:
+          type: string
+          description: Element id of the bound element.
+          example: l1:term:3cb996ce-9d68-4959-b8c4-c97e39258fae:Person:email
+        referenceLayer:
+          $ref: '#/components/schemas/SemanticModelLayer'
+        termId:
+          type: string
+          description: Element id of the L1 business term the bound element resolves to.
+          example: l1:term:3cb996ce-9d68-4959-b8c4-c97e39258fae:Person:email
+        iri:
+          type: string
+          example: https://vocab.example.com/person#email
+        semanticBindingId:
+          $ref: '#/components/schemas/SemanticBindingId'
+        bindingVersion:
+          type: string
+          description: Version of the binding that bound the field (its update time).
+          example: '2026-11-23T10:00:00Z'
+        mappingDirection:
+          type: string
+          enum:
+            - INGRESS
+            - EGRESS
+            - BIDIRECTIONAL
+          default: BIDIRECTIONAL
+        transformationVersion:
+          type: string
+      example:
+        canonicalFieldPath: person.email
+        fieldPath: mail
+        valueType: Text
+        referenceType: BUSINESS_TERM
+        referenceId: l1:term:3cb996ce-9d68-4959-b8c4-c97e39258fae:Person:email
+        referenceLayer: L1_DATA_DOMAIN
+        termId: l1:term:3cb996ce-9d68-4959-b8c4-c97e39258fae:Person:email
+        semanticBindingId: 20392e94-3b35-4a77-afc2-5e552a0a4023
+        bindingVersion: '2026-11-23T10:00:00Z'
+        mappingDirection: INGRESS
 
     ContractRef:
       type: object
@@ -2035,6 +2729,162 @@ components:
           allOf:
             - $ref: "#/components/schemas/ConnectorHttpRetryPolicy"
 
+    SqlPostgresLookupConfig:
+      type: object
+      description: Trusted administrator-owned PostgreSQL lookup. SQL, target and relation scope come from this persisted binding, never invocation input. The database account must be provisioned with scoped SELECT-only privileges. TLS uses the service JVM's trusted roots and verifies the configured hostname.
+      required: [host, port, database, username, statement, declaration, relations]
+      properties:
+        host: { type: string, minLength: 1, maxLength: 253 }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        database: { type: string, minLength: 1, maxLength: 63 }
+        username: { type: string, minLength: 1, maxLength: 63 }
+        statement: { type: string, minLength: 1, maxLength: 16384 }
+        declaration:
+          $ref: '#/components/schemas/SqlLookupDeclaration'
+        relations:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/SqlRelationScope'
+    SqlRelationScope:
+      type: object
+      required: [schema, relation]
+      properties:
+        schema: { type: string, minLength: 1, maxLength: 63 }
+        relation: { type: string, minLength: 1, maxLength: 63 }
+    SqlLookupDeclaration:
+      type: object
+      required: [queryId, parameters, columns, limits]
+      properties:
+        queryId: { type: string, minLength: 1 }
+        parameters:
+          type: array
+          items: { $ref: '#/components/schemas/SqlParameterMapping' }
+        columns:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/SqlColumnMapping' }
+        limits: { $ref: '#/components/schemas/SqlLookupLimits' }
+    SqlParameterMapping:
+      type: object
+      required: [inputSelector, parameterIndex, type]
+      properties:
+        inputSelector: { type: string, minLength: 1 }
+        parameterIndex: { type: integer, minimum: 1 }
+        type: { $ref: '#/components/schemas/SqlScalarType' }
+        nullable: { type: boolean, default: false }
+    SqlColumnMapping:
+      type: object
+      required: [column, outputSelector, type]
+      properties:
+        column: { type: string, minLength: 1 }
+        outputSelector: { type: string, minLength: 1 }
+        type: { $ref: '#/components/schemas/SqlScalarType' }
+        nullable: { type: boolean, default: false }
+    SqlScalarType:
+      type: string
+      enum: [STRING, BOOLEAN, INTEGER, DECIMAL]
+    SqlLookupLimits:
+      type: object
+      required: [maxRows, maxBytes, timeoutMillis]
+      properties:
+        maxRows: { type: integer, minimum: 1, maximum: 2 }
+        maxBytes: { type: integer, format: int64, minimum: 1, maximum: 1048576 }
+        timeoutMillis: { type: integer, format: int64, minimum: 1, maximum: 60000 }
+    SqlSetQueryDeclaration:
+      type: object
+      required: [queryId, parameters, columns, limits]
+      properties:
+        queryId: { type: string, minLength: 1 }
+        parameters:
+          type: array
+          maxItems: 64
+          items: { $ref: '#/components/schemas/SqlParameterMapping' }
+        columns:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: { $ref: '#/components/schemas/SqlColumnMapping' }
+        limits: { $ref: '#/components/schemas/SqlSetQueryLimits' }
+    SqlSetQueryLimits:
+      type: object
+      description: Bounds of one set query. A result over a bound fails the read; it is never truncated.
+      required: [maxRows, maxRowBytes, maxTotalBytes, timeoutMillis]
+      properties:
+        maxRows: { type: integer, minimum: 1, maximum: 100000 }
+        maxRowBytes: { type: integer, format: int64, minimum: 1, maximum: 1048576 }
+        maxTotalBytes: { type: integer, format: int64, minimum: 1, maximum: 67108864 }
+        timeoutMillis: { type: integer, format: int64, minimum: 1, maximum: 120000 }
+    SqlPostgresSetQueryConfig:
+      type: object
+      description: Trusted administrator-owned PostgreSQL set query for a recipient set. It returns every row of one fixed statement. SQL, target and relation scope come from this persisted binding, never invocation input. Needs transferMode BATCH and a keyContract that names the produced keys. The database account must be provisioned with scoped SELECT-only privileges.
+      required: [host, port, database, username, statement, declaration, relations]
+      properties:
+        host: { type: string, minLength: 1, maxLength: 253 }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        database: { type: string, minLength: 1, maxLength: 63 }
+        username: { type: string, minLength: 1, maxLength: 63 }
+        statement: { type: string, minLength: 1, maxLength: 16384 }
+        declaration:
+          $ref: '#/components/schemas/SqlSetQueryDeclaration'
+        relations:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/SqlRelationScope'
+    ConnectorKeyedOperation:
+      type: string
+      description: LOOKUP answers per row from the row's input keys; SET produces the rows in scope (RECIPIENT_SET).
+      enum: [LOOKUP, SET]
+    ConnectorKeyedValueType:
+      type: string
+      enum: [STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATE_TIME, JSON]
+    ConnectorLookupKeyComponent:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_.-]{0,127}$' }
+        type: { type: string, pattern: '^[a-z][a-z0-9-]{0,63}$', description: 'Scalar key type, for example student-number.' }
+        sourceField: { type: string, minLength: 1, nullable: true }
+    ConnectorLookupKey:
+      type: object
+      description: A typed key that travels between connector layers. A compound key has type compound and two or more components. A key with a deliveryChannel carries a delivery address; a row becomes a recipient at the first layer that yields one.
+      required: [name, type]
+      properties:
+        name: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_.-]{0,127}$' }
+        type: { type: string, pattern: '^[a-z][a-z0-9-]{0,63}$', example: student-number }
+        components:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorLookupKeyComponent' }
+        sourceField: { type: string, minLength: 1, nullable: true }
+        deliveryChannel: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$', nullable: true, example: email }
+    ConnectorKeyedOutputField:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_.-]{0,127}$' }
+        type: { $ref: '#/components/schemas/ConnectorKeyedValueType' }
+        sourceField: { type: string, minLength: 1, nullable: true }
+        required: { type: boolean, default: false }
+    ConnectorKeyContract:
+      type: object
+      description: The typed keys a keyed binding consumes and produces. A LOOKUP binding needs transferMode SINGLE and an input key; a SET binding needs transferMode BATCH. Both are inbound reads that produce at least one key or output field.
+      required: [operation]
+      properties:
+        operation: { $ref: '#/components/schemas/ConnectorKeyedOperation' }
+        inputKeys:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorLookupKey' }
+        outputKeys:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorLookupKey' }
+        outputFields:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorKeyedOutputField' }
+        maxRecords: { type: integer, format: int64, minimum: 1, nullable: true, description: Upper bound on the rows a SET returns. }
+
     OperationBindingCreateRequest:
       type: object
       description: Request to bind a connector resource to a logical operation. The binding connects connector instance, attached resource, logical operation, transfer mode, protocol, operation name, optional transformation, and destination delivery policy.
@@ -2075,6 +2925,45 @@ components:
           description: Optional typed HTTP operation; legacy HTTP metadata must not coexist with it. The response inherits this same httpOperation field.
           allOf:
             - $ref: "#/components/schemas/ConnectorHttpOperationConfig"
+        sqlLookup:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresLookupConfig'
+        sqlSetQuery:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresSetQueryConfig'
+        keyContract:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/ConnectorKeyContract'
+        natsOperation:
+          type: object
+          nullable: true
+          description: Typed settings of a NATS binding (stream, subject, consumer, acknowledgement and timeouts).
+          allOf:
+            - $ref: '#/components/schemas/ConnectorNatsOperationConfig'
+        sqlWrite:
+          type: object
+          nullable: true
+          description: Typed write statement of a PostgreSQL destination.
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresWriteConfig'
+        objectOperation:
+          type: object
+          nullable: true
+          description: Typed object format and layout of a blob or vault binding.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorObjectOperationConfig'
+        tabularWrite:
+          type: object
+          nullable: true
+          description: Typed write mode and column mapping of a tabular destination.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorTabularWriteConfig'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
@@ -2126,6 +3015,48 @@ components:
           description: "Non-null replaces the typed operation. Omitted or explicit null preserves it. To migrate legacy HTTP metadata, supply metadata: {} explicitly; omitted/null metadata preserves existing metadata and conflicting legacy keys are rejected."
           allOf:
             - $ref: "#/components/schemas/ConnectorHttpOperationConfig"
+        sqlLookup:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed SQL lookup; omitted or null preserves it.
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresLookupConfig'
+        sqlSetQuery:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed SQL set query; omitted or null preserves it.
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresSetQueryConfig'
+        keyContract:
+          type: object
+          nullable: true
+          description: Non-null replaces the key contract; omitted or null preserves it.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorKeyContract'
+        natsOperation:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed NATS settings; omitted or null preserves them.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorNatsOperationConfig'
+        sqlWrite:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed PostgreSQL write; omitted or null preserves it.
+          allOf:
+            - $ref: '#/components/schemas/SqlPostgresWriteConfig'
+        objectOperation:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed object settings; omitted or null preserves them.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorObjectOperationConfig'
+        tabularWrite:
+          type: object
+          nullable: true
+          description: Non-null replaces the typed tabular write; omitted or null preserves it.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorTabularWriteConfig'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
@@ -2172,11 +3103,22 @@ components:
 
     SemanticConnectorBindingCreateRequest:
       type: object
-      description: Request to bind connector resource data to a semantic model reference. Bindings may apply to a resource, a field, or a connector-specific view of a resource.
+      description: >-
+        Request to bind connector resource data to an information model element (layers 1 to 4). Without
+        connectorInstanceId the binding applies to the resource descriptor for every connector that binds it. The
+        registry validates the binding: the field belongs to the resource descriptor, the reference follows the element
+        id grammar of its type and resolves in the information model, the field's value type, format and unit reach the
+        element's (an ENFORCE binding that does not is refused, a WARN or NONE binding is stored and the response lists
+        the issues), and one active binding binds a field (or resource) of a connector per layer. Refusals answer
+        CONNECTOR_VALIDATION_FAILED with the issue codes per field path. Without semantic modelling a binding cannot be
+        made (SEMANTIC_MODELLING_NOT_ENABLED); connectors keep running on canonical field paths.
       required:
         - resourceDescriptorId
         - bindingKind
+        - semanticReference
       properties:
+        semanticBindingId:
+          $ref: '#/components/schemas/SemanticBindingId'
         connectorInstanceId:
           $ref: '#/components/schemas/ConnectorInstanceId'
         resourceDescriptorId:
@@ -2185,31 +3127,166 @@ components:
           $ref: '#/components/schemas/FieldDescriptorId'
         bindingKind:
           type: string
-          description: Binding type, for example ATTRIBUTE, ATTRIBUTE_PROFILE, PARTY_ROLE, RELATIONSHIP_TYPE, POLICY_CLASSIFICATION, or VOCABULARY_TERM.
-          example: ATTRIBUTE
+          description: What the binding binds. RESOURCE binds the whole resource (its records), typically to an object type or object model role; FIELD binds the field named by fieldDescriptorId, typically to a business term.
+          enum:
+            - RESOURCE
+            - FIELD
+          example: FIELD
         semanticReference:
           $ref: '#/components/schemas/SemanticReference'
         validationMode:
-          type: string
-          description: Whether semantic validation is advisory, enforced, or disabled for this binding.
-          enum:
-            - NONE
-            - WARN
-            - ENFORCE
-          example: ENFORCE
+          $ref: '#/components/schemas/SemanticValidationMode'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
         connectorInstanceId: 3f6f4f46-24fb-4c35-a7a4-bc6c7f7861f5
         resourceDescriptorId: 41436f49-040c-4f5f-9c7f-657f43762e2b
         fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
-        bindingKind: ATTRIBUTE
+        bindingKind: FIELD
         semanticReference:
-          referenceType: semantic-attribute
-          referenceId: employee.email
+          referenceType: BUSINESS_TERM
+          referenceId: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
           iri: https://vocab.example.com/employee#email
-          version: '1.0'
         validationMode: ENFORCE
+
+    SemanticValidationMode:
+      type: string
+      description: How the bound element constrains values when records are read. NONE only stamps the semantic coordinates; WARN also records a run event for a value that does not fit the element; ENFORCE dead-letters such a record with reason SEMANTIC_VALIDATION_FAILED. ENFORCE also refuses a binding whose field cannot carry the element's values, and blocks publishing a breaking change to the element.
+      enum:
+        - NONE
+        - WARN
+        - ENFORCE
+      default: WARN
+      example: ENFORCE
+
+    SemanticConnectorBindingUpdateRequest:
+      type: object
+      description: >-
+        Replaces the bound element, the validation mode and the metadata of a binding; the binding is validated again.
+        The connector, resource, field and kind are the binding's identity and do not change.
+      required:
+        - semanticReference
+      properties:
+        semanticReference:
+          $ref: '#/components/schemas/SemanticReference'
+        validationMode:
+          $ref: '#/components/schemas/SemanticValidationMode'
+        metadata:
+          $ref: '#/components/schemas/StringMap'
+      example:
+        semanticReference:
+          referenceType: DATA_PRODUCT_ATTRIBUTE
+          referenceId: l3:attribute:0f3c9d8e-1a2b-4c5d-8e9f-001122334455:1:employee:email
+        validationMode: WARN
+
+    SemanticReferenceType:
+      type: string
+      description: >-
+        Type of an information model element, with its element id grammar: OBJECT_TYPE
+        `l1:object-type:<dataDomainId>:<entity>`, BUSINESS_TERM `l1:term:<dataDomainId>:<entity>:<termPath>`,
+        OBJECT_MODEL_ATTRIBUTE `l2:attribute:<objectModelId>:<version>:<roleId>:<path>`, DATA_PRODUCT_ATTRIBUTE
+        `l3:attribute:<dataProductId>:<version>:<roleRef>:<path>`, CHANNEL_FIELD `l4:field:<channelId>:<version>:<fieldName>`.
+        `%` and `:` inside a component are percent-escaped.
+      enum:
+        - OBJECT_TYPE
+        - BUSINESS_TERM
+        - OBJECT_MODEL_ATTRIBUTE
+        - DATA_PRODUCT_ATTRIBUTE
+        - CHANNEL_FIELD
+      example: BUSINESS_TERM
+
+    SemanticBindingIssueCode:
+      type: string
+      description: What a semantic binding validation found.
+      enum:
+        - BINDING_SHAPE_INVALID
+        - RESOURCE_DESCRIPTOR_NOT_FOUND
+        - FIELD_NOT_IN_RESOURCE
+        - CONNECTOR_NOT_FOUND
+        - RESOURCE_NOT_ON_CONNECTOR
+        - REFERENCE_TYPE_UNKNOWN
+        - REFERENCE_ID_MALFORMED
+        - ELEMENT_NOT_FOUND
+        - SEMANTIC_MODELLING_NOT_ENABLED
+        - DUPLICATE_BINDING
+        - VALUE_TYPE_INCOMPATIBLE
+        - UNIT_INCOMPATIBLE
+        - CONVERSION_REQUIRED
+        - CARDINALITY_MISMATCH
+        - FIELD_VALUE_TYPE_UNKNOWN
+      example: CONVERSION_REQUIRED
+
+    SemanticBindingIssue:
+      type: object
+      description: One finding of a semantic binding validation. The message never repeats a value.
+      required: [code, severity, message]
+      properties:
+        code:
+          $ref: '#/components/schemas/SemanticBindingIssueCode'
+        severity:
+          type: string
+          description: ERROR refuses the binding; WARNING stores it; INFO is for information.
+          enum: [ERROR, WARNING, INFO]
+          example: INFO
+        message:
+          type: string
+          example: The field's Numeric converts to the element's Text.
+
+    SemanticBindingElementSummary:
+      type: object
+      description: The bound element as the validation resolved it.
+      required: [referenceType, referenceId, layer, termId]
+      properties:
+        referenceType:
+          $ref: '#/components/schemas/SemanticReferenceType'
+        referenceId:
+          type: string
+          example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+        layer:
+          $ref: '#/components/schemas/SemanticModelLayer'
+        termId:
+          type: string
+          description: The L1 business term the element resolves to (for an object type, the object type itself).
+          example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+        label:
+          type: string
+          example: Email address
+        valueType:
+          $ref: '#/components/schemas/ConversionValueType'
+        format:
+          type: string
+          example: email
+        unit:
+          type: string
+          example: kg
+        multiValued:
+          type: boolean
+          default: false
+        version:
+          type: string
+          description: The version the element was resolved at.
+          example: '3'
+
+    SemanticBindingValidation:
+      type: object
+      description: The outcome of the binding's last validation, on create or update.
+      required: [status, issues]
+      properties:
+        status:
+          type: string
+          description: VALID (no finding above INFO), WARNINGS (stored with warnings) or INVALID (not stored).
+          enum: [VALID, WARNINGS, INVALID]
+          example: VALID
+        element:
+          $ref: '#/components/schemas/SemanticBindingElementSummary'
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/SemanticBindingIssue'
+        validatedAt:
+          type: string
+          format: date-time
+          example: '2026-06-18T09:30:00Z'
 
     SemanticConnectorBinding:
       description: Stored semantic binding for connector resource data.
@@ -2223,6 +3300,18 @@ components:
           properties:
             semanticBindingId:
               $ref: '#/components/schemas/SemanticBindingId'
+            canonicalFieldPath:
+              type: string
+              description: The bound field's canonical path from its field descriptor (FIELD bindings).
+              example: employee.email
+            layer:
+              $ref: '#/components/schemas/SemanticModelLayer'
+            termId:
+              type: string
+              description: The L1 business term the bound element resolves to.
+              example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+            validation:
+              $ref: '#/components/schemas/SemanticBindingValidation'
             createdAt:
               type: string
               format: date-time
@@ -2238,9 +3327,9 @@ components:
         connectorInstanceId: 3f6f4f46-24fb-4c35-a7a4-bc6c7f7861f5
         resourceDescriptorId: 41436f49-040c-4f5f-9c7f-657f43762e2b
         fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
-        bindingKind: ATTRIBUTE
+        bindingKind: FIELD
         semanticReference:
-          referenceType: semantic-attribute
+          referenceType: BUSINESS_TERM
           referenceId: employee.email
           iri: https://vocab.example.com/employee#email
           version: '1.0'
@@ -2250,19 +3339,17 @@ components:
 
     SemanticReference:
       type: object
-      description: Reference to a data domain, object model, business term, relationship type, policy classification, or vocabulary term.
+      description: Reference to an information model element of layers 1 to 4, by element type and element id.
       required:
         - referenceType
         - referenceId
       properties:
         referenceType:
-          type: string
-          description: Semantic model reference type.
-          example: semantic-attribute
+          $ref: '#/components/schemas/SemanticReferenceType'
         referenceId:
           type: string
-          description: Stable semantic reference id.
-          example: employee.email
+          description: The element id, following the grammar of its type (see SemanticReferenceType).
+          example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
         iri:
           type: string
           description: Optional IRI for RDF/JSON-LD and vocabulary alignment.
@@ -2272,11 +3359,140 @@ components:
           description: Optional semantic reference version.
           example: '1.0'
       example:
-        referenceType: semantic-attribute
-        referenceId: employee.email
+        referenceType: BUSINESS_TERM
+        referenceId: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
         iri: https://vocab.example.com/employee#email
-        version: '1.0'
 
+    SemanticBindingSuggestionRequest:
+      type: object
+      description: >-
+        Asks which information model elements the fields of a resource descriptor may be bound to. candidates are the
+        elements to choose from (for example the business terms of a data domain or the attributes of a data product,
+        as the console offers them); each is resolved, so labels, alternative labels and value types come from the model.
+      required: [resourceDescriptorId, candidates]
+      properties:
+        resourceDescriptorId:
+          $ref: '#/components/schemas/ResourceDescriptorId'
+        connectorInstanceId:
+          $ref: '#/components/schemas/ConnectorInstanceId'
+        candidates:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/SemanticReference'
+        fieldDescriptorIds:
+          type: array
+          description: Only these fields; every field of the descriptor when empty.
+          items:
+            $ref: '#/components/schemas/FieldDescriptorId'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+          default: 5
+          description: Candidates per field, best first.
+      example:
+        resourceDescriptorId: 41436f49-040c-4f5f-9c7f-657f43762e2b
+        candidates:
+          - referenceType: BUSINESS_TERM
+            referenceId: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+
+    SemanticBindingCandidate:
+      type: object
+      description: One candidate element for a field, with its score (0 to 1) and why it was suggested.
+      required: [reference, layer, termId, score, compatibility, reasons]
+      properties:
+        reference:
+          $ref: '#/components/schemas/SemanticReference'
+        layer:
+          $ref: '#/components/schemas/SemanticModelLayer'
+        termId:
+          type: string
+          example: l1:term:7d0b1c3e-55e4-4a43-9d0b-9b8f6a4c2e11:Employee:email
+        label:
+          type: string
+          example: Email address
+        score:
+          type: number
+          format: double
+          example: 0.95
+        compatibility:
+          type: string
+          description: How the field's values reach the element's. SAME maps as is; CONVERT needs a CONVERT step; UNIT_FACTOR_UNKNOWN and UNSUPPORTED do not map (an ENFORCE binding would be refused).
+          enum: [SAME, CONVERT, UNIT_FACTOR_UNKNOWN, UNSUPPORTED]
+          example: SAME
+        reasons:
+          type: array
+          items:
+            type: string
+            enum:
+              - NAME_EQUALS_LABEL
+              - NAME_EQUALS_TERM_PATH
+              - NAME_EQUALS_ALTERNATIVE_LABEL
+              - NAME_SIMILAR
+              - VALUE_TYPE_MATCH
+              - VALUE_TYPE_CONVERTIBLE
+              - VALUE_TYPE_INCOMPATIBLE
+              - ALREADY_BOUND
+          example: [NAME_EQUALS_TERM_PATH, VALUE_TYPE_MATCH]
+
+    SemanticBindingFieldSuggestion:
+      type: object
+      required: [fieldDescriptorId, fieldPath, canonicalFieldPath, candidates]
+      properties:
+        fieldDescriptorId:
+          $ref: '#/components/schemas/FieldDescriptorId'
+        fieldPath:
+          type: string
+          example: contact.email
+        canonicalFieldPath:
+          type: string
+          example: employee.email
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/SemanticBindingCandidate'
+
+    SemanticBindingSuggestions:
+      type: object
+      description: The ranked candidates per field, the fields no candidate matched and the candidates the model did not resolve.
+      required: [resourceDescriptorId, fields, unmatchedFieldDescriptorIds, unresolvedCandidates]
+      properties:
+        resourceDescriptorId:
+          $ref: '#/components/schemas/ResourceDescriptorId'
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/SemanticBindingFieldSuggestion'
+        unmatchedFieldDescriptorIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldDescriptorId'
+        unresolvedCandidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/SemanticReference'
+
+    ConnectorInvocationBindingUpdateRequest:
+      type: object
+      description: Request to replace a connector invocation binding. The binding id must equal the id of the path.
+      required:
+        - binding
+      properties:
+        binding:
+          $ref: '#/components/schemas/ConnectorInvocationBinding'
+    ConnectorInvocationBindingResource:
+      description: A stored invocation binding with the revision that If-Match of an update or delete names.
+      allOf:
+        - $ref: '#/components/schemas/ConnectorInvocationBinding'
+        - type: object
+          required: [revision]
+          properties:
+            revision:
+              type: integer
+              format: int64
+              minimum: 1
+              description: Starts at 1 and increases with every replacement.
     ConnectorInvocationBindingCreateRequest:
       type: object
       description: Request to persist a connector invocation binding.
@@ -2355,6 +3571,12 @@ components:
           $ref: '#/components/schemas/ConnectorPartyAnchorSet'
         materializationPolicy:
           $ref: '#/components/schemas/MaterializationPolicy'
+        keyContract:
+          type: object
+          nullable: true
+          description: The typed keys this binding consumes and produces. It is copied from the key contract of the route's source operation binding when the binding is saved; the invitation gate plans recipient sets and chained lookups from it.
+          allOf:
+            - $ref: '#/components/schemas/ConnectorKeyContract'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
@@ -2508,6 +3730,51 @@ components:
           type: boolean
           default: true
           example: true
+        source:
+          $ref: '#/components/schemas/ConnectorInputSource'
+        components:
+          type: array
+          description: >-
+            For a compound key input: its components in key contract order, each read from its own source. The
+            input is sent as one object of the component values under the selector's key.
+          items:
+            $ref: '#/components/schemas/ConnectorKeyComponentSelector'
+
+    ConnectorInputSource:
+      type: object
+      additionalProperties: false
+      description: >-
+        Where an input value comes from within one protocol flow. `field` names a field of the flow: an initial
+        invocation field, or a field an earlier binding produced, addressed by its output mapping target.
+        `keyType` picks the field an earlier binding produced as a lookup key of that type (from its key
+        contract). With both, `field` is tried first. `invocationBindingId` and `stage` narrow the producer.
+        Without a source an input reads the field named by its selector's key.
+      properties:
+        field:
+          type: string
+          minLength: 1
+          example: employee.id
+        keyType:
+          type: string
+          pattern: '^[a-z][a-z0-9-]{0,63}$'
+          example: employee-number
+        invocationBindingId:
+          $ref: '#/components/schemas/ConnectorInvocationBindingId'
+        stage:
+          $ref: '#/components/schemas/ConnectorInvocationStage'
+
+    ConnectorKeyComponentSelector:
+      type: object
+      additionalProperties: false
+      description: One component of a compound key input and where its value comes from.
+      required: [name, source]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          example: institution
+        source:
+          $ref: '#/components/schemas/ConnectorInputSource'
 
     ConnectorFieldMapping:
       type: object
@@ -2555,6 +3822,15 @@ components:
         timing: INLINE_REQUIRED
         failureEffect: FAIL_PROTOCOL
         timeoutMillis: 30000
+
+    LogicalConnectionBindingUpdateRequest:
+      type: object
+      description: Replaces a logical connection binding. The id in the path wins over the id in the body.
+      required:
+        - binding
+      properties:
+        binding:
+          $ref: '#/components/schemas/LogicalConnectionBinding'
 
     LogicalConnectionBindingCreateRequest:
       type: object
@@ -2710,8 +3986,6 @@ components:
         deploymentRegion:
           type: string
           example: eu-west-1
-        managementMode:
-          $ref: '#/components/schemas/ConnectorManagementMode'
         executionTier:
           $ref: '#/components/schemas/ConnectorExecutionTier'
         deploymentMode:
@@ -3888,30 +5162,22 @@ components:
 
     TransformationStep:
       type: object
-      description: One step in a transformation pipeline. Step semantics are intentionally generic so existing attribute mappers and future expression engines can share the route model.
+      description: >-
+        One step in a transformation pipeline. Paths are dot-separated object field names with an optional leading
+        `$` or `$.` root marker (`employee.contact.email`); they address object fields only, and a path that descends
+        into an array or through a non-object value fails the transformation.
       required:
         - stepType
       properties:
         stepType:
-          type: string
-          description: Transformation step operation.
-          enum:
-            - MAP
-            - CONSTANT
-            - DEFAULT
-            - REQUIRE
-            - REDACT
-            - HASH
-            - LOOKUP
-            - CUSTOM
-          example: MAP
+          $ref: '#/components/schemas/TransformationStepType'
         sourcePath:
           type: string
-          description: Source path or field used by this step.
+          description: Source path read by MAP, REQUIRE, LOOKUP and CONVERT steps.
           example: email
         targetPath:
           type: string
-          description: Target path or field written by this step.
+          description: Target path written by MAP, CONSTANT, DEFAULT, REDACT, LOOKUP and CONVERT steps.
           example: recipient.email
         value:
           description: Literal value used by CONSTANT or DEFAULT steps.
@@ -3921,12 +5187,195 @@ components:
           type: string
           description: Optional expression used by LOOKUP, CUSTOM, or expression-based steps.
           example: lower($.email)
+        allowMissing:
+          type: boolean
+          default: false
+          description: >-
+            When true, a MAP or CONVERT step whose source or a REDACT step whose target is absent succeeds without effect.
+            Without it a missing value fails the transformation, so a mistyped path never lets a value pass
+            through untransformed. An unaddressable path shape always fails.
+        conversion:
+          $ref: '#/components/schemas/ValueConversion'
         metadata:
           $ref: '#/components/schemas/StringMap'
       example:
         stepType: MAP
         sourcePath: email
         targetPath: recipient.email
+
+    TransformationStepType:
+      type: string
+      description: >-
+        Transformation step operation. MAP copies sourcePath to targetPath. CONSTANT writes value to targetPath.
+        DEFAULT writes value when targetPath is missing or null in the output. REQUIRE fails when sourcePath (or
+        targetPath) is missing, null or blank in the input. REDACT replaces the output value at targetPath with the
+        `replacement` metadata entry or `[REDACTED]`. LOOKUP writes the lookup named by expression (or sourcePath) to
+        targetPath. CONVERT converts the value at sourcePath as described by conversion and writes it to targetPath;
+        a lossy or impossible conversion fails. HASH and CUSTOM need a dedicated executor and are refused by the
+        deterministic one.
+      enum:
+        - MAP
+        - CONSTANT
+        - DEFAULT
+        - REQUIRE
+        - REDACT
+        - HASH
+        - LOOKUP
+        - CONVERT
+        - CUSTOM
+      example: MAP
+
+    ValueConversion:
+      type: object
+      additionalProperties: false
+      description: >-
+        How a CONVERT step converts one scalar value. Only Text, Numeric, Boolean and DateTime convert; Binary and
+        Reference are part of the vocabulary but a conversion naming them fails as unsupported. A Numeric target
+        uses targetFormat integer (the value must be whole) or decimal (the default). A DateTime source or target
+        uses format iso (the default, ISO 8601) or a pattern of yyyy, MM, dd, HH, mm, ss, SSS (milliseconds), XXX
+        (Z or +HH:mm), literal characters and single-quoted literal text; a target that cannot hold a component of
+        the source value is lossy and fails. entryCodes maps source codes to target codes before the value continues
+        as Text; a code without an entry fails. unitFactor multiplies a numeric value and is required when
+        sourceUnit and targetUnit are both given and differ.
+      required:
+        - sourceType
+        - targetType
+      properties:
+        sourceType:
+          $ref: '#/components/schemas/ConversionValueType'
+        targetType:
+          $ref: '#/components/schemas/ConversionValueType'
+        sourceFormat:
+          type: string
+          description: Format of the source value, for example yyyy-MM-dd or iso.
+          example: dd-MM-yyyy
+        targetFormat:
+          type: string
+          description: Format of the converted value, for example integer, decimal, iso or a date-time pattern.
+          example: yyyy-MM-dd
+        sourceUnit:
+          type: string
+          description: Unit symbol of the source value.
+          example: cm
+        targetUnit:
+          type: string
+          description: Unit symbol of the converted value.
+          example: m
+        unitFactor:
+          type: string
+          pattern: '^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'
+          description: >-
+            Factor the numeric source value is multiplied by, as exact decimal text so scaling never rounds. A
+            scaled value that cannot be held exactly fails the conversion as lossy.
+          example: '0.01'
+        entryCodes:
+          type: object
+          description: Source code to target code table, applied before the value continues as Text.
+          additionalProperties:
+            type: string
+          example:
+            M: male
+            F: female
+      example:
+        sourceType: DateTime
+        targetType: DateTime
+        sourceFormat: dd-MM-yyyy
+        targetFormat: iso
+
+    TransformationDryRunRequest:
+      type: object
+      additionalProperties: false
+      description: >-
+        A sample record to run a stored transformation on. The deterministic executor runs the steps on the record
+        and returns the output or the record-scoped error. Nothing is read from a connector and nothing is stored.
+      required:
+        - input
+      properties:
+        input:
+          type: object
+          additionalProperties: true
+          description: The sample record, a JSON object.
+          example:
+            email: ada@example.com
+            birthDate: 10-12-1815
+        lookups:
+          type: object
+          additionalProperties: true
+          description: Lookup tables a LOOKUP step reads, by name.
+        copyInput:
+          type: boolean
+          default: false
+          description: Starts the output from a copy of the input instead of an empty object.
+      example:
+        input:
+          email: ada@example.com
+          birthDate: 10-12-1815
+
+    TransformationDryRunStatus:
+      type: string
+      description: SUCCEEDED when every step ran on the sample record; FAILED when a step refused it.
+      enum:
+        - SUCCEEDED
+        - FAILED
+
+    TransformationDryRunError:
+      type: object
+      description: >-
+        Why the run failed. code is stable: data.transformation.conversion_failed,
+        data.transformation.path_not_found, data.transformation.unsupported_path_shape and
+        data.transformation.required_path_missing name the step that refused the sample record (stepIndex and path
+        are set, and details carry the field, shape, types and conversion reason, never the value); any other code is
+        a definition the deterministic executor cannot run (for example an unsupported language or step type, or a
+        step without a required path or conversion).
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          example: data.transformation.conversion_failed
+        message:
+          type: string
+          example: Transformation step 1 could not convert 'birthDate' from DateTime to DateTime (INVALID_SOURCE_VALUE).
+        stepIndex:
+          type: integer
+          minimum: 0
+          example: 1
+        path:
+          type: string
+          example: birthDate
+        details:
+          $ref: '#/components/schemas/StringMap'
+
+    TransformationDryRunResult:
+      type: object
+      description: The outcome of a dry run. A SUCCEEDED run has output and appliedSteps; a FAILED run has error.
+      required:
+        - transformationId
+        - status
+      properties:
+        transformationId:
+          $ref: '#/components/schemas/TransformationId'
+        status:
+          $ref: '#/components/schemas/TransformationDryRunStatus'
+        output:
+          type: object
+          additionalProperties: true
+          description: The transformed record.
+        appliedSteps:
+          type: integer
+          minimum: 0
+          description: The number of steps that ran.
+        error:
+          $ref: '#/components/schemas/TransformationDryRunError'
+      example:
+        transformationId: 0e60abcc-41b5-4cc5-bec2-f0047f129341
+        status: SUCCEEDED
+        output:
+          recipient:
+            email: ada@example.com
+          birthDate: '1815-12-10'
+        appliedSteps: 2
 
     ConnectorRouteCreateRequest:
       type: object
@@ -4507,6 +5956,11 @@ components:
           $ref: '#/components/schemas/SchemaDriftFinding'
         metadata:
           $ref: '#/components/schemas/StringMap'
+        keyCandidates:
+          type: array
+          description: Field sets that identify one record of the resource; a console offers them as lookup and upsert keys.
+          items:
+            $ref: '#/components/schemas/DiscoveredKeyCandidate'
       example:
         externalResourceName: /employees/{employee_id}
         resourceKind: OBJECT
@@ -4520,6 +5974,26 @@ components:
           shapeKind: OPENAPI_SCHEMA
           createdAt: '2026-06-18T10:10:00Z'
           updatedAt: '2026-06-18T10:10:00Z'
+
+    DiscoveredKeyKind:
+      type: string
+      description: PRIMARY is the resource's primary key, UNIQUE a unique index or constraint, INFERRED unique within a sample only.
+      enum: [PRIMARY, UNIQUE, INFERRED]
+
+    DiscoveredKeyCandidate:
+      type: object
+      description: An ordered set of fields of a discovered resource that identifies one record.
+      required: [kind, fieldPaths]
+      properties:
+        kind:
+          $ref: '#/components/schemas/DiscoveredKeyKind'
+        fieldPaths:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        name:
+          type: string
 
     HealthCheckRequest:
       type: object
@@ -4896,13 +6370,13 @@ components:
 
     ConnectorTypeDescriptorPage:
       type: object
-      description: Page of immutable descriptors contributed by installed connector runtimes.
+      description: Page of the connector type catalog, hosted descriptors and descriptors of registered remote runtimes.
       required: [data, pagination]
       properties:
         data:
           type: array
           items:
-            $ref: '#/components/schemas/ConnectorTypeDescriptor'
+            $ref: '#/components/schemas/ConnectorTypeCatalogEntry'
         pagination:
           $ref: '#/components/schemas/Page'
 
@@ -5034,7 +6508,7 @@ components:
           - fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
             fieldPath: email
             displayName: Work email
-            valueType: string
+            valueType: Text
             required: true
         pagination:
           limit: 20
@@ -5090,7 +6564,7 @@ components:
           - semanticBindingId: 20392e94-3b35-4a77-afc2-5e552a0a4023
             resourceDescriptorId: 41436f49-040c-4f5f-9c7f-657f43762e2b
             fieldDescriptorId: f00b9edc-5498-483f-9b91-a42ef080b909
-            bindingKind: ATTRIBUTE
+            bindingKind: FIELD
             validationMode: ENFORCE
             createdAt: '2026-06-18T09:30:00Z'
             updatedAt: '2026-06-18T09:30:00Z'
@@ -5102,6 +6576,384 @@ components:
           total: 1
           totalPages: 1
           hasMore: false
+    ConnectorAttachmentId:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$'
+      description: Stable identifier of one attachment of a connector binding to a scope.
+      example: kw1c-adl:invitation:student-directory
+    ConnectorAttachmentScopeKind:
+      type: string
+      description: >-
+        Where an attachment applies. Issuing: ISSUER_INSTANCE, CREDENTIAL_DESIGN (optional qualifier pins a design
+        version), CREDENTIAL_CONFIGURATION (reference the issuer, qualifier the configuration id), ISSUANCE_TEMPLATE,
+        INVITATION_BATCH. Receiving: VERIFIER_INSTANCE, VERIFICATION_TEMPLATE, DCQL_QUERY (optional qualifier pins a
+        query version), VERIFIER_QUERY_BINDING (reference the verifier, qualifier the query id). Modeling:
+        SEMANTIC_MODEL_ELEMENT, the least specific scope. Forms: FORM_DEFINITION (reference the form definition id,
+        optional qualifier pins a form version). Workflows: WORKFLOW_DEFINITION (reference the workflow definition id,
+        optional qualifier pins a definition version), WORKFLOW_STEP (reference the workflow definition id, qualifier
+        the step id). When a binding is attached at several scopes of one exchange, the most specific attachment wins
+        (batch, template, configuration, design, issuer; verifier/query binding, query, template, verifier; workflow
+        step over workflow definition; any of them over a semantic model element; a pinned design, query, form or
+        workflow version over the same reference without one). GET /invocation/stages lists the stages each kind
+        accepts.
+      enum:
+        - ISSUER_INSTANCE
+        - CREDENTIAL_DESIGN
+        - CREDENTIAL_CONFIGURATION
+        - ISSUANCE_TEMPLATE
+        - INVITATION_BATCH
+        - VERIFIER_INSTANCE
+        - VERIFICATION_TEMPLATE
+        - DCQL_QUERY
+        - VERIFIER_QUERY_BINDING
+        - SEMANTIC_MODEL_ELEMENT
+        - FORM_DEFINITION
+        - WORKFLOW_DEFINITION
+        - WORKFLOW_STEP
+    ConnectorAttachmentScope:
+      type: object
+      additionalProperties: false
+      required: [kind, reference]
+      properties:
+        kind: { $ref: '#/components/schemas/ConnectorAttachmentScopeKind' }
+        reference: { type: string, minLength: 1, maxLength: 255 }
+        qualifier: { type: string, minLength: 1, maxLength: 255 }
+    ConnectorAttachmentPurpose:
+      type: string
+      description: >-
+        Why an attachment runs. RECIPIENT_SET produces the subjects in scope of an invitation as rows of lookup keys;
+        it runs only at the INVITATION gate, never at a semantic model element. Recipient sets, recipient lookups and
+        claim sources need an enrichment source; exports an export destination.
+      enum: [RECIPIENT_SET, RECIPIENT_LOOKUP, CLAIM_SOURCE, DELIVERY, EVIDENCE, EXPORT]
+    ConnectorAttachmentGate:
+      type: string
+      description: Work before a protocol exchange exists. INVITATION runs before an invitation or offer is minted, per batch row.
+      enum: [INVITATION]
+    ConnectorStageProtocol:
+      type: string
+      description: The exchange a stage belongs to.
+      enum: [OID4VCI, OID4VP, FORM, WORKFLOW]
+    ConnectorStageCatalogEntry:
+      type: object
+      additionalProperties: false
+      description: One stage, the scope kinds that may carry an attachment at it (most specific first) and the purposes it runs for.
+      required: [stage, scopeKinds, purposes]
+      properties:
+        stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+        scopeKinds:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachmentScopeKind' }
+        purposes:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachmentPurpose' }
+    ConnectorStageCatalogProtocol:
+      type: object
+      additionalProperties: false
+      description: The stages of one protocol in the order its exchange runs them.
+      required: [protocol, stages]
+      properties:
+        protocol: { $ref: '#/components/schemas/ConnectorStageProtocol' }
+        stages:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorStageCatalogEntry' }
+    ConnectorGateCatalogEntry:
+      type: object
+      additionalProperties: false
+      description: One gate, the scope kinds that may carry an attachment at it and the purposes it runs for.
+      required: [gate, scopeKinds, purposes]
+      properties:
+        gate: { $ref: '#/components/schemas/ConnectorAttachmentGate' }
+        scopeKinds:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachmentScopeKind' }
+        purposes:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachmentPurpose' }
+    ConnectorStageCatalog:
+      type: object
+      additionalProperties: false
+      description: >-
+        Where connector bindings can be attached: the stages grouped by protocol and the gates. It is the rule table
+        attachment validation applies, so an attachment the catalog does not allow is refused.
+      required: [protocols, gates]
+      properties:
+        protocols:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorStageCatalogProtocol' }
+        gates:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorGateCatalogEntry' }
+    ConnectorAttachment:
+      type: object
+      additionalProperties: false
+      description: >-
+        Attaches one connector binding to one scope at one stage or gate. The binding says what runs; the
+        attachment says where and when. Exactly one of stage and gate is set. A bindingDigest pins the binding's
+        content; without one the attachment follows the binding's current content. claimPrecedence ranks the
+        claims it produces: a higher rank wins, and equal ranks producing the same field are a configuration error.
+      required: [attachmentId, tenantId, invocationBindingId, scope, role, purpose]
+      properties:
+        attachmentId: { $ref: '#/components/schemas/ConnectorAttachmentId' }
+        tenantId: { type: string, readOnly: true }
+        invocationBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
+        bindingDigest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
+        scope: { $ref: '#/components/schemas/ConnectorAttachmentScope' }
+        stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+        gate: { $ref: '#/components/schemas/ConnectorAttachmentGate' }
+        role: { $ref: '#/components/schemas/ConnectorInvocationRole' }
+        purpose: { $ref: '#/components/schemas/ConnectorAttachmentPurpose' }
+        required: { type: boolean, default: false, description: A required attachment blocks its stage when it fails. }
+        claimPrecedence: { type: integer, minimum: 0, maximum: 1000, default: 0 }
+        enabled: { type: boolean, default: true }
+        validFrom: { type: string, format: date-time }
+        validUntil: { type: string, format: date-time }
+        metadata:
+          type: object
+          additionalProperties: { type: string }
+    ConnectorLegalHoldStatus:
+      type: string
+      enum: [ACTIVE, RELEASED]
+    ConnectorVaultId:
+      type: string
+      pattern: '^[A-Za-z0-9._:-]{1,128}$'
+      description: |
+        Stable id of a vault in the tenant's vault store, never derived from a tenant or a storage path. Connector
+        business data that a destination writes into the tenant vault lands in the connector runtime vault,
+        `connector-runtime`, so that is the vault to hold for connector deliveries.
+      example: connector-runtime
+    ConnectorLegalHold:
+      type: object
+      description: |
+        A legal hold on connector business data in a vault. While ACTIVE, retention removes nothing at or below
+        pathPrefix. A released hold stays as a record. Release sends the revision as If-Match.
+      required: [holdId, vaultId, pathPrefix, reason, status, appliedBy, appliedAt, revision]
+      properties:
+        holdId: { type: string }
+        vaultId: { $ref: '#/components/schemas/ConnectorVaultId' }
+        pathPrefix: { type: string, description: "Absolute vault path the hold covers, with everything below it." }
+        reason: { type: string, maxLength: 2000 }
+        caseReference: { type: string, maxLength: 2000 }
+        status: { $ref: '#/components/schemas/ConnectorLegalHoldStatus' }
+        appliedBy: { type: string }
+        appliedAt: { type: string, format: date-time }
+        releasedBy: { type: string }
+        releasedAt: { type: string, format: date-time }
+        releaseReason: { type: string, maxLength: 2000 }
+        revision: { type: integer, format: int64, minimum: 1 }
+    ConnectorLegalHoldRequest:
+      type: object
+      additionalProperties: false
+      description: The vault and path to hold, and why.
+      required: [vaultId, reason]
+      properties:
+        vaultId: { $ref: '#/components/schemas/ConnectorVaultId' }
+        pathPrefix: { type: string, default: /, description: "Absolute vault path; the whole vault by default." }
+        reason: { type: string, minLength: 1, maxLength: 2000 }
+        caseReference: { type: string, maxLength: 2000 }
+    ConnectorLegalHoldRelease:
+      type: object
+      additionalProperties: false
+      required: [releaseReason]
+      properties:
+        releaseReason: { type: string, minLength: 1, maxLength: 2000 }
+    ConnectorLegalHolds:
+      type: object
+      required: [holds]
+      properties:
+        holds:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorLegalHold' }
+    ConnectorAttachmentRecord:
+      type: object
+      description: A stored attachment with its revision. Updates and deletes send the revision as If-Match.
+      required: [attachment, revision, createdAt, updatedAt]
+      properties:
+        attachment: { $ref: '#/components/schemas/ConnectorAttachment' }
+        revision: { type: integer, format: int64, minimum: 1 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ConnectorAttachmentPage:
+      type: object
+      description: Page of connector attachments.
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachmentRecord' }
+        pagination:
+          $ref: '#/components/schemas/Page'
+    ConnectorAttachmentEffectiveSetRequest:
+      type: object
+      additionalProperties: false
+      description: The scopes of one exchange and the stage or gate to preview. Exactly one of stage and gate is set.
+      required: [scopes]
+      properties:
+        scopes:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/ConnectorAttachmentScope' }
+        stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+        gate: { $ref: '#/components/schemas/ConnectorAttachmentGate' }
+        at: { type: string, format: date-time, description: When to evaluate validity windows; defaults to now. }
+        knownInitialFields:
+          type: array
+          uniqueItems: true
+          description: >-
+            The fields the exchange starts with. With them the flow plan also reports required inputs nothing
+            provides; without them an input nothing produces is assumed to be an initial field.
+          items: { type: string, minLength: 1 }
+        walletInitiated:
+          type: boolean
+          default: false
+          description: >-
+            Plans an issuance the wallet starts without an offer. OID4VCI_START, OID4VCI_PRE_AUTHORIZED and
+            OID4VCI_AUTHORIZATION do not run, and a required input only they provide is a STAGE_NOT_IN_FLOW conflict.
+        drafts:
+          type: array
+          maxItems: 20
+          description: >-
+            Unsaved work to plan together with the saved attachments and bindings, for previewing while authoring.
+            Nothing is stored. The n-th draft (counting from 1) gets the ids draft-binding-n and draft-attachment-n,
+            which the response uses, and its planned binding is marked draft in flowPlan. Violations are reported with
+            field paths such as drafts[0].attachment.role.
+          items: { $ref: '#/components/schemas/ConnectorFlowDraft' }
+    ConnectorFlowDraft:
+      type: object
+      additionalProperties: false
+      description: >-
+        One unsaved item of an effective-set preview: a draft attachment, a draft invocation binding, or both (the
+        attachment then attaches that binding). A draft binding without an attachment is planned at its own stage.
+      minProperties: 1
+      properties:
+        attachment:
+          type: object
+          additionalProperties: true
+          description: >-
+            A ConnectorAttachment as in the create request, without attachmentId and tenantId. Without
+            invocationBindingId it attaches the invocationBinding of the same draft.
+        invocationBinding:
+          type: object
+          additionalProperties: true
+          description: The binding of a ConnectorInvocationBindingCreateRequest, without invocationBindingId.
+    ConnectorAttachmentEffectiveSet:
+      type: object
+      description: The attachments that would run, at most one per binding, or the configuration conflict that prevents it.
+      required: [attachments]
+      properties:
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorAttachment' }
+        conflict:
+          type: object
+          required: [reason, attachmentIds]
+          properties:
+            reason: { type: string, enum: [binding-attached-twice-at-one-specificity, attachment-of-another-tenant] }
+            attachmentIds:
+              type: array
+              items: { $ref: '#/components/schemas/ConnectorAttachmentId' }
+        flowPlan:
+          $ref: '#/components/schemas/ConnectorFlowPlan'
+    ConnectorFlowPlan:
+      type: object
+      description: >-
+        For a stage preview: the plan of the exchange's whole protocol flow, every stage with attachments at the
+        scopes in stage order (OID4VCI START, PRE_AUTHORIZED, AUTHORIZATION, TOKEN, CREDENTIAL_REQUEST, DEFERRED,
+        PRE_ISSUE, POST_ISSUANCE, NOTIFICATION_RECEIPT; OID4VP PRE_REQUEST_ENRICHMENT, AFTER_VALIDATION; forms
+        FIELD_LOOKUP, SUBMIT), with each binding's resolved inputs and dependency layer, and every conflict.
+      required: [stages, conflicts]
+      properties:
+        stages:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorStagePlan' }
+        conflicts:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorPlanConflict' }
+    ConnectorStagePlan:
+      type: object
+      description: One stage's bindings in dependency layers; the bindings of one layer are independent of each other.
+      required: [stage, layers]
+      properties:
+        stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+        layers:
+          type: array
+          items:
+            type: array
+            items: { $ref: '#/components/schemas/ConnectorPlannedBinding' }
+    ConnectorPlannedBinding:
+      type: object
+      description: One planned binding, where each of its inputs comes from, and the output mapping targets it produces.
+      required: [invocationBindingId, inputs, producedFields]
+      properties:
+        invocationBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
+        attachmentId: { $ref: '#/components/schemas/ConnectorAttachmentId' }
+        inputs:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorResolvedInput' }
+        producedFields:
+          type: array
+          items: { type: string }
+        draft:
+          type: boolean
+          default: false
+          description: True for an unsaved draft binding of the preview request, planned together with the saved ones.
+    ConnectorResolvedInput:
+      type: object
+      description: >-
+        One input of a planned binding. The connector receives it under `name`, read from the flow field `field` or,
+        for a compound key, assembled from `components`. `producerBindingId` and `producerStage` name the binding that
+        produces the value when it is not an initial field. An optional input nothing provides has neither.
+      required: [name, required]
+      properties:
+        name: { type: string }
+        required: { type: boolean }
+        field: { type: string }
+        keyType: { type: string }
+        producerBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
+        producerStage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+        components:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorResolvedKeyComponent' }
+    ConnectorResolvedKeyComponent:
+      type: object
+      description: One component of a resolved compound key input and the flow field it is read from.
+      required: [name]
+      properties:
+        name: { type: string }
+        field: { type: string }
+        producerBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
+        producerStage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
+    ConnectorPlanConflictKind:
+      type: string
+      description: >-
+        MISSING_REQUIRED_INPUT: a required input has no initial field and no earlier producer. UNKNOWN_KEY_TYPE: an
+        input asks for a key type nothing earlier produces. AMBIGUOUS_KEY_SOURCE: several producers of one key type at
+        one rank. DUPLICATE_TARGET: two bindings of one stage produce one target at the same claim precedence.
+        CYCLE: bindings depend on each other. COMPOUND_KEY_MISMATCH: compound components differ from the key
+        contract. UNSUPPORTED_TIMING: the assembly cannot honour a deferred or durable timing. STAGE_NOT_IN_FLOW: a
+        required input only a stage the flow never runs could provide (an offer stage in a wallet-initiated issuance).
+      enum: [MISSING_REQUIRED_INPUT, UNKNOWN_KEY_TYPE, AMBIGUOUS_KEY_SOURCE, DUPLICATE_TARGET, CYCLE, COMPOUND_KEY_MISMATCH, UNSUPPORTED_TIMING, STAGE_NOT_IN_FLOW]
+    ConnectorPlanConflict:
+      type: object
+      description: A planning conflict. `reason` is a stable code; `field` names a field, input or key, never a value.
+      required: [kind, reason, invocationBindingIds]
+      properties:
+        kind: { $ref: '#/components/schemas/ConnectorPlanConflictKind' }
+        reason:
+          type: string
+          enum:
+            - connector-input-missing
+            - connector-key-type-unknown
+            - connector-key-source-ambiguous
+            - connector-precedence-clash
+            - connector-stage-cycle
+            - connector-compound-key-mismatch
+            - connector-timing-unsupported
+            - connector-stage-not-in-flow
+        invocationBindingIds:
+          type: array
+          items: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
+        field: { type: string }
+        stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
     ConnectorInvocationBindingPage:
       type: object
       description: Page of connector invocation bindings.
@@ -5718,8 +7570,7 @@ components:
         semanticCoordinates:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/ConnectorSemanticCoordinate'
         partyAnchors:
           $ref: '#/components/schemas/ConnectorPartyAnchorSet'
         industrialDiscovery:
@@ -5901,8 +7752,8 @@ components:
 
     ConnectorInvocationTerminalStatus:
       type: string
-      description: Final status of one connector invocation stream.
-      enum: [SUCCEEDED, FAILED, CANCELLED]
+      description: Final status of one connector invocation stream. ACCEPTED means the governed start was accepted and the work completes later under the returned run correlation.
+      enum: [SUCCEEDED, FAILED, CANCELLED, ACCEPTED]
       example: SUCCEEDED
 
     ConnectorInvocationTerminalOutcome:
@@ -5935,6 +7786,14 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ConnectorVaultWrite'
+        lookupMatch:
+          $ref: '#/components/schemas/ConnectorLookupMatch'
+
+    ConnectorLookupMatch:
+      type: string
+      description: How many source records a lookup matched. Only ONE carries produced fields; MULTIPLE never exposes candidate data.
+      enum: [ZERO, ONE, MULTIPLE]
+      example: ONE
 
     ConnectorInvocationMetering:
       type: object

@@ -38,6 +38,7 @@ import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import com.sphereon.statuslist.CredentialStatusPolicy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -193,6 +194,11 @@ data class CreateAuthorizationRequestArgs(
      * the verifier pick the configured registration certificate whose `credentials` cover the query.
      */
     val intendedUseId: String? = null,
+    /**
+     * Named values derived before the request existed (by the creation hook of the create command). Stored on the
+     * resulting [com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession.creationFields]; never sent to the wallet.
+     */
+    val creationFields: Map<String, JsonElement> = emptyMap(),
 )
 
 /**

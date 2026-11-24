@@ -55,7 +55,7 @@ data class TransformationExecutionResult(
 )
 
 /**
- * Applies the deterministic transformation steps (MAP, CONSTANT, DEFAULT, REQUIRE, REDACT, LOOKUP) over
+ * Applies the deterministic transformation steps (MAP, CONSTANT, DEFAULT, REQUIRE, REDACT, LOOKUP, CONVERT) over
  * a JSON document.
  *
  * ## Path syntax
@@ -179,6 +179,44 @@ object DeterministicTransformationExecutor : TransformationExecutor {
                             output
                         } else {
                             output.writePathStrict(targetPath, value, index, "targetPath").getOrElse { return Err(it) }
+                        }
+                    }
+
+                    TransformationStepType.CONVERT -> {
+                        val sourcePath = step.sourcePath.requiredPath(index, "sourcePath").getOrElse { return Err(it) }
+                        val targetPath = step.targetPath.requiredPath(index, "targetPath").getOrElse { return Err(it) }
+                        val conversion =
+                            step.conversion ?: return Err(
+                                IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Transformation step $index requires 'conversion'."),
+                            )
+                        when (val read = request.input.readPathStrict(sourcePath, index, "sourcePath").getOrElse { return Err(it) }) {
+                            is PathRead.Found -> {
+                                val converted =
+                                    try {
+                                        ValueConverter.convert(read.value, conversion)
+                                    } catch (e: ConversionException) {
+                                        return Err(
+                                            TransformationError
+                                                .ConversionFailed(
+                                                    stepIndex = index,
+                                                    path = sourcePath,
+                                                    sourceType = conversion.sourceType,
+                                                    targetType = conversion.targetType,
+                                                    reason = e.reason,
+                                                    detail = e.detail,
+                                                ).asError(),
+                                        )
+                                    }
+                                output.writePathStrict(targetPath, converted, index, "targetPath").getOrElse { return Err(it) }
+                            }
+
+                            PathRead.Missing -> {
+                                if (step.allowMissing) {
+                                    output
+                                } else {
+                                    return Err(TransformationError.PathNotFound(index, sourcePath, "sourcePath").asError())
+                                }
+                            }
                         }
                     }
 

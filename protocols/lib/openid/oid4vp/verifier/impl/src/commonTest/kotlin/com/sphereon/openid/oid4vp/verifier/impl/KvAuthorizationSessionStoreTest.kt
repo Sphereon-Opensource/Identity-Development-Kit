@@ -95,6 +95,17 @@ import kotlin.time.Instant
  */
 class KvAuthorizationSessionStoreTest {
     @Test
+    fun creationFieldsSurviveTheStoreRoundTripAndLaterUpdates() = runTest {
+        val store = createStore()
+        val correlation = "creation-fields-roundtrip"
+        val fields = mapOf("employee.id" to Json.parseToJsonElement("\"E-7\""), "enrolment" to Json.parseToJsonElement("""{"institution":"KW1C"}"""))
+        assertEquals(true, store.put(correlation, session(null, correlation).copy(creationFields = fields), 600).isOk)
+        assertEquals(fields, store.getByCorrelationId(correlation).value!!.creationFields)
+        assertEquals(true, store.storeValidationResult(correlation, ValidationResult(true, emptyList())).isOk)
+        assertEquals(fields, store.getByCorrelationId(correlation).value!!.creationFields)
+    }
+
+    @Test
     fun nestedDisclosedClaimsSurviveThePersistedValidationRoundTrip() = runTest {
         val store = createStore()
         val correlation = "structured-claims-roundtrip"

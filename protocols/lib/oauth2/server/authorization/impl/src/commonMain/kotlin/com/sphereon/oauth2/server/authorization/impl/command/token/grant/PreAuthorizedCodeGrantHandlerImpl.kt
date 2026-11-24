@@ -23,6 +23,10 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.common.model.TokenResponse
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantEvent
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantLifecycleHook
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantStep
+import com.sphereon.oauth2.server.authorization.impl.command.toTokenRefusal
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.command.CreateTokenResponseArgs
@@ -63,6 +67,7 @@ class PreAuthorizedCodeGrantHandlerImpl(
     private val createAccessToken: CreateAccessTokenCommand,
     private val createTokenResponse: CreateTokenResponseCommand,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
+    private val grantLifecycleHook: AuthorizationGrantLifecycleHook? = null,
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.PRE_AUTHORIZED_CODE
 
@@ -100,6 +105,19 @@ class PreAuthorizedCodeGrantHandlerImpl(
             } else {
                 null
             }
+
+        // The deployment's grant lifecycle hook sees the redemption of the offer's code before a token exists.
+        grantLifecycleHook?.let { hook ->
+            val event =
+                AuthorizationGrantEvent(
+                    step = AuthorizationGrantStep.ACCESS_TOKEN,
+                    clientId = tokenRequest.clientId,
+                    subject = preAuthorizedSubject(verified),
+                    issuerState = verified.sessionId,
+                    credentialConfigurationIds = verified.credentialConfigurationIds,
+                )
+            hook.onGrantStep(event).getOrElse { refusal -> return errOf(refusal.toTokenRefusal()) }
+        }
 
         val accessTokenClaims =
             buildMap<String, Any> {

@@ -24,6 +24,10 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.log.SessionLogService
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantEvent
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantLifecycleHook
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantStep
+import com.sphereon.oauth2.server.authorization.impl.command.toTokenRefusal
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.isEnabled
 import com.sphereon.oauth2.common.config.isRequired
@@ -98,6 +102,7 @@ class AuthorizationCodeGrantHandlerImpl(
     private val scopeClaimsMapper: OidcScopeClaimsMapper = OidcScopeClaimsMapperImpl(),
     private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
     private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
+    private val grantLifecycleHook: AuthorizationGrantLifecycleHook? = null,
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.AUTHORIZATION_CODE
 
@@ -220,6 +225,28 @@ class AuthorizationCodeGrantHandlerImpl(
                     logTokenRefusal(log, "Authorization code grant refused stage=authorization-details")
                     return errOf(error)
                 }
+
+        // The deployment's grant lifecycle hook sees the redemption before a token exists and may refuse it.
+        grantLifecycleHook?.let { hook ->
+            val event =
+                AuthorizationGrantEvent(
+                    step = AuthorizationGrantStep.ACCESS_TOKEN,
+                    clientId = clientId,
+                    subject = verified.subject,
+                    scope = verified.scope,
+                    authorizationDetails = (verified.additionalData[AUTHORIZATION_DETAILS] as? String)?.takeIf(String::isNotBlank),
+                    issuerState = issuerState,
+                    credentialConfigurationIds = credentialConfigurationIds,
+                    userClaims = buildJsonObject { putClaims(verified.userClaims) },
+                    acr = verified.codeData.acr,
+                    amr = verified.codeData.amr,
+                    authTime = verified.codeData.authTime,
+                )
+            hook.onGrantStep(event).getOrElse { refusal ->
+                logTokenRefusal(log, "Authorization code grant refused stage=grant-lifecycle")
+                return errOf(refusal.toTokenRefusal())
+            }
+        }
 
         // Access token: no identity claims (RFC 9068). The OIDC `claims` request parameter
         // (§5.5) carries through `additionalData` so /userinfo can union the requested per-

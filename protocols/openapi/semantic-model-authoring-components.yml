@@ -185,17 +185,6 @@ components:
           type: boolean
           nullable: true
           description: Tightens sensitivity to true. Loosening true -> false is a widening and rejected.
-        connectorIds:
-          type: array
-          nullable: true
-          uniqueItems: true
-          description: |
-            Narrows which connector instances may supply this attribute, for connector fields bound to the
-            attribute's business term. Null reads through to the object model tier; a list keeps only those connectors
-            and an empty list allows none. Narrow-only: the effective list is the intersection with every wider tier.
-          items:
-            type: string
-            minLength: 1
 
     DataProduct:
       type: object
@@ -1683,7 +1672,7 @@ components:
           format: int64
         artifactKind:
           type: string
-          enum: [CREDENTIAL_DESIGN, DCQL_QUERY, FORM_CHANNEL, FORM_DEFINITION]
+          enum: [CREDENTIAL_DESIGN, DCQL_QUERY, FORM_CHANNEL, FORM_DEFINITION, CONNECTOR_SEMANTIC_BINDING]
         artifactId:
           type: string
         artifactVersion:
@@ -1705,13 +1694,35 @@ components:
           type: string
         role:
           type: string
-          enum: [ISSUE, REQUEST, CAPTURE]
+          enum: [ISSUE, REQUEST, CAPTURE, BIND]
+          description: BIND for a connector semantic binding and for no other artifact kind.
         format:
           type: string
           nullable: true
         createdAt:
           type: string
           format: date-time
+        elementId:
+          type: string
+          nullable: true
+          description: >-
+            Connector semantic binding only: the bound information model element at its own layer. The row's
+            dataDomainId, sourceEntity and traversalPath name the L1 term it lands on; traversalPath is empty for a
+            binding to an object type.
+        elementType:
+          type: string
+          nullable: true
+          enum: [OBJECT_TYPE, BUSINESS_TERM, OBJECT_MODEL_ATTRIBUTE, DATA_PRODUCT_ATTRIBUTE, CHANNEL_FIELD]
+        enforcement:
+          type: string
+          nullable: true
+          enum: [NONE, WARN, ENFORCE]
+          description: Connector semantic binding only, the binding's validation mode.
+        connector:
+          allOf:
+            - $ref: '#/components/schemas/ConnectorFieldReference'
+          nullable: true
+          description: Connector semantic binding only.
 
     SemanticAttributeUsagePageResponse:
       type: object
@@ -1986,9 +1997,16 @@ components:
           description: No issue at all; the revision also meets the publication floor.
         issues:
           type: array
-          description: Every structural violation (ERROR) followed by every publication-floor gap (WARNING).
+          description: >-
+            Every structural violation (ERROR) followed by every publication-floor gap (WARNING), then one ERROR per
+            term an ENFORCE connector binding depends on and the revision breaks.
           items:
             $ref: '#/components/schemas/DataDomainValidationIssue'
+        connectorBindingImpacts:
+          type: array
+          description: Every ENFORCE and WARN semantic connector binding the revision breaks, ENFORCE first.
+          items:
+            $ref: '#/components/schemas/ConnectorBindingImpact'
 
     DataDomainValidationIssue:
       type: object
@@ -2024,10 +2042,70 @@ components:
             - MISSING_GROUNDING
             - MISSING_GROUNDING_CITATION
             - MISSING_LEGAL_BASIS
+            - CONNECTOR_BINDING_BREAKING
         severity:
           type: string
           enum: [ERROR, WARNING]
-          description: ERROR breaks a structural invariant; WARNING only blocks publication.
+          description: >-
+            ERROR breaks a structural invariant or an ENFORCE connector binding (CONNECTOR_BINDING_BREAKING); WARNING
+            only blocks publication.
+
+    ConnectorFieldReference:
+      type: object
+      description: The connector side of a connector semantic binding usage. Identifiers only, never a value.
+      required: [resourceDescriptorId]
+      properties:
+        connectorId:
+          type: string
+          nullable: true
+        resourceDescriptorId:
+          type: string
+        fieldDescriptorId:
+          type: string
+          nullable: true
+          description: Absent for a binding of the whole resource.
+        canonicalFieldPath:
+          type: string
+          nullable: true
+
+    ConnectorBindingImpact:
+      type: object
+      description: >-
+        A semantic connector binding the revision breaks. Bindings made at L2, L3 or L4 count through the L1 term
+        they land on; an empty traversalPath is a binding to the object type. ENFORCE blocks publication, WARN is
+        reported only; NONE bindings are never listed.
+      required: [semanticBindingId, bindingVersion, enforcement, elementId, elementType, sourceEntity, traversalPath, pinnedRevision, connector, breaks]
+      properties:
+        semanticBindingId:
+          type: string
+        bindingVersion:
+          type: integer
+          format: int64
+          description: The binding's update time in epoch milliseconds.
+        enforcement:
+          type: string
+          enum: [WARN, ENFORCE]
+        elementId:
+          type: string
+          description: The bound information model element at its own layer.
+        elementType:
+          type: string
+          enum: [OBJECT_TYPE, BUSINESS_TERM, OBJECT_MODEL_ATTRIBUTE, DATA_PRODUCT_ATTRIBUTE, CHANNEL_FIELD]
+        sourceEntity:
+          type: string
+        traversalPath:
+          type: string
+        pinnedRevision:
+          type: integer
+          format: int64
+          description: The data domain revision the binding was recorded against, the one this revision is compared to.
+        connector:
+          $ref: '#/components/schemas/ConnectorFieldReference'
+        breaks:
+          type: array
+          items:
+            type: string
+            enum: [ENTITY_REMOVED, TERM_REMOVED, VALUE_TYPE_CHANGED, CARDINALITY_NARROWED, UNIT_INCOMPATIBLE]
 
     DataDomainReviewList:
       type: object
@@ -2401,18 +2479,6 @@ components:
           type: boolean
           nullable: true
           description: Tightens the attribute's sensitivity (false -> true only).
-        connectorIds:
-          type: array
-          nullable: true
-          uniqueItems: true
-          description: |
-            Narrows which connector instances may supply this attribute, for connector fields bound to the
-            attribute's business term at the data domain tier. Null reads through to the wider tier; a list keeps
-            only those connectors and an empty list allows none. Narrow-only: the effective list is the intersection
-            with every wider tier.
-          items:
-            type: string
-            minLength: 1
         retention:
           type: object
           allOf:

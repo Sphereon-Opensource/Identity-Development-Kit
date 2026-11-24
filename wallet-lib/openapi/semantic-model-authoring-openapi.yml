@@ -304,6 +304,10 @@ paths:
     get:
       tags: [DataDomain]
       summary: List usages for an exact data-domain revision
+      description: >-
+        Lists the credential designs, DCQL queries, forms and semantic connector bindings pinned to the exact
+        revision. A connector binding usage (artifactKind CONNECTOR_SEMANTIC_BINDING, role BIND) names the L1 term the
+        binding lands on, the bound element at its own layer, its validation mode and the connector resource and field.
       operationId: listDataDomainRevisionUsages
       x-command-id: model.data-domain.list-revision-usages
       responses:
@@ -370,7 +374,9 @@ paths:
       description: >-
         Lists every structural violation (severity ERROR) and every publication-floor gap (severity WARNING) of the
         exact revision as typed issues with a stable code and a JSON pointer. A refused draft save or publication
-        carries the message of the first such issue.
+        carries the message of the first such issue. Semantic connector bindings recorded against an earlier revision
+        that this revision breaks are listed in connectorBindingImpacts; an ENFORCE binding also adds an ERROR issue
+        with code CONNECTOR_BINDING_BREAKING and blocks publication, a WARN binding does not.
       operationId: getDataDomainRevisionValidation
       x-command-id: model.data-domain.get-revision-validation
       responses:
@@ -567,7 +573,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/DataDomainPublication'
         '409':
-          description: Conflict
+          description: >-
+            Conflict. Code CONNECTOR_BINDING_BREAKING: the revision breaks a semantic connector binding with
+            validation mode ENFORCE (a bound term removed, its value type changed, narrowed from multi to single
+            valued, or its unit changed without a known factor); the revision validation lists the bindings.
         '422':
           description: Semantic publication validation failure
         '412':

@@ -52,6 +52,7 @@ enum class AccessProtocol {
     KAFKA,
     AMQP,
     MQTT,
+    NATS,
     OIDC,
     DIDCOMM,
     VAULT,

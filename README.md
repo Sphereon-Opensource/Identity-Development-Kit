@@ -373,12 +373,13 @@ Full module reference: [docs.sphereon.com/idk/guides/modules](https://docs.spher
 
 ## Module index
 
-218 modules across 49 domains, generated from the verified module index (`docs/module-index/`): every abstract below passed the four-facet rubric, 44 checks per module.
+225 modules across 50 domains, generated from the verified module index (`docs/module-index/`): every abstract below passed the four-facet rubric, 44 checks per module.
 Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules).
 
 | Domain | Modules | Scope |
 |---|---:|---|
 | attribute | 2 | `attribute` provides flow-agnostic attribute wiring primitives. `attribute-flow-public` defines `AttributeBag`, `AttributePath`, and related flow-agnostic structures; `attribute-mapping-public` provides generic source→target attribute rename rules and an applier, reused across connectors and presentation flows. |
+| authentic-source | 2 | The Identity Development Kit (IDK) domain `authentic-source` contains 2 modules, including `lib-authentic-source-impl`, registered in the owning repository settings. |
 | catalog | 8 | `catalog` manages **TS 11 attestation catalogs** (European eIDAS / trusted-list style catalogs). |
 | cbor | 2 | `cbor` implements the CBOR data model and runtime (RFC 8949), split into public API and impl. |
 | compression | 1 | Single-module domain: `lib-compression` provides GZIP / zlib / raw DEFLATE compression primitives used by status lists, JWE `zip` handling, and other compressed payloads. |
@@ -423,15 +424,16 @@ Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules
 | services-statuslist | 1 | Single-module domain: `services-statuslist-rest` — public, unauthenticated token-hosting REST that serves the signed JWT/CWT status list token (open-core, so lives in IDK). |
 | software | 2 | `software` defines a unified **software-instance model** with read/write SPIs (`lib-software-registry-public`) and its implementation (`lib-software-registry-impl`). |
 | statuslist | 2 | `statuslist` implements credential status lists covering both **IETF Token Status List** and **W3C Bitstring Status List** (public API carries a `wallet-unit` REST spec). |
-| trust | 7 | `trust` implements trust validation across multiple frameworks: core (entity discovery, trust-anchor refresh, revocation) public/impl; **ETSI** LOTL trust-list support (`lib-trust-etsi` + `lib-trust-etsi-entities-public`); **X.509** trust validation (`lib-trust-x509`); **DID**-based trust validation (`lib-trust-did`); and **OpenID Federation** trust validation (`lib-trust-oidfed`). |
+| trust | 9 | `trust` implements trust validation across multiple frameworks: core (entity discovery, trust-anchor refresh, revocation) public/impl; **ETSI** LOTL trust-list support (`lib-trust-etsi` + `lib-trust-etsi-entities-public`); **X.509** trust validation (`lib-trust-x509`); **DID**-based trust validation (`lib-trust-did`); and **OpenID Federation** trust validation (`lib-trust-oidfed`). |
 | ui | 2 | `ui` provides shared Compose Multiplatform UI component token primitives (`lib-ui-compose`) and a blob adapter (`lib-ui-compose-blob-adapter`) for rendering blob-backed content in Compose UIs. |
 | versions | 1 | Single-module domain: `idk-bom` — the Bill-of-Materials that pins IDK library versions for consumers (EDK, VDX, external adopters) so they can import one BOM instead of per-module versions. |
-| wallet | 22 | `wallet` is the largest IDK domain (22 modules): the protocol-neutral headless wallet runtime and SDK. |
+| wallet | 25 | `wallet` is the largest IDK domain (22 modules): the protocol-neutral headless wallet runtime and SDK. |
 
 <details>
-<summary><b>Module ids by domain (218)</b></summary>
+<summary><b>Module ids by domain (225)</b></summary>
 
 - **attribute**: `lib-attribute-flow-public`, `lib-attribute-mapping-public`
+- **authentic-source**: `lib-authentic-source-impl`, `lib-authentic-source-public`
 - **catalog**: `lib-catalog-eu-impl`, `lib-catalog-eu-public`, `lib-catalog-impl`, `lib-catalog-persistence-api`, `lib-catalog-persistence-memory`, `lib-catalog-persistence-sqlite`, `lib-catalog-public`, `lib-catalog-ts11-public`
 - **cbor**: `lib-cbor-impl`, `lib-cbor-public`
 - **compression**: `lib-compression`
@@ -476,10 +478,10 @@ Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules
 - **services-statuslist**: `services-statuslist-rest`
 - **software**: `lib-software-registry-impl`, `lib-software-registry-public`
 - **statuslist**: `lib-statuslist-impl`, `lib-statuslist-public`
-- **trust**: `lib-trust-core-impl`, `lib-trust-core-public`, `lib-trust-did`, `lib-trust-etsi`, `lib-trust-etsi-entities-public`, `lib-trust-oidfed`, `lib-trust-x509`
+- **trust**: `lib-trust-core-impl`, `lib-trust-core-public`, `lib-trust-did`, `lib-trust-etsi`, `lib-trust-etsi-entities-public`, `lib-trust-eudi-wrp-impl`, `lib-trust-eudi-wrp-public`, `lib-trust-oidfed`, `lib-trust-x509`
 - **ui**: `lib-ui-compose`, `lib-ui-compose-blob-adapter`
 - **versions**: `idk-bom`
-- **wallet**: `lib-wallet-impl`, `lib-wallet-interaction-client-rest`, `lib-wallet-interaction-holder-wiring`, `lib-wallet-interaction-impl`, `lib-wallet-interaction-presenter`, `lib-wallet-interaction-presenter-contracts`, `lib-wallet-interaction-protocol-iso18013`, `lib-wallet-interaction-protocol-oid4vci`, `lib-wallet-interaction-protocol-oid4vp`, `lib-wallet-interaction-public`, `lib-wallet-party-local`, `lib-wallet-party-public`, `lib-wallet-provider-local`, `lib-wallet-provider-public`, `lib-wallet-public`, `lib-wallet-unit-impl`, `lib-wallet-unit-public`, `lib-wallet-wsca-impl`, `lib-wallet-wsca-public`, `lib-wallet-wscd-mobile`, `lib-wallet-wscd-public`, `lib-wallet-wscd-software`
+- **wallet**: `lib-wallet-history-impl`, `lib-wallet-history-public`, `lib-wallet-impl`, `lib-wallet-interaction-client-rest`, `lib-wallet-interaction-holder-wiring`, `lib-wallet-interaction-impl`, `lib-wallet-interaction-presenter`, `lib-wallet-interaction-presenter-contracts`, `lib-wallet-interaction-protocol-file-import`, `lib-wallet-interaction-protocol-iso18013`, `lib-wallet-interaction-protocol-oid4vci`, `lib-wallet-interaction-protocol-oid4vp`, `lib-wallet-interaction-public`, `lib-wallet-party-local`, `lib-wallet-party-public`, `lib-wallet-provider-local`, `lib-wallet-provider-public`, `lib-wallet-public`, `lib-wallet-unit-impl`, `lib-wallet-unit-public`, `lib-wallet-wsca-impl`, `lib-wallet-wsca-public`, `lib-wallet-wscd-mobile`, `lib-wallet-wscd-public`, `lib-wallet-wscd-software`
 
 </details>
 

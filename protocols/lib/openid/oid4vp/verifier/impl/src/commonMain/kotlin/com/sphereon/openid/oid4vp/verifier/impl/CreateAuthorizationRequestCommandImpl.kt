@@ -362,6 +362,7 @@ class CreateAuthorizationRequestCommandImpl(
                 boundInvitationToken = processedArgs.boundInvitationToken,
                 postPresentationHookAllowList = processedArgs.postPresentationHookAllowList,
                 credentialStatusPolicies = processedArgs.credentialStatusPolicies,
+                creationFields = processedArgs.creationFields,
                 createdAt = now,
                 updatedAt = now,
                 expiresAt = expiresAt,

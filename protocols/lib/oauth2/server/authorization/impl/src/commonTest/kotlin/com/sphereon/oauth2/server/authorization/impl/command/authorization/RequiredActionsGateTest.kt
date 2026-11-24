@@ -12,8 +12,13 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantEvent
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantLifecycleHook
+import com.sphereon.oauth2.server.authorization.command.AuthorizationGrantStep
 import com.sphereon.core.defaults.random.defaultSecureRandom
 import com.sphereon.oauth2.common.config.FeaturePolicy
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
@@ -145,11 +150,44 @@ class RequiredActionsGateTest {
             assertTrue(command.execute(args()).isErr)
         }
 
+    @Test
+    fun theGrantLifecycleHookSeesTheAuthenticatedAuthorizationWithItsIssuerState() =
+        runTest {
+            val seen = mutableListOf<AuthorizationGrantEvent>()
+            val hook = object : AuthorizationGrantLifecycleHook {
+                override suspend fun onGrantStep(event: AuthorizationGrantEvent): IdkResult<Unit, IdkError> {
+                    seen += event
+                    return Ok(Unit)
+                }
+            }
+            val command = newCommand(evaluators = emptySet(), grantLifecycleHook = hook)
+            val result = command.execute(args().copy(session = session().copy(additionalData = mapOf("issuer_state" to "state-1"))))
+            assertTrue(result.isOk)
+            val event = seen.single()
+            assertEquals(AuthorizationGrantStep.AUTHORIZATION_CODE, event.step)
+            assertEquals(USER_ID, event.subject)
+            assertEquals("state-1", event.issuerState)
+            assertEquals("openid", event.scope)
+        }
+
+    @Test
+    fun aForbiddenGrantLifecycleRefusalDeniesTheCode() =
+        runTest {
+            val hook = object : AuthorizationGrantLifecycleHook {
+                override suspend fun onGrantStep(event: AuthorizationGrantEvent): IdkResult<Unit, IdkError> =
+                    Err(IdkError.FORBIDDEN_ERROR(message = "not eligible"))
+            }
+            val result = newCommand(evaluators = emptySet(), grantLifecycleHook = hook).execute(args())
+            assertTrue(result.isErr)
+            assertEquals("access_denied", result.error.code)
+        }
+
     // ── Helpers ─────────────────────────────────────────────────────
 
     private fun newCommand(
         evaluators: Set<RequiredActionEvaluator>,
         clientRegistry: ClientRegistry = SingleClientRegistry(),
+        grantLifecycleHook: AuthorizationGrantLifecycleHook? = null,
     ): CreateAuthorizationCodeCommandImpl {
         val backing = InMemoryOAuth2BackingStorageImpl()
         return CreateAuthorizationCodeCommandImpl(
@@ -174,6 +212,7 @@ class RequiredActionsGateTest {
             acrEnforcer = DefaultOAuth2AcrEnforcer(),
             clientRegistry = clientRegistry,
             requiredActionEvaluators = evaluators,
+            grantLifecycleHook = grantLifecycleHook,
         )
     }
 

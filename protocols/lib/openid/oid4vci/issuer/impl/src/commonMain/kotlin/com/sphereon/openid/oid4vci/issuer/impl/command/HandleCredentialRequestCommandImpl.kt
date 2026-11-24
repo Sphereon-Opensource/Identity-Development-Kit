@@ -81,6 +81,7 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycle
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciWalletInitiatedLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
@@ -661,6 +662,26 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryProtocolSessionId = protocolSessionId
         pendingHistoryInstanceId = instanceId
 
+        // A wallet-initiated request has no issuance session. The lifecycle may give it a correlation of its own, keyed by
+        // the token's protocol session and the configuration, so the stages from TOKEN on run for it; the offer stages
+        // never happen.
+        val walletInitiated =
+            if (session == null) {
+                lifecycleHook
+                    ?.initializeWalletInitiated(
+                        Oid4vciWalletInitiatedLifecycleArgs(
+                            issuerInstanceId = instanceId,
+                            protocolSessionId = protocolSessionId,
+                            subject = tokenContext.subject,
+                            credentialConfigurationId = configId,
+                        ),
+                    )?.getOrElse { return Err(it) }
+                    ?.correlationId
+                    ?.let { WalletInitiatedLifecycle(it, protocolSessionId) }
+            } else {
+                null
+            }
+
         // The session as last written; a deferral extends this copy, so it must not carry the pre-request status.
         var currentSession = session
         if (session != null) {
@@ -755,6 +776,7 @@ class HandleCredentialRequestCommandImpl(
             phase = Oid4vciIssuancePhase.TOKEN,
             fields = tokenContext.toTokenPhaseFields(configId),
             validatedTokenContext = tokenContext,
+            walletInitiated = walletInitiated,
         ).getOrElse { return Err(it) }
 
         // 5. Verify proof of possession
@@ -815,18 +837,22 @@ class HandleCredentialRequestCommandImpl(
             pendingHookContext?.copy(
                 keyAttestations = batchVerifiedProofs?.mapNotNull { it.keyAttestation }.orEmpty(),
             )
-        contributeOid4vciPhase(
-            session = session,
-            phase = Oid4vciIssuancePhase.CREDENTIAL_REQUEST,
-            fields = request.toCredentialRequestPhaseFields(configId, batchVerifiedProofs.orEmpty()),
-        ).getOrElse { return Err(it) }
+        val walletInitiatedClaims =
+            contributeOid4vciPhase(
+                session = session,
+                phase = Oid4vciIssuancePhase.CREDENTIAL_REQUEST,
+                fields = request.toCredentialRequestPhaseFields(configId, batchVerifiedProofs.orEmpty()),
+                walletInitiated = walletInitiated,
+                credentialConfigurationId = configId,
+            ).getOrElse { return Err(it) }
         val initialContribution =
             if (session != null) {
                 attributeContributor
                     .contribute(session, tokenContext, configId)
                     .getOrElse { return Err(it) }
             } else {
-                CredentialAttributeContribution(attributes = emptyMap())
+                // The claims the lifecycle mapped for this credential from the wallet-initiated request's stages.
+                CredentialAttributeContribution(attributes = if (walletInitiated != null) walletInitiatedClaims else emptyMap())
             }
 
         // 5b. §6.5.7 sync-wait window. If the contributor reports sources still pending an
@@ -969,6 +995,8 @@ class HandleCredentialRequestCommandImpl(
                         designSelection = designSelection,
                         preparedCredential = contributedPreparedCredential,
                         bindHolderToCredentialSubject = contributedBindHolder,
+                        lifecycleCorrelationId = walletInitiated?.correlationId,
+                        protocolSessionId = walletInitiated?.protocolSessionId,
                     ),
                     signingClaim,
                 ).getOrElse { refusal ->
@@ -1041,25 +1069,35 @@ class HandleCredentialRequestCommandImpl(
             session = session,
             phase = Oid4vciIssuancePhase.POST_ISSUANCE,
             fields = response.toPostIssuancePhaseFields(configId),
+            walletInitiated = walletInitiated,
         ).getOrElse { return Err(it) }
 
         signingClaim.delivered = true
         return Ok(response)
     }
 
+    /**
+     * Records [phase] for the issuance session, or for the lifecycle correlation a wallet-initiated request was given
+     * ([walletInitiated]), and returns the phase's attributes: for a phase with a [credentialConfigurationId], the
+     * claims of that credential.
+     */
     private suspend fun contributeOid4vciPhase(
         session: IssuanceSession?,
         phase: Oid4vciIssuancePhase,
         fields: Map<String, JsonElement>,
         validatedTokenContext: ValidatedTokenContext? = null,
-    ): IdkResult<Unit, IdkError> {
-        val correlationId = session?.lifecycleCorrelationId ?: return Ok(Unit)
-        val hook = lifecycleHook ?: return Ok(Unit)
+        walletInitiated: WalletInitiatedLifecycle? = null,
+        credentialConfigurationId: String? = null,
+    ): IdkResult<Map<String, JsonElement>, IdkError> {
+        val correlationId = session?.lifecycleCorrelationId ?: walletInitiated?.correlationId ?: return Ok(emptyMap())
+        val protocolSessionId = session?.sessionId ?: walletInitiated?.protocolSessionId ?: return Ok(emptyMap())
+        val hook = lifecycleHook ?: return Ok(emptyMap())
         val args =
             Oid4vciPhaseLifecycleArgs(
                 correlationId = correlationId,
-                protocolSessionId = session.sessionId,
+                protocolSessionId = protocolSessionId,
                 phase = phase,
+                credentialConfigurationId = credentialConfigurationId,
                 fields = fields,
             )
         val result =
@@ -1072,9 +1110,11 @@ class HandleCredentialRequestCommandImpl(
                 // Existing hook implementations retain their original behavior and ABI.
                 hook.recordPhase(args)
             }
-        result.getOrElse { return Err(it) }
-        return Ok(Unit)
+        return Ok(result.getOrElse { return Err(it) }.attributes)
     }
+
+    /** The lifecycle correlation of a wallet-initiated request, which has no issuance session. */
+    private data class WalletInitiatedLifecycle(val correlationId: String, val protocolSessionId: String)
 
     private fun ValidatedTokenContext.toTokenPhaseFields(configId: String): Map<String, JsonElement> =
         buildMap {
