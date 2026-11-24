@@ -141,9 +141,10 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     ?.toString()
         context.updateOid4vciState { it.copy(entryPointRaw = rawOffer) }
         context.storePrivate(mapOf("entry_point.fingerprint" to entryPoint.summary().fingerprint.orEmpty()))
-        val parsed = rawOffer?.let { raw -> holder?.parseCredentialOffer(raw) }
+        val parsed = rawOffer?.let { raw -> holder?.let { context.parseOfferOnce(it, raw) } }
         val offer = parsed?.takeIf { it.isOk }?.value
-        val resolved = offer?.let { holder?.resolveCredentialOffer(it) }?.takeIf { it.isOk }?.value
+        val resolved =
+            offer?.let { parsedOffer -> holder?.let { context.resolveOfferOnce(it, checkNotNull(rawOffer), parsedOffer) } }?.takeIf { it.isOk }?.value
 
         if (parsed != null && parsed.isErr) {
             val state =

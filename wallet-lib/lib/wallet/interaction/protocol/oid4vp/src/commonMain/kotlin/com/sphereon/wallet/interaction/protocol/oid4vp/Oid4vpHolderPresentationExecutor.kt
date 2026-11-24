@@ -547,6 +547,14 @@ class Oid4vpHolderPresentationExecutor(
                 )
             }
         if (submission.isErr) {
+            // A response that left the wallet but got no answer in time may have reached the verifier: it is not "not shared".
+            if (submission.error.isUnansweredAfterSending()) {
+                return failed(
+                    WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED,
+                    "wallet.interaction.error.oid4vp_response_delivery_unconfirmed",
+                    submission.error,
+                )
+            }
             return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_SUBMISSION_FAILED, "wallet.interaction.error.oid4vp_response_submission_failed", submission.error)
         }
 

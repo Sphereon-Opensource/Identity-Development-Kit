@@ -140,6 +140,9 @@ object WalletInteractionFailureCodes {
     const val OID4VP_CREDENTIAL_RESOLUTION_FAILED: String = "oid4vp.credential_resolution_failed"
     const val OID4VP_RESPONSE_CREATION_FAILED: String = "oid4vp.response_creation_failed"
     const val OID4VP_RESPONSE_SUBMISSION_FAILED: String = "oid4vp.response_submission_failed"
+
+    /** The response was sent but no answer came back in time: the verifier may have received it. */
+    const val OID4VP_RESPONSE_DELIVERY_UNCONFIRMED: String = "oid4vp.response_delivery_unconfirmed"
     const val OID4VP_PRESENTATION_HISTORY_UPDATE_FAILED: String = "oid4vp.presentation_history_update_failed"
     const val OID4VP_VERIFIER_ERROR: String = "oid4vp.verifier_error"
     const val OID4VP_NESTED_REQUEST_MISSING: String = "oid4vp.nested_request_missing"
@@ -294,6 +297,7 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.OID4VP_CREDENTIAL_RESOLUTION_FAILED to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_RESPONSE_SUBMISSION_FAILED to WalletFailureDisposition.TERMINAL,
+        WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_PRESENTATION_HISTORY_UPDATE_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_VERIFIER_ERROR to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_NESTED_REQUEST_MISSING to WalletFailureDisposition.TERMINAL,

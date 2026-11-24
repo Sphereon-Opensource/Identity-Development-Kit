@@ -753,11 +753,11 @@ class Oid4vciHolderIssuanceExecutor(
                     retryable = true,
                 )
 
-        val offer = holder.parseCredentialOffer(rawOffer)
+        val offer = context.parseOfferOnce(holder, rawOffer)
         if (offer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_PARSE_FAILED, "wallet.interaction.error.oid4vci_offer_parse_failed", offer.error)
         }
-        val resolved = holder.resolveCredentialOffer(offer.value)
+        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_offer_resolve_failed", resolved.error)
         }
@@ -1429,11 +1429,11 @@ class Oid4vciHolderIssuanceExecutor(
         val rawOffer =
             sessionState.entryPointRaw?.takeIf { it.isNotBlank() }
                 ?: return failed(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_OFFER_MISSING, "wallet.interaction.error.oid4vci_credential_offer_missing", retryable = true)
-        val offer = holder.parseCredentialOffer(rawOffer)
+        val offer = context.parseOfferOnce(holder, rawOffer)
         if (offer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_PARSE_FAILED, "wallet.interaction.error.oid4vci_offer_parse_failed", offer.error)
         }
-        val resolved = holder.resolveCredentialOffer(offer.value)
+        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_offer_resolve_failed", resolved.error)
         }
@@ -1907,11 +1907,11 @@ class Oid4vciHolderIssuanceExecutor(
         val rawOffer =
             sessionState.entryPointRaw?.takeIf { it.isNotBlank() }
                 ?: return failed(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_OFFER_MISSING, "wallet.interaction.error.oid4vci_credential_offer_missing", retryable = true)
-        val offer = holder.parseCredentialOffer(rawOffer)
+        val offer = context.parseOfferOnce(holder, rawOffer)
         if (offer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_PARSE_FAILED, "wallet.interaction.error.oid4vci_offer_parse_failed", offer.error)
         }
-        val resolved = holder.resolveCredentialOffer(offer.value)
+        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_offer_resolve_failed", resolved.error)
         }
@@ -3062,9 +3062,9 @@ class Oid4vciHolderIssuanceExecutor(
             return Oid4vciIssuerNotificationResult.NotSupported
         }
         val rawOffer = sessionState.entryPointRaw?.takeIf { it.isNotBlank() } ?: return notificationFailed("credential_offer_missing")
-        val offer = holder.parseCredentialOffer(rawOffer)
+        val offer = context.parseOfferOnce(holder, rawOffer)
         if (offer.isErr) return notificationFailed(offer.error.code)
-        val resolved = holder.resolveCredentialOffer(offer.value)
+        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
         if (resolved.isErr) return notificationFailed(resolved.error.code)
         val options =
             try {
