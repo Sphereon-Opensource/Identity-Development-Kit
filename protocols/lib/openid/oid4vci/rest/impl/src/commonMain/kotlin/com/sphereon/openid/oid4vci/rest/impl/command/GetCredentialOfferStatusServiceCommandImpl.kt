@@ -200,18 +200,11 @@ class GetCredentialOfferStatusServiceCommandImpl(
     }
 
     /**
-     * Whether the wallet confirmed it stored the credential: [WalletConfirmation.CONFIRMED] after its
-     * `credential_accepted`, [WalletConfirmation.AWAITING] while a requested notification has not arrived, and
-     * [WalletConfirmation.NOT_REQUESTED] when the response carried no `notification_id`. Null for a session issued
-     * before the issuer recorded either.
+     * The optional step after a delivered credential: [WalletConfirmation.CONFIRMED] once the wallet's
+     * `credential_accepted` completed the session, null otherwise. Nothing waits for it.
      */
     private fun walletConfirmationOf(session: IssuanceSession): WalletConfirmation? =
-        when {
-            session.status == IssuanceSessionStatus.COMPLETED -> WalletConfirmation.CONFIRMED
-            session.walletNotificationRequested -> WalletConfirmation.AWAITING
-            session.credentialIssuedAt != null -> WalletConfirmation.NOT_REQUESTED
-            else -> null
-        }
+        if (session.status == IssuanceSessionStatus.COMPLETED) WalletConfirmation.CONFIRMED else null
 
     private suspend fun emitStatusPolledEvent(
         session: CredentialOfferSession,

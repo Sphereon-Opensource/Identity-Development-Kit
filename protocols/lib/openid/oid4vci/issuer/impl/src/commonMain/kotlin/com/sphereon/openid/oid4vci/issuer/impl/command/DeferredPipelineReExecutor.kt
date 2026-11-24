@@ -361,14 +361,15 @@ internal class DeferredPipelineReExecutor(
         issued: CredentialIssuanceOutcome.Issued,
     ): CredentialResponse? {
         val credentials = issued.envelopes.map { it.credential }
-        val notificationId = issued.envelopes.firstNotNullOfOrNull { it.notificationId }
+        // As on the immediate path, the response that delivers the credentials carries a notification_id.
+        val notificationId = issued.envelopes.firstNotNullOfOrNull { it.notificationId } ?: entry.notificationId ?: newNotificationId()
         val persisted =
             deferredStore.update(
                 entry.copy(
                     status = DeferredCredentialStatus.READY,
                     credentialResponse = credentials.first(),
                     credentialResponses = credentials.takeIf { it.size > 1 },
-                    notificationId = notificationId ?: entry.notificationId,
+                    notificationId = notificationId,
                 ),
             )
         if (persisted.isErr) return null

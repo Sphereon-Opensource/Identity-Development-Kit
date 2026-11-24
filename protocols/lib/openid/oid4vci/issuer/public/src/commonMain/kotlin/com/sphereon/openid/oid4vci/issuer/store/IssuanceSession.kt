@@ -107,9 +107,10 @@ data class IssuanceSession(
     /** Epoch milliseconds at which the issuer sent the credential response. Null until then. */
     val credentialIssuedAt: Long? = null,
     /**
-     * True when the credential response carried a `notification_id`, so the issuer expects the wallet to report with
-     * `credential_accepted` or `credential_failure` (OID4VCI 1.0 Section 11). [IssuanceSessionStatus.COMPLETED] records
-     * the wallet's `credential_accepted`.
+     * True when the credential response carried a `notification_id`, so the wallet may report with
+     * `credential_accepted` or `credential_failure` (OID4VCI 1.0 Section 11). The wallet need not report, and the
+     * issuer never waits for it: [IssuanceSessionStatus.CREDENTIAL_ISSUED] is the success, and
+     * [IssuanceSessionStatus.COMPLETED] records a `credential_accepted` that arrived afterwards.
      */
     val walletNotificationRequested: Boolean = false,
 ) {

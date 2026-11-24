@@ -176,13 +176,15 @@ class GetCredentialOfferStatusServiceCommandImplTest {
         }
 
     @Test
-    fun shouldSayWhetherTheWalletConfirmedAnIssuedCredential() =
+    fun shouldAnswerADeliveredCredentialAsIssuedAndAWalletConfirmationAsAnOptionalExtra() =
         runTest {
             val issued = protocolSession(IssuanceSessionStatus.CREDENTIAL_ISSUED).copy(credentialIssuedAt = 1_500)
+            // Delivered is issued whether or not the response carried a notification_id; only a credential_accepted
+            // that arrived adds the confirmation.
             val expected = mapOf(
-                issued.copy(walletNotificationRequested = true) to WalletConfirmation.AWAITING,
+                issued.copy(walletNotificationRequested = true) to null,
                 issued.copy(status = IssuanceSessionStatus.COMPLETED, walletNotificationRequested = true) to WalletConfirmation.CONFIRMED,
-                issued to WalletConfirmation.NOT_REQUESTED,
+                issued to null,
                 protocolSession(IssuanceSessionStatus.CREDENTIAL_ISSUED) to null,
             )
             for ((session, confirmation) in expected) {

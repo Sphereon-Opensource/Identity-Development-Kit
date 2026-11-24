@@ -1,0 +1,26 @@
+{
+  "credentials": [
+    {
+      "id": "ob3",
+      "format": "vc",
+      "meta": {
+        "type_values": [
+          [
+            "https://purl.imsglobal.org/spec/vc/ob/vocab.html#OpenBadgeCredential"
+          ]
+        ]
+      },
+      "claims": [
+        {
+          "path": [
+            "credentialSubject",
+            "achievement",
+            "name"
+          ]
+        }
+      ],
+      "require_cryptographic_holder_binding": true,
+      "multiple": false
+    }
+  ]
+}

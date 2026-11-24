@@ -1361,6 +1361,57 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertFalse(encoded.contains("credential-secret"))
         }
 
+    /**
+     * OID4VCI 1.0 Section 11: notifications are optional and the issuer cannot rely on them. A stored credential is a
+     * completed receipt whether the credential_accepted notification went through, failed, or was never possible.
+     */
+    @Test
+    fun aStoredCredentialCompletesTheReceiptWhetherOrNotTheAcceptedNotificationGoesThrough() =
+        runTest {
+            val outcomes =
+                listOf(
+                    // the issuer refuses the notification
+                    RecordingOid4vciHolderService(notificationEndpointError = "server_error") to CredentialNotificationEvent.CREDENTIAL_ACCEPTED,
+                    // the response carried no notification_id, so nothing is sent
+                    RecordingOid4vciHolderService(
+                        credentialResponse = CredentialResponse(credentials = listOf(CredentialResponseItem(JsonPrimitive("credential-secret")))),
+                    ) to null,
+                )
+            for ((holder, event) in outcomes) {
+                val adapter =
+                    Oid4vciWalletInteractionProtocolAdapter(
+                        holder = holder,
+                        issuanceExecutor =
+                            Oid4vciHolderIssuanceExecutor(
+                                holder = holder,
+                                credentialRequestProofProvider = HolderServiceOid4vciCredentialRequestProofProvider(holder),
+                                optionsProvider = StaticIssuanceOptionsProvider(),
+                                credentialReceiver = RecordingCredentialResponseReceiver(),
+                                nestedPresentationExecutor = WalletNestedPresentationExecutor.notConfigured,
+                                credentialStore = RecordingWalletCredentialStore(existingRecord = null),
+                                issuanceSessionStore = RecordingWalletIssuanceSessionStore(refreshToken = null),
+                                refreshTokenGrantProvider = Oid4vciRefreshTokenGrantProvider.unsupported,
+                                keyAttestationProvider = Oid4vciKeyAttestationProvider.unsupported,
+                                tokenEndpointProofsProvider = RecordingDeferredDpopProofsProvider(),
+                            ),
+                    )
+                val context =
+                    WalletInteractionContext(
+                        sessionId = WalletInteractionSessionId("s1"),
+                        walletUnitId = "wallet",
+                        executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                        privateSessionStore = RecordingPrivateSessionStore(),
+                    )
+                val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+                val next = adapter.handle(context, session.state, session.state.acceptOfferAction())
+
+                assertEquals(WalletInteractionStatus.Completed, next.status, "notification event $event")
+                assertNull(next.error)
+                assertEquals(event, holder.notificationEvent)
+            }
+        }
+
     @Test
     fun aCredentialTheWalletCannotStoreIsReportedToTheIssuerAsCredentialFailure() =
         runTest {
@@ -3785,6 +3836,8 @@ private class RecordingOid4vciHolderService(
     private val parEndpointDpopNonceChallenge: String? = null,
     private val deferredEndpointDpopNonceChallenge: String? = null,
     private val notificationEndpointDpopNonceChallenge: String? = null,
+    /** When set, the notification endpoint refuses every notification with this error code. */
+    private val notificationEndpointError: String? = null,
     /** OAuth error codes the token endpoint answers with, one per call, before it succeeds. */
     private val tokenEndpointErrors: MutableList<String> = mutableListOf(),
     private val credentialResponse: CredentialResponse =
@@ -4094,6 +4147,14 @@ private class RecordingOid4vciHolderService(
         notificationEvent = event
         notificationEventDescription = eventDescription
         notificationDpopProofJwtHistory += dpopProofJwt
+        if (notificationEndpointError != null) {
+            return Err(
+                IdkError(
+                    code = notificationEndpointError,
+                    message = IdkError.Message(i18nKey = notificationEndpointError, defaultMessage = "Notification refused"),
+                ),
+            ).asResult()
+        }
         if (notificationEndpointDpopNonceChallenge != null && notificationDpopProofJwtHistory.size == 1) {
             return Err(
                 IdkError(

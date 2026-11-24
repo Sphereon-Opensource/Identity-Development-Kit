@@ -401,14 +401,18 @@ data class IssuanceData(
     /** Unix timestamp in milliseconds at which the issuer sent the credential; null for a session issued before it was recorded. */
     @SerialName("issued_at")
     val issuedAt: Long? = null,
-    /** What the wallet reported after receiving the credential; null for a session issued before it was recorded. */
+    /**
+     * An optional step after the issuance succeeded: [WalletConfirmation.CONFIRMED] once the wallet reported that it
+     * stored the credential, null when no such report arrived. Its absence says nothing about the issuance.
+     */
     @SerialName("wallet_confirmation")
     val walletConfirmation: WalletConfirmation? = null,
 )
 
 /**
- * What the wallet reported after it received the credential, through the OID4VCI notification endpoint (OID4VCI 1.0
- * Section 11). A wallet that did not store the credential reports `credential_failure`, which ends the session with
+ * An optional report the wallet may send after it received a credential, through the OID4VCI notification endpoint
+ * (OID4VCI 1.0 Section 11). The issuance succeeded when the credential was delivered, whether a report follows or not.
+ * A wallet that did not store the credential reports `credential_failure`, which ends the session with
  * [CredentialOfferSessionStatus.ERROR] instead.
  */
 @OptIn(ExperimentalObjCName::class)
@@ -416,17 +420,9 @@ data class IssuanceData(
 @JsExportCompat
 @Serializable
 enum class WalletConfirmation {
-    /** The issuer gave the wallet a `notification_id` and has not received its notification yet. */
-    @SerialName("awaiting")
-    AWAITING,
-
-    /** The wallet reported `credential_accepted`. */
+    /** The wallet reported `credential_accepted`: it stored the credential. */
     @SerialName("confirmed")
     CONFIRMED,
-
-    /** The issuer did not ask the wallet for a notification, so none follows. */
-    @SerialName("not_requested")
-    NOT_REQUESTED,
 }
 
 /**

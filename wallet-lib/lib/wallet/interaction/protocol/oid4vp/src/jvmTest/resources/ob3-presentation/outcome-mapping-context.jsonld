@@ -1,0 +1,33 @@
+{
+  "@context": {
+    "@protected": true,
+    "om": "https://issuer.example/vocab/outcome-mapping/v1#",
+    "OutcomeMapping": "om:OutcomeMapping",
+    "VocabularyPin": "om:VocabularyPin",
+    "mappingMetadata": {
+      "@id": "om:mappingMetadata",
+      "@context": {
+        "@protected": true,
+        "type": "@type",
+        "relation": {
+          "@id": "om:relation",
+          "@type": "@id"
+        },
+        "vocabularyPin": {
+          "@id": "om:vocabularyPin",
+          "@context": {
+            "@protected": true,
+            "type": "@type",
+            "VocabularyPin": "om:VocabularyPin",
+            "schemeUri": {
+              "@id": "om:schemeUri",
+              "@type": "@id"
+            },
+            "vocabularyId": "om:vocabularyId",
+            "vocabularyVersion": "om:vocabularyVersion"
+          }
+        }
+      }
+    }
+  }
+}

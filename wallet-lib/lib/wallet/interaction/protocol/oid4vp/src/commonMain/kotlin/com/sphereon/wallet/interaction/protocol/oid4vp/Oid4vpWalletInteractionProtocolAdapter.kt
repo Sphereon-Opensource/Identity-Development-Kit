@@ -7,6 +7,7 @@
 package com.sphereon.wallet.interaction.protocol.oid4vp
 
 import com.sphereon.wallet.interaction.WalletInteractionCompletionTransport
+import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
 import com.sphereon.oauth2.common.model.AuthorizationErrorResponse
 import com.sphereon.oauth2.common.model.AuthorizationRequest
 import com.sphereon.openid.oid4vp.common.ResponseMode
@@ -1242,6 +1243,12 @@ class Oid4vpWalletInteractionProtocolAdapter(
             credentialClaimValuesResolver: WalletCredentialClaimValuesResolver? = null,
             authorityMatcher: Oid4vpCredentialAuthorityMatcher? = null,
             relyingPartyPolicy: WalletRelyingPartyPolicy = WalletRelyingPartyPolicy.default,
+            /**
+             * Expands the types of held W3C credentials for `type_values` matching (OpenID4VP 1.0 Appendix B.1.1).
+             * Pass the loader the wallet verifies received credentials with, so a credential that cites a context
+             * outside the bundled set is still matched; the default serves bundled contexts only.
+             */
+            w3cTypeContextLoader: LinkedDataDocumentLoader = W3cTypeValuesMatcher.bundledContextLoader(),
         ): Oid4vpWalletInteractionProtocolAdapter {
             val resolver =
                 WalletStoreOid4vpCredentialResolver(
@@ -1249,6 +1256,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     holderIdentityResolver = holderIdentityResolver,
                     holderVerificationMethodResolver = holderVerificationMethodResolver,
                     credentialClaimValuesResolver = credentialClaimValuesResolver,
+                    w3cTypeContextLoader = w3cTypeContextLoader,
                     authorityMatcher = authorityMatcher,
                 )
             return Oid4vpWalletInteractionProtocolAdapter(

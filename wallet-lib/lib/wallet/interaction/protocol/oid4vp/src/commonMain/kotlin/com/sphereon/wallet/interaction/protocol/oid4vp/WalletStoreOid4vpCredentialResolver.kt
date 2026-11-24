@@ -55,8 +55,9 @@ class WalletStoreOid4vpCredentialResolver(
     private val credentialClaimValuesResolver: WalletCredentialClaimValuesResolver? = null,
     /**
      * Resolves the `@context` documents of held W3C credentials to expand their types for `type_values` matching.
-     * Defaults to the IDK's bundled contexts only, so matching never fetches a context; a credential whose context
-     * is not available this way cannot be matched and is not offered.
+     * Pass the same loader the wallet used to verify the credential's proof when it received it, so every credential
+     * the wallet accepted can also be matched. The default serves the IDK's bundled contexts only and never fetches;
+     * with it, a credential that cites any other context cannot be matched and is not offered.
      */
     w3cTypeContextLoader: LinkedDataDocumentLoader = W3cTypeValuesMatcher.bundledContextLoader(),
     private val authorityMatcher: Oid4vpCredentialAuthorityMatcher? = null,

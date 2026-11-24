@@ -1002,7 +1002,10 @@ class HandleCredentialRequestCommandImpl(
         val response =
             CredentialResponse(
                 credentials = issued.envelopes.map { CredentialResponseItem(credential = it.credential) },
-                notificationId = issued.envelopes.firstNotNullOfOrNull { it.notificationId },
+                // The metadata always advertises the notification endpoint, and a wallet can use it only with a
+                // notification_id (OID4VCI 1.0 Section 11), so every credential response carries one. The wallet may
+                // report or not; nothing waits for it.
+                notificationId = issued.envelopes.firstNotNullOfOrNull { it.notificationId } ?: newNotificationId(),
             )
 
         // Register the exact protocol correlation before returning a response that exposes the

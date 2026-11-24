@@ -524,6 +524,28 @@ class DeferredIssuanceHolderBindingTest {
         assertTrue(ttl in 3_590L..3_600L, "one hour remains on the session, got $ttl seconds")
     }
 
+    /**
+     * OID4VCI 1.0 Section 11: the advertised notification endpoint is usable only with a notification_id from the
+     * credential response, so a response delivers one even when the format handler supplies none.
+     */
+    @Test
+    fun aCredentialResponseCarriesANotificationIdTheFormatHandlerDidNotSupply() = runTest {
+        val harness =
+            HandleCredentialRequestHarness(
+                lifecycleHook = ScriptedLifecycleHook(),
+                bound = false,
+                sessionExpiresAt = Clock.System.now().epochSeconds + 1.hours.inWholeSeconds,
+            )
+        harness.start()
+        harness.handler.answers = listOf { Ok(CredentialEnvelope(credential = JsonPrimitive("issued"), format = "dc+sd-jwt")) }
+
+        val result = harness.request("holder-a")
+
+        assertTrue(result.isOk, "the request is issued: ${result.errorOrNull()?.code}")
+        assertTrue(!result.value.notificationId.isNullOrBlank(), "the response carries a notification_id")
+        assertEquals(1, harness.notificationTtls.size, "the notification_id is registered before the response leaves")
+    }
+
     @Test
     fun aNotificationLivesUntilTheSessionExpiresOnAPoll() = runTest {
         val harness =

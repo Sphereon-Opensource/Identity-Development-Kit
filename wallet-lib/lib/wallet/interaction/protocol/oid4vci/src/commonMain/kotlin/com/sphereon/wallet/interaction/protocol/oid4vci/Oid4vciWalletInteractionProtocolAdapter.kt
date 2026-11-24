@@ -988,27 +988,21 @@ class Oid4vciWalletInteractionProtocolAdapter(
                         message = WalletDisplayMessage(titleKey = result.titleKey),
                         error = null,
                     )
-                when (val notification = issuanceExecutor.notifyCredentialAccepted(this, received)) {
-                    is Oid4vciIssuerNotificationResult.Failed ->
-                        received.next(
-                            status = WalletInteractionStatus.Failed,
-                            terminal = !notification.retryable,
-                            error =
-                                classifiedWalletInteractionError(
-                                    code = notification.code,
-                                    messageKey = notification.messageKey,
-                                    arguments = notification.arguments,
-                                ),
-                        )
-                    Oid4vciIssuerNotificationResult.NotSupported,
-                    Oid4vciIssuerNotificationResult.Sent,
-                    ->
-                        received.next(
-                            status = WalletInteractionStatus.Completed,
-                            terminal = true,
-                            message = WalletDisplayMessage(titleKey = result.titleKey),
-                        )
+                // The credential is stored. Telling the issuer (OID4VCI 1.0 Section 11) is an optional extra step: the
+                // issuer cannot rely on it, so a report that does not go through leaves the receipt complete.
+                val notification = issuanceExecutor.notifyCredentialAccepted(this, received)
+                if (notification is Oid4vciIssuerNotificationResult.Failed) {
+                    diagnostics.warn(
+                        event = "oid4vci.credential_accepted_notification.failed",
+                        sessionId = sessionId,
+                        details = mapOf("code" to notification.code, "providerErrorCode" to (notification.arguments["providerErrorCode"] ?: "")),
+                    )
                 }
+                received.next(
+                    status = WalletInteractionStatus.Completed,
+                    terminal = true,
+                    message = WalletDisplayMessage(titleKey = result.titleKey),
+                )
             }
 
             is Oid4vciIssuanceExecutionResult.Deferred -> {
