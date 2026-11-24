@@ -24,6 +24,7 @@ import com.sphereon.core.api.http.RoutedHttpAdapter
 import com.sphereon.core.api.http.describe.HttpAdapterMount
 import com.sphereon.core.api.http.describe.MediaType
 import com.sphereon.core.api.http.describe.httpRoutes
+import com.sphereon.core.api.http.error.categoryToHttpStatus
 import com.sphereon.core.api.http.response.createdResponse
 import com.sphereon.core.api.http.response.errorResponse
 import com.sphereon.core.api.http.response.jsonResponse
@@ -457,7 +458,7 @@ internal fun registrationErrorMessage(error: IdkError): String =
 
 private const val KEY_REGISTRATION_FAILED = "Key reference registration failed"
 
-internal fun keyDeleteErrorResponse(error: Throwable): GenericHttpResponse =
+internal fun keyDeleteErrorResponse(error: Throwable): GenericHttpResponse {
     if (
         error is KeyReferenceResolutionException &&
         error.code in
@@ -466,14 +467,24 @@ internal fun keyDeleteErrorResponse(error: Throwable): GenericHttpResponse =
                 KeyReferenceStoreErrorCodes.DURABLE_HISTORY_UNSUPPORTED,
             )
     ) {
-        ResponseBuilder.error(
+        return ResponseBuilder.error(
             statusCode = 409,
             code = error.code,
             message = error.message ?: "Key reference resolution conflict",
         )
-    } else {
-        errorResponse(error)
     }
+    // A refusal the store classified, for example a key that is still in use, is answered by its
+    // category with its own code and message instead of as an internal failure.
+    val category = (error as? KeyReferenceResolutionException)?.category
+    if (error is KeyReferenceResolutionException && category != null) {
+        return ResponseBuilder.error(
+            statusCode = categoryToHttpStatus(category),
+            code = error.code,
+            message = error.message ?: "Key deletion rejected",
+        )
+    }
+    return errorResponse(error)
+}
 
 internal fun keyDeleteNotFoundResponse(aliasOrKid: String): GenericHttpResponse =
     errorResponse(404, "Key not found: $aliasOrKid")

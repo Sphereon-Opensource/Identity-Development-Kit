@@ -24,7 +24,9 @@ import com.sphereon.core.api.asErrorResult
 import com.sphereon.core.api.asOkResult
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.crypto.core.ManagedKeyReference
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
@@ -319,6 +321,17 @@ class StoreKeyCommandImpl(
                 )
             log.debug("Key stored successfully")
             StoreKeyResult(storedKey).asOkResult()
+        } catch (expected: IdkErrorException) {
+            // The store refused with a classified error, such as replacing a key that is still in use.
+            // Keep its code, message and category; the exception travels along so callers that report
+            // failures by throwing can rethrow it unchanged.
+            log.warn("Store key refused: ${expected.error.code}")
+            IdkError(
+                code = expected.error.code,
+                message = expected.error.message,
+                category = expected.error.category,
+                exception = expected,
+            ).asErrorResult()
         } catch (expected: Exception) {
             log.warn("Store key failed: ${expected.message}")
             IdkError.UNKNOWN_ERROR(message = "Failed to store key: ${expected.message}").asErrorResult()
@@ -368,6 +381,9 @@ class DeleteKeyCommandImpl(
                 message = "Key deletion rejected: ${expected.message}",
                 code = expected.code,
                 exception = expected,
+                // A refusal the store classified, such as a key still in use, keeps that category so
+                // transports answer it as the refusal it is instead of an internal failure.
+                category = expected.category ?: ErrorCategory.INTERNAL,
             ).asErrorResult()
         } catch (expected: Exception) {
             log.warn("Delete key failed: ${expected.message}")

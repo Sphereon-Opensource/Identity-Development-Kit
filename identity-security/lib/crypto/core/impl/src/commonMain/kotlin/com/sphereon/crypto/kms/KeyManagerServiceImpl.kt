@@ -645,7 +645,12 @@ open class KeyManagerServiceImpl
                         certChain = certChain,
                     )
                 val result = command.execute(args)
-                return result.getOrElse { throw PKIException(it.message.defaultMessage ?: "Store key failed") }.key
+                return result.getOrElse { error ->
+                    // A classified refusal from the store is rethrown as it was raised, so an HTTP
+                    // adapter answers it by its category instead of as an internal failure.
+                    (error.exception as? com.sphereon.core.api.error.IdkErrorException)?.let { throw it }
+                    throw PKIException(error.message.defaultMessage ?: "Store key failed")
+                }.key
                     ?: throw PKIException("Store key result is null")
             }
             // Fallback to direct call

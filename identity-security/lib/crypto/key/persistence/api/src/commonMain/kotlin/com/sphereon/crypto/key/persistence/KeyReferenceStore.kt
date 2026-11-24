@@ -20,6 +20,7 @@ package com.sphereon.crypto.key.persistence
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.KeyBinding
 import com.sphereon.crypto.core.KeyBindingErrorCodes
@@ -36,10 +37,21 @@ object KeyReferenceStoreErrorCodes {
     const val EXTERNAL_KEY_REGISTRATION_CONFLICT = "KMS_EXTERNAL_KEY_REGISTRATION_CONFLICT"
 }
 
+/**
+ * A key reference could not be resolved or the operation on it was refused.
+ *
+ * [category] classifies the failure for callers that turn it into an [IdkError], for example a
+ * refusal because the key is still in use (CONFLICT) or because the store that decides it cannot be
+ * read (UNAVAILABLE). It is null when the thrower does not classify the failure; callers then keep
+ * their own classification.
+ */
 class KeyReferenceResolutionException(
     val code: String,
     message: String,
-) : Exception(message)
+    val category: ErrorCategory?,
+) : Exception(message) {
+    constructor(code: String, message: String) : this(code, message, null)
+}
 
 private fun <T> unsupportedHistoryResult(): IdkResult<T, IdkError> =
     Err(

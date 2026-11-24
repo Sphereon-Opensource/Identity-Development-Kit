@@ -841,6 +841,12 @@ actual class SoftwareKeyStoreService actual constructor(
         val ks = currentKeyStore()
         val exists = ks.containsAlias(alias)
 
+        // A trusted certificate only ever replaces another trusted certificate. A private or secret key
+        // under the alias is key material that signatures, MACs or encrypted data may still depend on,
+        // and storing a certificate would delete it, so that is refused even when overwriting is enabled.
+        check(!exists || ks.isCertificateEntry(alias)) {
+            "Cannot store a trusted certificate under alias $alias, as the alias holds a key entry"
+        }
         if (!config.overwriteAlias) {
             check(!exists) { "Cannot overwrite certificate alias $alias, as alias already exists in keystore and overwriting is not enabled" }
         }
@@ -1031,6 +1037,10 @@ actual class SoftwareKeyStoreService actual constructor(
         val ks = currentKeyStore()
 
         require(ks.containsAlias(alias)) { "Could not find certificate for alias $alias" }
+        // Only a trusted-certificate entry is deleted here. A private or secret key under the alias is
+        // left in place and reported as not deleted, as a chain delete reports an alias without a chain;
+        // key entries are removed through key deletion.
+        if (!ks.isCertificateEntry(alias)) return false
         return deleteEntry(alias)
     }
 

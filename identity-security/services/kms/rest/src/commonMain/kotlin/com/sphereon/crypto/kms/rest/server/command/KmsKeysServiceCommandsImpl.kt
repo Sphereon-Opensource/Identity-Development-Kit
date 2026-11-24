@@ -21,7 +21,9 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.crypto.core.ManagedKeyInfoType
 import com.sphereon.crypto.core.generic.KeyOperations
@@ -222,6 +224,17 @@ class ImportKeyServiceCommandImpl(
                     keyInfo = importKeyRequest.keyInfo.toSdk(),
                     certChain = importKeyRequest.certChain,
                 )
+            } catch (expected: IdkErrorException) {
+                // A classified refusal, such as replacing a key that is still in use, keeps its code,
+                // message and category.
+                return Err(
+                    IdkError(
+                        code = expected.error.code,
+                        message = expected.error.message,
+                        category = expected.error.category,
+                        exception = expected,
+                    ),
+                )
             } catch (expected: Exception) {
                 return Err(
                     IdkError.UNKNOWN_ERROR(
@@ -329,6 +342,7 @@ class DeleteKeyServiceCommandImpl(
                     code = expected.code,
                     message = expected.message ?: "Key reference resolution failed: ${input.aliasOrKid}",
                     exception = expected,
+                    category = expected.category ?: ErrorCategory.INTERNAL,
                 ),
             )
         } catch (expected: Exception) {
