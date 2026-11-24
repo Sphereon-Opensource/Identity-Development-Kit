@@ -54,6 +54,21 @@ interface WalletCredentialStore {
         }
 
     /**
+     * The record with the body of one instance only: the instance [credentialInstanceId] names, or
+     * the record's first instance when no id is given or the record holds no instance with that id
+     * (see [CredentialRecord.instanceForBody]). Every other instance is returned without its body.
+     * A caller that reads one stored copy of a credential uses this instead of [getCredential], so a
+     * store that opens each body separately opens only the one that is needed. The opened body goes
+     * through the same checks [getCredential] applies to it.
+     */
+    suspend fun getCredentialWithInstanceBody(
+        walletUnitId: String,
+        credentialRecordId: String,
+        credentialInstanceId: String?,
+    ): IdkResult<CredentialRecord?, IdkError> =
+        getCredential(walletUnitId, credentialRecordId).map { record -> record?.keepingOnlyBodyOf(credentialInstanceId) }
+
+    /**
      * Updates presentation-history metadata without requiring callers to open credential bodies.
      * The transform may be retried by stores that use optimistic concurrency and therefore must
      * be deterministic and side-effect free. Implementations without an envelope-write primitive
@@ -120,6 +135,19 @@ interface WalletCredentialStore {
         walletUnitId: String,
         credentialRecordId: String,
     ): IdkResult<Boolean, IdkError>
+}
+
+/**
+ * The instance whose body [WalletCredentialStore.getCredentialWithInstanceBody] opens: the instance
+ * [credentialInstanceId] names, or the first instance when no id is given or none has that id.
+ */
+fun CredentialRecord.instanceForBody(credentialInstanceId: String?): CredentialInstance? =
+    credentialInstanceId?.let { id -> instances.firstOrNull { it.id == id } } ?: instances.firstOrNull()
+
+/** This record with only the body of [CredentialRecord.instanceForBody] kept; the other instances lose theirs. */
+fun CredentialRecord.keepingOnlyBodyOf(credentialInstanceId: String?): CredentialRecord {
+    val selectedId = instanceForBody(credentialInstanceId)?.id
+    return copy(instances = instances.map { if (it.id == selectedId) it else it.withoutRaw() })
 }
 
 /**
