@@ -41,8 +41,14 @@ import com.sphereon.crypto.resolution.extern.Service
 import com.sphereon.crypto.resolution.extern.VerificationMethod
 import com.sphereon.di.session.SessionContext
 import com.sphereon.di.session.SessionScope
+import com.sphereon.core.api.Ok
+import com.sphereon.did.resolver.DidResolutionCache
 import com.sphereon.did.resolver.DidResolutionOptions
+import com.sphereon.did.resolver.DidResolutionResult
 import com.sphereon.did.resolver.DidResolverRegistry
+import com.sphereon.ktor.http.client.provider.isCounterpartyEgress
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.ContributesTo
@@ -67,6 +73,7 @@ import software.amazon.app.platform.scope.Scoped
 class DidExternalIdentifierResolutionServiceImpl(
     execution: SessionExecution,
     private val resolverRegistry: DidResolverRegistry,
+    private val resolutionCache: DidResolutionCache,
 ) : ExternalIdentifierServiceAdapter<ExternalIdentifierResult.Did>(
         supportedIdentifierMethods = listOf(IdentifierMethodDefaults.DID),
         execution = execution,
@@ -110,9 +117,9 @@ class DidExternalIdentifierResolutionServiceImpl(
         // (did:jwk would otherwise publish a malformed `#0#0` method).
         val documentDid = did.substringBefore('#')
         val resolutionResult =
-            resolver
-                .resolve(documentDid, DidResolutionOptions())
-                .getOrElse { return Err(it) }
+            resolveRemembering(documentDid, parsedDid.method, resolutionCache) {
+                resolver.resolve(documentDid, DidResolutionOptions())
+            }.getOrElse { return Err(it) }
 
         // Convert DID document to crypto resolution types
         val didDocument = resolutionResult.didDocument?.let { convertDidDocument(it) }
@@ -376,7 +383,38 @@ class DidExternalIdentifierResolutionServiceImpl(
 
     companion object {
         const val COMMAND_ID = "did.resolution.external"
+
+        /** DID methods whose documents are fetched over the network. */
+        internal val NETWORK_RESOLVED_METHODS: Set<String> = setOf("web", "webvh")
+
+        /** How long a fetched DID document is reused; short, because the hosted document can change. */
+        internal val NETWORK_DOCUMENT_TTL: Duration = 60.seconds
     }
+}
+
+/**
+ * Resolves [documentDid] through [resolve], reusing a document fetched over the network (did:web,
+ * did:webvh) for [DidExternalIdentifierResolutionServiceImpl.NETWORK_DOCUMENT_TTL].
+ *
+ * Only resolutions under the service's own egress rule are remembered and reused. A holder's
+ * counterparty egress refuses hosts the service may reach, so a resolution running under it neither
+ * reads nor writes the shared memory and always fetches. Failures are never remembered.
+ */
+internal suspend fun <E> resolveRemembering(
+    documentDid: String,
+    method: String,
+    cache: DidResolutionCache,
+    resolve: suspend () -> IdkResult<DidResolutionResult, E>,
+): IdkResult<DidResolutionResult, E> {
+    val rememberable = method in DidExternalIdentifierResolutionServiceImpl.NETWORK_RESOLVED_METHODS && !isCounterpartyEgress()
+    if (rememberable) {
+        runCatching { cache.get(documentDid) }.getOrNull()?.takeIf { it.didDocument != null }?.let { return Ok(it) }
+    }
+    val resolved = resolve()
+    if (rememberable && resolved.isOk && resolved.value.didDocument != null) {
+        runCatching { cache.put(documentDid, resolved.value, DidExternalIdentifierResolutionServiceImpl.NETWORK_DOCUMENT_TTL) }
+    }
+    return resolved
 }
 
 internal fun selectDidKeyInfo(
