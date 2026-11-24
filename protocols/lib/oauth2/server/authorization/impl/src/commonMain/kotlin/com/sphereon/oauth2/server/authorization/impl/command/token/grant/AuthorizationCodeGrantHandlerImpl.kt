@@ -241,6 +241,7 @@ class AuthorizationCodeGrantHandlerImpl(
                     acr = verified.codeData.acr,
                     amr = verified.codeData.amr,
                     authTime = verified.codeData.authTime,
+                    grantType = grantType,
                 )
             hook.onGrantStep(event).getOrElse { refusal ->
                 logTokenRefusal(log, "Authorization code grant refused stage=grant-lifecycle")

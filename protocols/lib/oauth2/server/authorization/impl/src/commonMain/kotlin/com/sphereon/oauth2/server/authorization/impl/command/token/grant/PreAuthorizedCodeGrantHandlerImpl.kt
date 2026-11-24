@@ -115,6 +115,7 @@ class PreAuthorizedCodeGrantHandlerImpl(
                     subject = preAuthorizedSubject(verified),
                     issuerState = verified.sessionId,
                     credentialConfigurationIds = verified.credentialConfigurationIds,
+                    grantType = grantType,
                 )
             hook.onGrantStep(event).getOrElse { refusal -> return errOf(refusal.toTokenRefusal()) }
         }

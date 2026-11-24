@@ -33,7 +33,9 @@ enum class AuthorizationGrantStep {
  * What the authorization server knows at one grant step. [issuerState] is the OID4VCI `issuer_state` the request
  * carried (for a pre-authorized code, the code's issuance session), naming the Credential Issuer's issuance session;
  * null when the request carried none. [authorizationDetails] is the request's `authorization_details` JSON as sent.
- * [userClaims] are the authenticated user's claims the code carries.
+ * [userClaims] are the authenticated user's claims the code carries. [grantType] is the `grant_type` the token endpoint
+ * processed at [AuthorizationGrantStep.ACCESS_TOKEN], set by the grant handler itself and never taken from the form of
+ * the subject or the client; null at [AuthorizationGrantStep.AUTHORIZATION_CODE], where no token request exists yet.
  */
 @Serializable
 data class AuthorizationGrantEvent(
@@ -48,6 +50,7 @@ data class AuthorizationGrantEvent(
     val acr: String? = null,
     val amr: List<String>? = null,
     val authTime: Long? = null,
+    val grantType: String? = null,
 )
 
 /**
