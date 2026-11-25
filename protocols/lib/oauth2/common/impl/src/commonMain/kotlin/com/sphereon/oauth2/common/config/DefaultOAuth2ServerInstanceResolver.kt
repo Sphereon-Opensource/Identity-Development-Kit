@@ -21,6 +21,7 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -63,8 +64,8 @@ class DefaultOAuth2ServerInstanceResolver(
         // the single, default or bare-origin server. The host is not compared: east-west calls
         // carry the platform host while naming the tenant issuer path.
         namedIssuerPath(request.path)?.let { named ->
-            val current = configProvider.getConfig()
-            val selected = current.serverPublishing(named) ?: configProvider.reloadConfig().serverPublishing(named)
+            val current = readConfig()
+            val selected = current.serverPublishing(named) ?: reloadConfig().serverPublishing(named)
             if (selected != null) return Ok(selected)
             // A server without a static issuer or template takes its identity from the request
             // (the base URL resolver), so configuration cannot tell which path it owns; leave
@@ -75,10 +76,10 @@ class DefaultOAuth2ServerInstanceResolver(
         }
 
         val requestUrl = request.requestUrl()
-        val current = configProvider.getConfig()
+        val current = readConfig()
         val all =
             if (current.matchingServerId(requestUrl) == null && current.addressesUnknownSiblingIssuer(requestUrl)) {
-                configProvider.reloadConfig()
+                reloadConfig()
             } else {
                 current
             }
@@ -112,6 +113,15 @@ class DefaultOAuth2ServerInstanceResolver(
             ),
         )
     }
+
+    /**
+     * The configuration read and the reload are reported as stages of a timed request, see
+     * [commandStage]. The reload stage is reported only when a reload happens; neither stage names
+     * the request, the issuer or the server.
+     */
+    private suspend fun readConfig(): OAuth2ServersConfig = commandStage(STAGE_CONFIG_READ) { configProvider.getConfig() }
+
+    private suspend fun reloadConfig(): OAuth2ServersConfig = commandStage(STAGE_CONFIG_RELOAD) { configProvider.reloadConfig() }
 
     /** Id of the server whose issuer (or issuer template) path is exactly [issuerPath]. */
     private fun OAuth2ServersConfig.serverPublishing(issuerPath: String): String? =
@@ -194,6 +204,8 @@ class DefaultOAuth2ServerInstanceResolver(
         }
 
     private companion object {
+        const val STAGE_CONFIG_READ = "as-instance.config-read"
+        const val STAGE_CONFIG_RELOAD = "as-instance.config-reload"
         private val REGEX_META = setOf('.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '|', '^', '$', '\\', '/')
     }
 }

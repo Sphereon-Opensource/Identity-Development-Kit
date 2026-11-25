@@ -164,7 +164,7 @@ class CommandStageTimingTest {
         }
 
     @Test
-    fun nestedCommandReportsItsLifecycleWithItsOwnCommandId() =
+    fun nestedCommandReportsOnlyItsBodyWithItsOwnCommandId() =
         runTest {
             val time = TestTimeSource()
             val scope = CommandStageTimingScope("test.stage.root", sink, time)
@@ -182,11 +182,7 @@ class CommandStageTimingTest {
 
             assertEquals(
                 listOf(
-                    "COMMAND_STAGE command=test.stage.nested stage=preflight elapsedMs=0",
-                    "COMMAND_STAGE command=test.stage.nested stage=context.alpha elapsedMs=0",
-                    "COMMAND_STAGE command=test.stage.nested stage=before.alpha elapsedMs=0",
                     "COMMAND_STAGE command=test.stage.nested stage=body elapsedMs=5",
-                    "COMMAND_STAGE command=test.stage.nested stage=after.alpha elapsedMs=0",
                     "COMMAND_STAGE stage=root-work elapsedMs=5",
                     "COMMAND_SUMMARY command=test.stage.root totalMs=5 stagesMs=5 unaccountedMs=0",
                 ),
@@ -223,6 +219,16 @@ class CommandStageTimingTest {
             assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.nested stage=body ") })
             assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=before.alpha ") })
             assertTrue(lines.none { it.startsWith("COMMAND_STAGE command=test.stage.root stage=body ") })
+            assertEquals(
+                listOf("body"),
+                lines
+                    .filter { it.startsWith("COMMAND_STAGE command=test.stage.nested ") }
+                    .map { it.substringAfter("stage=").substringBefore(' ') },
+                "a nested command reports its body and no interceptor stage",
+            )
+            assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=preflight ") })
+            assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=context.alpha ") })
+            assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=after.alpha ") })
             assertTrue(lines.last().startsWith("COMMAND_SUMMARY command=test.stage.root totalMs="))
             assertEquals(1, lines.count { it.startsWith("COMMAND_SUMMARY ") })
             lines.forEach { line -> assertTrue(LINE_FORMAT.matches(line), "unexpected line format: $line") }
@@ -256,7 +262,6 @@ class CommandStageTimingTest {
     @Test
     fun throwingInterceptorStageLogsFailedAndKeepsTheDenial() =
         runTest {
-            val scope = CommandStageTimingScope("test.stage.root", sink, TestTimeSource())
             val broken =
                 object : CommandLifecycleInterceptor {
                     override val name: String = "broken"
@@ -266,12 +271,24 @@ class CommandStageTimingTest {
                         args: Any,
                     ): InterceptorVerdict = throw IllegalStateException("interceptor failed")
                 }
-            val nested = StageTestCommand(id = "test.stage.nested", chain = chainOf(broken))
+            val root =
+                StageTestCommand(
+                    id = "test.stage.root",
+                    chain = chainOf(broken),
+                    recorder = sink,
+                    timingRoot = "test.stage.root",
+                )
 
-            val result = withContext(scope) { nested.execute(Unit) }
+            val result = root.execute(Unit)
 
             assertTrue(result.isErr)
-            assertTrue(lines.contains("COMMAND_STAGE command=test.stage.nested stage=before.broken elapsedMs=0 failed=true"))
+            assertTrue(
+                lines.any {
+                    it.startsWith("COMMAND_STAGE command=test.stage.root stage=before.broken elapsedMs=") &&
+                        it.endsWith(" failed=true")
+                },
+                "the failed interceptor stage is reported: $lines",
+            )
             assertTrue(lines.none { it.contains("stage=body ") }, "a denied command runs no body: $lines")
         }
 

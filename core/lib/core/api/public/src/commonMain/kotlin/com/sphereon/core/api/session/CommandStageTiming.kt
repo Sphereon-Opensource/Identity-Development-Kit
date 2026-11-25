@@ -27,8 +27,9 @@ import kotlin.time.TimeSource
  *
  * A command opts in through [CommandAdapter.stageTimingRoot]. For that execution it opens a
  * [CommandStageTimingScope] and carries it in the coroutine context, so every command and every
- * [commandStage] block that runs inside it reports its stages. Without a scope nothing is measured
- * and nothing is logged.
+ * [commandStage] block that runs inside it reports. The command that opened the scope reports its
+ * preflight, interceptor and extension stages; a command nested in it reports its body as one
+ * stage. Without a scope nothing is measured and nothing is logged.
  *
  * Every timed stage writes one INFO line when it ends:
  * `COMMAND_STAGE command=<commandId> stage=<name> elapsedMs=<n>`, where `command` is present for

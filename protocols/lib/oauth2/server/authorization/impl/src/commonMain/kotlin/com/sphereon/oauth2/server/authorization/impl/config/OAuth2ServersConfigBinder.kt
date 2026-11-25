@@ -41,6 +41,7 @@ import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlin.time.TimeSource
 
 /**
  * Binds OAuth2 server configuration from IDK's ConfigService.
@@ -85,7 +86,9 @@ class OAuth2ServersConfigBinder(
     override fun getConfig(): OAuth2ServersConfig {
         while (true) {
             val principalConfig = configService
+            val refreshStarted = TimeSource.Monotonic.markNow()
             val refreshedRevision = principalConfig.configContentRevision()
+            val revisionRefreshMs = refreshStarted.elapsedNow().inWholeMilliseconds
             val resolved =
                 synchronized(configCacheLock) {
                     // Invalidation can race the refresh above. Never bind or publish a config for
@@ -96,7 +99,10 @@ class OAuth2ServersConfigBinder(
                     cachedConfig
                         ?.takeIf { it.revision == refreshedRevision }
                         ?.config
-                        ?: loadConfig().let { loaded ->
+                        ?: run {
+                            val bindStarted = TimeSource.Monotonic.markNow()
+                            val loaded = loadConfig()
+                            reportBind(revisionRefreshMs, bindStarted.elapsedNow().inWholeMilliseconds, loaded.servers.size)
                             if (principalConfig.configContentRevision(refresh = false) != refreshedRevision) {
                                 null
                             } else {
@@ -106,6 +112,24 @@ class OAuth2ServersConfigBinder(
                         }
                 }
             if (resolved != null) return resolved
+        }
+    }
+
+    /**
+     * One debug line per actual bind: how long the revision refresh before it and the bind took, and
+     * how many servers were bound. Numbers only. A failed log write never fails the bind.
+     */
+    private fun reportBind(
+        revisionRefreshMs: Long,
+        bindMs: Long,
+        servers: Int,
+    ) {
+        try {
+            execution.log.debug(
+                "$SERVERS_CONFIG_TIMING_TOKEN revisionRefreshMs=$revisionRefreshMs bindMs=$bindMs servers=$servers",
+            )
+        } catch (_: Exception) {
+            // Timing is best effort.
         }
     }
 
@@ -237,6 +261,7 @@ class OAuth2ServersConfigBinder(
          * `default-server`.
          */
         const val DEFAULT_SERVER_KEY = "default-server"
+        const val SERVERS_CONFIG_TIMING_TOKEN = "OAUTH2_SERVERS_CONFIG_TIMING"
         const val NORMALIZED_DEFAULT_SERVER_KEY = "default.server"
         const val CLIENT_ID_SUFFIX = ".client.id"
         const val CLIENT_SECRET_SUFFIX = ".client.secret"

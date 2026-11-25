@@ -521,7 +521,7 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         stageScope: CommandStageTimingScope?,
         ownedStageScope: CommandStageTimingScope?,
     ): IdkResult<SuccessResult, ErrorResult> {
-        stageScope.lifecycleStage(id, "preflight", "") {
+        ownedStageScope.lifecycleStage(id, "preflight", "") {
             // Return errors instead of throwing exceptions (IdkResult-based error handling)
             if (!isEnabled) {
                 return IdkResult.err(
@@ -556,11 +556,12 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
                 }
             }
         }
-        // A command that owns the scope reports its body as the top-level stages inside it, so
-        // only a nested command times its body as one stage. Extension stages are skipped when
-        // the command has no extensions.
+        // A command that owns the scope reports its body as the top-level stages inside it and
+        // times its preflight, interceptor and extension stages. A nested command reports only
+        // its body as one stage: its interceptor stages would multiply the lines of a request by
+        // the number of commands it runs. Extension stages are skipped when the command has none.
         val bodyStageScope = if (ownedStageScope == null) stageScope else null
-        val extensionStageScope = if (enhancedExecutionExtensions.isEmpty() && executionExtensions.isEmpty()) null else stageScope
+        val extensionStageScope = if (enhancedExecutionExtensions.isEmpty() && executionExtensions.isEmpty()) null else ownedStageScope
 
         val interceptors = interceptorChain.interceptors.sortedBy { it.order }
         val context = commandExecutionContext()
@@ -576,7 +577,7 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         for (interceptor in interceptors) {
             try {
                 executionCoroutineContext +=
-                    stageScope.lifecycleStage(id, "context.", interceptor.name) {
+                    ownedStageScope.lifecycleStage(id, "context.", interceptor.name) {
                         interceptor.executionCoroutineContext(context, args)
                     }
             } catch (cancelled: CancellationException) {
@@ -696,7 +697,7 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
                     var beforeFailure: Throwable? = null
                     try {
                         verdict =
-                            stageScope.lifecycleStage(id, "before.", interceptor.name) {
+                            ownedStageScope.lifecycleStage(id, "before.", interceptor.name) {
                                 interceptor.beforeExecute(context, args)
                             }
                     } catch (failure: Throwable) {
@@ -733,7 +734,7 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
             for (interceptor in interceptors.asReversed()) {
                 var afterFailure: Throwable? = null
                 try {
-                    stageScope.lifecycleStage(id, "after.", interceptor.name) {
+                    ownedStageScope.lifecycleStage(id, "after.", interceptor.name) {
                         interceptor.afterExecute(
                             context = context,
                             args = args,

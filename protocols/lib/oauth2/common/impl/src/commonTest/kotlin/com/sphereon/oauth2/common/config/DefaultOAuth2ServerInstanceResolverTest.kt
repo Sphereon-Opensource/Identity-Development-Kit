@@ -17,9 +17,13 @@
 package com.sphereon.oauth2.common.config
 
 import com.sphereon.core.api.http.GenericHttpRequest
+import com.sphereon.core.api.session.CommandStageTimingScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DefaultOAuth2ServerInstanceResolverTest {
@@ -408,11 +412,73 @@ class DefaultOAuth2ServerInstanceResolverTest {
             )
         }
 
+    @Test
+    fun timedRequestReportsTheConfigReadAndNoReloadWhenNoneHappens() =
+        runTest {
+            val lines = mutableListOf<String>()
+            val provider = SnapshotProvider(snapshot = tenantServers("globex", "other"), backingStore = tenantServers("globex", "other"))
+            val resolver = DefaultOAuth2ServerInstanceResolver(provider)
+
+            val result =
+                withContext(CommandStageTimingScope("test.resolver.root", { line -> lines.add(line) })) {
+                    resolver.resolve(request(path = "/as/other/token", host = "globex.example.com"))
+                }
+
+            assertEquals("other", result.value)
+            assertEquals(1, lines.size, "one config read and no reload: $lines")
+            assertTrue(STAGE_LINE.matches(lines.single()), "unexpected line: ${lines.single()}")
+            assertTrue(lines.single().startsWith("COMMAND_STAGE stage=as-instance.config-read elapsedMs="))
+        }
+
+    @Test
+    fun timedRequestReportsAReloadWithoutNamingTheIssuer() =
+        runTest {
+            val lines = mutableListOf<String>()
+            val provider =
+                SnapshotProvider(
+                    snapshot = tenantServers("globex"),
+                    backingStore = tenantServers("globex", "wallet-proxy"),
+                )
+            val resolver = DefaultOAuth2ServerInstanceResolver(provider)
+
+            val result =
+                withContext(CommandStageTimingScope("test.resolver.root", { line -> lines.add(line) })) {
+                    resolver.resolve(request(path = "/as/wallet-proxy/authorize", host = "globex.example.com"))
+                }
+
+            assertEquals("wallet-proxy", result.value)
+            assertEquals(1, provider.reloads)
+            assertEquals(
+                listOf("as-instance.config-read", "as-instance.config-reload"),
+                lines.map { it.substringAfter("stage=").substringBefore(' ') },
+            )
+            lines.forEach { line ->
+                assertTrue(STAGE_LINE.matches(line), "unexpected line: $line")
+                assertTrue("wallet-proxy" !in line && "globex" !in line, "a line names the request: $line")
+            }
+        }
+
+    @Test
+    fun untimedRequestReportsNothing() =
+        runTest {
+            val provider = SnapshotProvider(snapshot = tenantServers("globex"), backingStore = tenantServers("globex", "wallet-proxy"))
+            val resolver = DefaultOAuth2ServerInstanceResolver(provider)
+
+            val result = resolver.resolve(request(path = "/as/wallet-proxy/authorize", host = "globex.example.com"))
+
+            assertEquals("wallet-proxy", result.value)
+            assertNull(currentCoroutineContext()[CommandStageTimingScope])
+        }
+
     private fun tenantServers(vararg slugs: String): OAuth2ServersConfig =
         OAuth2ServersConfig(
             defaultServer = slugs.first(),
             servers = slugs.associateWith { OAuth2ServerInstanceConfig(issuer = "https://globex.example.com/as/$it") },
         )
+
+    private companion object {
+        val STAGE_LINE = Regex("^COMMAND_STAGE stage=[a-z0-9.-]+ elapsedMs=[0-9]+$")
+    }
 
     private class SnapshotProvider(
         snapshot: OAuth2ServersConfig,
