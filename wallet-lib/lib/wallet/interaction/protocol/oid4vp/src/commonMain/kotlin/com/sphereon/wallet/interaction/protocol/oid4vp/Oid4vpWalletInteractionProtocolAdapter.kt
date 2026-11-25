@@ -313,7 +313,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                             put("client_id_scheme", it.clientIdScheme.name)
                             put("interaction_context", interactionContext)
                             put("activity_type", activityType.name)
-                            (resolved.request.requestUri ?: parsedRequest.requestUri)?.let { uri -> put("request_uri", uri) }
+                            (resolved.request.requestUri ?: parsedRequest?.requestUri)?.let { uri -> put("request_uri", uri) }
                             resolved.request.responseUri?.let { uri -> put("response_uri", uri) }
                             it.trustRoot?.let { uri -> put("trust_root", uri) }
                         },
