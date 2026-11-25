@@ -64,6 +64,7 @@ import com.sphereon.wallet.interaction.WalletInteractionStateEventSource
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSensitiveInputAuthority
 import com.sphereon.wallet.interaction.WalletInteractionSensitiveInputPurpose
+import com.sphereon.wallet.interaction.WalletInteractionStageClock
 import com.sphereon.wallet.interaction.consumeOpenableAuthorizationHandoff
 import com.sphereon.wallet.interaction.WalletClientRegistrationKey
 import com.sphereon.wallet.unit.SecureComponentUsage
@@ -129,11 +130,18 @@ class StartWalletInteractionCommandImpl(
     override suspend fun doExecute(
         args: WalletInteractionInput,
         applyDuring: (WalletInteractionInput) -> WalletInteractionInput,
-    ): IdkResult<WalletInteractionSession, IdkError> =
-        walletInteractionCommand {
-            val input = applyDuring(args)
-            client.start(input).also { session -> session.state.requireWallet(input.walletUnitId) }
+    ): IdkResult<WalletInteractionSession, IdkError> {
+        val clock = WalletInteractionStageClock(START_STAGE_COMMAND)
+        var failed = true
+        try {
+            return walletInteractionCommand {
+                val input = applyDuring(args)
+                clock.stage("start.launch") { client.start(input) }.also { session -> session.state.requireWallet(input.walletUnitId) }
+            }.also { failed = false }
+        } finally {
+            clock.finish(failed)
         }
+    }
 }
 
 @Inject
@@ -249,10 +257,27 @@ class SubmitWalletInteractionActionCommandImpl(
         args: SubmitWalletInteractionActionArgs,
         applyDuring: (SubmitWalletInteractionActionArgs) -> SubmitWalletInteractionActionArgs,
     ): IdkResult<WalletInteractionState, IdkError> {
+        // One stage line per step and one summary line for the whole action; see WalletInteractionStageLog.
+        val clock = WalletInteractionStageClock(SUBMIT_ACTION_STAGE_COMMAND)
+        var failed = true
+        try {
+            return submit(args, applyDuring, clock).also { failed = false }
+        } finally {
+            clock.finish(failed)
+        }
+    }
+
+    private suspend fun submit(
+        args: SubmitWalletInteractionActionArgs,
+        applyDuring: (SubmitWalletInteractionActionArgs) -> SubmitWalletInteractionActionArgs,
+        clock: WalletInteractionStageClock,
+    ): IdkResult<WalletInteractionState, IdkError> {
         val input = applyDuring(args)
         val current =
-            walletInteractionCommand {
-                client.load(input.sessionId).state.also { state -> state.requireWallet(input.walletUnitId) }
+            clock.stage("submit.state-load") {
+                walletInteractionCommand {
+                    client.load(input.sessionId).state.also { state -> state.requireWallet(input.walletUnitId) }
+                }
             }.getOrElse { return Err(it) }
         val highestPriority = actionAuthorities.maxOfOrNull(WalletInteractionActionAuthority::priority)
             ?: return Err(IdkError.INVALID_STATE(message = "wallet_interaction_action_authority_missing"))
@@ -260,7 +285,7 @@ class SubmitWalletInteractionActionCommandImpl(
         if (selected.size != 1) {
             return Err(IdkError.INVALID_STATE(message = "wallet_interaction_action_authority_ambiguous"))
         }
-        val permit = selected.single().authorize(input, current).getOrElse { return Err(it) }
+        val permit = clock.stage("submit.authorize") { selected.single().authorize(input, current) }.getOrElse { return Err(it) }
         if (permit is WalletInteractionActionPermit.Replay) {
             permit.state.requireWallet(input.walletUnitId)
             return Ok(permit.state)
@@ -268,14 +293,16 @@ class SubmitWalletInteractionActionCommandImpl(
         permit as WalletInteractionActionPermit.Proceed
         val executionResult =
             walletInteractionCommand {
-                client.dispatch(input.sessionId, input.action)
-                client.load(input.sessionId).state.also { value -> value.requireWallet(input.walletUnitId) }
+                clock.stage("submit.dispatch") { client.dispatch(input.sessionId, input.action) }
+                clock.stage("submit.state-reload") {
+                    client.load(input.sessionId).state.also { value -> value.requireWallet(input.walletUnitId) }
+                }
             }
         val state = executionResult.getOrElse { error ->
-            selected.single().abort(permit).getOrElse { return Err(it) }
+            clock.stage("submit.abort") { selected.single().abort(permit) }.getOrElse { return Err(it) }
             return Err(error)
         }
-        selected.single().complete(permit, state).getOrElse { return Err(it) }
+        clock.stage("submit.complete") { selected.single().complete(permit, state) }.getOrElse { return Err(it) }
         return Ok(state)
     }
 }
@@ -608,6 +635,9 @@ interface WalletInteractionCommandDescriptors {
     @StringKey(ListWalletInteractionTasksCommand.COMMAND_ID)
     fun listWalletInteractionTasks(impl: ListWalletInteractionTasksCommandImpl): ServiceCommand<*, *, *> = impl
 }
+
+private const val SUBMIT_ACTION_STAGE_COMMAND = "submit-action"
+private const val START_STAGE_COMMAND = "start"
 
 private suspend fun <T : Any> walletInteractionCommand(block: suspend () -> T): IdkResult<T, IdkError> =
     try {

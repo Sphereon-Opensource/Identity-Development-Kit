@@ -12,6 +12,7 @@ import com.sphereon.data.store.kv.KvStore
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlin.time.Duration
@@ -43,10 +44,13 @@ class KvWalletInteractionPrivateSessionStore(
         sessionId: WalletInteractionSessionId,
         data: WalletInteractionPrivateSessionData,
     ) {
-        kv.put(dataNamespace, privateSessionKey(sessionId, data.namespace), data, ttl).getOrThrow()
-        val current = privateSessionIndex(sessionId)
-        if (data.namespace !in current.namespaces) {
-            kv.put(indexNamespace, sessionId.value, current.copy(namespaces = current.namespaces + data.namespace), ttl).getOrThrow()
+        walletInteractionStage("private-store.put") {
+            kv.put(dataNamespace, privateSessionKey(sessionId, data.namespace), data, ttl).getOrThrow()
+            val current = privateSessionIndex(sessionId)
+            if (data.namespace !in current.namespaces) {
+                kv.put(indexNamespace, sessionId.value, current.copy(namespaces = current.namespaces + data.namespace), ttl).getOrThrow()
+            }
+            Unit
         }
     }
 
@@ -55,7 +59,7 @@ class KvWalletInteractionPrivateSessionStore(
         namespace: String,
     ): WalletInteractionPrivateSessionData? {
         require(namespace.isNotBlank()) { "wallet_interaction_private_session_namespace_blank" }
-        return kv.get(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow()
+        return walletInteractionStage("private-store.get") { kv.get(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow() }
     }
 
     override suspend fun remove(
@@ -73,10 +77,12 @@ class KvWalletInteractionPrivateSessionStore(
     }
 
     override suspend fun removeSession(sessionId: WalletInteractionSessionId) {
-        privateSessionIndex(sessionId)
-            .namespaces
-            .forEach { namespace -> kv.delete(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow() }
-        kv.delete(indexNamespace, sessionId.value).getOrThrow()
+        walletInteractionStage("private-store.remove-session") {
+            privateSessionIndex(sessionId)
+                .namespaces
+                .forEach { namespace -> kv.delete(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow() }
+            kv.delete(indexNamespace, sessionId.value).getOrThrow()
+        }
     }
 
     private suspend fun privateSessionIndex(sessionId: WalletInteractionSessionId): KvWalletInteractionPrivateSessionIndex =

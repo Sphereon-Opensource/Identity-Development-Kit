@@ -73,6 +73,7 @@ import com.sphereon.wallet.wsca.Wsca
 import com.sphereon.wallet.wsca.WscaClientAttestationAuthRequest
 import com.sphereon.wallet.wsca.WscaDpopProofRequest
 import com.sphereon.wallet.wsca.WscaSigningRequest
+import com.sphereon.wallet.interaction.walletInteractionStage
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.encodeToHex
 import com.sphereon.crypto.core.generic.DigestAlg
@@ -758,18 +759,20 @@ class Oid4vciHolderIssuanceExecutor(
                     retryable = true,
                 )
 
-        val offer = context.parseOfferOnce(holder, rawOffer)
+        val offer = walletInteractionStage("oid4vci.offer-parse") { context.parseOfferOnce(holder, rawOffer) }
         if (offer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_PARSE_FAILED, "wallet.interaction.error.oid4vci_offer_parse_failed", offer.error)
         }
-        val resolved = context.resolveOfferOnce(holder, rawOffer, offer.value)
+        val resolved = walletInteractionStage("oid4vci.offer-resolve") { context.resolveOfferOnce(holder, rawOffer, offer.value) }
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_OFFER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_offer_resolve_failed", resolved.error)
         }
 
         val initialOptions =
             try {
-                restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
+                walletInteractionStage("oid4vci.issuance-options") {
+                    restoreManagedOptions(context, state, resolved.value, optionsProvider.options(context, state, resolved.value))
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
@@ -803,40 +806,56 @@ class Oid4vciHolderIssuanceExecutor(
         // The pre-authorized code is single use (OID4VCI 1.0 section 4.1.1). The holder keys exist
         // before it is redeemed, so a key failure leaves the offer unspent and genuinely retryable.
         val keyedOptions =
-            provisionHolderKeysBeforeRedemption(context, state, options).getOrElse { return holderKeysBeforeRedemptionFailure(it) }
+            walletInteractionStage("oid4vci.holder-key-provisioning") {
+                provisionHolderKeysBeforeRedemption(context, state, options)
+            }.getOrElse { return holderKeysBeforeRedemptionFailure(it) }
 
-        val authorizationServer = holder.selectAuthorizationServer(resolved.value.issuerMetadata, preAuthorizedGrant.authorizationServer)
+        val authorizationServer =
+            walletInteractionStage("oid4vci.authorization-server-metadata") {
+                holder.selectAuthorizationServer(resolved.value.issuerMetadata, preAuthorizedGrant.authorizationServer)
+            }
         if (authorizationServer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_SERVER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_authorization_server_resolve_failed", authorizationServer.error)
         }
-        val authoritativeOptions = afterDiscovery(context, state, resolved.value, options, authorizationServer.value).getOrElse {
-            return failed(WalletInteractionFailureCodes.OID4VCI_OPTIONS_UNAVAILABLE, "wallet.interaction.error.oid4vci_options_unavailable", it)
-        }
-        val challengedOptions = authoritativeOptions.withAttestationChallenge(authorizationServer.value).getOrElse {
-            return failed(WalletInteractionFailureCodes.OID4VCI_ATTESTATION_CHALLENGE_FAILED, "wallet.interaction.error.oid4vci_attestation_challenge_failed", it)
-        }
+        val authoritativeOptions =
+            walletInteractionStage("oid4vci.after-discovery-options") {
+                afterDiscovery(context, state, resolved.value, options, authorizationServer.value)
+            }.getOrElse {
+                return failed(WalletInteractionFailureCodes.OID4VCI_OPTIONS_UNAVAILABLE, "wallet.interaction.error.oid4vci_options_unavailable", it)
+            }
+        val challengedOptions =
+            walletInteractionStage("oid4vci.attestation-challenge") {
+                authoritativeOptions.withAttestationChallenge(authorizationServer.value)
+            }.getOrElse {
+                return failed(WalletInteractionFailureCodes.OID4VCI_ATTESTATION_CHALLENGE_FAILED, "wallet.interaction.error.oid4vci_attestation_challenge_failed", it)
+            }
         val tokenEndpoint = authorizationServer.value.tokenEndpoint
-        val tokenProofs = tokenEndpointProofs(context, state, resolved.value, challengedOptions, tokenEndpoint, authorizationServer.value.issuer).getOrElse {
-            return failed(WalletInteractionFailureCodes.OID4VCI_TOKEN_PROOFS_FAILED, "wallet.interaction.error.oid4vci_token_proofs_failed", it)
-        }
+        val tokenProofs =
+            walletInteractionStage("oid4vci.token-proofs") {
+                tokenEndpointProofs(context, state, resolved.value, challengedOptions, tokenEndpoint, authorizationServer.value.issuer)
+            }.getOrElse {
+                return failed(WalletInteractionFailureCodes.OID4VCI_TOKEN_PROOFS_FAILED, "wallet.interaction.error.oid4vci_token_proofs_failed", it)
+            }
 
         val token =
-            exchangePreAuthorizedCodeWithDpopNonceRetry(
-                context = context,
-                state = state,
-                resolvedOffer = resolved.value,
-                options = challengedOptions,
-                tokenEndpoint = tokenEndpoint,
-                authorizationServerIssuer = authorizationServer.value.issuer,
-                preAuthorizedCode = preAuthorizedGrant.preAuthorizedCode,
-                txCode = sessionState.txCode,
-                clientId = challengedOptions.clientId,
-                redirectUri = challengedOptions.redirectUri,
-                dpopProofJwt = tokenProofs.dpopProofJwt,
-                clientAttestationJwt = tokenProofs.clientAttestationJwt,
-                clientAttestationPopJwt = tokenProofs.clientAttestationPopJwt,
-                clientAuthentication = tokenProofs.clientAuthentication,
-            )
+            walletInteractionStage("oid4vci.token") {
+                exchangePreAuthorizedCodeWithDpopNonceRetry(
+                    context = context,
+                    state = state,
+                    resolvedOffer = resolved.value,
+                    options = challengedOptions,
+                    tokenEndpoint = tokenEndpoint,
+                    authorizationServerIssuer = authorizationServer.value.issuer,
+                    preAuthorizedCode = preAuthorizedGrant.preAuthorizedCode,
+                    txCode = sessionState.txCode,
+                    clientId = challengedOptions.clientId,
+                    redirectUri = challengedOptions.redirectUri,
+                    dpopProofJwt = tokenProofs.dpopProofJwt,
+                    clientAttestationJwt = tokenProofs.clientAttestationJwt,
+                    clientAttestationPopJwt = tokenProofs.clientAttestationPopJwt,
+                    clientAuthentication = tokenProofs.clientAuthentication,
+                )
+            }
         if (token.isErr) {
             if (token.error.code == OAUTH_INVALID_GRANT && !sessionState.txCode.isNullOrBlank()) {
                 return Oid4vciIssuanceExecutionResult.TxCodeRejected
@@ -972,7 +991,8 @@ class Oid4vciHolderIssuanceExecutor(
         }
         if (!pending.approved) return pending.approvalRequired(options)
 
-        val refreshedTokenResult = refreshExpiredIssuedToken(context, state, resolvedOffer, options, token)
+        val refreshedTokenResult =
+            walletInteractionStage("oid4vci.token-refresh-check") { refreshExpiredIssuedToken(context, state, resolvedOffer, options, token) }
         if (refreshedTokenResult.isErr) {
             val refreshError = refreshedTokenResult.error
             return failed(
@@ -1002,7 +1022,10 @@ class Oid4vciHolderIssuanceExecutor(
             )
         }
 
-        val createdProof = credentialRequestProofProvider.finalizeProofs(pending.prepared).getOrElse { return credentialRequestProofFailure(it) }
+        val createdProof =
+            walletInteractionStage("oid4vci.proof-sign") {
+                credentialRequestProofProvider.finalizeProofs(pending.prepared)
+            }.getOrElse { return credentialRequestProofFailure(it) }
         if (createdProof.proofs.proofValues.size != pending.prepared.proofs.size) {
             return credentialRequestProofFailure(
                 IdkError.fromString(
@@ -1018,26 +1041,31 @@ class Oid4vciHolderIssuanceExecutor(
                 pendingProofs = null,
             )
         }
-        val credentialDpopProof = credentialEndpointDpopProof(context, state, resolvedOffer, options, activeToken.accessToken).getOrElse {
-            return failed(
-                WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_DPOP_PROOF_FAILED,
-                "wallet.interaction.error.oid4vci_credential_dpop_proof_failed",
-                it,
-                retryable = dpopProofFailureRetryable,
-            )
-        }
+        val credentialDpopProof =
+            walletInteractionStage("oid4vci.credential-dpop-proof") {
+                credentialEndpointDpopProof(context, state, resolvedOffer, options, activeToken.accessToken)
+            }.getOrElse {
+                return failed(
+                    WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_DPOP_PROOF_FAILED,
+                    "wallet.interaction.error.oid4vci_credential_dpop_proof_failed",
+                    it,
+                    retryable = dpopProofFailureRetryable,
+                )
+            }
         val credential =
-            requestCredentialWithDpopNonceRetry(
-                context = context,
-                state = state,
-                resolvedOffer = resolvedOffer,
-                options = options,
-                accessToken = activeToken.accessToken,
-                dpopProofJwt = credentialDpopProof,
-                credentialConfigurationId = pending.credentialConfigurationId,
-                proofs = createdProof.proofs,
-                tokenAuthorizationDetails = activeToken.authorizationDetails,
-            )
+            walletInteractionStage("oid4vci.credential-request") {
+                requestCredentialWithDpopNonceRetry(
+                    context = context,
+                    state = state,
+                    resolvedOffer = resolvedOffer,
+                    options = options,
+                    accessToken = activeToken.accessToken,
+                    dpopProofJwt = credentialDpopProof,
+                    credentialConfigurationId = pending.credentialConfigurationId,
+                    proofs = createdProof.proofs,
+                    tokenAuthorizationDetails = activeToken.authorizationDetails,
+                )
+            }
         if (credential.isErr) {
             if (credential.error.code == OID4VCI_INVALID_NONCE) {
                 // The c_nonce expired while the holder was approving. The same holder keys sign
@@ -1047,7 +1075,9 @@ class Oid4vciHolderIssuanceExecutor(
             }
             return failed(WalletInteractionFailureCodes.OID4VCI_CREDENTIAL_REQUEST_FAILED, "wallet.interaction.error.oid4vci_credential_request_failed", credential.error)
         }
-        return handleCredentialResponse(context, state, resolvedOffer, credential.value, options.isDpopBound(), notificationOptions = options)
+        return walletInteractionStage("oid4vci.credential-response") {
+            handleCredentialResponse(context, state, resolvedOffer, credential.value, options.isDpopBound(), notificationOptions = options)
+        }
     }
 
     /**
@@ -1131,21 +1161,23 @@ class Oid4vciHolderIssuanceExecutor(
         clientId: String?,
         token: Oid4vciPrivateSessionState.TokenLeg,
     ): Oid4vciIssuanceExecutionResult {
-        val cNonce = resolveProofNonce(resolvedOffer, token.cNonce)
+        val cNonce = walletInteractionStage("oid4vci.nonce") { resolveProofNonce(resolvedOffer, token.cNonce) }
         if (cNonce.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_NONCE_REQUEST_FAILED, "wallet.interaction.error.oid4vci_nonce_request_failed", cNonce.error)
         }
         val credentialConfigurationId = selectCredentialConfigurationId(options, state, resolvedOffer)
         val proofSelection =
-            prepareCredentialRequestProofs(
-                context,
-                state,
-                resolvedOffer,
-                credentialConfigurationId,
-                cNonce.value,
-                options,
-                proofIssuer(clientId, token),
-            )
+            walletInteractionStage("oid4vci.proof-prepare") {
+                prepareCredentialRequestProofs(
+                    context,
+                    state,
+                    resolvedOffer,
+                    credentialConfigurationId,
+                    cNonce.value,
+                    options,
+                    proofIssuer(clientId, token),
+                )
+            }
                 .getOrElse { return credentialRequestProofFailure(it) }
         val pending =
             Oid4vciPrivateSessionState.PendingProofsLeg(
@@ -3009,13 +3041,15 @@ class Oid4vciHolderIssuanceExecutor(
         }
         val previews =
             try {
-                credentialReceiver.receiveCredentialResponse(
-                    context,
-                    state,
-                    resolvedOffer,
-                    credentialResponse,
-                    credentialResponseText = received.plaintextBody,
-                )
+                walletInteractionStage("oid4vci.credential-receive") {
+                    credentialReceiver.receiveCredentialResponse(
+                        context,
+                        state,
+                        resolvedOffer,
+                        credentialResponse,
+                        credentialResponseText = received.plaintextBody,
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
@@ -3037,13 +3071,15 @@ class Oid4vciHolderIssuanceExecutor(
             // The credential is stored, which is the success. The issuer cannot rely on the notification, so the
             // step returns without waiting for it and its outcome never changes the receipt.
             val notification =
-                dispatchIssuerNotification(
-                    context = context,
-                    state = state,
-                    event = CredentialNotificationEvent.CREDENTIAL_ACCEPTED,
-                    resolvedOffer = resolvedOffer,
-                    options = notificationOptions,
-                )
+                walletInteractionStage("oid4vci.notification-dispatch") {
+                    dispatchIssuerNotification(
+                        context = context,
+                        state = state,
+                        event = CredentialNotificationEvent.CREDENTIAL_ACCEPTED,
+                        resolvedOffer = resolvedOffer,
+                        options = notificationOptions,
+                    )
+                }
             logNotificationNotDispatched(context, CredentialNotificationEvent.CREDENTIAL_ACCEPTED, notification)
         }
         return Oid4vciIssuanceExecutionResult.Received(credentialPreview = previews)

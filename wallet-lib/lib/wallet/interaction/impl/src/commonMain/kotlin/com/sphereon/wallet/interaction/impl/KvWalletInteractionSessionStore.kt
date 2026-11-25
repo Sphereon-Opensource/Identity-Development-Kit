@@ -16,6 +16,7 @@ import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStateEvent
 import com.sphereon.wallet.interaction.WalletInteractionTaskProjection
 import com.sphereon.wallet.interaction.taskProjection
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -76,7 +77,7 @@ class KvWalletInteractionSessionStore(
         recordTask(session.state)
         if (session.state.endsInteraction() && previous?.state?.endsInteraction() != true) {
             // The writer seals at most one record per session and reports its own failures.
-            recordWriter?.interactionEnded(session.state)
+            walletInteractionStage("session-store.history-record") { recordWriter?.interactionEnded(session.state) }
         }
     }
 

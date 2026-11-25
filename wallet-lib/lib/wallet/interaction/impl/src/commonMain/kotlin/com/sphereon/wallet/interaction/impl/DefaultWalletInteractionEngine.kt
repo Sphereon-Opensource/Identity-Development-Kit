@@ -35,6 +35,7 @@ import com.sphereon.wallet.interaction.WalletProtocolMatchStrength
 import com.sphereon.wallet.interaction.WalletSecurityGate
 import com.sphereon.wallet.interaction.WalletTrustPolicy
 import com.sphereon.wallet.interaction.classifiedWalletInteractionError
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -85,19 +86,19 @@ class DefaultWalletInteractionEngine(
             ?: com.sphereon.core.api.Err(com.sphereon.core.api.error.IdkError.FORBIDDEN_ERROR(
                 message = "wallet_interaction_launch_authority_missing_or_ambiguous",
             )).getOrThrow()
-        val admitted = authority.authorize(input).getOrThrow()
+        val admitted = walletInteractionStage("engine.launch-authorize") { authority.authorize(input) }.getOrThrow()
         return startAdmitted(input.copy(processBinding = admitted))
     }
 
     private suspend fun startAdmitted(input: WalletInteractionInput): WalletInteractionSession {
         val sessionId = sessionIdGenerator.next()
-        storeLaunchInput(sessionId, input)
+        walletInteractionStage("engine.launch-input-store") { storeLaunchInput(sessionId, input) }
         val resolving = WalletInteractionState.resolving(sessionId, input)
         val record = SessionRecord(input = input, state = MutableStateFlow(resolving), adapter = null)
         sessions[sessionId] = record
-        persist(record)
+        walletInteractionStage("engine.state-persist") { persist(record) }
 
-        val matches = registry.matches(input.entryPoint)
+        val matches = walletInteractionStage("engine.adapter-match") { registry.matches(input.entryPoint) }
         val selected = registry.select(matches)
         val next =
             when (selected) {
@@ -124,12 +125,14 @@ class DefaultWalletInteractionEngine(
                 is WalletProtocolSelection.Selected -> {
                     record.adapter = selected.adapter
                     // Every network fetch a protocol adapter makes on a counterparty URL runs under the egress rule.
-                    withCounterpartyEgress { selected.adapter.start(contextFor(sessionId, input), input.entryPoint).state }
+                    walletInteractionStage("engine.adapter-start") {
+                        withCounterpartyEgress { selected.adapter.start(contextFor(sessionId, input), input.entryPoint).state }
+                    }
                 }
             }
 
-        val updated = update(record, next)
-        cleanupPrivateSessionIfTerminal(updated)
+        val updated = walletInteractionStage("engine.state-persist") { update(record, next) }
+        walletInteractionStage("engine.private-cleanup") { cleanupPrivateSessionIfTerminal(updated) }
         return WalletInteractionSession(sessionId, updated)
     }
 
@@ -166,13 +169,13 @@ class DefaultWalletInteractionEngine(
         sessionId: WalletInteractionSessionId,
         action: WalletInteractionAction,
     ) {
-        val record = requireRecord(sessionId)
+        val record = walletInteractionStage("engine.record-load") { requireRecord(sessionId) }
         if (record.state.value.terminal && action.type != WalletInteractionActionType.CANCEL) return
 
         val next =
             when (action.type) {
                 WalletInteractionActionType.CHOOSE_IMPLEMENTATION -> {
-                    chooseImplementation(sessionId, record, action)
+                    walletInteractionStage("engine.adapter-start") { chooseImplementation(sessionId, record, action) }
                 }
 
                 WalletInteractionActionType.CANCEL -> {
@@ -184,7 +187,9 @@ class DefaultWalletInteractionEngine(
                         ended
                     } else {
                         try {
-                            withCounterpartyEgress { adapter.cancel(contextFor(sessionId, record.input), current) }
+                            walletInteractionStage("engine.adapter-cancel") {
+                                withCounterpartyEgress { adapter.cancel(contextFor(sessionId, record.input), current) }
+                            }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -206,13 +211,15 @@ class DefaultWalletInteractionEngine(
                                 ),
                         )
                     } else {
-                        withCounterpartyEgress { adapter.handle(contextFor(sessionId, record.input), record.state.value, action) }
+                        walletInteractionStage("engine.adapter-handle") {
+                            withCounterpartyEgress { adapter.handle(contextFor(sessionId, record.input), record.state.value, action) }
+                        }
                     }
                 }
             }
 
-        val updated = update(record, next)
-        cleanupPrivateSessionIfTerminal(updated)
+        val updated = walletInteractionStage("engine.state-persist") { update(record, next) }
+        walletInteractionStage("engine.private-cleanup") { cleanupPrivateSessionIfTerminal(updated) }
     }
 
     override suspend fun cancel(sessionId: WalletInteractionSessionId) {

@@ -69,6 +69,7 @@ import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.admitForIssuer
 import com.sphereon.wallet.interaction.WalletProtocol
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -140,21 +141,23 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             }
             stage = "holder-verification-method"
             val holderVerificationMethods =
-                if (credentialFormat.isVcdm) {
-                    val resolver = holderVerificationMethodResolver
-                        ?: run {
-                            reason = "holder_resolver_missing"
-                            error("OID4VCI VCDM storage requires an explicit holder signing-identifier association")
-                        }
-                    holderKeyAliases.map { alias ->
-                        resolver.resolve(context.walletUnitId, KeyRef(alias = alias))
+                walletInteractionStage("oid4vci.receive.holder-verification-method") {
+                    if (credentialFormat.isVcdm) {
+                        val resolver = holderVerificationMethodResolver
                             ?: run {
-                                reason = "holder_association_missing"
-                                error("OID4VCI VCDM storage has no holder signing-identifier association for key '$alias'")
+                                reason = "holder_resolver_missing"
+                                error("OID4VCI VCDM storage requires an explicit holder signing-identifier association")
                             }
+                        holderKeyAliases.map { alias ->
+                            resolver.resolve(context.walletUnitId, KeyRef(alias = alias))
+                                ?: run {
+                                    reason = "holder_association_missing"
+                                    error("OID4VCI VCDM storage has no holder signing-identifier association for key '$alias'")
+                                }
+                        }
+                    } else {
+                        emptyList()
                     }
-                } else {
-                    emptyList()
                 }
             stage = "credential-type-metadata"
             val issuerRef = resolvedOffer.offer.credentialIssuer.toIssuerRef()
@@ -170,16 +173,18 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             val refreshTargetCredentialRecordId = sessionState.refreshTargetCredentialRecordId?.takeIf { it.isNotBlank() }
             stage = "existing-credential-read"
             val existingRecord =
-                if (refreshTargetCredentialRecordId != null) {
-                    val getResult = credentialStore.getCredentialEnvelope(context.walletUnitId, refreshTargetCredentialRecordId)
-                    if (getResult.isErr) {
-                        providerError = getResult.error
-                        error("Failed to load OID4VCI refresh target credential record '$refreshTargetCredentialRecordId': ${getResult.error.message.defaultMessage}")
+                walletInteractionStage("oid4vci.receive.existing-credential-read") {
+                    if (refreshTargetCredentialRecordId != null) {
+                        val getResult = credentialStore.getCredentialEnvelope(context.walletUnitId, refreshTargetCredentialRecordId)
+                        if (getResult.isErr) {
+                            providerError = getResult.error
+                            error("Failed to load OID4VCI refresh target credential record '$refreshTargetCredentialRecordId': ${getResult.error.message.defaultMessage}")
+                        }
+                        getResult.value
+                            ?: error("OID4VCI refresh target credential record '$refreshTargetCredentialRecordId' was not found")
+                    } else {
+                        existingRecord(context.walletUnitId, issuerRef, credentialConfigurationId)
                     }
-                    getResult.value
-                        ?: error("OID4VCI refresh target credential record '$refreshTargetCredentialRecordId' was not found")
-                } else {
-                    existingRecord(context.walletUnitId, issuerRef, credentialConfigurationId)
                 }
             stage = "refresh-target-validation"
             val refreshTargetCredentialInstanceIds =
@@ -303,23 +308,27 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                 if (claimedDidIssuer == null || boundByOfferAuthentication) {
                     state.issuerAuthentication
                 } else {
-                    context.issuerAuthenticationResolver
-                        .resolve(
-                            WalletIssuerAuthenticationRequest(
-                                counterparty = WalletCounterpartySummary(role = WalletCounterpartyRole.ISSUER, identifier = claimedDidIssuer),
-                                protocol = WalletProtocol.OID4VCI,
-                                federationEntity = acceptance.claimedFederationEntity(credentialFormat, newInstances),
-                            ),
-                        )?.admitForIssuer(claimedDidIssuer)
+                    walletInteractionStage("oid4vci.receive.issuer-authentication") {
+                        context.issuerAuthenticationResolver
+                            .resolve(
+                                WalletIssuerAuthenticationRequest(
+                                    counterparty = WalletCounterpartySummary(role = WalletCounterpartyRole.ISSUER, identifier = claimedDidIssuer),
+                                    protocol = WalletProtocol.OID4VCI,
+                                    federationEntity = acceptance.claimedFederationEntity(credentialFormat, newInstances),
+                                ),
+                            )?.admitForIssuer(claimedDidIssuer)
+                    }
                 }
             val verifyResult =
-                acceptance.verify(
-                    credentialConfigurationId = credentialConfigurationId,
-                    credentialFormat = credentialFormat,
-                    instances = newInstances,
-                    issuerAuthentication = issuerAuthentication,
-                    expectedIssuer = claimedDidIssuer?.takeUnless { boundByOfferAuthentication } ?: resolvedOffer.offer.credentialIssuer,
-                )
+                walletInteractionStage("oid4vci.receive.credential-verification") {
+                    acceptance.verify(
+                        credentialConfigurationId = credentialConfigurationId,
+                        credentialFormat = credentialFormat,
+                        instances = newInstances,
+                        issuerAuthentication = issuerAuthentication,
+                        expectedIssuer = claimedDidIssuer?.takeUnless { boundByOfferAuthentication } ?: resolvedOffer.offer.credentialIssuer,
+                    )
+                }
             if (verifyResult.isErr) {
                 providerError = verifyResult.error
                 error(verifyResult.error.message.defaultMessage)
@@ -335,41 +344,43 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     else -> CredentialSecuringMechanism.ENVELOPING_JWT
                 }
             val profilesByInstance: Map<String, RecognisedCredentialProfile?> =
-                newInstances.associate { instance ->
-                    val document = acceptance.profileDocument(credentialFormat, instance.requireRaw())
-                    val authenticatedProofs =
-                        verifyResult.value.verifiedLdpVcDataIntegrity
-                            .singleOrNull { it.instanceId == instance.id }
-                            ?.authenticatedProofs
-                            ?.map { proof ->
-                                AuthenticatedCredentialProof(
-                                    verificationMethod = proof.verificationMethod,
-                                    authenticatedController = proof.authenticatedController,
-                                    proofPurpose = proof.proofPurpose.value,
-                                )
-                            }
-                            .orEmpty()
-                    val recognition =
-                        document?.let { profileRecogniser.recognise(it, securing, authenticatedProofs) }
-                            ?: CredentialProfileRecognition.NotApplicable
-                    instance.id to
-                        when (recognition) {
-                            CredentialProfileRecognition.NotApplicable -> null
-                            is CredentialProfileRecognition.Recognised -> recognition.profile
-                            is CredentialProfileRecognition.Rejected -> {
-                                profileRule = recognition.rule
-                                val rejection =
-                                    IssuedCredentialVerificationError(
-                                        reason = IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_REJECTED,
-                                        credentialConfigurationId = credentialConfigurationId,
-                                        description =
-                                            "credential claims profile ${recognition.profileId} ${recognition.profileVersion} " +
-                                                "but rule ${recognition.rule} failed: ${recognition.reason}",
+                walletInteractionStage("oid4vci.receive.profile-recognition") {
+                    newInstances.associate { instance ->
+                        val document = acceptance.profileDocument(credentialFormat, instance.requireRaw())
+                        val authenticatedProofs =
+                            verifyResult.value.verifiedLdpVcDataIntegrity
+                                .singleOrNull { it.instanceId == instance.id }
+                                ?.authenticatedProofs
+                                ?.map { proof ->
+                                    AuthenticatedCredentialProof(
+                                        verificationMethod = proof.verificationMethod,
+                                        authenticatedController = proof.authenticatedController,
+                                        proofPurpose = proof.proofPurpose.value,
                                     )
-                                providerError = rejection
-                                error(rejection.message.defaultMessage)
+                                }
+                                .orEmpty()
+                        val recognition =
+                            document?.let { profileRecogniser.recognise(it, securing, authenticatedProofs) }
+                                ?: CredentialProfileRecognition.NotApplicable
+                        instance.id to
+                            when (recognition) {
+                                CredentialProfileRecognition.NotApplicable -> null
+                                is CredentialProfileRecognition.Recognised -> recognition.profile
+                                is CredentialProfileRecognition.Rejected -> {
+                                    profileRule = recognition.rule
+                                    val rejection =
+                                        IssuedCredentialVerificationError(
+                                            reason = IssuedCredentialVerificationReason.CREDENTIAL_PROFILE_REJECTED,
+                                            credentialConfigurationId = credentialConfigurationId,
+                                            description =
+                                                "credential claims profile ${recognition.profileId} ${recognition.profileVersion} " +
+                                                    "but rule ${recognition.rule} failed: ${recognition.reason}",
+                                        )
+                                    providerError = rejection
+                                    error(rejection.message.defaultMessage)
+                                }
                             }
-                        }
+                    }
                 }
 
             // RECONCILE: derive ACTUAL type refs from each issued payload; expected (issuer-metadata)
@@ -402,7 +413,10 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                         ),
                 )
             }
-            val actualTypeRefsResult = acceptance.actualTypeRefs(credentialConfigurationId, credentialFormat, acceptedInstances)
+            val actualTypeRefsResult =
+                walletInteractionStage("oid4vci.receive.type-reconciliation") {
+                    acceptance.actualTypeRefs(credentialConfigurationId, credentialFormat, acceptedInstances)
+                }
             if (actualTypeRefsResult.isErr) {
                 providerError = actualTypeRefsResult.error
                 error(actualTypeRefsResult.error.message.defaultMessage)
@@ -414,7 +428,10 @@ class WalletStoreOid4vciCredentialResponseReceiver(
             stage = "refresh-token-store"
             val rotatedRefreshTokenRef =
                 refreshToken?.let { token ->
-                    val storedToken = issuanceSessionStore.storeRefreshToken(context.walletUnitId, credentialRecordId, token)
+                    val storedToken =
+                        walletInteractionStage("oid4vci.receive.refresh-token-store") {
+                            issuanceSessionStore.storeRefreshToken(context.walletUnitId, credentialRecordId, token)
+                        }
                     if (storedToken.isErr) {
                         providerError = storedToken.error
                         error("Failed to persist OID4VCI refresh token: ${storedToken.error.message.defaultMessage}")
@@ -492,7 +509,10 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     // SUBJECTS: populate credential subjects from the first issued instance once, when
                     // the record is newly created; existing records are not re-populated on append.
                     stage = "credential-subject-resolution"
-                    val subjectsResult = acceptance.resolveSubjects(credentialFormat, acceptedInstances.first().requireRaw())
+                    val subjectsResult =
+                        walletInteractionStage("oid4vci.receive.subject-resolution") {
+                            acceptance.resolveSubjects(credentialFormat, acceptedInstances.first().requireRaw())
+                        }
                     if (subjectsResult.isErr) {
                         providerError = subjectsResult.error
                         error(subjectsResult.error.message.defaultMessage)
@@ -522,7 +542,7 @@ class WalletStoreOid4vciCredentialResponseReceiver(
                     )
                 }
             stage = "credential-store"
-            val stored = credentialStore.putCredential(context.walletUnitId, updatedRecord)
+            val stored = walletInteractionStage("oid4vci.receive.credential-store") { credentialStore.putCredential(context.walletUnitId, updatedRecord) }
             if (stored.isErr) {
                 providerError = stored.error
                 val cause = stored.error.exception

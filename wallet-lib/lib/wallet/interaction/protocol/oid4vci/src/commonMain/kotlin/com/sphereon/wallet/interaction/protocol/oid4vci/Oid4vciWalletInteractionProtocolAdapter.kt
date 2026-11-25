@@ -59,6 +59,7 @@ import com.sphereon.wallet.interaction.admitForIssuer
 import com.sphereon.crypto.core.jose.generateJwkThumbprint
 import com.sphereon.wallet.interaction.WalletTxCodeSpec
 import com.sphereon.wallet.interaction.classifiedWalletInteractionError
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -141,10 +142,12 @@ class Oid4vciWalletInteractionProtocolAdapter(
                     ?.toString()
         context.updateOid4vciState { it.copy(entryPointRaw = rawOffer) }
         context.storePrivate(mapOf("entry_point.fingerprint" to entryPoint.summary().fingerprint.orEmpty()))
-        val parsed = rawOffer?.let { raw -> holder?.let { context.parseOfferOnce(it, raw) } }
+        val parsed = walletInteractionStage("oid4vci.offer-parse") { rawOffer?.let { raw -> holder?.let { context.parseOfferOnce(it, raw) } } }
         val offer = parsed?.takeIf { it.isOk }?.value
         val resolved =
-            offer?.let { parsedOffer -> holder?.let { context.resolveOfferOnce(it, checkNotNull(rawOffer), parsedOffer) } }?.takeIf { it.isOk }?.value
+            walletInteractionStage("oid4vci.offer-resolve") {
+                offer?.let { parsedOffer -> holder?.let { context.resolveOfferOnce(it, checkNotNull(rawOffer), parsedOffer) } }?.takeIf { it.isOk }?.value
+            }
 
         if (parsed != null && parsed.isErr) {
             val state =
@@ -167,7 +170,10 @@ class Oid4vciWalletInteractionProtocolAdapter(
         }
 
         val unresolvedSummary = (offer ?: fallbackOffer(entryPoint)).toSummary(resolved?.issuerMetadata)
-        val encounter = context.recordCounterpartyEncounter(WalletProtocol.OID4VCI, unresolvedSummary.issuer)
+        val encounter =
+            walletInteractionStage("oid4vci.counterparty-encounter") {
+                context.recordCounterpartyEncounter(WalletProtocol.OID4VCI, unresolvedSummary.issuer)
+            }
         val summary = unresolvedSummary.copy(issuer = encounter.counterparty)
         context.storePrivate(
             mapOf(
@@ -178,15 +184,17 @@ class Oid4vciWalletInteractionProtocolAdapter(
             ),
         )
         val trust =
-            context.trustResolver
-                .resolve(
-                    WalletCounterpartyTrustRequest(
-                        counterparty = summary.issuer,
-                        protocol = WalletProtocol.OID4VCI,
-                        relyingPartyCertificates = resolved?.issuerMetadata?.relyingPartyCertificates(),
-                    ),
-                ).let { trust -> trust.copy(policyAction = context.trustPolicy.evaluate(trust).action) }
-                .copy(counterparty = summary.issuer)
+            walletInteractionStage("oid4vci.trust-resolve") {
+                context.trustResolver
+                    .resolve(
+                        WalletCounterpartyTrustRequest(
+                            counterparty = summary.issuer,
+                            protocol = WalletProtocol.OID4VCI,
+                            relyingPartyCertificates = resolved?.issuerMetadata?.relyingPartyCertificates(),
+                        ),
+                    ).let { trust -> trust.copy(policyAction = context.trustPolicy.evaluate(trust).action) }
+                    .copy(counterparty = summary.issuer)
+            }
         // Issuance checks (ETSI TS 119 472-3): an accepted issuer registration certificate must list the offered types.
         // Before the registration certificate becomes mandatory a gap only warns, unless the policy makes it a hard stop.
         // Only an issuer acting in the EUDI Wallet ecosystem is checked; any other issuer keeps its existing flow.
@@ -222,7 +230,10 @@ class Oid4vciWalletInteractionProtocolAdapter(
             return WalletInteractionSession(context.sessionId, state)
         }
         val registrationWarning = registrationOutcome == Oid4vciIssuerRegistrationOutcome.WARN
-        val issuerAuthentication = context.resolveIssuerAuthentication(summary.issuer, trust.issuerAuthentication)
+        val issuerAuthentication =
+            walletInteractionStage("oid4vci.issuer-authentication") {
+                context.resolveIssuerAuthentication(summary.issuer, trust.issuerAuthentication)
+            }
         val resolvedTrust = trust.copy(issuerAuthentication = issuerAuthentication)
         if (!encounter.organizationCreated && resolvedTrust.policyAction == WalletTrustPolicyAction.BLOCK) {
             val state =
@@ -517,7 +528,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
                 } else {
                     val grant =
                         action.sensitiveInputRef?.let { ref ->
-                            context.sensitiveInputAuthority.consumeSecurityGrant(sessionState.sessionId, ref)
+                            walletInteractionStage("oid4vci.security-grant-consume") {
+                                context.sensitiveInputAuthority.consumeSecurityGrant(sessionState.sessionId, ref)
+                            }
                         }
                     val validation =
                         grant?.validateFor(
@@ -543,7 +556,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
                                 SECURITY_OPERATION_BINDING_PRIVATE_KEY to operationBinding,
                             ),
                         )
-                        attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, grant)
+                        walletInteractionStage("oid4vci.attended-authorize") {
+                            attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, grant)
+                        }
                         context.applyIssuanceResult(
                             sessionState.copy(
                                 revision = sessionState.revision + 1,
@@ -717,20 +732,22 @@ class Oid4vciWalletInteractionProtocolAdapter(
         action: WalletInteractionAction?,
     ): WalletInteractionState {
         val result =
-            authorizeProtocolOperation(
-                WalletProtocolExecutionRequest(
-                    operationId = holderProofOperationId(sessionState),
-                    sessionId = sessionState.sessionId,
-                    sessionWalletUnitId = sessionState.walletUnitId,
-                    protocol = WalletProtocol.OID4VCI,
-                    operation = WalletSecurityOperation.PRESENT_PROOF,
-                    audience = required.audience,
-                    walletUnitId = sessionState.walletUnitId,
-                    walletAccountId = required.walletAccountId,
-                    operationBinding = required.operationBinding,
-                    operations = required.operations,
-                ),
-            )
+            walletInteractionStage("oid4vci.security-gate") {
+                authorizeProtocolOperation(
+                    WalletProtocolExecutionRequest(
+                        operationId = holderProofOperationId(sessionState),
+                        sessionId = sessionState.sessionId,
+                        sessionWalletUnitId = sessionState.walletUnitId,
+                        protocol = WalletProtocol.OID4VCI,
+                        operation = WalletSecurityOperation.PRESENT_PROOF,
+                        audience = required.audience,
+                        walletUnitId = sessionState.walletUnitId,
+                        walletAccountId = required.walletAccountId,
+                        operationBinding = required.operationBinding,
+                        operations = required.operations,
+                    ),
+                )
+            }
         return when (result) {
             is WalletSecurityGateResult.Authorized ->
                 applyProofApproval(sessionState, result.grant, required.operations, action)
@@ -783,7 +800,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
             )
         storePrivate(mapOf("security_grant_id" to grant.grantId, SECURITY_OPERATION_BINDING_PRIVATE_KEY to operationBinding))
         updateOid4vciState { it.copy(pendingProofs = it.pendingProofs?.copy(approved = true)) }
-        attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, listedGrant)
+        walletInteractionStage("oid4vci.attended-authorize") {
+            attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, listedGrant)
+        }
         return applyIssuanceResult(sessionState.copy(revision = sessionState.revision + 1, securityChallenge = null), action)
     }
 
@@ -918,25 +937,27 @@ class Oid4vciWalletInteractionProtocolAdapter(
             securityAttribute(WalletSecurityContextAttributes.OPERATION_BINDING)
                 ?: "operation:$operationId"
         val result =
-            authorizeProtocolOperation(
-                WalletProtocolExecutionRequest(
-                    operationId = operationId,
-                    sessionId = sessionState.sessionId,
-                    sessionWalletUnitId = sessionState.walletUnitId,
-                    protocol = WalletProtocol.OID4VCI,
-                    operation = WalletSecurityOperation.PRESENT_PROOF,
-                    audience = sessionState.counterparty?.identifier,
-                    keyRef = securityAttribute(WalletSecurityContextAttributes.KEY_REF),
-                    walletUnitId = securityAttribute(WalletSecurityContextAttributes.WALLET_UNIT_ID)
-                        ?: sessionState.walletUnitId,
-                    walletAccountId = securityAttribute(WalletSecurityContextAttributes.WALLET_ACCOUNT_ID),
-                    activationDecisionId = securityAttribute(WalletSecurityContextAttributes.ACTIVATION_DECISION_ID),
-                    operationType = securityAttribute(WalletSecurityContextAttributes.OPERATION_TYPE),
-                    operationBinding = operationBinding,
-                    operationHash = securityAttribute(WalletSecurityContextAttributes.OPERATION_HASH),
-                    nonce = securityAttribute(WalletSecurityContextAttributes.NONCE),
-                ),
-            )
+            walletInteractionStage("oid4vci.security-gate") {
+                authorizeProtocolOperation(
+                    WalletProtocolExecutionRequest(
+                        operationId = operationId,
+                        sessionId = sessionState.sessionId,
+                        sessionWalletUnitId = sessionState.walletUnitId,
+                        protocol = WalletProtocol.OID4VCI,
+                        operation = WalletSecurityOperation.PRESENT_PROOF,
+                        audience = sessionState.counterparty?.identifier,
+                        keyRef = securityAttribute(WalletSecurityContextAttributes.KEY_REF),
+                        walletUnitId = securityAttribute(WalletSecurityContextAttributes.WALLET_UNIT_ID)
+                            ?: sessionState.walletUnitId,
+                        walletAccountId = securityAttribute(WalletSecurityContextAttributes.WALLET_ACCOUNT_ID),
+                        activationDecisionId = securityAttribute(WalletSecurityContextAttributes.ACTIVATION_DECISION_ID),
+                        operationType = securityAttribute(WalletSecurityContextAttributes.OPERATION_TYPE),
+                        operationBinding = operationBinding,
+                        operationHash = securityAttribute(WalletSecurityContextAttributes.OPERATION_HASH),
+                        nonce = securityAttribute(WalletSecurityContextAttributes.NONCE),
+                    ),
+                )
+            }
         return when (result) {
             is WalletSecurityGateResult.Authorized -> {
                 val operationBinding = result.grant.evidence["operation_binding"].orEmpty()
@@ -946,7 +967,9 @@ class Oid4vciWalletInteractionProtocolAdapter(
                         SECURITY_OPERATION_BINDING_PRIVATE_KEY to operationBinding,
                     ),
                 )
-                attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, result.grant)
+                walletInteractionStage("oid4vci.attended-authorize") {
+                    attendedAuthorizationRegistry.authorize(sessionState.walletUnitId, operationBinding, result.grant)
+                }
                 applyIssuanceResult(sessionState.copy(revision = sessionState.revision + 1, securityChallenge = null), action)
             }
 
@@ -980,7 +1003,7 @@ class Oid4vciWalletInteractionProtocolAdapter(
         sessionState: WalletInteractionState,
         action: WalletInteractionAction? = null,
     ): WalletInteractionState =
-        when (val result = issuanceExecutor.requestCredential(this, sessionState, action)) {
+        when (val result = walletInteractionStage("oid4vci.issuance-execute") { issuanceExecutor.requestCredential(this, sessionState, action) }) {
             is Oid4vciIssuanceExecutionResult.Received -> {
                 val received =
                     sessionState.copy(

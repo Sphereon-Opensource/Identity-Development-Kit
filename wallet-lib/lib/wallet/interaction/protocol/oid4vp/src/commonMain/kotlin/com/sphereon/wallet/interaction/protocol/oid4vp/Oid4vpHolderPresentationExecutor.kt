@@ -31,6 +31,7 @@ import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.toDiagnosticDetails
+import com.sphereon.wallet.interaction.walletInteractionStage
 import kotlinx.serialization.decodeFromString
 
 interface Oid4vpSelectedCredentialResolver {
@@ -151,20 +152,24 @@ class Oid4vpHolderPresentationExecutor(
                 ?: return prepareFailed(WalletInteractionFailureCodes.OID4VP_AUTHORIZATION_REQUEST_MISSING, "wallet.interaction.error.oid4vp_authorization_request_missing", null, retryable = true)
         val request =
             cachedAuthorizationRequest(privateValues)
-                ?: holder.parseAuthorizationRequest(rawRequest, walletConfigProvider.walletConfig(context, state)).getOrElse {
+                ?: walletInteractionStage("oid4vp.request-parse") {
+                    holder.parseAuthorizationRequest(rawRequest, walletConfigProvider.walletConfig(context, state))
+                }.getOrElse {
                     return prepareFailed(WalletInteractionFailureCodes.OID4VP_REQUEST_PARSE_FAILED, "wallet.interaction.error.oid4vp_request_parse_failed", it)
                 }
-        val resolved = holder.resolveAuthorizationRequest(request).getOrElse {
+        val resolved = walletInteractionStage("oid4vp.request-resolve") { holder.resolveAuthorizationRequest(request) }.getOrElse {
             return prepareFailed(WalletInteractionFailureCodes.OID4VP_REQUEST_RESOLVE_FAILED, "wallet.interaction.error.oid4vp_request_resolve_failed", it)
         }.withRegisteredSubset(decodeRegisteredSubset(privateValues[REGISTERED_SUBSET_PRIVATE_KEY]))
         val selectedCredentials =
             try {
-                selectedCredentialResolver.resolveSelectedCredentials(
-                    context = context,
-                    state = state,
-                    resolvedRequest = resolved,
-                    selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
-                )
+                walletInteractionStage("oid4vp.selected-credentials") {
+                    selectedCredentialResolver.resolveSelectedCredentials(
+                        context = context,
+                        state = state,
+                        resolvedRequest = resolved,
+                        selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -197,31 +202,35 @@ class Oid4vpHolderPresentationExecutor(
         }
         val issuedAt = nowEpochSeconds()
         val operations =
-            sdJwtHolderBindingProvider
-                .prepareHolderBinding(
-                    Oid4vpSdJwtHolderBindingRequest(
-                        walletUnitId = context.walletUnitId,
-                        operationBinding = operationBinding(context, state),
-                        request = resolved,
-                        selectedCredentials = selectedCredentials,
-                        issuedAtEpochSeconds = issuedAt,
-                    ),
-                ).getOrElse {
-                    return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
-                }
+            walletInteractionStage("oid4vp.holder-binding-prepare") {
+                sdJwtHolderBindingProvider
+                    .prepareHolderBinding(
+                        Oid4vpSdJwtHolderBindingRequest(
+                            walletUnitId = context.walletUnitId,
+                            operationBinding = operationBinding(context, state),
+                            request = resolved,
+                            selectedCredentials = selectedCredentials,
+                            issuedAtEpochSeconds = issuedAt,
+                        ),
+                    )
+            }.getOrElse {
+                return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
+            }
         if (stagedPreparedPresentation) {
-            val prepared = if (stagedJwt) holder.prepareJwtVpResponse(resolved, jwtCredentials).getOrElse {
+            val prepared = if (stagedJwt) walletInteractionStage("oid4vp.jwt-vp-prepare") { holder.prepareJwtVpResponse(resolved, jwtCredentials) }.getOrElse {
                 return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
             } else null
             val signing = prepared?.presentations.orEmpty().map { item ->
-                preparedJwtSigningProvider!!.prepare(item.signingRequest).getOrElse {
+                walletInteractionStage("oid4vp.jwt-signing-prepare") { preparedJwtSigningProvider!!.prepare(item.signingRequest) }.getOrElse {
                     return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
                 }
             }
             val mdocSigning = if (stagedMdoc) {
-                mdocHolderSigningProvider!!.prepare(
-                    Oid4vpMdocHolderSigningRequest(context.walletUnitId, binding, resolved, boundSelection),
-                ).getOrElse {
+                walletInteractionStage("oid4vp.mdoc-signing-prepare") {
+                    mdocHolderSigningProvider!!.prepare(
+                        Oid4vpMdocHolderSigningRequest(context.walletUnitId, binding, resolved, boundSelection),
+                    )
+                }.getOrElse {
                     return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
                 }
             } else emptyList()
@@ -230,15 +239,17 @@ class Oid4vpHolderPresentationExecutor(
             }
             // The proof creation time is fixed here so the approved digest is the digest that gets signed.
             val dataIntegritySigning = if (stagedDataIntegrity) {
-                dataIntegrityHolderBindingProvider.prepareHolderBinding(
-                    Oid4vpDataIntegrityHolderBindingRequest(
-                        walletUnitId = context.walletUnitId,
-                        operationBinding = binding,
-                        request = resolved,
-                        selectedCredentials = boundSelection,
-                    ),
-                    kotlin.time.Instant.fromEpochSeconds(issuedAt).toString(),
-                ).getOrElse {
+                walletInteractionStage("oid4vp.data-integrity-prepare") {
+                    dataIntegrityHolderBindingProvider.prepareHolderBinding(
+                        Oid4vpDataIntegrityHolderBindingRequest(
+                            walletUnitId = context.walletUnitId,
+                            operationBinding = binding,
+                            request = resolved,
+                            selectedCredentials = boundSelection,
+                        ),
+                        kotlin.time.Instant.fromEpochSeconds(issuedAt).toString(),
+                    )
+                }.getOrElse {
                     return prepareFailed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
                 }
             } else emptyList()
@@ -358,7 +369,10 @@ class Oid4vpHolderPresentationExecutor(
         val request =
             cachedAuthorizationRequest(privateValues)
                 ?: run {
-                    val parsed = holder.parseAuthorizationRequest(rawRequest, walletConfigProvider.walletConfig(context, state))
+                    val parsed =
+                        walletInteractionStage("oid4vp.request-parse") {
+                            holder.parseAuthorizationRequest(rawRequest, walletConfigProvider.walletConfig(context, state))
+                        }
                     if (parsed.isErr) {
                         return failed(WalletInteractionFailureCodes.OID4VP_REQUEST_PARSE_FAILED, "wallet.interaction.error.oid4vp_request_parse_failed", parsed.error)
                     }
@@ -366,19 +380,24 @@ class Oid4vpHolderPresentationExecutor(
                 }
 
         // A DISCLOSE_REGISTERED_SUBSET decision narrowed the request to what the verifier registered.
-        val resolved = holder.resolveAuthorizationRequest(request).map { it.withRegisteredSubset(decodeRegisteredSubset(privateValues[REGISTERED_SUBSET_PRIVATE_KEY])) }
+        val resolved =
+            walletInteractionStage("oid4vp.request-resolve") {
+                holder.resolveAuthorizationRequest(request).map { it.withRegisteredSubset(decodeRegisteredSubset(privateValues[REGISTERED_SUBSET_PRIVATE_KEY])) }
+            }
         if (resolved.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VP_REQUEST_RESOLVE_FAILED, "wallet.interaction.error.oid4vp_request_resolve_failed", resolved.error)
         }
 
         val selectedCredentials =
             try {
-                selectedCredentialResolver.resolveSelectedCredentials(
-                    context = context,
-                    state = state,
-                    resolvedRequest = resolved.value,
-                    selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
-                )
+                walletInteractionStage("oid4vp.selected-credentials") {
+                    selectedCredentialResolver.resolveSelectedCredentials(
+                        context = context,
+                        state = state,
+                        resolvedRequest = resolved.value,
+                        selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -425,10 +444,12 @@ class Oid4vpHolderPresentationExecutor(
             putPrivate(context, mapOf(JWT_SIGNING_STARTED to "true"))
         }
         val mdocValidation = if (preparedPresentation?.mdocSigning?.isNotEmpty() == true) {
-            mdocHolderSigningProvider?.validate(
-                Oid4vpMdocHolderSigningRequest(context.walletUnitId, operationBinding, resolved.value, selectedCredentialsWithBinding),
-                preparedPresentation.mdocSigning,
-            )?.getOrElse {
+            walletInteractionStage("oid4vp.mdoc-signing-validate") {
+                mdocHolderSigningProvider?.validate(
+                    Oid4vpMdocHolderSigningRequest(context.walletUnitId, operationBinding, resolved.value, selectedCredentialsWithBinding),
+                    preparedPresentation.mdocSigning,
+                )
+            }?.getOrElse {
                 return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
             } ?: return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", retryable = false)
         } else null
@@ -449,64 +470,76 @@ class Oid4vpHolderPresentationExecutor(
             )
         val preparedDataIntegrity = preparedPresentation?.dataIntegritySigning.orEmpty()
         val dataIntegrityBinding =
-            (
+            walletInteractionStage("oid4vp.data-integrity-binding") {
                 if (preparedDataIntegrity.isNotEmpty()) {
                     dataIntegrityHolderBindingProvider.finalizeHolderBinding(dataIntegrityRequest, preparedDataIntegrity)
                 } else {
                     dataIntegrityHolderBindingProvider.applyHolderBinding(dataIntegrityRequest)
                 }
-            ).getOrElse {
+            }.getOrElse {
                 return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
             }
         val boundCredentials =
-            sdJwtHolderBindingProvider
-                .applyHolderBinding(
-                    Oid4vpSdJwtHolderBindingRequest(
-                        walletUnitId = context.walletUnitId,
-                        operationBinding = operationBinding,
-                        request = resolved.value,
-                        selectedCredentials = dataIntegrityBinding.selectedCredentials,
-                        issuedAtEpochSeconds = privateValues[KEY_BINDING_ISSUED_AT_PRIVATE_KEY]?.toLongOrNull(),
-                    ),
-                ).getOrElse {
-                    return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
-                }
+            walletInteractionStage("oid4vp.holder-binding") {
+                sdJwtHolderBindingProvider
+                    .applyHolderBinding(
+                        Oid4vpSdJwtHolderBindingRequest(
+                            walletUnitId = context.walletUnitId,
+                            operationBinding = operationBinding,
+                            request = resolved.value,
+                            selectedCredentials = dataIntegrityBinding.selectedCredentials,
+                            issuedAtEpochSeconds = privateValues[KEY_BINDING_ISSUED_AT_PRIVATE_KEY]?.toLongOrNull(),
+                        ),
+                    )
+            }.getOrElse {
+                return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
+            }
 
-        if (preparedPresentation == null) holder.createAuthorizationResponse(
-            resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations,
-        ) else {
+        if (preparedPresentation == null) walletInteractionStage("oid4vp.response-build") {
+            holder.createAuthorizationResponse(
+                resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations,
+            )
+        } else {
             val jwtSignatures = preparedPresentation.signing.map { snapshot ->
-                preparedJwtSigningProvider!!.finalize(snapshot).getOrElse {
+                walletInteractionStage("oid4vp.jwt-sign") { preparedJwtSigningProvider!!.finalize(snapshot) }.getOrElse {
                     return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
                 }
             }
             val mdocSignatures = if (preparedPresentation.mdocSigning.isNotEmpty()) {
-                mdocHolderSigningProvider?.finalize(
-                    Oid4vpMdocHolderSigningRequest(context.walletUnitId, operationBinding, resolved.value, selectedCredentialsWithBinding),
-                    preparedPresentation.mdocSigning,
-                    checkNotNull(mdocValidation),
-                )?.getOrElse {
+                walletInteractionStage("oid4vp.mdoc-sign") {
+                    mdocHolderSigningProvider?.finalize(
+                        Oid4vpMdocHolderSigningRequest(context.walletUnitId, operationBinding, resolved.value, selectedCredentialsWithBinding),
+                        preparedPresentation.mdocSigning,
+                        checkNotNull(mdocValidation),
+                    )
+                }?.getOrElse {
                     return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", it)
                 } ?: return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", retryable = false)
             } else emptyList()
             if (preparedPresentation.mdocSigning.isEmpty() && preparedPresentation.prepared == null && preparedDataIntegrity.isNotEmpty()) {
-                holder.createAuthorizationResponse(resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations)
+                walletInteractionStage("oid4vp.response-build") {
+                    holder.createAuthorizationResponse(resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations)
+                }
             } else if (preparedPresentation.mdocSigning.isEmpty()) {
                 val preparedJwtVp = preparedPresentation.prepared
                     ?: return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED, "wallet.interaction.error.oid4vp_response_creation_failed", retryable = false)
-                holder.createAuthorizationResponseWithPreparedJwtVp(
-                    resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations, preparedJwtVp, jwtSignatures,
-                )
+                walletInteractionStage("oid4vp.response-build") {
+                    holder.createAuthorizationResponseWithPreparedJwtVp(
+                        resolved.value, boundCredentials, dataIntegrityBinding.preparedPresentations, preparedJwtVp, jwtSignatures,
+                    )
+                }
             } else {
-                holder.createAuthorizationResponseWithPreparedSignatures(
-                    request = resolved.value,
-                    selectedCredentials = boundCredentials,
-                    preparedPresentations = dataIntegrityBinding.preparedPresentations,
-                    preparedJwtVp = preparedPresentation.prepared,
-                    jwtSignatures = jwtSignatures,
-                    preparedMdocSignings = preparedPresentation.mdocSigning.map { it.signing },
-                    mdocSignatures = mdocSignatures,
-                )
+                walletInteractionStage("oid4vp.response-build") {
+                    holder.createAuthorizationResponseWithPreparedSignatures(
+                        request = resolved.value,
+                        selectedCredentials = boundCredentials,
+                        preparedPresentations = dataIntegrityBinding.preparedPresentations,
+                        preparedJwtVp = preparedPresentation.prepared,
+                        jwtSignatures = jwtSignatures,
+                        preparedMdocSignings = preparedPresentation.mdocSigning.map { it.signing },
+                        mdocSignatures = mdocSignatures,
+                    )
+                }
             }
         }
         }
@@ -528,23 +561,25 @@ class Oid4vpHolderPresentationExecutor(
             } else {
                 null
             }
-        val jarmOptions = jarmOptionsProvider.jarmOptions(context, state, resolved.value)
+        val jarmOptions = walletInteractionStage("oid4vp.jarm-options") { jarmOptionsProvider.jarmOptions(context, state, resolved.value) }
         val submission =
-            if (preparedJweRecipientBinding != null) {
-                holder.submitAuthorizationResponse(
-                    resolvedRequest = resolved.value,
-                    response = response.value,
-                    responseMode = responseMode,
-                    jarmOptions = jarmOptions,
-                    preparedOid4vpJweRecipientBinding = preparedJweRecipientBinding,
-                )
-            } else {
-                holder.submitAuthorizationResponse(
-                    resolvedRequest = resolved.value,
-                    response = response.value,
-                    responseMode = responseMode,
-                    jarmOptions = jarmOptions,
-                )
+            walletInteractionStage("oid4vp.response-submit") {
+                if (preparedJweRecipientBinding != null) {
+                    holder.submitAuthorizationResponse(
+                        resolvedRequest = resolved.value,
+                        response = response.value,
+                        responseMode = responseMode,
+                        jarmOptions = jarmOptions,
+                        preparedOid4vpJweRecipientBinding = preparedJweRecipientBinding,
+                    )
+                } else {
+                    holder.submitAuthorizationResponse(
+                        resolvedRequest = resolved.value,
+                        response = response.value,
+                        responseMode = responseMode,
+                        jarmOptions = jarmOptions,
+                    )
+                }
             }
         if (submission.isErr) {
             // A response that left the wallet but got no answer in time may have reached the verifier: it is not "not shared".
@@ -560,13 +595,15 @@ class Oid4vpHolderPresentationExecutor(
 
         suspend fun recordPresentationSubmitted(): Oid4vpPresentationExecutionResult.Failed? =
             try {
-                selectedCredentialResolver.recordPresentationSubmitted(
-                    context = context,
-                    state = state,
-                    resolvedRequest = resolved.value,
-                    selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
-                    selectedCredentials = selectedCredentials,
-                )
+                walletInteractionStage("oid4vp.history-record") {
+                    selectedCredentialResolver.recordPresentationSubmitted(
+                        context = context,
+                        state = state,
+                        resolvedRequest = resolved.value,
+                        selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
+                        selectedCredentials = selectedCredentials,
+                    )
+                }
                 null
             } catch (cancelled: CancellationException) {
                 throw cancelled
