@@ -25,6 +25,7 @@ import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
 import com.sphereon.core.api.http.command.HttpEndpointCommandAdapter
 import com.sphereon.core.api.http.command.HttpEndpointCommand
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.server.authorization.audit.OAuth2AuditEmitter
@@ -86,18 +87,17 @@ class TokenHttpEndpointCommandImpl(
     ): IdkResult<GenericHttpResponse, IdkError> {
         val request = applyDuring(args)
         val requestBody =
-            parseFormBody(request.body)
+            commandStage(STAGE_PARSE_FORM) { parseFormBody(request.body) }
                 ?: return Ok(oauth2ErrorResponse(400, "invalid_request", "Missing or invalid request body", json))
 
-        val baseUrlOverride = baseUrlResolver.resolveBaseUrl(request, configProvider)
+        val baseUrlOverride = commandStage(STAGE_BASE_URL) { baseUrlResolver.resolveBaseUrl(request, configProvider) }
         // DPoP `htu` (RFC 9449 §4.2) must match the URL the wallet computed from the AS's
         // advertised discovery metadata. Discovery emits `${baseUrl}/token` via the resolver,
         // so reconstruction here uses the same resolver + fixed `/token` suffix — picks up the
         // EDK tenant-public-endpoint overlay's binding-derived base URL automatically.
         val httpUrl = "$baseUrlOverride/token"
         val clientCertificateDer =
-            clientCertificateExtractor
-                .extractCertificate(request)
+            commandStage(STAGE_CLIENT_CERTIFICATE) { clientCertificateExtractor.extractCertificate(request) }
                 .getOrElse { error ->
                     execution.log.logManager.withTag("TokenHttpEndpoint").warn(
                         "Client certificate extraction failed idk_code=${error.code} error_key=${error.message.i18nKey}",
@@ -113,51 +113,57 @@ class TokenHttpEndpointCommandImpl(
                 }
 
         val result =
-            handleTokenRequestCommand.execute(
-                HandleTokenRequestArgs(
-                    requestBody = requestBody,
-                    requestHeaders = request.headers,
-                    httpUrl = httpUrl,
-                    baseUrlOverride = baseUrlOverride,
-                    clientCertificateDer = clientCertificateDer,
-                ),
-            )
+            commandStage(STAGE_HANDLE) {
+                handleTokenRequestCommand.execute(
+                    HandleTokenRequestArgs(
+                        requestBody = requestBody,
+                        requestHeaders = request.headers,
+                        httpUrl = httpUrl,
+                        baseUrlOverride = baseUrlOverride,
+                        clientCertificateDer = clientCertificateDer,
+                    ),
+                )
+            }
         // Emit OAuth2 domain audit events on the wire-shape boundary. The grant_type drives the
         // event type so SIEM rules can pivot on `event_type=oauth2.code_to_token` rather than
         // having to inspect the per-command-class audit envelope. Client_id is best-effort:
         // confidential clients may also send it via Basic auth header, so a missing form-body
         // value does not mean the call was anonymous.
-        emitTokenAuditEvent(
-            grantType = requestBody["grant_type"]?.firstOrNull(),
-            clientId = requestBody["client_id"]?.firstOrNull(),
-            success = result.isOk,
-            errorCode = if (result.isOk) null else result.error.code,
-            errorMessage = if (result.isOk) null else result.error.message.defaultMessage,
-        )
+        commandStage(STAGE_AUDIT_EVENT) {
+            emitTokenAuditEvent(
+                grantType = requestBody["grant_type"]?.firstOrNull(),
+                clientId = requestBody["client_id"]?.firstOrNull(),
+                success = result.isOk,
+                errorCode = if (result.isOk) null else result.error.code,
+                errorMessage = if (result.isOk) null else result.error.message.defaultMessage,
+            )
+        }
         val basicAuthWasAttempted = isBasicAuthorizationHeaderInternal(request.headers)
         val dpopProofPresented = (request.headers["DPoP"] ?: request.headers["dpop"]) != null
 
         val baseResponse =
-            if (result.isOk) {
-                val responseBody = json.encodeToString(result.value)
-                GenericHttpResponse(
-                    statusCode = 200,
-                    headers =
-                        mapOf(
-                            "Content-Type" to "application/json",
-                            "Cache-Control" to "no-store",
-                            "Pragma" to "no-cache",
-                        ),
-                    body = responseBody,
-                )
-            } else {
-                mapOAuth2ErrorToResponse(
-                    result.error,
-                    json,
-                    execution,
-                    endpoint = OAuth2ErrorEndpoint.TOKEN,
-                    httpAuthenticationAttempted = basicAuthWasAttempted,
-                ).withWwwAuthenticateIfBasicInternal(basicAuthWasAttempted)
+            commandStage(STAGE_ENCODE_RESPONSE) {
+                if (result.isOk) {
+                    val responseBody = json.encodeToString(result.value)
+                    GenericHttpResponse(
+                        statusCode = 200,
+                        headers =
+                            mapOf(
+                                "Content-Type" to "application/json",
+                                "Cache-Control" to "no-store",
+                                "Pragma" to "no-cache",
+                            ),
+                        body = responseBody,
+                    )
+                } else {
+                    mapOAuth2ErrorToResponse(
+                        result.error,
+                        json,
+                        execution,
+                        endpoint = OAuth2ErrorEndpoint.TOKEN,
+                        httpAuthenticationAttempted = basicAuthWasAttempted,
+                    ).withWwwAuthenticateIfBasicInternal(basicAuthWasAttempted)
+                }
             }
         // RFC 9449 §8 SHOULD: emit `DPoP-Nonce` on every DPoP-bearing response so clients can
         // rotate proactively, regardless of success/failure. The error path already attaches
@@ -204,3 +210,11 @@ class TokenHttpEndpointCommandImpl(
         )
     }
 }
+
+/** Stage names reported inside a stage timing scope; see [com.sphereon.core.api.session.CommandStageLog]. */
+internal const val STAGE_PARSE_FORM: String = "token-endpoint.parse-form"
+internal const val STAGE_BASE_URL: String = "token-endpoint.base-url"
+internal const val STAGE_CLIENT_CERTIFICATE: String = "token-endpoint.client-certificate"
+internal const val STAGE_HANDLE: String = "token-endpoint.handle"
+internal const val STAGE_AUDIT_EVENT: String = "token-endpoint.audit-event"
+internal const val STAGE_ENCODE_RESPONSE: String = "token-endpoint.encode-response"

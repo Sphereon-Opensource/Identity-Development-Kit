@@ -27,6 +27,7 @@ import com.sphereon.core.api.events.EventSubsystem
 import com.sphereon.core.api.events.EventSubsystems
 import com.sphereon.core.api.log.SessionLogService
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import software.amazon.app.platform.scope.Scope
@@ -475,41 +476,91 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
             subsystem = subsystem?.value,
         )
 
-    @Suppress("UNCHECKED_CAST")
+    /**
+     * The command id under which this execution opens a stage timing scope, or null (the default)
+     * to open none. Only consulted when the caller runs outside a scope; inside one, the command
+     * reports its lifecycle stages into the caller's scope. See [CommandStageLog].
+     */
+    @JsExportIgnoreCompat
+    protected open fun stageTimingRoot(args: Any): String? = null
+
+    /** Where the lines of a scope this command opens are written. */
+    @JsExportIgnoreCompat
+    protected open val stageTimingSink: (String) -> Unit get() = CommandStageLog.logSink
+
     override suspend fun execute(args: Arg): IdkResult<SuccessResult, ErrorResult> {
-        // Return errors instead of throwing exceptions (IdkResult-based error handling)
-        if (!isEnabled) {
-            return IdkResult.err(
-                errorMapper.commandDisabled(commandId = id),
-            )
-        }
+        val inheritedStageScope = currentCoroutineContext()[CommandStageTimingScope]
+        if (inheritedStageScope != null) return executeLifecycle(args, inheritedStageScope, null)
+        val rootStageCommand = stageTimingRoot(args) ?: return executeLifecycle(args, null, null)
+        return executeTimedRoot(args, CommandStageTimingScope(rootStageCommand, stageTimingSink))
+    }
 
-        // Supports checks must not be influenced by caller-provided context.
-        if (!supports(args)) {
-            return IdkResult.err(
-                errorMapper.unsupportedArg(command = this, arg = args),
-            )
+    /** Runs the lifecycle in [scope] and writes the scope's summary line however the execution ends. */
+    private suspend fun executeTimedRoot(
+        args: Arg,
+        scope: CommandStageTimingScope,
+    ): IdkResult<SuccessResult, ErrorResult> {
+        var threw = false
+        try {
+            return executeLifecycle(args, scope, scope)
+        } catch (failure: Throwable) {
+            threw = true
+            throw failure
+        } finally {
+            scope.finish(threw)
         }
+    }
 
-        // Structural input validation when args implements ValidatableInput.
-        if (args is com.sphereon.core.api.service.ValidatableInput) {
-            val validationResult = (args as com.sphereon.core.api.service.ValidatableInput).validate()
-            if (validationResult.isErr) {
+    /**
+     * The command lifecycle. [stageScope] is the timing scope this execution reports into, null
+     * outside one; [ownedStageScope] is set only when this execution opened that scope itself.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun executeLifecycle(
+        args: Arg,
+        stageScope: CommandStageTimingScope?,
+        ownedStageScope: CommandStageTimingScope?,
+    ): IdkResult<SuccessResult, ErrorResult> {
+        stageScope.lifecycleStage(id, "preflight", "") {
+            // Return errors instead of throwing exceptions (IdkResult-based error handling)
+            if (!isEnabled) {
+                return IdkResult.err(
+                    errorMapper.commandDisabled(commandId = id),
+                )
+            }
+
+            // Supports checks must not be influenced by caller-provided context.
+            if (!supports(args)) {
+                return IdkResult.err(
+                    errorMapper.unsupportedArg(command = this, arg = args),
+                )
+            }
+
+            // Structural input validation when args implements ValidatableInput.
+            if (args is com.sphereon.core.api.service.ValidatableInput) {
+                val validationResult = (args as com.sphereon.core.api.service.ValidatableInput).validate()
+                if (validationResult.isErr) {
+                    @Suppress("UNCHECKED_CAST")
+                    return IdkResult.err(validationResult.error as ErrorResult)
+                }
+            }
+
+            // Command-level validation for ServiceCommand input.
+            if (this is com.sphereon.core.api.service.ServiceCommand<*, *, *>) {
                 @Suppress("UNCHECKED_CAST")
-                return IdkResult.err(validationResult.error as ErrorResult)
+                val svc = this as com.sphereon.core.api.service.ServiceCommand<Arg, *, IdkErrorType>
+                val ctxValidation = svc.validateInput(args)
+                if (ctxValidation.isErr) {
+                    @Suppress("UNCHECKED_CAST")
+                    return IdkResult.err(ctxValidation.error as ErrorResult)
+                }
             }
         }
-
-        // Command-level validation for ServiceCommand input.
-        if (this is com.sphereon.core.api.service.ServiceCommand<*, *, *>) {
-            @Suppress("UNCHECKED_CAST")
-            val svc = this as com.sphereon.core.api.service.ServiceCommand<Arg, *, IdkErrorType>
-            val ctxValidation = svc.validateInput(args)
-            if (ctxValidation.isErr) {
-                @Suppress("UNCHECKED_CAST")
-                return IdkResult.err(ctxValidation.error as ErrorResult)
-            }
-        }
+        // A command that owns the scope reports its body as the top-level stages inside it, so
+        // only a nested command times its body as one stage. Extension stages are skipped when
+        // the command has no extensions.
+        val bodyStageScope = if (ownedStageScope == null) stageScope else null
+        val extensionStageScope = if (enhancedExecutionExtensions.isEmpty() && executionExtensions.isEmpty()) null else stageScope
 
         val interceptors = interceptorChain.interceptors.sortedBy { it.order }
         val context = commandExecutionContext()
@@ -524,7 +575,10 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         // Phase 1: compose the invocation context before entering the lifecycle.
         for (interceptor in interceptors) {
             try {
-                executionCoroutineContext += interceptor.executionCoroutineContext(context, args)
+                executionCoroutineContext +=
+                    stageScope.lifecycleStage(id, "context.", interceptor.name) {
+                        interceptor.executionCoroutineContext(context, args)
+                    }
             } catch (cancelled: CancellationException) {
                 contextSetupCancellation = cancelled
                 break
@@ -558,54 +612,62 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
 
             // Process enhanced extensions first because they can short-circuit.
             var currentArgs = args
-            for (ext in enhancedExecutionExtensions) {
-                when (val beforeResult = ext.beforeExecute(this, currentArgs)) {
-                    is BeforeExecuteResult.Continue -> {
-                        currentArgs = beforeResult.args
-                    }
-
-                    is BeforeExecuteResult.Skip -> {
-                        val skippedResult: IdkResult<SuccessResult, ErrorResult> =
-                            IdkResult.err(
-                                errorMapper.commandSkipped(commandId = id),
-                            )
-                        commandResult = skippedResult
-                        return skippedResult
-                    }
-
-                    is BeforeExecuteResult.ShortCircuit<*, *> -> {
-                        val shortCircuitResult = beforeResult.result as IdkResult<SuccessResult, ErrorResult>
-                        // Still call afterExecute for short-circuited results.
-                        var finalResult = shortCircuitResult
-                        for (afterExt in enhancedExecutionExtensions.reversed()) {
-                            finalResult = afterExt.afterExecute(this, args, finalResult)
+            extensionStageScope.lifecycleStage(id, "before.", "extensions") {
+                for (ext in enhancedExecutionExtensions) {
+                    when (val beforeResult = ext.beforeExecute(this, currentArgs)) {
+                        is BeforeExecuteResult.Continue -> {
+                            currentArgs = beforeResult.args
                         }
-                        commandResult = finalResult
-                        return finalResult
+
+                        is BeforeExecuteResult.Skip -> {
+                            val skippedResult: IdkResult<SuccessResult, ErrorResult> =
+                                IdkResult.err(
+                                    errorMapper.commandSkipped(commandId = id),
+                                )
+                            commandResult = skippedResult
+                            return skippedResult
+                        }
+
+                        is BeforeExecuteResult.ShortCircuit<*, *> -> {
+                            val shortCircuitResult = beforeResult.result as IdkResult<SuccessResult, ErrorResult>
+                            // Still call afterExecute for short-circuited results.
+                            var finalResult = shortCircuitResult
+                            for (afterExt in enhancedExecutionExtensions.reversed()) {
+                                finalResult = afterExt.afterExecute(this, args, finalResult)
+                            }
+                            commandResult = finalResult
+                            return finalResult
+                        }
                     }
                 }
-            }
 
-            // Process regular synchronous extensions beforeExecute.
-            executionExtensions.forEach { it.beforeExecute(this, currentArgs) }
+                // Process regular synchronous extensions beforeExecute.
+                executionExtensions.forEach { it.beforeExecute(this, currentArgs) }
+            }
 
             // Execute the command with during callbacks.
             val result =
-                doExecute(currentArgs) { argDuring ->
-                    var modified = argDuring
-                    // Apply regular extensions during execution.
-                    executionExtensions.forEach { modified = it.duringExecute(this, modified) }
-                    modified
+                bodyStageScope.lifecycleStage(id, "body", "") {
+                    doExecute(currentArgs) { argDuring ->
+                        var modified = argDuring
+                        // Apply regular extensions during execution.
+                        executionExtensions.forEach { modified = it.duringExecute(this, modified) }
+                        modified
+                    }
                 }
 
-            // Process regular extensions afterExecute.
-            executionExtensions.forEach { it.afterExecute(this, currentArgs, result) }
+            val finalResult =
+                extensionStageScope.lifecycleStage(id, "after.", "extensions") {
+                    // Process regular extensions afterExecute.
+                    executionExtensions.forEach { it.afterExecute(this, currentArgs, result) }
 
-            // Process enhanced extensions afterExecute in reverse order.
-            var finalResult = result
-            for (ext in enhancedExecutionExtensions.reversed()) {
-                finalResult = ext.afterExecute(this, args, finalResult)
-            }
+                    // Process enhanced extensions afterExecute in reverse order.
+                    var extendedResult = result
+                    for (ext in enhancedExecutionExtensions.reversed()) {
+                        extendedResult = ext.afterExecute(this, args, extendedResult)
+                    }
+                    extendedResult
+                }
 
             commandResult = finalResult
             return finalResult
@@ -613,7 +675,13 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
 
         val parentInvocation = currentCoroutineContext()[CommandInvocationContext]
         val commandInvocation = CommandInvocationContext.enteredFrom(parentInvocation)
-        return withContext(executionCoroutineContext + commandInvocation) {
+        val lifecycleCoroutineContext =
+            if (ownedStageScope == null) {
+                executionCoroutineContext + commandInvocation
+            } else {
+                executionCoroutineContext + commandInvocation + ownedStageScope
+            }
+        return withContext(lifecycleCoroutineContext) {
             var lifecycleFailure: Throwable? = null
             var lifecycleResult: IdkResult<SuccessResult, ErrorResult>? = null
             try {
@@ -627,7 +695,10 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
                     var verdict: InterceptorVerdict? = null
                     var beforeFailure: Throwable? = null
                     try {
-                        verdict = interceptor.beforeExecute(context, args)
+                        verdict =
+                            stageScope.lifecycleStage(id, "before.", interceptor.name) {
+                                interceptor.beforeExecute(context, args)
+                            }
                     } catch (failure: Throwable) {
                         beforeFailure = failure
                     }
@@ -662,13 +733,15 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
             for (interceptor in interceptors.asReversed()) {
                 var afterFailure: Throwable? = null
                 try {
-                    interceptor.afterExecute(
-                        context = context,
-                        args = args,
-                        result = commandResult as? IdkResult<Any, IdkErrorType>,
-                        denied = firstDenial,
-                        durationMs = durationMs,
-                    )
+                    stageScope.lifecycleStage(id, "after.", interceptor.name) {
+                        interceptor.afterExecute(
+                            context = context,
+                            args = args,
+                            result = commandResult as? IdkResult<Any, IdkErrorType>,
+                            denied = firstDenial,
+                            durationMs = durationMs,
+                        )
+                    }
                 } catch (failure: Throwable) {
                     afterFailure = failure
                 }

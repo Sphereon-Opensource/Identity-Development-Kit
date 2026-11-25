@@ -19,6 +19,7 @@ package com.sphereon.oauth2.server.authorization.impl.command.token.grant
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.server.authorization.claims.TokenClaimsTarget
@@ -91,54 +92,60 @@ class ClientCredentialsGrantHandlerImpl(
         val certThumbprint = context.certThumbprintS256
 
         val verified =
-            verifyClientCredentialsGrant
-                .executeWithTrustedClientAuthorization(
-                    VerifyClientCredentialsGrantArgs(
-                        clientId = clientId,
-                        requestedScope = ccParams.scope,
-                        requestedAudience = ccParams.audiences,
-                        requestedAuthorizationDetails = ccParams.authorizationDetails,
-                    ),
-                    clientAuthorization,
-                ).getOrElse { error -> return Err(error) }
+            commandStage(STAGE_VERIFY_GRANT) {
+                verifyClientCredentialsGrant
+                    .executeWithTrustedClientAuthorization(
+                        VerifyClientCredentialsGrantArgs(
+                            clientId = clientId,
+                            requestedScope = ccParams.scope,
+                            requestedAudience = ccParams.audiences,
+                            requestedAuthorizationDetails = ccParams.authorizationDetails,
+                        ),
+                        clientAuthorization,
+                    )
+            }.getOrElse { error -> return Err(error) }
         val grantedScopes = verified.scope?.split(" ")?.filter(String::isNotBlank)?.toSet() ?: emptySet()
 
         // RFC 9396 sections 6, 7 and 9: the verifier granted the requested details under the client's policy; they
         // are issued for this token and filtered to its audience.
         val authorizationDetails =
-            authorizationDetailsProcessor
-                .issueForToken(
-                    granted = verified.authorizationDetails,
-                    requested = null,
-                    context =
-                        AuthorizationDetailsGrantContext(
-                            tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" },
-                            serverId = tokenClaims.serverId(),
-                            clientId = clientId,
-                            subject = verified.subject,
-                            subjectKind = TokenSubjectKind.CLIENT,
-                            grantType = grantType,
-                            scopes = grantedScopes,
-                            audience = verified.audience,
-                        ),
-                ).getOrElse { error -> return errOf(error) }
+            commandStage(STAGE_AUTHORIZATION_DETAILS) {
+                authorizationDetailsProcessor
+                    .issueForToken(
+                        granted = verified.authorizationDetails,
+                        requested = null,
+                        context =
+                            AuthorizationDetailsGrantContext(
+                                tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" },
+                                serverId = tokenClaims.serverId(),
+                                clientId = clientId,
+                                subject = verified.subject,
+                                subjectKind = TokenSubjectKind.CLIENT,
+                                grantType = grantType,
+                                scopes = grantedScopes,
+                                audience = verified.audience,
+                            ),
+                    )
+            }.getOrElse { error -> return errOf(error) }
 
         // Client-bound contributed claims. The subject is the client itself; the registration-sourced claims of the
         // verified grant (tenant_id, roles) are applied after them and win a name clash.
         val contributedAccessTokenClaims =
-            tokenClaims
-                .resolve(
-                    tokenClaims.context(
-                        target = TokenClaimsTarget.ACCESS_TOKEN,
-                        tenantId = context.tenantId,
-                        subject = verified.subject,
-                        subjectKind = TokenSubjectKind.CLIENT,
-                        clientId = clientId,
-                        grantType = grantType,
-                        grantedScopes = grantedScopes,
-                        authorizationDetails = authorizationDetails.assigned,
-                    ),
-                ).getOrElse { error -> return Err(error) }
+            commandStage(STAGE_TOKEN_CLAIMS) {
+                tokenClaims
+                    .resolve(
+                        tokenClaims.context(
+                            target = TokenClaimsTarget.ACCESS_TOKEN,
+                            tenantId = context.tenantId,
+                            subject = verified.subject,
+                            subjectKind = TokenSubjectKind.CLIENT,
+                            clientId = clientId,
+                            grantType = grantType,
+                            grantedScopes = grantedScopes,
+                            authorizationDetails = authorizationDetails.assigned,
+                        ),
+                    )
+            }.getOrElse { error -> return Err(error) }
         val accessTokenAdditional =
             buildMap<String, Any> {
                 putContributedAccessTokenClaims(contributedAccessTokenClaims)
@@ -151,27 +158,38 @@ class ClientCredentialsGrantHandlerImpl(
         // proof's thumbprint is pinned as `cnf.jkt` on the access token; subsequent
         // resource-server requests must present a proof from the same key.
         val accessToken =
-            createAccessToken
-                .execute(
-                    CreateAccessTokenArgs(
-                        subject = verified.subject,
-                        clientId = clientId,
-                        scope = verified.scope,
-                        audience = verified.audience,
-                        dpopJkt = proofJkt,
-                        certificateThumbprintS256 = certThumbprint,
-                        baseUrlOverride = applied.baseUrlOverride,
-                        additionalClaims = accessTokenAdditional,
-                    ),
-                ).getOrElse { error -> return Err(error) }
+            commandStage(STAGE_MINT) {
+                createAccessToken
+                    .execute(
+                        CreateAccessTokenArgs(
+                            subject = verified.subject,
+                            clientId = clientId,
+                            scope = verified.scope,
+                            audience = verified.audience,
+                            dpopJkt = proofJkt,
+                            certificateThumbprintS256 = certThumbprint,
+                            baseUrlOverride = applied.baseUrlOverride,
+                            additionalClaims = accessTokenAdditional,
+                        ),
+                    )
+            }.getOrElse { error -> return Err(error) }
 
-        return createTokenResponse.execute(
-            CreateTokenResponseArgs(
-                accessToken = accessToken.value,
-                tokenType = tokenTypeFor(proofJkt),
-                scope = verified.scope,
-                authorizationDetails = authorizationDetails.tokenResponseMember,
-            ),
-        )
+        return commandStage(STAGE_TOKEN_RESPONSE) {
+            createTokenResponse.execute(
+                CreateTokenResponseArgs(
+                    accessToken = accessToken.value,
+                    tokenType = tokenTypeFor(proofJkt),
+                    scope = verified.scope,
+                    authorizationDetails = authorizationDetails.tokenResponseMember,
+                ),
+            )
+        }
     }
 }
+
+/** Stage names reported inside a stage timing scope; see [com.sphereon.core.api.session.CommandStageLog]. */
+private const val STAGE_VERIFY_GRANT: String = "client-credentials.verify-grant"
+private const val STAGE_AUTHORIZATION_DETAILS: String = "client-credentials.authorization-details"
+private const val STAGE_TOKEN_CLAIMS: String = "client-credentials.token-claims"
+private const val STAGE_MINT: String = "client-credentials.mint"
+private const val STAGE_TOKEN_RESPONSE: String = "client-credentials.token-response"

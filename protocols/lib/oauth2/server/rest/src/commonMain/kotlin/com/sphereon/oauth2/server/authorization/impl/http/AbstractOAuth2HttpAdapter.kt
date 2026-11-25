@@ -28,6 +28,7 @@ import com.sphereon.core.api.http.command.ResolvedHttpRequest
 import com.sphereon.core.api.http.command.RoutableSlugLookup
 import com.sphereon.core.api.http.command.TenantPathPolicy
 import com.sphereon.core.api.http.describe.HttpAdapterMount
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.di.context.MutableResolvedTenantIdProvider
 import com.sphereon.oauth2.common.config.MutableOAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceResolver
@@ -94,7 +95,7 @@ abstract class AbstractOAuth2HttpAdapter(
             } else {
                 args.request
             }
-        val resolution = asInstanceResolver.resolve(resolutionRequest)
+        val resolution = commandStage(STAGE_AS_INSTANCE_RESOLUTION) { asInstanceResolver.resolve(resolutionRequest) }
         if (resolution.isErr) {
             // A path that names no hosted server is a client addressing error; anything else means
             // the deployment configuration cannot route the request.
@@ -115,7 +116,8 @@ abstract class AbstractOAuth2HttpAdapter(
                 args
             }
         return try {
-            super.doExecute(effectiveArgs, applyDuring).withSecurityHeadersOnSuccess()
+            val result = super.doExecute(effectiveArgs, applyDuring)
+            commandStage(STAGE_SECURITY_HEADERS) { result.withSecurityHeadersOnSuccess() }
         } finally {
             asInstanceIdProvider.clearCurrentAsInstanceId()
         }
@@ -137,3 +139,7 @@ abstract class AbstractOAuth2HttpAdapter(
 }
 
 private val NOT_FOUND_CODE: String = IdkError.NOT_FOUND_ERROR().code
+
+/** Stage names reported inside a stage timing scope; see [com.sphereon.core.api.session.CommandStageLog]. */
+internal const val STAGE_AS_INSTANCE_RESOLUTION: String = "as-instance-resolution"
+internal const val STAGE_SECURITY_HEADERS: String = "security-headers"

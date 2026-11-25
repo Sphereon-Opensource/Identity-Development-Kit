@@ -19,6 +19,7 @@ import com.sphereon.core.api.error.sourceAs
 import com.sphereon.core.api.session.Command
 import com.sphereon.core.api.session.CommandErrorMapper
 import com.sphereon.core.api.session.CommandId
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.JwsUtils
@@ -852,9 +853,13 @@ private fun <I : Any, O : Any> step(
     object : Command<I, O, AuthorizationServerError> {
         override val id: String = commandId
         override val isEnabled: Boolean = true
+        private val stage: String = tokenExchangeStepStage(commandId)
 
-        override suspend fun execute(args: I): IdkResult<O, AuthorizationServerError> = body(args)
+        override suspend fun execute(args: I): IdkResult<O, AuthorizationServerError> = commandStage(stage) { body(args) }
     }
+
+/** The stage name of the token-exchange step [commandId], e.g. `token-exchange.verify-subject`. */
+internal fun tokenExchangeStepStage(commandId: String): String = "token-exchange." + commandId.substringAfterLast('.')
 
 /**
  * Anchored evidence implementations. They are private to this file; the verify steps create them

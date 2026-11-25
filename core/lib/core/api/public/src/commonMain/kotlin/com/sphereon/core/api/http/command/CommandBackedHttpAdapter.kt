@@ -33,6 +33,8 @@ import com.sphereon.core.api.http.error.DefaultRestErrorRenderer
 import com.sphereon.core.api.http.error.HttpErrorRenderer
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.core.api.session.CommandId
+import com.sphereon.core.api.session.CommandStageLog
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.core.api.session.ExecutionScopedAdapter
 import com.sphereon.core.api.session.ICommandExecutionExtension
 import com.sphereon.core.api.session.ICommandInitExtension
@@ -217,13 +219,13 @@ abstract class CommandBackedHttpAdapter(
             )
         }
         val endpoint =
-            endpointCommandRegistry.get(selectedRoute.handlerCommandId)
+            commandStage(STAGE_HANDLER_RESOLUTION) { endpointCommandRegistry.get(selectedRoute.handlerCommandId) }
                 ?: return Err(
                     IdkError.UNKNOWN_ERROR(
                         message = "No HTTP endpoint command '${selectedRoute.handlerCommandId}' is registered",
                     ),
                 )
-        val endpointIdentityError = validateSelectedEndpoint(selectedRoute, endpoint)
+        val endpointIdentityError = commandStage(STAGE_ENDPOINT_VALIDATION) { validateSelectedEndpoint(selectedRoute, endpoint) }
         if (endpointIdentityError != null) {
             return Err(IdkError.UNKNOWN_ERROR(message = endpointIdentityError))
         }
@@ -242,13 +244,16 @@ abstract class CommandBackedHttpAdapter(
         }
         log.debug("[$id] Processing request: ${request.method} ${request.path}")
 
-        // Strip adapter base path before routing to endpoint commands
-        val relativeRequest = stripAdapterBasePath(request)
+        val candidates =
+            commandStage(STAGE_ENDPOINT_MATCH) {
+                // Strip adapter base path before routing to endpoint commands
+                val relativeRequest = stripAdapterBasePath(request)
 
-        // Build the candidate set: 0-peel match + any successful peels under the
-        // declared tenantPathPolicy. The longest peel that produces a matching
-        // endpoint wins (ties broken by endpoint pattern specificity).
-        val candidates = collectPeelCandidates(relativeRequest, endpoint)
+                // Build the candidate set: 0-peel match + any successful peels under the
+                // declared tenantPathPolicy. The longest peel that produces a matching
+                // endpoint wins (ties broken by endpoint pattern specificity).
+                collectPeelCandidates(relativeRequest, endpoint)
+            }
 
         if (candidates.isEmpty()) {
             // RequiredSlug failed-to-peel and as-is also misses → distinct error
@@ -311,7 +316,7 @@ abstract class CommandBackedHttpAdapter(
                 ?: winner.strippedRequest
 
         return try {
-            winner.endpoint.execute(requestWithParams)
+            commandStage(STAGE_ENDPOINT_EXECUTE) { winner.endpoint.execute(requestWithParams) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (unavailable: ConfigUnavailableException) {
@@ -525,6 +530,12 @@ abstract class CommandBackedHttpAdapter(
     }
 
     companion object {
+        /** Stage names this adapter reports inside a stage timing scope; see [CommandStageLog]. */
+        const val STAGE_HANDLER_RESOLUTION: String = "handler-resolution"
+        const val STAGE_ENDPOINT_VALIDATION: String = "endpoint-validation"
+        const val STAGE_ENDPOINT_MATCH: String = "endpoint-match"
+        const val STAGE_ENDPOINT_EXECUTE: String = "endpoint-execute"
+
         /** Public protocol mount segments that are never tenant slugs. */
         private val PROTOCOL_PREFIX_SEGMENTS = setOf("as", "oid4vci", "oid4vp")
 

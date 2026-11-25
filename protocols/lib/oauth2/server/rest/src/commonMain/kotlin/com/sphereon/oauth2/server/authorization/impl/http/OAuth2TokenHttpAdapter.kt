@@ -19,6 +19,8 @@ package com.sphereon.oauth2.server.authorization.impl.http
 
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.http.command.HttpEndpointCommandRegistry
+import com.sphereon.core.api.http.command.ResolvedHttpRequest
+import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
 import com.sphereon.core.api.http.HttpAdapter
 import com.sphereon.core.api.http.command.RoutableSlugLookup
 import com.sphereon.core.api.http.command.TenantPathPolicy
@@ -27,6 +29,7 @@ import com.sphereon.di.context.MutableResolvedTenantIdProvider
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.MutableOAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceResolver
+import com.sphereon.oauth2.server.authorization.command.token.TokenHttpEndpointCommand
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.StringKey
 import dev.zacsweers.metro.Inject
@@ -65,8 +68,15 @@ class OAuth2TokenHttpAdapter(
         // /token, /introspect, /revoke, /par are issuer-path-prefixed.
         tenantPathPolicy = TenantPathPolicy.LeadingSlug(maxDepth = 2),
     ) {
+    /** Times a token endpoint request as one stage timing scope; the other routes of this adapter open none. */
+    override fun stageTimingRoot(args: Any): String? = tokenEndpointStageTimingRoot((args as? ResolvedHttpRequest)?.route)
+
     companion object {
         const val ID: String = "oauth2.as.token"
     }
 
 }
+
+/** The stage timing root for [route]: [OAuth2TokenHttpAdapter.ID] for the token endpoint, else null. */
+internal fun tokenEndpointStageTimingRoot(route: HttpAdapterRouteMatch?): String? =
+    if (route?.handlerCommandId == TokenHttpEndpointCommand.COMMAND_ID) OAuth2TokenHttpAdapter.ID else null
