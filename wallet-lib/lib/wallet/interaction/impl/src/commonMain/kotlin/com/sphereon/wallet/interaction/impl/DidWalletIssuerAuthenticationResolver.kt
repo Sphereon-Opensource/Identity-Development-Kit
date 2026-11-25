@@ -92,12 +92,38 @@ class DidWalletIssuerAuthenticationResolver(
             } else {
                 "${document.id}#${reference.removePrefix("#")}"
             }
+        sameDocumentVerificationMethod(document, absoluteReference)?.let { return it.vm }
         return registry
             .dereference(absoluteReference)
             .getOrElse { return null }
             .takeIf { it.isSuccess() }
             ?.verificationMethod
             ?.takeIf { it.id == absoluteReference }
+    }
+
+    /**
+     * Answers a reference into the already resolved document of a network-hosted DID (did:web,
+     * did:webvh) from that document. Dereferencing such a reference through the registry resolves
+     * and fetches the same document again and then selects the method by fragment, so the answer is
+     * the same as the selection made here, without one extra fetch per assertion method. Returns
+     * null when the reference is not of that kind; the caller then dereferences through the registry.
+     */
+    private fun sameDocumentVerificationMethod(
+        document: com.sphereon.did.models.DidDocument,
+        absoluteReference: String,
+    ): SameDocumentLookup? {
+        val parsed = ParsedDid.tryParse(absoluteReference) ?: return null
+        if (parsed.method !in DOCUMENT_FETCHING_METHODS) return null
+        if (parsed.did != document.id || parsed.path != null || parsed.query != null) return null
+        val fragment = parsed.fragment ?: return null
+        return SameDocumentLookup(document.getVerificationMethodById(fragment)?.takeIf { it.id == absoluteReference })
+    }
+
+    private class SameDocumentLookup(val vm: VerificationMethod?)
+
+    private companion object {
+        /** Methods whose resolver dereferences a fragment by fetching the document and selecting from it. */
+        val DOCUMENT_FETCHING_METHODS = setOf("web", "webvh")
     }
 
     private fun VerificationMethod.toIssuerJwk(did: String, currentTime: Instant): JsonObject? {

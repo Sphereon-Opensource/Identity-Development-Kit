@@ -305,6 +305,141 @@ class DidWalletIssuerAuthenticationResolverTest {
             assertNull(DidWalletIssuerAuthenticationResolver(StaticDidResolverRegistry(DidResolutionResult.success(doc))).resolve(request(did)))
         }
 
+    @Test
+    fun didWebDocumentIsFetchedOnceForAllItsAssertionMethods() =
+        runTest {
+            val did = "did:web:issuer.example"
+            val first = verificationMethod(did, publicJwk, id = "$did#first")
+            val second = verificationMethod(did, publicJwk, id = "$did#second")
+            val registry = FetchingDidResolverRegistry(mapOf(did to webDocument(did, first, second)))
+
+            val result = assertNotNull(DidWalletIssuerAuthenticationResolver(registry).resolve(request(did)))
+
+            assertEquals(listOf(first.id, second.id), result.trustedJwks["keys"]!!.jsonArray.map { it.jsonObject["kid"]!!.jsonPrimitive.content })
+            assertEquals(1, registry.fetches[did], "both assertion methods come from the one fetched document")
+            assertEquals(0, registry.dereferences)
+        }
+
+    @Test
+    fun differentDidWebIssuersAreFetchedSeparately() =
+        runTest {
+            val one = "did:web:one.example"
+            val two = "did:web:two.example"
+            val registry =
+                FetchingDidResolverRegistry(
+                    mapOf(
+                        one to webDocument(one, verificationMethod(one, publicJwk)),
+                        two to webDocument(two, verificationMethod(two, publicJwk)),
+                    ),
+                )
+            val resolver = DidWalletIssuerAuthenticationResolver(registry)
+
+            assertEquals(one, assertNotNull(resolver.resolve(request(one))).issuer)
+            assertEquals(two, assertNotNull(resolver.resolve(request(two))).issuer)
+
+            assertEquals(mapOf(one to 1, two to 1), registry.fetches)
+        }
+
+    @Test
+    fun didWebAssertionMethodMissingFromTheFetchedDocumentFailsClosed() =
+        runTest {
+            val did = "did:web:issuer.example"
+            val vm = verificationMethod(did, publicJwk)
+            val registry =
+                FetchingDidResolverRegistry(
+                    mapOf(
+                        did to
+                            webDocument(did, vm).copy(
+                                assertionMethod =
+                                    listOf(
+                                        VerificationMethodOrReference.fromReference(vm.id),
+                                        VerificationMethodOrReference.fromReference("$did#missing"),
+                                    ),
+                            ),
+                    ),
+                )
+
+            assertNull(DidWalletIssuerAuthenticationResolver(registry).resolve(request(did)))
+            assertEquals(1, registry.fetches[did])
+        }
+
+    @Test
+    fun didWebMethodSelectedByFragmentMustCarryTheExactReferencedId() =
+        runTest {
+            val did = "did:web:issuer.example"
+            // A relative method id matches the reference's fragment but is not the absolute reference.
+            val relative = verificationMethod(did, publicJwk, id = "#key-1")
+            val document =
+                DidDocument(
+                    id = did,
+                    verificationMethod = listOf(relative),
+                    assertionMethod = listOf(VerificationMethodOrReference.fromReference("$did#key-1")),
+                )
+
+            assertNull(DidWalletIssuerAuthenticationResolver(FetchingDidResolverRegistry(mapOf(did to document))).resolve(request(did)))
+        }
+
+    @Test
+    fun didWebAssertionMethodInAnotherDocumentIsStillDereferenced() =
+        runTest {
+            val did = "did:web:issuer.example"
+            val other = "did:web:keys.example"
+            val foreign = verificationMethod(did, publicJwk, id = "$other#key-1")
+            val document =
+                DidDocument(
+                    id = did,
+                    assertionMethod = listOf(VerificationMethodOrReference.fromReference(foreign.id)),
+                )
+            val registry =
+                FetchingDidResolverRegistry(
+                    mapOf(did to document, other to DidDocument(id = other, verificationMethod = listOf(foreign))),
+                )
+
+            // The method id does not start with the issuer DID, so it is refused after the dereference, as before.
+            assertNull(DidWalletIssuerAuthenticationResolver(registry).resolve(request(did)))
+            assertEquals(1, registry.dereferences)
+            assertEquals(1, registry.fetches[other])
+        }
+
+    private fun webDocument(did: String, vararg methods: VerificationMethod): DidDocument =
+        DidDocument(
+            id = did,
+            verificationMethod = methods.toList(),
+            assertionMethod = methods.map { VerificationMethodOrReference.fromReference(it.id) },
+        )
+
+    /**
+     * Behaves like the did:web resolver: every resolve fetches the document, and dereferencing a
+     * fragment fetches the document again and selects the method from it.
+     */
+    private class FetchingDidResolverRegistry(
+        private val documents: Map<String, DidDocument>,
+    ) : DidResolverRegistry {
+        val fetches = mutableMapOf<String, Int>()
+        var dereferences = 0
+
+        override fun getResolver(method: String): DidResolver? = null
+
+        override fun getCapabilities(method: String) = null
+
+        override fun getSupportedMethods(): List<String> = listOf("web")
+
+        override suspend fun resolve(did: String, options: DidResolutionOptions): IdkResult<DidResolutionResult, IdkError> {
+            fetches[did] = (fetches[did] ?: 0) + 1
+            return Ok(documents[did]?.let { DidResolutionResult.success(it) } ?: DidResolutionResult.notFound(did))
+        }
+
+        override suspend fun dereference(didUrl: String, options: DidDereferenceOptions): IdkResult<DidDereferenceResult, IdkError> {
+            dereferences++
+            val parsed = com.sphereon.did.utils.ParsedDid.tryParse(didUrl) ?: return Ok(DidDereferenceResult.notFound())
+            val document = resolve(parsed.did, DidResolutionOptions()).getOrNull()?.didDocument ?: return Ok(DidDereferenceResult.notFound())
+            val vm = parsed.fragment?.let { document.getVerificationMethodById(it) }
+            return Ok(vm?.let(DidDereferenceResult::verificationMethod) ?: DidDereferenceResult.notFound())
+        }
+
+        override fun hasResolver(method: String): Boolean = method == "web"
+    }
+
     private suspend fun resolveStatic(did: String, vm: VerificationMethod): com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult? =
         DidWalletIssuerAuthenticationResolver(
             StaticDidResolverRegistry(DidResolutionResult.success(document(did, vm))),
