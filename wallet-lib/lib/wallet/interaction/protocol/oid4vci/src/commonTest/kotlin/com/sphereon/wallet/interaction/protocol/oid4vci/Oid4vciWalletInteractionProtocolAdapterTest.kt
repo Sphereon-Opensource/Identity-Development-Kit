@@ -133,6 +133,14 @@ import com.sphereon.wallet.interaction.WalletSecurityOperation
 import com.sphereon.wallet.interaction.WalletTrustPolicy
 import com.sphereon.wallet.interaction.WalletTrustStatus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -158,6 +166,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 class Oid4vciWalletInteractionProtocolAdapterTest {
     @Test
@@ -1539,6 +1548,53 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
             assertEquals("notification-secret", holder.notificationId)
             assertEquals(CredentialNotificationEvent.CREDENTIAL_ACCEPTED, holder.notificationEvent)
             assertNull(holder.notificationEventDescription)
+        }
+
+    /**
+     * The step runs the way a service runs a command: as a child of a session whose coroutine scope is cancelled as
+     * soon as the step returns (what destroying a session scope does), with the dispatcher a composition root gets
+     * when it supplies none (its own scope on [Dispatchers.Default], not a test scope). The issuer holds the
+     * notification open. The step must return and the session must close while the notification is still open, and
+     * the notification must still arrive once the issuer answers. A send that the step joins, or that runs in the
+     * session's scope, fails this test: the first never returns within the bound, the second is cancelled with the
+     * session and never answered.
+     */
+    @Test
+    fun theAcceptStepReturnsAndItsSessionClosesWhileTheAcceptedNotificationIsStillOpen() =
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val started = CompletableDeferred<Unit>()
+            val answered = CompletableDeferred<Unit>()
+            val holder = RecordingOid4vciHolderService(notificationGate = gate, notificationStarted = started, notificationAnswered = answered)
+            val receiver = RecordingCredentialResponseReceiver()
+            val adapter = notificationTestAdapter(holder, receiver, Oid4vciIssuerNotificationDispatcher())
+            val context = notificationTestContext()
+            val interaction = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+            val commandSession = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+            withContext(Dispatchers.Default) {
+                val next =
+                    withTimeout(5.seconds) {
+                        commandSession.async { adapter.handle(context, interaction.state, interaction.state.acceptOfferAction()) }.await()
+                    }
+                assertEquals(WalletInteractionStatus.Completed, next.status)
+                assertNull(next.error)
+                assertEquals("credential-secret", receiver.receivedCredentialValue)
+
+                // The command has returned; its session is destroyed while the issuer still holds the notification.
+                commandSession.coroutineContext.job.cancelAndJoin()
+                assertTrue(commandSession.coroutineContext.job.isCancelled)
+                withTimeout(5.seconds) { started.await() }
+                assertFalse(answered.isCompleted, "the session closed while the notification was still open")
+
+                gate.complete(Unit)
+                withTimeout(5.seconds) { answered.await() }
+            }
+
+            assertEquals(1, holder.notificationsAnswered)
+            assertEquals("https://issuer.example/notification", holder.notificationEndpointCalled)
+            assertEquals("notification-secret", holder.notificationId)
+            assertEquals(CredentialNotificationEvent.CREDENTIAL_ACCEPTED, holder.notificationEvent)
         }
 
     @Test
@@ -4037,6 +4093,10 @@ private class RecordingOid4vciHolderService(
     private val notificationEndpointError: String? = null,
     /** When set, the notification endpoint answers only once this completes; a gate that never completes is a hanging endpoint. */
     private val notificationGate: CompletableDeferred<Unit>? = null,
+    /** Completed when a notification reaches the endpoint, before the endpoint answers. */
+    private val notificationStarted: CompletableDeferred<Unit>? = null,
+    /** Completed when the endpoint has answered a notification. */
+    private val notificationAnswered: CompletableDeferred<Unit>? = null,
     /** OAuth error codes the token endpoint answers with, one per call, before it succeeds. */
     private val tokenEndpointErrors: MutableList<String> = mutableListOf(),
     private val credentialResponse: CredentialResponse =
@@ -4357,8 +4417,10 @@ private class RecordingOid4vciHolderService(
         notificationDpopProofJwtHistory += dpopProofJwt
         this.notificationId = notificationId
         notificationEndpointCalled = notificationEndpoint
+        notificationStarted?.complete(Unit)
         notificationGate?.await()
         notificationsAnswered++
+        notificationAnswered?.complete(Unit)
         if (notificationEndpointError != null) {
             return Err(
                 IdkError(
