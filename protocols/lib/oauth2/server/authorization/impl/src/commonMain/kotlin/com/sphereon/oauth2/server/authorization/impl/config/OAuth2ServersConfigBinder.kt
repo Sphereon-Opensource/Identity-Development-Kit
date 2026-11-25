@@ -41,6 +41,7 @@ import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlin.reflect.KClass
 import kotlin.time.TimeSource
 
 /**
@@ -161,25 +162,33 @@ class OAuth2ServersConfigBinder(
     }
 
     private fun loadConfig(): OAuth2ServersConfig {
+        // One scan of the oauth2.servers.* keyspace per bind. It discovers the server ids and
+        // answers every later read of this bind; the map is dropped when this call returns.
+        val principalConfig = configService
+        val keyspace =
+            ServersKeyspace(
+                service = principalConfig,
+                root = prefix,
+                scanned = principalConfig.getSubProperties(prefixes = setOf(prefix), stripPrefix = true),
+            )
         val defaultServer =
-            configService.getPropertyAsString(
+            keyspace.getPropertyAsString(
                 "$prefix.default-server",
                 null,
             )
-                ?: configService.getPropertyAsString(
+                ?: keyspace.getPropertyAsString(
                     "$prefix.default.server",
                     null,
                 )
                 ?: "default"
 
-        // Scan the oauth2.servers.* keyspace to find every configured server id.
-        val serverIds = discoverServerIds(defaultServer)
+        val serverIds = discoverServerIds(defaultServer, keyspace.scanned)
 
         val servers =
             if (serverIds.isEmpty()) {
                 mapOf("default" to OAuth2ServerInstanceConfig())
             } else {
-                serverIds.associateWith { id -> loadServerConfig(id) }
+                serverIds.associateWith { id -> loadServerConfig(id, keyspace) }
             }
 
         return OAuth2ServersConfig(
@@ -190,9 +199,10 @@ class OAuth2ServersConfigBinder(
     }
 
     /**
-     * Discovers configured server ids by scanning every property under the `oauth2.servers.`
-     * keyspace. Property sources normalize hyphenated ids into dotted segments, so issuer
-     * values are used to recover the canonical slug spelling (for example `wallet-proxy`).
+     * Discovers configured server ids from the bind's scan of every property under the
+     * `oauth2.servers.` keyspace ([stripped], prefix removed). Property sources normalize
+     * hyphenated ids into dotted segments, so issuer values are used to recover the canonical
+     * slug spelling (for example `wallet-proxy`).
      *
      * For a property map of the form
      * ```
@@ -210,8 +220,10 @@ class OAuth2ServersConfigBinder(
      * `oauth2.servers.`; every other key path is `oauth2.servers.<id>.<...>` per the
      * [OAuth2ServerInstanceConfig] property layout.
      */
-    private fun discoverServerIds(defaultServer: String): Set<String> {
-        val stripped = configService.getSubProperties(prefixes = setOf(prefix), stripPrefix = true)
+    private fun discoverServerIds(
+        defaultServer: String,
+        stripped: Map<String, Any>,
+    ): Set<String> {
         if (stripped.isEmpty()) {
             val selectedDefault = defaultServer.trim().takeIf { it.isNotEmpty() && it != "default" }
             if (selectedDefault != null) {
@@ -292,22 +304,143 @@ class OAuth2ServersConfigBinder(
         val config: OAuth2ServersConfig,
     )
 
-    private fun loadServerConfig(id: String): OAuth2ServerInstanceConfig {
+    /**
+     * One bind's view of the `oauth2.servers` keyspace, taken from a single sub-properties scan.
+     *
+     * The methods mirror the config service calls the binder makes and answer them from [scanned]
+     * instead of resolving every key through the layered property sources again. An instance is
+     * created per bind inside [loadConfig] and is never stored, so nothing outlives the bind.
+     *
+     * Read semantics follow the config service:
+     * - A key resolves by its exact spelling first, then by its normalized spelling, because the
+     *   config service normalizes a requested key while a scan may present either spelling. For
+     *   a normalized spelling the first scanned entry wins, as the highest-precedence source does.
+     * - A typed read converts only canonical forms that the config service converts the same way
+     *   in every implementation: a value already of the requested type, a plain decimal string
+     *   for Int or Long, and exactly `true` or `false` for Boolean. Any other form goes to the
+     *   config service as a single read, so its own conversion decides the result as before.
+     * - A string read returns a scanned string as is. Any other value type goes to the config
+     *   service as a single read.
+     * - A key that is absent from the scan returns the given default.
+     *
+     * An empty scan answers nothing: every read then goes to the config service, as before. This
+     * keeps the behaviour for a property view whose bulk snapshot is empty while single keys still
+     * resolve.
+     *
+     * Secrets are never answered from the scan: [getSecretAsString] always reads through the
+     * config service.
+     */
+    private class ServersKeyspace(
+        private val service: PrincipalConfigService,
+        private val root: String,
+        val scanned: Map<String, Any>,
+    ) {
+        private val keyNormalizer = PropertyKeyNormalizerImpl.Default
+        private val fromScan = scanned.isNotEmpty()
+        private val byNormalizedKey: Map<String, Any> =
+            if (!fromScan) {
+                emptyMap()
+            } else {
+                val normalized = LinkedHashMap<String, Any>()
+                for ((key, value) in scanned) {
+                    val normalizedKey = keyNormalizer.normalize(key)
+                    if (!normalized.containsKey(normalizedKey)) {
+                        normalized[normalizedKey] = value
+                    }
+                }
+                normalized
+            }
+
+        fun getPropertyAsString(
+            key: String,
+            defaultValue: String?,
+        ): String? {
+            if (!fromScan) return service.getPropertyAsString(key, defaultValue)
+            val relative = relativeKey(key) ?: return service.getPropertyAsString(key, defaultValue)
+            val value = scannedValue(relative) ?: return defaultValue
+            return value as? String ?: service.getPropertyAsString(key, defaultValue)
+        }
+
+        fun <T : Any> getProperty(
+            key: String,
+            targetType: KClass<T>,
+            defaultValue: T?,
+        ): T? {
+            if (!fromScan) return service.getProperty(key, targetType, defaultValue)
+            val relative = relativeKey(key) ?: return service.getProperty(key, targetType, defaultValue)
+            val value = scannedValue(relative) ?: return defaultValue
+            return canonicalValue(value, targetType) ?: service.getProperty(key, targetType, defaultValue)
+        }
+
+        fun getSubProperties(
+            prefixes: Set<String>,
+            stripPrefix: Boolean,
+        ): Map<String, Any> {
+            if (!fromScan || !stripPrefix || prefixes.size != 1) return service.getSubProperties(prefixes, stripPrefix)
+            val relativePrefix = relativeKey(prefixes.single()) ?: return service.getSubProperties(prefixes, stripPrefix)
+            val normalizedPrefix = keyNormalizer.normalize(relativePrefix)
+            val result = LinkedHashMap<String, Any>()
+            for ((key, value) in scanned) {
+                val remainder =
+                    remainderUnder(key, relativePrefix)
+                        ?: remainderUnder(keyNormalizer.normalize(key), normalizedPrefix)
+                        ?: continue
+                if (!result.containsKey(remainder)) {
+                    result[remainder] = value
+                }
+            }
+            return result
+        }
+
+        fun getSecretAsString(key: String): String? = service.getPropertyAsString(key, null)
+
+        private fun scannedValue(relative: String): Any? = scanned[relative] ?: byNormalizedKey[keyNormalizer.normalize(relative)]
+
+        private fun relativeKey(key: String): String? = if (key.startsWith("$root.")) key.substring(root.length + 1) else null
+
+        private fun remainderUnder(
+            key: String,
+            prefix: String,
+        ): String? =
+            when {
+                key.startsWith("$prefix.") -> key.substring(prefix.length + 1)
+                key == prefix -> ""
+                else -> null
+            }
+
+        @Suppress("UNCHECKED_CAST")
+        private fun <T : Any> canonicalValue(
+            value: Any,
+            targetType: KClass<T>,
+        ): T? =
+            when (targetType) {
+                String::class -> value as? String
+                Int::class -> value as? Int ?: (value as? String)?.toIntOrNull()
+                Long::class -> value as? Long ?: (value as? String)?.toLongOrNull()
+                Boolean::class -> value as? Boolean ?: (value as? String)?.toBooleanStrictOrNull()
+                else -> null
+            } as T?
+    }
+
+    private fun loadServerConfig(
+        id: String,
+        keyspace: ServersKeyspace,
+    ): OAuth2ServerInstanceConfig {
         val serverPrefix = "$prefix.$id"
         val defaults = OAuth2ServerInstanceConfig()
 
         return OAuth2ServerInstanceConfig(
             mode =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.mode", null)
                     ?.let { runCatching { AuthorizationServerMode.valueOf(it.uppercase()) }.getOrNull() }
                     ?: defaults.mode,
-            issuerTemplate = configService.getPropertyAsString("$serverPrefix.issuer-template", null),
+            issuerTemplate = keyspace.getPropertyAsString("$serverPrefix.issuer-template", null),
             clientRegistrySourcePrecedence =
                 ClientRegistrySourcePrecedence
-                    .fromConfigValue(configService.getPropertyAsString("$serverPrefix.client-registry-source-precedence", null))
+                    .fromConfigValue(keyspace.getPropertyAsString("$serverPrefix.client-registry-source-precedence", null))
                     ?: defaults.clientRegistrySourcePrecedence,
-            issuer = configService.getPropertyAsString("$serverPrefix.issuer", null),
+            issuer = keyspace.getPropertyAsString("$serverPrefix.issuer", null),
             // When the AS has no configured issuer, outbound URLs fall back to the request's
             // `X-Forwarded-Proto`/`Host`. Honoring those headers is only safe behind a trusted
             // proxy, so deployments that terminate at an untrusted edge set this false and rely
@@ -315,83 +448,83 @@ class OAuth2ServersConfigBinder(
             // Default stays true (correct for a single trusted gateway); this binder makes the
             // knob live so a hardened deployment can turn it off.
             trustForwardedHeaders =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.trust-forwarded-headers",
                     Boolean::class,
                     defaults.trustForwardedHeaders,
                 ) ?: defaults.trustForwardedHeaders,
             accessTokenLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.access-token-lifetime-seconds",
                     Int::class,
                     defaults.accessTokenLifetimeSeconds,
                 ) ?: defaults.accessTokenLifetimeSeconds,
             refreshTokenLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.refresh-token-lifetime-seconds",
                     Int::class,
                     defaults.refreshTokenLifetimeSeconds,
                 ) ?: defaults.refreshTokenLifetimeSeconds,
             authorizationCodeLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.authorization-code-lifetime-seconds",
                     Int::class,
                     defaults.authorizationCodeLifetimeSeconds,
                 ) ?: defaults.authorizationCodeLifetimeSeconds,
             tokenFormat =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.token-format", null)
                     ?.let { runCatching { TokenFormat.valueOf(it.uppercase()) }.getOrNull() }
                     ?: defaults.tokenFormat,
             refreshTokenRotation =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.refresh-token-rotation",
                     Boolean::class,
                     defaults.refreshTokenRotation,
                 ) ?: defaults.refreshTokenRotation,
             refreshTokenRetryGracePeriodSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.refresh-token-retry-grace-period-seconds",
                     Int::class,
                     defaults.refreshTokenRetryGracePeriodSeconds,
                 ) ?: defaults.refreshTokenRetryGracePeriodSeconds,
             grantTypesEnabled =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.grant-types-enabled", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.grantTypesEnabled,
             responseTypesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.response-types-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.responseTypesSupported,
             scopesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.scopes-supported", null)
                     ?.split(",")
                     ?.mapNotNull { it.trim().takeIf { value -> value.isNotEmpty() } },
             authorizationDetailsTypesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.authorization-details-types-supported", null)
                     ?.split(",")
                     ?.mapNotNull { it.trim().takeIf { value -> value.isNotEmpty() } }
                     ?.takeIf { it.isNotEmpty() },
             // OpenID Connect
-            oidc = readFeaturePolicy("$serverPrefix.oidc", defaults.oidc),
+            oidc = readFeaturePolicy(keyspace, "$serverPrefix.oidc", defaults.oidc),
             requireRedirectUriInPushedAuthorizationRequests =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.require-redirect-uri-in-pushed-authorization-requests",
                     Boolean::class,
                     defaults.requireRedirectUriInPushedAuthorizationRequests,
                 ) ?: defaults.requireRedirectUriInPushedAuthorizationRequests,
             // OIDC RP-Initiated Logout 1.0 + Front-Channel Logout 1.0 + Back-Channel Logout 1.0
-            logout = readFeaturePolicy("$serverPrefix.logout", defaults.logout),
+            logout = readFeaturePolicy(keyspace, "$serverPrefix.logout", defaults.logout),
             idTokenLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.id-token-lifetime-seconds",
                     Int::class,
                     defaults.idTokenLifetimeSeconds,
@@ -400,87 +533,87 @@ class OAuth2ServersConfigBinder(
             // `embed-userinfo-claims-in-id-token: true` forces all projected user
             // claims into the id_token in addition to the standard /userinfo response.
             embedUserinfoClaimsInIdToken =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.embed-userinfo-claims-in-id-token",
                     Boolean::class,
                     defaults.embedUserinfoClaimsInIdToken,
                 ) ?: defaults.embedUserinfoClaimsInIdToken,
             subjectTypesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.subject-types-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?: defaults.subjectTypesSupported,
             claimsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.claims-supported", null)
                     ?.split(",")
                     ?.map { it.trim() },
             userinfoSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.userinfo-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
-            introspection = readFeaturePolicy("$serverPrefix.introspection", defaults.introspection),
-            revocation = readFeaturePolicy("$serverPrefix.revocation", defaults.revocation),
-            par = readFeaturePolicy("$serverPrefix.par", defaults.par),
-            federationAutomaticRegistrationMode = readFederationRegistrationMode("$serverPrefix.federation-automatic-registration-mode", defaults.federationAutomaticRegistrationMode),
-            tokenExchange = readFeaturePolicy("$serverPrefix.token-exchange", defaults.tokenExchange),
+            introspection = readFeaturePolicy(keyspace, "$serverPrefix.introspection", defaults.introspection),
+            revocation = readFeaturePolicy(keyspace, "$serverPrefix.revocation", defaults.revocation),
+            par = readFeaturePolicy(keyspace, "$serverPrefix.par", defaults.par),
+            federationAutomaticRegistrationMode = readFederationRegistrationMode(keyspace, "$serverPrefix.federation-automatic-registration-mode", defaults.federationAutomaticRegistrationMode),
+            tokenExchange = readFeaturePolicy(keyspace, "$serverPrefix.token-exchange", defaults.tokenExchange),
             // RFC 8628 (Device Authorization Grant): feature gate plus the two timing knobs that
             // shape the issued device-authorization record (`expires_in`, `interval`).
-            deviceFlow = readFeaturePolicy("$serverPrefix.device-flow", defaults.deviceFlow),
+            deviceFlow = readFeaturePolicy(keyspace, "$serverPrefix.device-flow", defaults.deviceFlow),
             deviceCodeLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.device-code-lifetime-seconds",
                     Int::class,
                     defaults.deviceCodeLifetimeSeconds,
                 ) ?: defaults.deviceCodeLifetimeSeconds,
             devicePollIntervalSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.device-poll-interval-seconds",
                     Int::class,
                     defaults.devicePollIntervalSeconds,
                 ) ?: defaults.devicePollIntervalSeconds,
-            pkce = readFeaturePolicy("$serverPrefix.pkce", defaults.pkce),
-            dpop = readFeaturePolicy("$serverPrefix.dpop", defaults.dpop),
+            pkce = readFeaturePolicy(keyspace, "$serverPrefix.pkce", defaults.pkce),
+            dpop = readFeaturePolicy(keyspace, "$serverPrefix.dpop", defaults.dpop),
             dpopNonceRequired =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.dpop-nonce-required",
                     Boolean::class,
                     defaults.dpopNonceRequired,
                 ) ?: defaults.dpopNonceRequired,
-            iae = readFeaturePolicy("$serverPrefix.iae", defaults.iae),
+            iae = readFeaturePolicy(keyspace, "$serverPrefix.iae", defaults.iae),
             pkceMethodsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.pkce-methods-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.pkceMethodsSupported,
             tokenEndpointAuthMethodsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.token-endpoint-auth-methods-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.tokenEndpointAuthMethodsSupported,
             introspectionEndpointAuthMethodsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.introspection-endpoint-auth-methods-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.introspectionEndpointAuthMethodsSupported,
             revocationEndpointAuthMethodsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.revocation-endpoint-auth-methods-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet()
                     ?: defaults.revocationEndpointAuthMethodsSupported,
             dpopSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.dpop-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
@@ -489,78 +622,79 @@ class OAuth2ServersConfigBinder(
             // server signing-key configuration moved to that store and is no longer
             // expressed via this config field.
             signingAlgorithmsSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.signing-algorithms-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             idTokenSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.id-token-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             requestObjectSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.request-object-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             // EXTERNAL mode fields
-            tokenEndpointAuthMethod = configService.getPropertyAsString("$serverPrefix.token-endpoint-auth-method", null),
-            clientId = configService.getPropertyAsString("$serverPrefix.client-id", null),
-            clientSecret = configService.getPropertyAsString("$serverPrefix.client-secret", null),
-            tokenEndpoint = configService.getPropertyAsString("$serverPrefix.token-endpoint", null),
-            introspectionEndpoint = configService.getPropertyAsString("$serverPrefix.introspection-endpoint", null),
-            revocationEndpoint = configService.getPropertyAsString("$serverPrefix.revocation-endpoint", null),
-            jwksUri = configService.getPropertyAsString("$serverPrefix.jwks-uri", null),
-            internalClients = loadInternalClients(serverPrefix),
+            tokenEndpointAuthMethod = keyspace.getPropertyAsString("$serverPrefix.token-endpoint-auth-method", null),
+            clientId = keyspace.getPropertyAsString("$serverPrefix.client-id", null),
+            // Secret: read through the config service, as before, not from the keyspace scan.
+            clientSecret = keyspace.getSecretAsString("$serverPrefix.client-secret"),
+            tokenEndpoint = keyspace.getPropertyAsString("$serverPrefix.token-endpoint", null),
+            introspectionEndpoint = keyspace.getPropertyAsString("$serverPrefix.introspection-endpoint", null),
+            revocationEndpoint = keyspace.getPropertyAsString("$serverPrefix.revocation-endpoint", null),
+            jwksUri = keyspace.getPropertyAsString("$serverPrefix.jwks-uri", null),
+            internalClients = loadInternalClients(serverPrefix, keyspace),
             // OAuth2 Attestation-Based Client Authentication
             // (draft-ietf-oauth-attestation-based-client-auth). Discovery hides the surface
             // entirely until [attestation] is opted in; [attestationChallengeRequired] toggles
             // the /attestation-challenge endpoint and forces the verifier to demand a fresh
             // server-issued nonce in the PoP. The two `*-signing-alg-values-supported` lists
             // cap which JOSE algs the AS will accept on the attestation and PoP JWTs.
-            attestation = readFeaturePolicy("$serverPrefix.attestation", defaults.attestation),
+            attestation = readFeaturePolicy(keyspace, "$serverPrefix.attestation", defaults.attestation),
             attestationChallengeRequired =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.attestation-challenge-required",
                     Boolean::class,
                     defaults.attestationChallengeRequired,
                 ) ?: defaults.attestationChallengeRequired,
             clientAttestationSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.client-attestation-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             clientAttestationPopSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.client-attestation-pop-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             attestationMaxLifetimeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.attestation-max-lifetime-seconds",
                     Int::class,
                     defaults.attestationMaxLifetimeSeconds,
                 ) ?: defaults.attestationMaxLifetimeSeconds,
             attestationPopMaxAgeSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.attestation-pop-max-age-seconds",
                     Int::class,
                     defaults.attestationPopMaxAgeSeconds,
                 ) ?: defaults.attestationPopMaxAgeSeconds,
             attestationPopJtiReplayWindowSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.attestation-pop-jti-replay-window-seconds",
                     Int::class,
                     defaults.attestationPopJtiReplayWindowSeconds,
                 ) ?: defaults.attestationPopJtiReplayWindowSeconds,
-            walletInstanceAttestation = readFeaturePolicy("$serverPrefix.wallet-instance-attestation", defaults.walletInstanceAttestation),
+            walletInstanceAttestation = readFeaturePolicy(keyspace, "$serverPrefix.wallet-instance-attestation", defaults.walletInstanceAttestation),
             preferredClientStatusPeriodSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.preferred-client-status-period-seconds",
                     Int::class,
                     defaults.preferredClientStatusPeriodSeconds,
@@ -572,62 +706,65 @@ class OAuth2ServersConfigBinder(
             // opt-in on [ClientRegistration.tlsClientCertificateBoundAccessTokens] overrides.
             // [mtlsEndpointHostOverride] is the hostname inserted into `mtls_endpoint_aliases`
             // when the operator deploys a separate TLS-terminating front door.
-            mtls = readFeaturePolicy("$serverPrefix.mtls", defaults.mtls),
+            mtls = readFeaturePolicy(keyspace, "$serverPrefix.mtls", defaults.mtls),
             tlsClientCertificateBoundAccessTokens =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.tls-client-certificate-bound-access-tokens",
                     Boolean::class,
                     defaults.tlsClientCertificateBoundAccessTokens,
                 ) ?: defaults.tlsClientCertificateBoundAccessTokens,
             mtlsEndpointHostOverride =
-                configService.getPropertyAsString("$serverPrefix.mtls-endpoint-host-override", null),
+                keyspace.getPropertyAsString("$serverPrefix.mtls-endpoint-host-override", null),
             // OIDF JARM (https://openid.net/specs/oauth-v2-jarm.html)
-            jarm = readFeaturePolicy("$serverPrefix.jarm", defaults.jarm),
+            jarm = readFeaturePolicy(keyspace, "$serverPrefix.jarm", defaults.jarm),
             authorizationSigningAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.authorization-signing-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             authorizationEncryptionAlgValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.authorization-encryption-alg-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             authorizationEncryptionEncValuesSupported =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.authorization-encryption-enc-values-supported", null)
                     ?.split(",")
                     ?.map { it.trim() }
                     ?.toSet(),
             jarmExpirationSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.jarm-expiration-seconds",
                     Long::class,
                     defaults.jarmExpirationSeconds,
                 ) ?: defaults.jarmExpirationSeconds,
             // RFC 9101 JAR feature gate + request_uri pre-registration policy.
-            jar = readFeaturePolicy("$serverPrefix.jar", defaults.jar),
+            jar = readFeaturePolicy(keyspace, "$serverPrefix.jar", defaults.jar),
             requireRequestUriRegistration =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.require-request-uri-registration",
                     Boolean::class,
                     defaults.requireRequestUriRegistration,
                 ) ?: defaults.requireRequestUriRegistration,
-            session = loadSessionConfig(serverPrefix),
-            webAuthn = loadWebAuthnConfig(serverPrefix),
-            login = loadLoginConfig(serverPrefix),
+            session = loadSessionConfig(serverPrefix, keyspace),
+            webAuthn = loadWebAuthnConfig(serverPrefix, keyspace),
+            login = loadLoginConfig(serverPrefix, keyspace),
             // Optional plain-text login-page notice (demo test-account hint, maintenance banner).
             // Unset in production → null → the renderer emits no notice markup.
-            loginNotice = configService.getPropertyAsString("$serverPrefix.login-notice", null),
+            loginNotice = keyspace.getPropertyAsString("$serverPrefix.login-notice", null),
         )
     }
 
-    private fun loadLoginConfig(serverPrefix: String): com.sphereon.oauth2.common.config.LoginPageConfig {
+    private fun loadLoginConfig(
+        serverPrefix: String,
+        keyspace: ServersKeyspace,
+    ): com.sphereon.oauth2.common.config.LoginPageConfig {
         val defaults = com.sphereon.oauth2.common.config.LoginPageConfig()
         val interaction =
-            configService
+            keyspace
                 .getPropertyAsString("$serverPrefix.login.interaction", defaults.interaction.name)
                 ?.trim()
                 ?.uppercase()
@@ -635,7 +772,7 @@ class OAuth2ServersConfigBinder(
                     runCatching { com.sphereon.oauth2.common.config.LoginInteraction.valueOf(value) }.getOrNull()
                 } ?: defaults.interaction
         val renderer =
-            configService
+            keyspace
                 .getPropertyAsString("$serverPrefix.login.renderer", defaults.renderer.name)
                 ?.trim()
                 ?.uppercase()
@@ -643,7 +780,7 @@ class OAuth2ServersConfigBinder(
                     runCatching { com.sphereon.oauth2.common.config.LoginRenderer.valueOf(value) }.getOrNull()
                 } ?: defaults.renderer
         val defaultMethod =
-            configService
+            keyspace
                 .getPropertyAsString("$serverPrefix.login.default-method", defaults.defaultMethod.name)
                 ?.trim()
                 ?.uppercase()
@@ -654,31 +791,31 @@ class OAuth2ServersConfigBinder(
             interaction = interaction,
             renderer = renderer,
             themeResolutionEnabled =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.login.theme-resolution-enabled",
                     Boolean::class,
                     defaults.themeResolutionEnabled,
                 ) ?: defaults.themeResolutionEnabled,
             showPasswordForm =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.login.methods.password",
                     Boolean::class,
                     defaults.showPasswordForm,
                 ) ?: defaults.showPasswordForm,
             showFederation =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.login.methods.federation",
                     Boolean::class,
                     defaults.showFederation,
                 ) ?: defaults.showFederation,
             showWallet =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.login.methods.wallet",
                     Boolean::class,
                     defaults.showWallet,
                 ) ?: defaults.showWallet,
             walletAuthorizationUrl =
-                configService
+                keyspace
                     .getPropertyAsString("$serverPrefix.login.wallet.authorization-url", defaults.walletAuthorizationUrl)
                     ?.trim()
                     ?.takeIf(String::isNotEmpty),
@@ -686,17 +823,20 @@ class OAuth2ServersConfigBinder(
         )
     }
 
-    private fun loadSessionConfig(serverPrefix: String): SessionConfig {
+    private fun loadSessionConfig(
+        serverPrefix: String,
+        keyspace: ServersKeyspace,
+    ): SessionConfig {
         val defaults = SessionConfig()
         return SessionConfig(
             idleTtlSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.session.idle-ttl-seconds",
                     Int::class,
                     defaults.idleTtlSeconds,
                 ) ?: defaults.idleTtlSeconds,
             absoluteTtlSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$serverPrefix.session.absolute-ttl-seconds",
                     Int::class,
                     defaults.absoluteTtlSeconds,
@@ -704,19 +844,22 @@ class OAuth2ServersConfigBinder(
         )
     }
 
-    private fun loadWebAuthnConfig(serverPrefix: String): WebAuthnLoginConfig {
+    private fun loadWebAuthnConfig(
+        serverPrefix: String,
+        keyspace: ServersKeyspace,
+    ): WebAuthnLoginConfig {
         val defaults = WebAuthnLoginConfig()
         val webAuthnPrefix = "$serverPrefix.webauthn"
         return WebAuthnLoginConfig(
             enabled =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$webAuthnPrefix.enabled",
                     Boolean::class,
                     defaults.enabled,
                 ) ?: defaults.enabled,
-            rpId = configService.getPropertyAsString("$webAuthnPrefix.rp-id", null),
+            rpId = keyspace.getPropertyAsString("$webAuthnPrefix.rp-id", null),
             allowedOrigins =
-                configService
+                keyspace
                     .getPropertyAsString("$webAuthnPrefix.allowed-origins", null)
                     ?.split(",")
                     ?.map(String::trim)
@@ -724,13 +867,13 @@ class OAuth2ServersConfigBinder(
                     ?.toSet()
                     ?: defaults.allowedOrigins,
             attestationPolicy =
-                configService.getPropertyAsString("$webAuthnPrefix.attestation-policy", null)
+                keyspace.getPropertyAsString("$webAuthnPrefix.attestation-policy", null)
                     ?: defaults.attestationPolicy,
             userVerification =
-                configService.getPropertyAsString("$webAuthnPrefix.user-verification", null)
+                keyspace.getPropertyAsString("$webAuthnPrefix.user-verification", null)
                     ?: defaults.userVerification,
             allowedTransports =
-                configService
+                keyspace
                     .getPropertyAsString("$webAuthnPrefix.allowed-transports", null)
                     ?.split(",")
                     ?.map(String::trim)
@@ -738,16 +881,16 @@ class OAuth2ServersConfigBinder(
                     ?.toSet()
                     ?: defaults.allowedTransports,
             backupStatePolicy =
-                configService.getPropertyAsString("$webAuthnPrefix.backup-state-policy", null)
+                keyspace.getPropertyAsString("$webAuthnPrefix.backup-state-policy", null)
                     ?: defaults.backupStatePolicy,
             challengeTtlSeconds =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$webAuthnPrefix.challenge-ttl-seconds",
                     Long::class,
                     defaults.challengeTtlSeconds,
                 ) ?: defaults.challengeTtlSeconds,
             level3PrfEnabled =
-                configService.getProperty(
+                keyspace.getProperty(
                     "$webAuthnPrefix.level3-prf-enabled",
                     Boolean::class,
                     defaults.level3PrfEnabled,
@@ -755,11 +898,14 @@ class OAuth2ServersConfigBinder(
         )
     }
 
-    private fun loadInternalClients(serverPrefix: String): Map<String, InternalClientConfig> {
+    private fun loadInternalClients(
+        serverPrefix: String,
+        keyspace: ServersKeyspace,
+    ): Map<String, InternalClientConfig> {
         val clients = mutableMapOf<String, InternalClientConfig>()
         val internalClientsPrefix = "$serverPrefix.internal-clients"
         val roleKeys =
-            configService
+            keyspace
                 .getSubProperties(setOf(internalClientsPrefix), stripPrefix = true)
                 .keys
                 .asSequence()
@@ -777,15 +923,18 @@ class OAuth2ServersConfigBinder(
                 }.distinct()
                 .sorted()
         for (roleKey in roleKeys) {
-            val clientId = configService.getPropertyAsString("$internalClientsPrefix.$roleKey.client-id", null)
-            val clientSecret = configService.getPropertyAsString("$internalClientsPrefix.$roleKey.client-secret", null)
+            val clientId = keyspace.getPropertyAsString("$internalClientsPrefix.$roleKey.client-id", null)
+            // Secret: read through the config service, as before, not from the keyspace scan. A
+            // client is bound only when both values are present, so it is read only for a role
+            // that has a client id.
+            val clientSecret = clientId?.let { keyspace.getSecretAsString("$internalClientsPrefix.$roleKey.client-secret") }
             if (clientId != null && clientSecret != null) {
                 clients[roleKey] =
                     InternalClientConfig(
                         clientId = clientId,
                         clientSecret = clientSecret,
                         grantTypes =
-                            configService
+                            keyspace
                                 .getPropertyAsString("$internalClientsPrefix.$roleKey.grant-types", null)
                                 ?.split(",")
                                 ?.map(String::trim)
@@ -795,17 +944,17 @@ class OAuth2ServersConfigBinder(
                                 ?.takeIf { it.isNotEmpty() }
                                 ?: setOf(GrantType.CLIENT_CREDENTIALS),
                         tenantId =
-                            configService
+                            keyspace
                                 .getPropertyAsString("$internalClientsPrefix.$roleKey.tenant-id", null)
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() },
                         defaultAccessTokenAudience =
-                            configService
+                            keyspace
                                 .getPropertyAsString("$internalClientsPrefix.$roleKey.default-access-token-audience", null)
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() },
                         allowedAccessTokenAudiences =
-                            configService
+                            keyspace
                                 .getPropertyAsString("$internalClientsPrefix.$roleKey.allowed-access-token-audiences", null)
                                 ?.split(",")
                                 ?.map(String::trim)
@@ -813,7 +962,7 @@ class OAuth2ServersConfigBinder(
                                 ?.toSet()
                                 .orEmpty(),
                         tokenExchangeAuthority =
-                            configService
+                            keyspace
                                 .getSubProperties(setOf("$internalClientsPrefix.$roleKey.token-exchange"), stripPrefix = true)
                                 .entries
                                 .associate { (key, value) -> keyNormalizer.normalize(key) to value.toString().trim() },
@@ -824,18 +973,20 @@ class OAuth2ServersConfigBinder(
     }
 
     private fun readFederationRegistrationMode(
+        keyspace: ServersKeyspace,
         key: String, default: com.sphereon.oauth2.common.config.FederatedAuthorizationRequestMode,
     ): com.sphereon.oauth2.common.config.FederatedAuthorizationRequestMode {
-        val raw = configService.getPropertyAsString(key, null) ?: return default
+        val raw = keyspace.getPropertyAsString(key, null) ?: return default
         return com.sphereon.oauth2.common.config.FederatedAuthorizationRequestMode.entries.singleOrNull { it.name == raw.trim().uppercase() }
             ?: error("Unsupported federation automatic-registration mode for $key")
     }
 
     private fun readFeaturePolicy(
+        keyspace: ServersKeyspace,
         key: String,
         default: FeaturePolicy,
     ): FeaturePolicy =
-        configService
+        keyspace
             .getPropertyAsString(key, null)
             ?.let { runCatching { FeaturePolicy.valueOf(it.uppercase()) }.getOrNull() }
             ?: default
