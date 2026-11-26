@@ -42,7 +42,9 @@ import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.common.ResponseMode
 import com.sphereon.openid.oid4vp.dcql.store.DcqlQueryResolver
 import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationContext
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
 import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationHook
+import com.sphereon.openid.oid4vp.universal.completeCreation
 import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationResult
 import com.sphereon.openid.oid4vp.universal.CreateAuthRequestServiceCommand
 import com.sphereon.openid.oid4vp.universal.CreateAuthorizationRequestInput
@@ -69,6 +71,7 @@ import dev.zacsweers.metro.SingleIn
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.milliseconds
 
 import dev.zacsweers.metro.ExposeImplBinding
 import com.sphereon.openid.oid4vp.verifier.config.MutableOid4vpVerifierInstanceIdProvider
@@ -108,6 +111,13 @@ internal const val SUPPORTED_RESPONSE_TYPE: String = "vp_token"
 
 internal fun claimedAuthorizationState(operationId: String): String =
     AuthorizationSessionStore.CLAIMED_CORRELATION_PREFIX + hash(operationId.encodeToByteArray(), DigestAlg.SHA256).encodeToBase64Url()
+
+internal fun CreateAuthorizationRequestInput.invitationClaimInput(originalTtlSeconds: Long?): CreateAuthorizationRequestInput =
+    copy(
+        ttlSeconds = ttlSeconds?.let { originalTtlSeconds ?: it },
+        exchangeFields = emptyMap(),
+        invitationBinding = null,
+    )
 
 internal fun validateCreateAuthResponseType(responseType: String?): IdkError? {
     val requested = responseType?.takeIf { it.isNotBlank() } ?: return null
@@ -164,6 +174,8 @@ class CreateAuthRequestServiceCommandImpl(
     private val responseEncryptionKeyConfig: ResponseEncryptionKeyConfig,
     private val kms: KeyManagerService,
     private val creationHook: AuthorizationRequestCreationHook? = null,
+    /** Told about a request refused after it was created; none binds no behaviour. */
+    private val exchangeHook: AuthorizationExchangeHook? = null,
 ) : TypedServiceCommandAdapter<CreateAuthorizationRequestInput, CreateAuthorizationRequestOutput, IdkError>(
         commandId = CreateAuthRequestServiceCommand.COMMAND_ID,
         execution = execution,
@@ -251,14 +263,23 @@ class CreateAuthRequestServiceCommandImpl(
         if (operationId != null && (operationId.isBlank() || input.correlationId != null)) {
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Claimed verification requires a nonblank operation_id and server-derived correlation"))
         }
-        val operationFingerprint = operationId?.let {
-            hash(kotlinx.serialization.json.Json.encodeToString(CreateAuthorizationRequestInput.serializer(), input).encodeToByteArray(), DigestAlg.SHA256).encodeToBase64Url()
-        }
         val correlationId = operationId?.let {
             claimedAuthorizationState(it)
         } ?: resolveSessionCorrelationId(input.correlationId) {
                 ByteArray(16).also { Random.nextBytes(it) }.encodeToBase64Url()
             }
+        val operationFingerprint = operationId?.let {
+            val replayInput = if (input.invitationBinding == null) {
+                input
+            } else {
+                // The invitation operation already authenticates the request and token. Keep the original
+                // fingerprint when a retry adds connector context or supplies a shorter remaining lifetime.
+                val original = oid4vpVerifierService.authorizationSessionStore
+                    .getByCorrelationId(correlationId).getOrElse { return Err(it) }
+                input.invitationClaimInput(original?.let { (it.expiresAt - it.createdAt).milliseconds.inWholeSeconds })
+            }
+            hash(kotlinx.serialization.json.Json.encodeToString(CreateAuthorizationRequestInput.serializer(), replayInput).encodeToByteArray(), DigestAlg.SHA256).encodeToBase64Url()
+        }
 
         // Resolve the requested client-identifier scheme first — when set, the signing
         // config returns a binding whose JOSE header / prefix match. Same KMS alias /
@@ -299,9 +320,6 @@ class CreateAuthRequestServiceCommandImpl(
 
         // OID4VP 1.0 §5.9.3 `openid_federation`: the wallet resolves this verifier's metadata from a Trust Chain.
         val federationSession = ClientIdScheme.fromClientId(clientId) == ClientIdScheme.OPENID_FEDERATION
-
-        // 4. Generate nonce
-        val nonce = generateNonce()
 
         // 5. Determine response URI: deployment config > derived default.
         // Note: prior code read ClientMetadata.baseMetadata.redirectUris as a fallback,
@@ -438,19 +456,26 @@ class CreateAuthRequestServiceCommandImpl(
             clientMetadataConfig?.clientMetadata ?: buildOid4vpClientMetadata(jarmKey, dcqlQuery.credentials.map { it.format })
 
         // The request does not exist yet: the extension point runs once here, for every way a request is created.
-        val creation =
-            runCreationHook(
-                creationHook,
-                AuthorizationRequestCreationContext(
-                    tenantId = execution.tenantId,
-                    verifierId = input.verifierId,
-                    queryId = input.queryId,
-                    queryVersion = resolvedQuery?.version?.toString(),
-                    templateId = input.templateId,
-                    correlationId = correlationId,
-                    operationId = input.operationId,
-                ),
-            ).getOrElse { return Err(it) }
+        val creationContext =
+            AuthorizationRequestCreationContext(
+                tenantId = execution.tenantId,
+                verifierId = input.verifierId,
+                queryId = input.queryId,
+                queryVersion = resolvedQuery?.version?.toString(),
+                templateId = input.templateId,
+                correlationId = correlationId,
+                operationId = input.operationId,
+                fields = input.exchangeFields,
+            )
+        val creation = runCreationHook(creationHook, creationContext).getOrElse { return Err(it) }
+
+        // 4. Generate the nonce, after the start of the request and before the request is built.
+        val nonce = generateNonce()
+        val creationFields = input.exchangeFields + creation.creationFields
+        val nonceFields =
+            (creationHook?.afterNonce(creationContext, nonce, creationFields) ?: Ok(AuthorizationRequestCreationResult.NONE))
+                .getOrElse { return Err(it) }
+                .creationFields
 
         val createArgs =
             CreateAuthorizationRequestArgs(
@@ -481,6 +506,8 @@ class CreateAuthRequestServiceCommandImpl(
                 // the store's own TTL agree — a caller TTL must not depend on whether a callback
                 // was configured.
                 ttlSeconds = input.ttlSeconds,
+                boundInvitationToken = input.invitationBinding?.token,
+                postPresentationHookAllowList = input.invitationBinding?.postPresentationHookAllowList,
                 credentialStatusPolicies = input.credentialStatusPolicies,
                 transactionData = input.transactionData,
                 operationFingerprint = operationFingerprint,
@@ -488,7 +515,7 @@ class CreateAuthRequestServiceCommandImpl(
                 // An explicit intended use wins over the one the stored query pins.
                 intendedUseId = input.intendedUseId?.takeIf { it.isNotBlank() } ?: resolvedQuery?.intendedUseId,
                 // What the creation hook derived before the request existed; kept on the session for the response side.
-                creationFields = creation.creationFields,
+                creationFields = creationFields + nonceFields,
             )
 
         val created =
@@ -626,6 +653,17 @@ class CreateAuthRequestServiceCommandImpl(
                     .getOrElse { return Err(it) }.signedJar
             } else null
 
+        // The request exists, is stored and its URIs are known. A refusal closes the stored session.
+        persistedSession =
+            creationHook?.completeCreation(
+                oid4vpVerifierService.authorizationSessionStore,
+                exchangeHook,
+                creationContext,
+                persistedSession,
+                requestUri = if (input.authorizationRequestMethod == AuthorizationRequestMethod.REQUEST_URI) buildRequestUri(sessionId, input.requestUriBase) else null,
+                authorizationRequestUri = requestUri,
+            )?.getOrElse { return Err(it) } ?: persistedSession
+
         // 10. Generate QR code as data URI (only if qr_code options provided)
         val qrUri =
             input.qrCodeOptions?.takeUnless { digitalCredentialsRequest }?.let { qrOptions ->
@@ -723,6 +761,8 @@ class CreateAuthRequestServiceCommandImpl(
     private companion object {
         /** The only OAuth2 `response_type` this verifier builds requests for (OID4VP §5.1). */
         const val SUPPORTED_RESPONSE_TYPE: String = "vp_token"
+
+        /** The session error code of a request an extension point refused after it was created. */
     }
 
 

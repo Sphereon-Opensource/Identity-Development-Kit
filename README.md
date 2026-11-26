@@ -373,7 +373,7 @@ Full module reference: [docs.sphereon.com/idk/guides/modules](https://docs.spher
 
 ## Module index
 
-225 modules across 50 domains, generated from the verified module index (`docs/module-index/`): every abstract below passed the four-facet rubric, 44 checks per module.
+226 modules across 50 domains, generated from the verified module index (`docs/module-index/`): every abstract below passed the four-facet rubric, 44 checks per module.
 Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules).
 
 | Domain | Modules | Scope |
@@ -408,7 +408,7 @@ Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules
 | data-store-vault | 2 | `data-store-vault` defines a provider-neutral protected file/folder contract (public) plus a portability module (`lib-data-store-vault-portability`) for moving vault content across providers/backends. |
 | did | 18 | `did` is the W3C Decentralized Identifier domain: the largest IDK domain (18 modules). |
 | identity | 11 | `identity` groups four capabilities: **matching** (hashed/encrypted identifier matching), **resolution** (identity resolution), **reconciliation** (cross-source attribute reconciliation) — each as public/impl — plus **IDV** (identity verification): a public API with two drivers, `lib-idv-oidc` (OIDC IDP-based verification) and `lib-idv-wallet` (wallet-based verification). |
-| jsonld | 4 | `jsonld` provides JSON-LD 1.1 capability with a two-track design: Track A — loader + validators (`lib-jsonld-loader`, shared public surface); Track B — full processor (`lib-jsonld-processor`). `lib-jsonld-rdf-canon` implements RDF canonicalization (URDNA2015 class algorithms) needed for Data Integrity proofs. |
+| jsonld | 5 | `jsonld` provides JSON-LD 1.1 capability with a two-track design: Track A — loader + validators (`lib-jsonld-loader`, shared public surface); Track B — full processor (`lib-jsonld-processor`). `lib-jsonld-rdf-canon` implements RDF canonicalization (URDNA2015 class algorithms) needed for Data Integrity proofs. |
 | mdoc | 13 | `mdoc` implements ISO 18013 mobile driving license (mDoc) support: document model and CBOR codecs (`core` public/impl), device-engagement orchestration (`datatransfer` public/impl), reader runtime (`lib-mdoc-reader`), and four transports — BLE (public/impl), NFC engagement/handover, REST API, and OID4VP for ISO 18013-7 online flows. |
 | oauth2 | 12 | `oauth2` implements the OAuth2/OIDC stack: shared models (common public/impl), OAuth2 client (with JAR, PAR, token exchange), Authorization Server command graph, Resource Server validation/introspection/DPoP caches, JWT + OIDC discovery validation (api/impl), and a REST-facing server module (`lib-oauth2-server-rest`). |
 | openid-oid4vc | 2 | `openid-oid4vc` holds shared OpenID for Verifiable Credential family types and a QR code service (public/impl), used by both OID4VCI and OID4VP. |
@@ -430,7 +430,7 @@ Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules
 | wallet | 25 | `wallet` is the largest IDK domain (22 modules): the protocol-neutral headless wallet runtime and SDK. |
 
 <details>
-<summary><b>Module ids by domain (225)</b></summary>
+<summary><b>Module ids by domain (226)</b></summary>
 
 - **attribute**: `lib-attribute-flow-public`, `lib-attribute-mapping-public`
 - **authentic-source**: `lib-authentic-source-impl`, `lib-authentic-source-public`
@@ -462,7 +462,7 @@ Full narratives: [Module Reference](https://docs.sphereon.com/idk/guides/modules
 - **data-store-vault**: `lib-data-store-vault-portability`, `lib-data-store-vault-public`
 - **did**: `lib-did-core-public`, `lib-did-hosting-impl`, `lib-did-hosting-public`, `lib-did-manager-impl`, `lib-did-manager-public`, `lib-did-methods-jwk`, `lib-did-methods-key`, `lib-did-methods-web`, `lib-did-methods-webvh-provider`, `lib-did-methods-webvh-public`, `lib-did-methods-webvh-resolver`, `lib-did-methods-webvh-rest-server`, `lib-did-persistence-api`, `lib-did-persistence-memory`, `lib-did-persistence-sqlite`, `lib-did-resolver-impl`, `lib-did-resolver-public`, `lib-did-rest-resolver-server`
 - **identity**: `lib-identity-matching-impl`, `lib-identity-matching-public`, `lib-identity-reconciliation-impl`, `lib-identity-reconciliation-oidc`, `lib-identity-reconciliation-public`, `lib-identity-resolution-catalog`, `lib-identity-resolution-impl`, `lib-identity-resolution-public`, `lib-idv-oidc`, `lib-idv-public`, `lib-idv-wallet`
-- **jsonld**: `lib-jsonld-loader`, `lib-jsonld-processor`, `lib-jsonld-public`, `lib-jsonld-rdf-canon`
+- **jsonld**: `lib-jsonld-loader`, `lib-jsonld-loader-public-https`, `lib-jsonld-processor`, `lib-jsonld-public`, `lib-jsonld-rdf-canon`
 - **mdoc**: `lib-mdoc-core`, `lib-mdoc-core-impl`, `lib-mdoc-core-public`, `lib-mdoc-datatransfer`, `lib-mdoc-datatransfer-impl`, `lib-mdoc-datatransfer-public`, `lib-mdoc-reader`, `lib-mdoc-transport-ble`, `lib-mdoc-transport-ble-impl`, `lib-mdoc-transport-ble-public`, `lib-mdoc-transport-nfc`, `lib-mdoc-transport-oid4vp`, `lib-mdoc-transport-restapi`
 - **oauth2**: `lib-oauth2-client-impl`, `lib-oauth2-client-public`, `lib-oauth2-common-impl`, `lib-oauth2-common-public`, `lib-oauth2-jwt-validation-api`, `lib-oauth2-jwt-validation-impl`, `lib-oauth2-server-authorization-impl`, `lib-oauth2-server-authorization-public`, `lib-oauth2-server-authorization-theme`, `lib-oauth2-server-resource-impl`, `lib-oauth2-server-resource-public`, `lib-oauth2-server-rest`
 - **openid-oid4vc**: `lib-openid-oid4vc-common-impl`, `lib-openid-oid4vc-common-public`

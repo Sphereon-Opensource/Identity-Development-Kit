@@ -163,7 +163,7 @@ class UserContextInterceptorPrincipalTypeTest {
             assertEquals(PrincipalType.WORKLOAD, (captured.principalInput as ClassifiedPrincipalInput).principalType)
             val arguments = captured.sessionArgs
             assertEquals(false, arguments[2])
-            assertEquals("validated-workload-token", (arguments[3] as BasicSecuredDetails).jwt)
+            assertEquals("validated-workload-token", (arguments[3] as SecuredTenantContextDetails).jwt)
             assertEquals(PrincipalType.WORKLOAD, arguments[4])
         }
 

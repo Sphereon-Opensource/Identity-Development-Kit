@@ -42,6 +42,8 @@ import com.sphereon.oauth2.server.authorization.command.token.validatePreAuthori
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs
 import com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferCommand
 import com.sphereon.openid.oid4vci.issuer.command.CreatedCredentialOffer
+import com.sphereon.openid.oid4vci.issuer.command.ISSUANCE_DESIGN_REBIND_REQUIRED
+import com.sphereon.openid.oid4vci.issuer.command.issuanceDesignReviewRequiredError
 import com.sphereon.openid.oid4vci.issuer.command.OfferUriLifecycle
 import com.sphereon.openid.oid4vci.issuer.command.markNothingWritten
 import com.sphereon.openid.oid4vci.issuer.lifecycle.reservedFieldRefusal
@@ -53,6 +55,7 @@ import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.CredentialOfferStore
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
+import com.sphereon.openid.oid4vci.issuer.store.advanceStatus
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -153,7 +156,7 @@ class CreateCredentialOfferCommandImpl(
         for (configId in args.credentialConfigurationIds.distinct()) {
             designSelections[configId] = selectIssuanceDesign(credentialDesignService, issuanceDesignVersionSelector, execution.tenantId, configId,
                 issuerConfigProvider.credentialConfigurations[configId]?.format, governedContentValidatorFactory)
-                .getOrElse { return Err(it.markNothingWritten()) }
+                .getOrElse { return Err(it.asOfferDesignRefusal().markNothingWritten()) }
         }
         if (args.expectedDesignSelections.any { (configId, expected) -> designSelections[configId] != expected }) {
             return Err(IdkError.ALREADY_EXISTS_ERROR(message = "Published credential design changed; reload the operator form").markNothingWritten())
@@ -192,6 +195,16 @@ class CreateCredentialOfferCommandImpl(
 
         val offerUri = buildOfferUri(args, offerId)
 
+        // The offer and its URI exist now, before anyone received them. A refusal of the OFFER_CREATED stage refuses
+        // the offer and leaves none behind that could be used: see [withdrawRefusedOffer].
+        lifecycleInitializer
+            .recordOfferCreated(args, lifecycleCorrelationId, sessionId, offer, offerUri, grantsAndTxCode.txCode)
+            .getOrElse { refusal ->
+                withdrawRefusedOffer(offerId, sessionId)
+                lifecycleInitializer.reportOfferRefused(lifecycleCorrelationId, sessionId, refusal)
+                return Err(refusal)
+            }
+
         return Ok(
             CreatedCredentialOffer(
                 instanceId = session.instanceId,
@@ -202,6 +215,22 @@ class CreateCredentialOfferCommandImpl(
                 txCode = grantsAndTxCode.txCode,
             ),
         )
+    }
+
+    /**
+     * Leaves nothing usable of an offer the OFFER_CREATED stage refused. The offer itself was never returned, so its
+     * pre-authorized code and issuer state are known only server side; the stored offer is removed, so its URI no longer
+     * resolves, and the issuance session is failed, so it shows the refusal. Both are best effort: the refusal stands
+     * either way.
+     */
+    private suspend fun withdrawRefusedOffer(
+        offerId: String,
+        sessionId: String,
+    ) {
+        val removed = offerStore.delete(offerId)
+        if (removed.isErr) log.warn("OID4VCI_REFUSED_OFFER_NOT_REMOVED code=${removed.error.code}")
+        val failed = sessionStore.advanceStatus(sessionId, IssuanceSessionStatus.FAILED)
+        if (failed.isErr) log.warn("OID4VCI_REFUSED_OFFER_SESSION_NOT_FAILED code=${failed.error.code}")
     }
 
     private fun validateRequestShape(args: CreateCredentialOfferArgs): IdkResult<Unit, IdkError> {
@@ -441,3 +470,7 @@ class CreateCredentialOfferCommandImpl(
         return "$scheme${separator}credential_offer_uri=${percentEncodeQueryComponent(offerEndpoint)}"
     }
 }
+
+/** The caller of an offer resolves a design that awaits review, so it gets a conflict that says how. */
+private fun IdkError.asOfferDesignRefusal(): IdkError =
+    if (code == ISSUANCE_DESIGN_REBIND_REQUIRED) issuanceDesignReviewRequiredError() else this

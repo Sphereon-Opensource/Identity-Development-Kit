@@ -37,6 +37,10 @@ import com.sphereon.openid.oid4vci.issuer.command.HandleDeferredCredentialReques
 import com.sphereon.openid.oid4vci.issuer.command.HandleDeferredCredentialRequestCommand
 import com.sphereon.openid.oid4vci.issuer.Oid4vciIssuerSessionEventTypes
 import com.sphereon.openid.oid4vci.issuer.impl.event.emitOid4vciSessionHistoryEvent
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciFailureEndpoint
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceFailure
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reportIssuanceFailure
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialEntry
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialStatus
@@ -90,6 +94,8 @@ class HandleDeferredCredentialRequestCommandImpl(
      * `transactionId+interval` response.
      */
     private val reExecutorFactory: DeferredPipelineReExecutorFactory,
+    /** Records the FAILED phase when a deferred transaction can never be issued; absent, nothing is recorded. */
+    private val lifecycleHook: Oid4vciIssuanceLifecycleHook? = null,
 ) : TypedServiceCommandAdapter<HandleDeferredCredentialRequestArgs, CredentialResponse, IdkError>(
         commandId = HandleDeferredCredentialRequestCommand.COMMAND_ID,
         execution = execution,
@@ -120,6 +126,9 @@ class HandleDeferredCredentialRequestCommandImpl(
     private var pendingCredentialConfigurationId: String? = null
     private var pendingRetryAfterSeconds: Int? = null
 
+    /** True when this poll found, or made, the transaction unissuable: it ends the issuance without a credential. */
+    private var pendingUnissuable: Boolean = false
+
     override suspend fun supports(args: Any): Boolean = args is HandleDeferredCredentialRequestArgs
 
     override suspend fun doExecute(
@@ -133,6 +142,7 @@ class HandleDeferredCredentialRequestCommandImpl(
         pendingDeferredStatus = null
         pendingCredentialConfigurationId = null
         pendingRetryAfterSeconds = null
+        pendingUnissuable = false
         var result = doExecuteInternal(args, applyDuring)
         if (result.isOk) {
             val response = result.value
@@ -152,6 +162,7 @@ class HandleDeferredCredentialRequestCommandImpl(
             }
         }
         emitOutcome(result)
+        if (result.isErr && pendingUnissuable) reportUnissuable(result.error)
         pendingHistorySession = null
         pendingHistoryProtocolSessionId = null
         pendingHistoryInstanceId = null
@@ -159,7 +170,24 @@ class HandleDeferredCredentialRequestCommandImpl(
         pendingDeferredStatus = null
         pendingCredentialConfigurationId = null
         pendingRetryAfterSeconds = null
+        pendingUnissuable = false
         return result
+    }
+
+    /**
+     * Records the FAILED phase for a transaction that can never be issued, after the Wallet's answer was decided. Every
+     * later poll of the same transaction reports the same failure; the lifecycle runs the phase for it once.
+     */
+    private suspend fun reportUnissuable(refusal: IdkError) {
+        val hook = lifecycleHook ?: return
+        val session = pendingHistorySession ?: return
+        val correlationId = session.lifecycleCorrelationId ?: return
+        hook.reportIssuanceFailure(
+            correlationId = correlationId,
+            protocolSessionId = session.sessionId,
+            failure = Oid4vciIssuanceFailure(Oid4vciFailureEndpoint.DEFERRED, error = refusal.code, errorDescription = refusal.message.defaultMessage),
+            credentialConfigurationId = pendingCredentialConfigurationId,
+        )
     }
 
     private suspend fun emitOutcome(
@@ -266,7 +294,10 @@ class HandleDeferredCredentialRequestCommandImpl(
 
             DeferredCredentialStatus.ISSUING -> pendingResponse(entry)
 
-            DeferredCredentialStatus.FAILED -> Err(deferredFailureError(entry) ?: credentialRequestDenied())
+            DeferredCredentialStatus.FAILED -> {
+                pendingUnissuable = true
+                Err(deferredFailureError(entry) ?: credentialRequestDenied())
+            }
 
             DeferredCredentialStatus.EXPIRED,
             DeferredCredentialStatus.DELIVERED,
@@ -317,7 +348,11 @@ class HandleDeferredCredentialRequestCommandImpl(
         enforceExpiry(entry).getOrElse { return Err(it) }
 
         val reExecution = reExecutor?.attempt(entry, tokenContext) ?: DeferredReExecution.StillPending
-        if (reExecution is DeferredReExecution.Denied) return Err(reExecution.error)
+        if (reExecution is DeferredReExecution.Denied) {
+            // A denial of a transaction that is gone is answered like any later poll of it and ends nothing new.
+            pendingUnissuable = reExecution.error.message.defaultMessage != INVALID_TRANSACTION_ID
+            return Err(reExecution.error)
+        }
         // Re-read the durable state whatever the executor returned. An issued credential is stored as READY and is
         // delivered by the one atomic READY -> DELIVERED transition; the executor may also have persisted READY before
         // a later lifecycle hook failed, or another poll may have won the signing claim while this poll was running.
@@ -325,7 +360,10 @@ class HandleDeferredCredentialRequestCommandImpl(
             ?: return invalidTransactionId()
         return when (current.status) {
             DeferredCredentialStatus.READY -> deliverReady(current)
-            DeferredCredentialStatus.FAILED -> Err(deferredFailureError(current) ?: credentialRequestDenied())
+            DeferredCredentialStatus.FAILED -> {
+                pendingUnissuable = true
+                Err(deferredFailureError(current) ?: credentialRequestDenied())
+            }
             DeferredCredentialStatus.DELIVERED,
             DeferredCredentialStatus.EXPIRED,
             -> invalidTransactionId()

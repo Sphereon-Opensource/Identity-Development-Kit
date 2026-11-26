@@ -122,6 +122,37 @@ class IssuanceDesignResolutionTest {
     }
 
     @Test
+    fun offerForDesignAwaitingReviewIsAConflictThatTellsTheOperatorWhatToDo() = runTest {
+        val sessions = RecordingSessionStore()
+        val designs = RecordingDesigns(listOf(record),
+            com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.ReviewRequired)
+        val instance = "00000000-0000-4000-8000-000000000011"
+        val command = CreateCredentialOfferCommandImpl(execution = TestSessionExecution(), asBridge = NoOpAsBridge(),
+            offerStore = NoOpOfferStore(), sessionStore = sessions, issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider(config),
+            lifecycleInitializer = com.sphereon.openid.oid4vci.issuer.impl.lifecycle.OfferLifecycleInitializer(),
+            issuanceDesignVersionSelector = selector(Ok(IssuanceDesignVersion(designId, 3))), credentialDesignService = designs.service)
+        val args = com.sphereon.openid.oid4vci.issuer.command.CreateCredentialOfferArgs(
+            instanceId = instance, issuerId = "https://issuer.example.com/oid4vci", credentialConfigurationIds = listOf(config),
+            preAuthorizedCodeGrant = true, authorizationCodeGrant = false,
+            authorizationPolicySnapshot = com.sphereon.openid.oid4vci.issuer.impl.testAuthorizationSnapshot(instance))
+
+        val result = command.execute(args)
+
+        assertTrue(result.isErr)
+        assertEquals(com.sphereon.openid.oid4vci.issuer.command.ISSUANCE_DESIGN_REBIND_REQUIRED, result.error.code)
+        assertEquals(com.sphereon.core.api.error.ErrorCategory.CONFLICT, result.error.category)
+        assertTrue(result.error.message.defaultMessage.contains("reviewed and recovered"), result.error.message.defaultMessage)
+        assertEquals(true, result.error.meta[com.sphereon.openid.oid4vci.issuer.command.OID4VCI_OFFER_NOTHING_WRITTEN_META])
+        assertTrue(sessions.created.isEmpty())
+
+        // The shared selection keeps its own message, which the wallet-facing credential endpoint reports unchanged.
+        val selection = selectIssuanceDesign(designs.service, selector(Ok(IssuanceDesignVersion(designId, 3))), tenant, config)
+        assertEquals(com.sphereon.openid.oid4vci.issuer.command.ISSUANCE_DESIGN_REBIND_REQUIRED, selection.error.code)
+        assertEquals(com.sphereon.core.api.error.ErrorCategory.CONFLICT, selection.error.category)
+        assertEquals("Pinned issuance design origin requires review", selection.error.message.defaultMessage)
+    }
+
+    @Test
     fun governedOfferWithoutValidatorFailsBeforeSessionOrOfferWrites() = runTest {
         val sessions = RecordingSessionStore()
         val designs = RecordingDesigns(listOf(record),

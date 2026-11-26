@@ -31,8 +31,11 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleResult
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionCallbackConfig
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSessionStatus
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciLifecycleFieldKeys
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -47,6 +50,7 @@ class CreateCredentialOfferCommandImplLifecycleTest {
     private class RecordingLifecycleHook(
         private val correlationId: String? = "corr-1",
         private val initializationError: IdkError? = null,
+        private val failPhase: Oid4vciIssuancePhase? = null,
     ) : Oid4vciIssuanceLifecycleHook {
         var offerArgs: Oid4vciOfferLifecycleArgs? = null
         val phases = mutableListOf<Oid4vciPhaseLifecycleArgs>()
@@ -59,9 +63,121 @@ class CreateCredentialOfferCommandImplLifecycleTest {
 
         override suspend fun recordPhase(args: Oid4vciPhaseLifecycleArgs): IdkResult<Oid4vciPhaseLifecycleResult, IdkError> {
             phases += args
+            if (args.phase == failPhase) return Err(IdkError.INVALID_STATE(message = "scripted ${args.phase} refusal"))
             return Ok(Oid4vciPhaseLifecycleResult())
         }
     }
+
+    /** An offer store that keeps what it is given, so a test sees whether an offer is still there. */
+    private class KeepingOfferStore : CredentialOfferStore by NoOpOfferStore() {
+        val offers = mutableMapOf<String, CredentialOffer>()
+
+        override suspend fun store(
+            offerId: String,
+            offer: CredentialOffer,
+            ttlSeconds: Long,
+            sessionId: String?,
+        ): IdkResult<Unit, IdkError> {
+            offers[offerId] = offer
+            return Ok(Unit)
+        }
+
+        override suspend fun get(offerId: String): IdkResult<CredentialOffer?, IdkError> = Ok(offers[offerId])
+
+        override suspend fun delete(offerId: String): IdkResult<Boolean, IdkError> = Ok(offers.remove(offerId) != null)
+    }
+
+    /** An authorization server that registers the pre-authorized code with a Transaction Code. */
+    private class TxCodeAsBridge(
+        private val delegate: NoOpAsBridge = NoOpAsBridge(),
+    ) : com.sphereon.openid.oid4vci.issuer.bridge.Oid4vciAuthorizationServerBridge by delegate {
+        override suspend fun registerPreAuthorizedCode(
+            args: com.sphereon.openid.oid4vci.issuer.bridge.RegisterPreAuthCodeArgs,
+        ): IdkResult<com.sphereon.openid.oid4vci.issuer.bridge.RegisteredPreAuthCode, IdkError> =
+            Ok(com.sphereon.openid.oid4vci.issuer.bridge.RegisteredPreAuthCode(code = "pre-auth-code", txCode = "493536"))
+    }
+
+    @Test
+    fun offerCreatedPhaseReceivesTheOfferAsTheWalletGetsItItsUriAndTheTxCode() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1")
+            val offers = KeepingOfferStore()
+            val command = CreateCredentialOfferCommandImpl(
+                execution = TestSessionExecution(),
+                asBridge = TxCodeAsBridge(),
+                offerStore = offers,
+                sessionStore = RecordingSessionStore(),
+                issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+                lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = hook),
+            )
+
+            val out = command.execute(sampleArgs().copy(txCodeRequired = true, txCodeLength = 6))
+
+            assertTrue(out.isOk)
+            assertEquals(
+                listOf(Oid4vciIssuancePhase.START, Oid4vciIssuancePhase.PRE_AUTHORIZED, Oid4vciIssuancePhase.OFFER_CREATED),
+                hook.phases.map { it.phase },
+            )
+            val fields = hook.phases.last().fields
+            val offer = fields.getValue(Oid4vciLifecycleFieldKeys.OFFER).jsonObject
+            assertEquals(JsonPrimitive(issuerId), offer["credential_issuer"])
+            assertEquals("pre-auth-code", offer["grants"]?.jsonObject?.values?.single()?.jsonObject?.get("pre-authorized_code")?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive(out.value.offerUri), fields[Oid4vciLifecycleFieldKeys.OFFER_URI])
+            assertEquals(JsonPrimitive("493536"), fields[Oid4vciLifecycleFieldKeys.TX_CODE])
+            // The scalar fields of the offer phases come along.
+            assertEquals(JsonPrimitive(issuerId), fields["oid4vci.issuerId"])
+            assertEquals("corr-1", hook.phases.last().correlationId)
+            assertEquals(out.value.sessionId, hook.phases.last().protocolSessionId)
+        }
+
+    @Test
+    fun anOfferWithoutTxCodeHandsNoTxCodeToTheOfferCreatedPhase() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1")
+
+            val out = commandWith(hook, RecordingSessionStore()).execute(sampleArgs())
+
+            assertTrue(out.isOk)
+            val fields = hook.phases.single { it.phase == Oid4vciIssuancePhase.OFFER_CREATED }.fields
+            assertTrue(Oid4vciLifecycleFieldKeys.OFFER in fields)
+            assertNull(fields[Oid4vciLifecycleFieldKeys.TX_CODE])
+        }
+
+    @Test
+    fun aRefusedOfferCreatedPhaseRefusesTheOfferAndLeavesNoUsableOfferBehind() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = "corr-1", failPhase = Oid4vciIssuancePhase.OFFER_CREATED)
+            val offers = KeepingOfferStore()
+            val sessions = RecordingSessionStore()
+            val command = CreateCredentialOfferCommandImpl(
+                execution = TestSessionExecution(),
+                asBridge = NoOpAsBridge(),
+                offerStore = offers,
+                sessionStore = sessions,
+                issuerConfigProvider = PublishedConfigurationsIssuerConfigProvider("PID"),
+                lifecycleInitializer = OfferLifecycleInitializer(lifecycleHook = hook),
+            )
+
+            val out = command.execute(sampleArgs())
+
+            assertTrue(out.isErr, "the stage refusal refuses the offer")
+            assertEquals("scripted OFFER_CREATED refusal", out.error.message.defaultMessage)
+            assertTrue(offers.offers.isEmpty(), "the stored offer is removed, so its URI resolves to nothing")
+            assertEquals(IssuanceSessionStatus.FAILED, sessions.updated.last().status)
+            val failed = hook.phases.single { it.phase == Oid4vciIssuancePhase.FAILED }
+            assertEquals(JsonPrimitive("offer"), failed.fields.getValue(Oid4vciLifecycleFieldKeys.FAILURE).jsonObject["endpoint"])
+        }
+
+    @Test
+    fun anOfferWithoutLifecycleCorrelationRecordsNoOfferCreatedPhase() =
+        runTest {
+            val hook = RecordingLifecycleHook(correlationId = null)
+
+            val out = commandWith(hook, RecordingSessionStore()).execute(sampleArgs())
+
+            assertTrue(out.isOk)
+            assertTrue(hook.phases.isEmpty())
+        }
 
     private class RecordingPolicyResolver : CredentialIssuancePolicyResolver {
         var resolveCalls = 0
@@ -213,7 +329,10 @@ class CreateCredentialOfferCommandImplLifecycleTest {
             assertEquals("corr-1", storedSession.lifecycleCorrelationId)
             assertEquals(JsonPrimitive("Ada"), hook.offerArgs?.initialFields?.get("given_name"))
             assertEquals(JsonPrimitive("E1042"), hook.offerArgs?.initialFields?.get("employee_id"))
-            assertEquals(listOf(Oid4vciIssuancePhase.START, Oid4vciIssuancePhase.PRE_AUTHORIZED), hook.phases.map { it.phase })
+            assertEquals(
+                listOf(Oid4vciIssuancePhase.START, Oid4vciIssuancePhase.PRE_AUTHORIZED, Oid4vciIssuancePhase.OFFER_CREATED),
+                hook.phases.map { it.phase },
+            )
             assertTrue(hook.phases.all { it.correlationId == "corr-1" })
             assertEquals("https://operator.example/callback", sessionStore.created.first().callback?.url)
             assertEquals("opaque-workflow-state", sessionStore.created.first().state)

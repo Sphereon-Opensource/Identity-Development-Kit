@@ -17,4 +17,19 @@ class MapOid4vciErrorTest {
         assertEquals(400, response.statusCode)
         assertTrue("\"error\":\"credential_request_denied\"" in response.body.orEmpty().replace(" ", ""), response.body)
     }
+
+    @Test
+    fun aDesignAwaitingReviewStaysAnInvalidCredentialRequestForTheWallet() {
+        val response =
+            mapOid4vciError(
+                IdkError.fromString(
+                    code = com.sphereon.openid.oid4vci.issuer.command.ISSUANCE_DESIGN_REBIND_REQUIRED,
+                    message = "Pinned issuance design origin requires review",
+                    category = com.sphereon.core.api.error.ErrorCategory.CONFLICT,
+                ),
+            )
+
+        assertEquals(400, response.statusCode)
+        assertTrue("\"error\":\"invalid_credential_request\"" in response.body.orEmpty().replace(" ", ""), response.body)
+    }
 }

@@ -16,6 +16,7 @@
 
 package com.sphereon.openid.oid4vp.verifier.store
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
@@ -26,7 +27,9 @@ import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionCreateArgs
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
+import kotlinx.serialization.json.JsonElement
 import kotlin.experimental.ExperimentalObjCName
+import kotlin.time.Clock
 import kotlin.native.ObjCName
 
 /**
@@ -74,6 +77,12 @@ interface AuthorizationSessionStore : Oid4vpStore<String, AuthorizationSession> 
      * Retrieve a session by correlation id.
      */
     suspend fun getByCorrelationId(correlationId: String): IdkResult<AuthorizationSession?, IdkError>
+
+    /** True when expired exchanges are retained for the deployment's expiration worker. */
+    val reportsAbandonedPresentations: Boolean get() = false
+
+    /** Claim expired exchanges that have no reported outcome, in the current tenant only. */
+    suspend fun claimAbandonedPresentations(limit: Int): IdkResult<List<AuthorizationSession>, IdkError> = Ok(emptyList())
 
     /**
      * Retrieve the session whose authorization request carries [state], the value a wallet echoes in its response. The
@@ -156,4 +165,34 @@ interface AuthorizationSessionStore : Oid4vpStore<String, AuthorizationSession> 
         correlationId: String,
         markRetrieved: Boolean = true,
     ): IdkResult<AuthorizationSession?, IdkError>
+
+    /**
+     * Adds [fields] to the session's [AuthorizationSession.creationFields], replacing values under the same name,
+     * without changing its status, its expiry or anything else. It also applies to a finished session, because the
+     * fields describe the exchange and never reopen it. When [unlessPresent] names a field the session already holds,
+     * nothing changes and the result is null, so a caller can record something once per session.
+     *
+     * Implementations apply the merge as one step with respect to the session's other transitions. This default reads
+     * and rewrites the session and is not atomic.
+     *
+     * @return the updated session, or null when [unlessPresent] was already present. A missing or expired session is
+     *   an error.
+     */
+    suspend fun mergeCreationFields(
+        correlationId: String,
+        fields: Map<String, JsonElement>,
+        unlessPresent: String? = null,
+    ): IdkResult<AuthorizationSession?, IdkError> {
+        val existing =
+            getByCorrelationId(correlationId).getOrElse { return Err(it) }
+                ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "authorizationSession:$correlationId", message = "Authorization session not found"))
+        if (unlessPresent != null && unlessPresent in existing.creationFields) return Ok(null)
+        if (fields.isEmpty()) return Ok(existing)
+        val updated = existing.copy(creationFields = existing.creationFields + fields)
+        val remainingSeconds = ((existing.expiresAt - Clock.System.now().toEpochMilliseconds()) / MILLIS_PER_SECOND).coerceAtLeast(1L)
+        put(correlationId, updated, remainingSeconds).getOrElse { return Err(it) }
+        return Ok(updated)
+    }
 }
+
+private const val MILLIS_PER_SECOND: Long = 1000

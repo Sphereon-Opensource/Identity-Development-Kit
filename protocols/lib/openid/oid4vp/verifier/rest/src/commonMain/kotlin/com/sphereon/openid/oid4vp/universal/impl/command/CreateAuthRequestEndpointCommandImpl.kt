@@ -73,6 +73,7 @@ class CreateAuthRequestEndpointCommandImpl(
         val request = applyDuring(args)
 
         val input = request.requireJsonBody<CreateAuthorizationRequestInput>(json).getOrElse { return Err(it) }
+            .copy(exchangeFields = emptyMap(), invitationBinding = null)
 
         val output =
             createAuthRequestServiceCommand.execute(input).getOrElse { error ->

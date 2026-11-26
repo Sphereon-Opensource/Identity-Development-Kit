@@ -30,7 +30,11 @@ internal suspend fun prepareGovernedContent(
     val owner = service ?: return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Credential design origin owner is unavailable"))
     return when (val origin = owner.readCredentialDesignVersionOrigin(tenantId, id, pin.version).getOrElse { return Err(it) }) {
         com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.Raw -> Ok(null)
-        com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.ReviewRequired -> Err(IdkError.fromString(code = "issuance_design_rebind_required", message = "Pinned issuance design origin requires review"))
+        // A known state the operator resolves by recovering the design. The wallet-facing credential endpoint maps it
+        // by code; the offer command replaces the message with one that tells the operator what to do.
+        com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.ReviewRequired -> Err(IdkError.fromString(
+            code = com.sphereon.openid.oid4vci.issuer.command.ISSUANCE_DESIGN_REBIND_REQUIRED,
+            message = "Pinned issuance design origin requires review", category = com.sphereon.core.api.error.ErrorCategory.CONFLICT))
         is com.sphereon.data.store.credential.design.persistence.CredentialDesignVersionOrigin.Governed -> {
             if (factory == null || format == null) return Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "Governed issuance content verification is unavailable"))
             factory.prepare(origin.sourceJson, origin.sourceSha256, format)

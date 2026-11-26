@@ -584,7 +584,13 @@ class WalletInteractionOid4vciRealProtocolE2ETest {
             result.isOk,
             "Issuer signing key generation should succeed: ${if (result.isErr) result.error.message.defaultMessage else ""}",
         )
-        issuerPublicJwk = assertNotNull(result.value.keyPair?.jose?.publicJwk, "the issuer signing key must expose its public JWK")
+        issuerPublicJwk =
+            assertNotNull(
+                result.value.keyPair
+                    ?.jose
+                    ?.publicJwk,
+                "the issuer signing key must expose its public JWK"
+            )
         ctx.registerIssuerSigningKey(ISSUER_SIGNING_KEY_ALIAS)
     }
 }

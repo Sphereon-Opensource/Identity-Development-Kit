@@ -26,8 +26,8 @@ import kotlin.native.ObjCName
 
 /**
  * Route templates of the credential-offer backend API. The instance-scoped form is the published contract and is listed
- * first. The form without an instance stays mounted for callers that predate it and is not part of the published
- * OpenAPI, so such a caller selects the instance through the request body or the deployment's routing.
+ * first. The form without an instance stays mounted for callers that predate it and is published as deprecated. It
+ * dispatches to the same commands; the deployment's instance resolver selects the issuer instance for it.
  */
 object Oid4vciRestPaths {
     const val INSTANCE_ID_PARAM: String = "instanceId"

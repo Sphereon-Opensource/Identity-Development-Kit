@@ -53,14 +53,23 @@ class VcSdJwtRealSignatureE2ETest {
     fun vcSdJwtIsARealSdJwtOverTheVcdm2DocumentWithVerifiableSignatureAndDisclosures() =
         runTest {
             val alias = "vc-sd-jwt-real-signing"
-            val kms = ctx.session.graph.asKeyManagerServiceGraph().keyManagerService
+            val kms =
+                ctx.session.graph
+                    .asKeyManagerServiceGraph()
+                    .keyManagerService
             val generated = kms.generateKeyResult(alias = alias, use = JwkUse.sig, alg = SignatureAlgorithm.ECDSA_SHA256)
             assertTrue(generated.isOk, "real software KMS key generation must succeed")
-            val publicKey = generated.value.keyPair!!.joseToManagedKeyInfo(KeyVisibility.PRIVATE)!!.toManagedPublicKeyInfo()
-            val holderJwk = buildJsonObject {
-                put("kty", "EC"); put("crv", "P-256")
-                put("x", "x89Yr0mXBY2vYtDjeUuvK1QtawhSSFN3u3TURnEojEg"); put("y", "wB9mebM-vuLK7lkrw0UU4APHi5YQJu1Hh7wpqTlw-w8")
-            }
+            val publicKey =
+                generated.value.keyPair!!
+                    .joseToManagedKeyInfo(KeyVisibility.PRIVATE)!!
+                    .toManagedPublicKeyInfo()
+            val holderJwk =
+                buildJsonObject {
+                    put("kty", "EC")
+                    put("crv", "P-256")
+                    put("x", "x89Yr0mXBY2vYtDjeUuvK1QtawhSSFN3u3TURnEojEg")
+                    put("y", "wB9mebM-vuLK7lkrw0UU4APHi5YQJu1Hh7wpqTlw-w8")
+                }
             val config =
                 CredentialConfigurationSupported(
                     format = CredentialFormat.W3C_VC_SD_JWT.value,
@@ -82,7 +91,8 @@ class VcSdJwtRealSignatureE2ETest {
                 )
             // The handler as the session graph contributes it (set accessor of SdJwtVcFormatHandlerTestGraph).
             val handler: CredentialFormatHandler =
-                (ctx.session.graph as SdJwtVcFormatHandlerTestGraph).credentialFormatHandlers
+                (ctx.session.graph as SdJwtVcFormatHandlerTestGraph)
+                    .credentialFormatHandlers
                     .single { it.supportedFormat == CredentialFormat.W3C_VC_SD_JWT.value }
             val result = handler.issueCredential(CredentialRequest(format = config.format), context)
             assertTrue(result.isOk, "vc+sd-jwt issuance must succeed: ${if (result.isErr) result.error else ""}")
@@ -97,7 +107,13 @@ class VcSdJwtRealSignatureE2ETest {
             assertEquals("ES256", parsed.header["alg"]?.jsonPrimitive?.content)
             val signed = parsed.payload.undisclosedPayload
             assertNull(signed["vct"], "not IETF SD-JWT VC")
-            assertEquals("https://www.w3.org/ns/credentials/v2", signed["@context"]!!.jsonArray.first().jsonPrimitive.content)
+            assertEquals(
+                "https://www.w3.org/ns/credentials/v2",
+                signed["@context"]!!
+                    .jsonArray
+                    .first()
+                    .jsonPrimitive.content
+            )
             assertEquals("https://issuer.example.com/sd", signed["issuer"]!!.jsonPrimitive.content)
             assertNotNull(signed["validFrom"])
             assertNotNull(signed["validUntil"])
@@ -107,13 +123,20 @@ class VcSdJwtRealSignatureE2ETest {
             assertEquals(setOf("name", "degree"), parsed.disclosures.map { it.key }.toSet())
             val digests = subject["_sd"]!!.jsonArray.map { it.jsonPrimitive.content }
             assertEquals(parsed.disclosures.map { DisclosureDigest.calculateDigest(it.encoded) }.toSet(), digests.toSet())
-            assertEquals("Alice", parsed.payload.fullPayload["credentialSubject"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+            assertEquals(
+                "Alice",
+                parsed.payload.fullPayload["credentialSubject"]!!
+                    .jsonObject["name"]!!
+                    .jsonPrimitive.content
+            )
 
             val jwtParts = compact.substringBefore('~').split('.')
             assertTrue(verify(kms, jwtParts, publicKey), "the issuer signature verifies with the public key")
             val tamperedPayload =
                 JsonObject(signed + ("issuer" to JsonPrimitive("https://attacker.example")))
-                    .toString().encodeToByteArray().encodeToBase64Url()
+                    .toString()
+                    .encodeToByteArray()
+                    .encodeToBase64Url()
             assertFalse(verify(kms, listOf(jwtParts[0], tamperedPayload, jwtParts[2]), publicKey), "payload tampering fails verification")
         }
 
@@ -121,6 +144,5 @@ class VcSdJwtRealSignatureE2ETest {
         kms: KeyManagerService,
         parts: List<String>,
         publicKey: ManagedKeyInfoType<*>,
-    ): Boolean =
-        kms.isValidRawSignature(publicKey, "${parts[0]}.${parts[1]}".encodeToByteArray(), parts[2].decodeFromBase64Url())
+    ): Boolean = kms.isValidRawSignature(publicKey, "${parts[0]}.${parts[1]}".encodeToByteArray(), parts[2].decodeFromBase64Url())
 }

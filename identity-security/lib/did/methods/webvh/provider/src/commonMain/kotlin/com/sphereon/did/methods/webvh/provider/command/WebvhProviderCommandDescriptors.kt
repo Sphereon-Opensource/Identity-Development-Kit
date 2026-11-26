@@ -34,7 +34,7 @@ interface WebvhProviderCommandDescriptors {
     @Provides
     @IntoMap
     @StringKey(CreateWebvhDidServiceCommand.COMMAND_ID)
-    fun create(impl: CreateWebvhDidServiceCommandImpl): ServiceCommand<*, *, *> = impl
+    fun registerCreateWebvhDid(impl: CreateWebvhDidServiceCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides
     @IntoMap

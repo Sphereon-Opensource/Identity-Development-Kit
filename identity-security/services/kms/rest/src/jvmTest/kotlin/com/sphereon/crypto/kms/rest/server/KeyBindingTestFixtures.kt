@@ -30,6 +30,14 @@ import com.sphereon.core.api.session.EmptyInterceptorChain
 import com.sphereon.crypto.key.persistence.KeyReferenceHistoryCapability
 import com.sphereon.crypto.key.persistence.NoOpKeyReferenceStore
 import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
+import com.sphereon.crypto.kms.rest.server.adapter.KeysHttpAdapter
+import com.sphereon.crypto.kms.rest.server.adapter.ProvidersHttpAdapter
+import com.sphereon.crypto.kms.rest.server.command.DeleteKeyServiceCommandImpl
+import com.sphereon.crypto.kms.rest.server.command.ImportKeyServiceCommandImpl
+import com.sphereon.crypto.kms.rest.server.command.ProviderDeleteKeyServiceCommandImpl
+import com.sphereon.crypto.kms.rest.server.command.ProviderImportKeyServiceCommandImpl
+import com.sphereon.crypto.kms.rest.server.service.KmsRestService
+import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
 import java.lang.reflect.Proxy
 import com.sphereon.crypto.key.persistence.sqlite.KeyReferenceDatabaseSqlite
 import com.sphereon.crypto.key.persistence.sqlite.SqliteKeyReferenceStoreImpl
@@ -66,7 +74,41 @@ internal inline fun <reified T : Any> unusedInstance(): T =
         error("${T::class.simpleName}.${method.name} must not be called")
     } as T
 
-internal fun testSessionExecution(tenantId: String = TEST_TENANT): SessionExecution =
+/** A lazily resolved dependency that fails the test when a route resolves it. */
+internal inline fun <reified T : Any> unusedLazy(): Lazy<T> = lazy { error("${T::class.simpleName} must not be resolved") }
+
+/** A keys adapter whose import and delete routes run their route commands over [service]. */
+internal fun keysAdapterWithRouteCommands(
+    service: KmsRestService,
+    execution: SessionExecution = testSessionExecution(),
+): KeysHttpAdapter =
+    KeysHttpAdapter(
+        kmsService = service,
+        registerCommand = unusedInstance(),
+        registrar = unusedRegistrar(),
+        bindCommand = unusedInstance(),
+        unbindCommand = unusedInstance(),
+        importKeyCommand = lazyOf(ImportKeyServiceCommandImpl(execution, service)),
+        deleteKeyCommand = lazyOf(DeleteKeyServiceCommandImpl(execution, service)),
+    )
+
+/** A providers adapter whose import and delete routes run their route commands over [service]. */
+internal fun providersAdapterWithRouteCommands(
+    service: ProvidersRestService,
+    execution: SessionExecution = testSessionExecution(),
+): ProvidersHttpAdapter =
+    ProvidersHttpAdapter(
+        providersService = service,
+        presentation = unusedInstance(),
+        registrar = unusedRegistrar(),
+        importKeyCommand = ProviderImportKeyServiceCommandImpl(execution, service),
+        deleteKeyCommand = ProviderDeleteKeyServiceCommandImpl(execution, service),
+    )
+
+internal fun testSessionExecution(
+    tenantId: String = TEST_TENANT,
+    interceptorChain: CommandLifecycleInterceptorChain = EmptyInterceptorChain,
+): SessionExecution =
     object : SessionExecution {
         override val tenantId: String = tenantId
         override val principalId: String = "principal-1"
@@ -87,7 +129,7 @@ internal fun testSessionExecution(tenantId: String = TEST_TENANT): SessionExecut
                     }
             }
         override val log: SessionLogService = NoOpTestSessionLogService(sessionContext)
-        override val interceptorChain: CommandLifecycleInterceptorChain = EmptyInterceptorChain
+        override val interceptorChain: CommandLifecycleInterceptorChain = interceptorChain
         override val conf: ContextConfig = NoOpTestContextConfig
     }
 

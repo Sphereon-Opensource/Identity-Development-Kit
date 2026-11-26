@@ -22,8 +22,14 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciOfferLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
+import com.sphereon.openid.oid4vci.common.model.CredentialOffer
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciFailureEndpoint
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceFailure
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciLifecycleFieldKeys
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reportIssuanceFailure
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -70,6 +76,55 @@ class OfferLifecycleInitializer(
         // AUTHORIZATION is not an offer phase: it is recorded when the authorization server is about to issue the
         // authorization code for this offer, with the authenticated subject.
         return Ok(correlationId)
+    }
+
+    /**
+     * Records the [Oid4vciIssuancePhase.OFFER_CREATED] phase once the [offer] and its [offerUri] exist, before they are
+     * handed out. The phase fields are those of the offer phases plus the offer as the Wallet receives it, its URI and,
+     * when the offer has one, the Transaction Code. Without a lifecycle or a [correlationId] nothing is recorded. An
+     * error is the refusal of the offer.
+     */
+    suspend fun recordOfferCreated(
+        args: CreateCredentialOfferArgs,
+        correlationId: String?,
+        protocolSessionId: String,
+        offer: CredentialOffer,
+        offerUri: String,
+        txCode: String?,
+    ): IdkResult<Unit, IdkError> {
+        val hook = lifecycleHook ?: return Ok(Unit)
+        if (correlationId == null) return Ok(Unit)
+        val fields =
+            args.toProtocolFields() +
+                buildMap {
+                    put(Oid4vciLifecycleFieldKeys.OFFER, OFFER_JSON.encodeToJsonElement(CredentialOffer.serializer(), offer))
+                    put(Oid4vciLifecycleFieldKeys.OFFER_URI, JsonPrimitive(offerUri))
+                    txCode?.takeIf { it.isNotEmpty() }?.let { put(Oid4vciLifecycleFieldKeys.TX_CODE, JsonPrimitive(it)) }
+                }
+        return hook
+            .recordPhase(
+                Oid4vciPhaseLifecycleArgs(
+                    correlationId = correlationId,
+                    protocolSessionId = protocolSessionId,
+                    phase = Oid4vciIssuancePhase.OFFER_CREATED,
+                    fields = fields,
+                ),
+            ).map { }
+    }
+
+    /** Records, best effort, that the offer of [correlationId] was refused after it was created ([refusal]). */
+    suspend fun reportOfferRefused(
+        correlationId: String?,
+        protocolSessionId: String,
+        refusal: IdkError,
+    ) {
+        val hook = lifecycleHook ?: return
+        if (correlationId == null) return
+        hook.reportIssuanceFailure(
+            correlationId = correlationId,
+            protocolSessionId = protocolSessionId,
+            failure = Oid4vciIssuanceFailure(Oid4vciFailureEndpoint.OFFER, error = refusal.code, errorDescription = refusal.message.defaultMessage),
+        )
     }
 
     private fun findGrantPolicyViolation(
@@ -125,4 +180,13 @@ class OfferLifecycleInitializer(
             putAll(subjectFields)
             putAll(initialLifecycleFields)
         }
+
+    private companion object {
+        /** Encodes the offer the way the offer endpoint serves it: members without a value are left out. */
+        val OFFER_JSON: Json =
+            Json {
+                encodeDefaults = false
+                ignoreUnknownKeys = true
+            }
+    }
 }

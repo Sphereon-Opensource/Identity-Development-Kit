@@ -21,7 +21,22 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.log.Log
 import com.sphereon.di.session.SessionScope
+import com.sphereon.openid.oid4vp.common.ResponseMode
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureContext
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureReason
+import com.sphereon.openid.oid4vp.verifier.hook.RequestObjectRetrievalContext
+import com.sphereon.openid.oid4vp.verifier.hook.RequestObjectRetrievalMethod
+import com.sphereon.openid.oid4vp.verifier.hook.reportPresentationFailure
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 import com.sphereon.oauth2.client.command.CreateSignedJarArgs
 import com.sphereon.oauth2.client.command.CreateSignedJarCommand
 import com.sphereon.oauth2.common.model.AuthorizationRequest
@@ -53,25 +68,25 @@ class RequestUriHandlerImpl(
     private val createSignedJarCommand: CreateSignedJarCommand,
     private val signingConfig: RequestObjectSigningConfig,
     private val clock: Clock,
+    /** Runs before each Request Object is built; none binds no behaviour. */
+    private val exchangeHook: AuthorizationExchangeHook? = null,
 ) : RequestUriHandler {
-    override suspend fun handleGet(requestUriPath: String): IdkResult<RequestUriResponse, IdkError> = handle(requestUriPath = requestUriPath, walletMetadata = null, walletNonce = null)
+    override suspend fun handleGet(requestUriPath: String): IdkResult<RequestUriResponse, IdkError> =
+        handle(requestUriPath = requestUriPath, walletMetadata = null, walletNonce = null, method = RequestObjectRetrievalMethod.GET)
 
     override suspend fun handlePost(
         requestUriPath: String,
         walletMetadata: String?,
         walletNonce: String?,
-    ): IdkResult<RequestUriResponse, IdkError> = handle(requestUriPath = requestUriPath, walletMetadata = walletMetadata, walletNonce = walletNonce)
+    ): IdkResult<RequestUriResponse, IdkError> =
+        handle(requestUriPath = requestUriPath, walletMetadata = walletMetadata, walletNonce = walletNonce, method = RequestObjectRetrievalMethod.POST)
 
     private suspend fun handle(
         requestUriPath: String,
         walletMetadata: String?,
         walletNonce: String?,
+        method: RequestObjectRetrievalMethod,
     ): IdkResult<RequestUriResponse, IdkError> {
-        // walletMetadata is OID4VP-1FINAL-5.10's optional wallet feature advertisement.
-        // We do not yet consume it; once we do, wire it through here.
-        @Suppress("UNUSED_VARIABLE")
-        val ignoredWalletMetadata = walletMetadata
-
         // walletNonce: per OID4VP-1FINAL-5.10, when the wallet POSTs to request_uri with a
         // wallet_nonce form field, the verifier MUST reflect that value as a `wallet_nonce`
         // claim in the signed Request Object so the wallet can confirm it produced the request
@@ -89,6 +104,8 @@ class RequestUriHandlerImpl(
                 return Err(it)
             }
                 ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "authorizationSession:$correlationId", message = "Authorization session not found or not eligible for request_uri"))
+
+        runRetrievalHook(session, method, walletMetadata, walletNonce)?.let { return Err(it) }
 
         // Strip the self-referential parameters — the JAR can't point at / embed itself.
         // Also strip `request_uri_method`: it's a URL-only parameter the wallet needs to
@@ -214,6 +231,74 @@ class RequestUriHandlerImpl(
         )
     }
 
+    /**
+     * Runs the exchange hook for this fetch, before the Request Object is built. Returns the error the endpoint answers
+     * with when the hook refuses the fetch, or null to serve the Request Object.
+     *
+     * A request without a Request URI (the Digital Credentials API, which signs its Request Object through this handler
+     * when it is created) has no fetch, so the hook does not run for it. `wallet_metadata` is optional and unknown
+     * content is ignored (OpenID4VP 1.0, section 5.10.1): a value that is not a JSON object reaches no extension point
+     * and leaves the answer unchanged. The produced fields are stored on the session in one update, and only when
+     * there are any; failing to store them is logged and never changes the answer. A refusal moves the session to the
+     * error state, so it cannot be answered any more, and is reported as a failed presentation.
+     */
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun runRetrievalHook(
+        session: AuthorizationSession,
+        method: RequestObjectRetrievalMethod,
+        walletMetadata: String?,
+        walletNonce: String?,
+    ): IdkError? {
+        val hook = exchangeHook ?: return null
+        if (session.authorizationRequest.responseMode in RESPONSE_MODES_WITHOUT_REQUEST_URI) return null
+        val context =
+            RequestObjectRetrievalContext(
+                session = session,
+                method = method,
+                walletMetadata = walletMetadata?.let(::parseWalletMetadata),
+                walletNonce = walletNonce,
+                retrievalId = Uuid.random().toString(),
+            )
+        val result =
+            hook.beforeRequestObject(context).getOrElse { refusal ->
+                log.warn("The request object fetch was refused by an extension point: code=${refusal.code}")
+                val refused =
+                    authorizationSessionStore
+                        .updateStatus(
+                            correlationId = session.correlationId,
+                            status = AuthorizationSessionStatus.ERROR,
+                            error = AuthorizationSessionError(code = REQUEST_REFUSED_CODE, message = "The request object fetch was refused"),
+                        ).fold(success = { it }, failure = {
+                            log.warn("The refused session could not be closed: code=${it.code}")
+                            session
+                        })
+                hook.reportPresentationFailure(
+                    PresentationFailureContext(
+                        session = refused,
+                        reason = PresentationFailureReason.REQUEST_REFUSED,
+                        error = REQUEST_REFUSED_CODE,
+                        errorDescription = refusal.message.defaultMessage,
+                    ),
+                )
+                return IdkError.FORBIDDEN_ERROR(message = "The request object is not available")
+            }
+        if (result.fields.isNotEmpty()) {
+            authorizationSessionStore.mergeCreationFields(session.correlationId, result.fields).onFailure {
+                log.warn("Fields produced while the request object was fetched were not stored: code=${it.code}")
+            }
+        }
+        return null
+    }
+
+    private fun parseWalletMetadata(raw: String): JsonObject? =
+        try {
+            Json.parseToJsonElement(raw) as? JsonObject
+        } catch (malformed: SerializationException) {
+            null
+        } catch (malformed: IllegalArgumentException) {
+            null
+        }
+
     private fun extractCorrelationId(requestUriPath: String): String? {
         val trimmed = requestUriPath.trim().trimStart('/')
         if (trimmed.isBlank()) return null
@@ -230,6 +315,15 @@ class RequestUriHandlerImpl(
     }
 
     private companion object {
+        val log = Log.app().withTag("Oid4vpRequestUri")
+
+        /** The session error code of a fetch an extension point refused. */
+        const val REQUEST_REFUSED_CODE = "request_refused"
+
+        /** Requests answered without a Request URI fetch; their Request Object is signed once, when they are created. */
+        val RESPONSE_MODES_WITHOUT_REQUEST_URI: Set<String?> =
+            setOf(ResponseMode.DC_API.value, ResponseMode.DC_API_JWT.value, ResponseMode.IAE_POST.value, ResponseMode.IAE_POST_JWT.value)
+
         const val WALLET_NONCE_PARAM = "wallet_nonce"
         const val WALLET_NONCE_MIN_LEN = 8
         const val WALLET_NONCE_MAX_LEN = 512

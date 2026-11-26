@@ -31,6 +31,12 @@ import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import com.sphereon.openid.oid4vp.dcql.sdJwtVcMeta
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHookResult
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureContext
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureReason
+import com.sphereon.openid.oid4vp.verifier.hook.RequestObjectRetrievalContext
+import com.sphereon.openid.oid4vp.verifier.hook.RequestObjectRetrievalMethod
 import com.sphereon.openid.oid4vp.verifier.impl.testutil.Oid4vpVerifierTestContext
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
@@ -38,7 +44,9 @@ import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
 import com.sphereon.openid.oid4vp.verifier.requesturi.VerifierSignerBinding
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -302,12 +310,109 @@ class RequestUriHandlerImplTest {
         }
     }
 
+    @Test
+    fun postWithWalletMetadataHandsTheParsedObjectToTheExchangeHookAndStoresItsFields() =
+        runTest {
+            val hook = RecordingExchangeHook(produced = mapOf("lookup.result" to JsonPrimitive("x")))
+            val harness = createHandler(hook)
+            val correlationId = preloadSession(harness.store, sessionId = "sess-hook-post")
+
+            val response =
+                harness.handler.handlePost(
+                    requestUriPath = "/oid4vp/request-uri/$correlationId",
+                    walletMetadata = """{"vp_formats_supported":{"dc+sd-jwt":{}}}""",
+                    walletNonce = "wallet-nonce-12345",
+                )
+
+            assertIs<Ok<*>>(response)
+            val retrieval = hook.retrievals.single()
+            assertEquals(RequestObjectRetrievalMethod.POST, retrieval.method)
+            assertEquals("wallet-nonce-12345", retrieval.walletNonce)
+            assertNotNull(assertNotNull(retrieval.walletMetadata)["vp_formats_supported"])
+            assertEquals("wallet-nonce-12345", decodeUnsignedJarPayload(response.value.signedJar)["wallet_nonce"]?.jsonPrimitive?.content)
+            assertEquals(JsonPrimitive("x"), harness.store.get(correlationId).getOrThrow()?.creationFields?.get("lookup.result"))
+        }
+
+    @Test
+    fun malformedWalletMetadataReachesNoHookAsMetadataAndLeavesTheAnswerUnchanged() =
+        runTest {
+            val hook = RecordingExchangeHook()
+            val harness = createHandler(hook)
+            val correlationId = preloadSession(harness.store, sessionId = "sess-hook-malformed")
+
+            val response = harness.handler.handlePost("/oid4vp/request-uri/$correlationId", walletMetadata = "{not json", walletNonce = null)
+
+            assertIs<Ok<*>>(response)
+            assertNull(hook.retrievals.single().walletMetadata)
+        }
+
+    @Test
+    fun getRunsTheHookOncePerFetchWithDistinctRetrievalIds() =
+        runTest {
+            val hook = RecordingExchangeHook()
+            val harness = createHandler(hook)
+            val correlationId = preloadSession(harness.store, sessionId = "sess-hook-get")
+
+            assertIs<Ok<*>>(harness.handler.handleGet("/oid4vp/request-uri/$correlationId"))
+            assertIs<Ok<*>>(harness.handler.handleGet("/oid4vp/request-uri/$correlationId"))
+
+            assertEquals(listOf(RequestObjectRetrievalMethod.GET, RequestObjectRetrievalMethod.GET), hook.retrievals.map { it.method })
+            assertTrue(hook.retrievals.all { it.walletMetadata == null })
+            assertEquals(2, hook.retrievals.map { it.retrievalId }.distinct().size)
+            assertTrue(hook.failures.isEmpty())
+        }
+
+    @Test
+    fun aRefusingHookAnswersWithAnErrorClosesTheSessionAndReportsOneFailure() =
+        runTest {
+            val hook = RecordingExchangeHook(refusal = IdkError.INVALID_STATE(message = "connector refused"))
+            val harness = createHandler(hook)
+            val correlationId = preloadSession(harness.store, sessionId = "sess-hook-refused")
+
+            val response = harness.handler.handleGet("/oid4vp/request-uri/$correlationId")
+
+            assertIs<Err<*>>(response)
+            assertTrue(!response.error.message.defaultMessage.contains("connector refused"), "the refusal reason never reaches the wallet")
+            assertEquals(AuthorizationSessionStatus.ERROR, harness.store.get(correlationId).getOrThrow()?.status)
+            val failure = hook.failures.single()
+            assertEquals(PresentationFailureReason.REQUEST_REFUSED, failure.reason)
+            assertEquals("request_refused", failure.error)
+        }
+
+    @Test
+    fun digitalCredentialsRequestsRunNoRetrievalHook() =
+        runTest {
+            val hook = RecordingExchangeHook()
+            val harness = createHandler(hook)
+            val correlationId = preloadSession(harness.store, sessionId = "sess-hook-dc-api", responseMode = "dc_api.jwt")
+
+            assertIs<Ok<*>>(harness.handler.handleGet("/oid4vp/request-uri/$correlationId"))
+            assertTrue(hook.retrievals.isEmpty())
+        }
+
+    private class RecordingExchangeHook(
+        private val produced: Map<String, JsonElement> = emptyMap(),
+        private val refusal: IdkError? = null,
+    ) : AuthorizationExchangeHook {
+        val retrievals = mutableListOf<RequestObjectRetrievalContext>()
+        val failures = mutableListOf<PresentationFailureContext>()
+
+        override suspend fun beforeRequestObject(context: RequestObjectRetrievalContext): IdkResult<AuthorizationExchangeHookResult, IdkError> {
+            retrievals += context
+            return refusal?.let { Err(it) } ?: Ok(AuthorizationExchangeHookResult(produced))
+        }
+
+        override suspend fun onPresentationFailed(context: PresentationFailureContext) {
+            failures += context
+        }
+    }
+
     private data class HandlerHarness(
         val handler: RequestUriHandlerImpl,
         val store: TestAuthorizationSessionStore,
     )
 
-    private fun createHandler(): HandlerHarness {
+    private fun createHandler(exchangeHook: AuthorizationExchangeHook? = null): HandlerHarness {
         val store = TestAuthorizationSessionStore()
         val handler =
             RequestUriHandlerImpl(
@@ -315,6 +420,7 @@ class RequestUriHandlerImplTest {
                 createSignedJarCommand = NeverCalledSignedJarCommand(testContext),
                 signingConfig = RequestObjectSigningConfig.disabled(),
                 clock = Clock.System,
+                exchangeHook = exchangeHook,
             )
         return HandlerHarness(handler = handler, store = store)
     }
@@ -323,6 +429,7 @@ class RequestUriHandlerImplTest {
         store: TestAuthorizationSessionStore,
         sessionId: String,
         clientId: String = "https://verifier.example.com",
+        responseMode: String = "direct_post",
     ): String {
         val now = Clock.System.now().toEpochMilliseconds()
         val session =
@@ -347,7 +454,7 @@ class RequestUriHandlerImplTest {
                         redirectUri = "https://verifier.example.com/callback",
                         state = "state-1",
                         nonce = "nonce-12345678",
-                        responseMode = "direct_post",
+                        responseMode = responseMode,
                     ),
                 status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED,
                 createdAt = now,

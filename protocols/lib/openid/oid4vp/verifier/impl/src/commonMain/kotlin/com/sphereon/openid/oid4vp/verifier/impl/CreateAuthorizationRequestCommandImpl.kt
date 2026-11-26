@@ -40,6 +40,11 @@ import com.sphereon.openid.oid4vp.verifier.CreateAuthorizationRequestCommandServ
 import com.sphereon.openid.oid4vp.verifier.CreatedAuthorizationRequest
 import com.sphereon.openid.oid4vp.verifier.impl.event.emitOid4vpSessionHistoryEvent
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationContext
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationHook
+import com.sphereon.openid.oid4vp.universal.completeCreation
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
+import com.sphereon.core.api.encodeUrlGraph
 import com.sphereon.openid.oid4vp.verifier.model.Oid4vpSessionIdentity
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
@@ -90,6 +95,8 @@ class CreateAuthorizationRequestCommandImpl(
     private val registrationCertificateCodec: WrpRegistrationCertificateCodec = DefaultWrpRegistrationCertificateCodec(),
     private val overAskingEvaluator: WrpOverAskingEvaluator = DefaultWrpOverAskingEvaluator(),
     private val accessCertificateParser: WrpAccessCertificateParser = DefaultWrpAccessCertificateParser(),
+    private val creationHook: AuthorizationRequestCreationHook? = null,
+    private val exchangeHook: AuthorizationExchangeHook? = null,
 ) : TypedServiceCommandAdapter<CreateAuthorizationRequestArgs, CreatedAuthorizationRequest, IdkError>(
         commandId = CreateAuthorizationRequestCommand.COMMAND_ID,
         execution = execution,
@@ -269,6 +276,25 @@ class CreateAuthorizationRequestCommandImpl(
             )
         }
 
+        val directHook = creationHook?.takeIf { processedArgs.creationStageRequestUriBase != null && !correlationIdExists }
+        val creationContext = directHook?.let {
+            AuthorizationRequestCreationContext(
+                tenantId = execution.tenantId,
+                verifierId = processedArgs.verifierId ?: instanceId,
+                correlationId = correlationId,
+                fields = processedArgs.creationFields,
+            )
+        }
+        val creationFields =
+            if (directHook != null && creationContext != null) {
+                val started = directHook.beforeCreate(creationContext).getOrElse { return Err(it) }
+                val fields = processedArgs.creationFields + started.creationFields
+                val nonce = directHook.afterNonce(creationContext, processedArgs.nonce, fields).getOrElse { return Err(it) }
+                fields + nonce.creationFields
+            } else {
+                processedArgs.creationFields
+            }
+
         // Build the authorization request using the type-safe builder
         val request =
             buildOid4vpAuthorizationRequest(
@@ -362,7 +388,7 @@ class CreateAuthorizationRequestCommandImpl(
                 boundInvitationToken = processedArgs.boundInvitationToken,
                 postPresentationHookAllowList = processedArgs.postPresentationHookAllowList,
                 credentialStatusPolicies = processedArgs.credentialStatusPolicies,
-                creationFields = processedArgs.creationFields,
+                creationFields = creationFields,
                 createdAt = now,
                 updatedAt = now,
                 expiresAt = expiresAt,
@@ -375,11 +401,25 @@ class CreateAuthorizationRequestCommandImpl(
             authorizationSessionStore.put(correlationId, session, ttlSeconds).getOrElse { return Err(it) }
             session
         }
-        pendingHistorySession = persisted
+        if (persisted.error?.code == "request_refused") {
+            return Err(IdkError.FORBIDDEN_ERROR(message = "The authorization request was refused"))
+        }
+        val requestUri = processedArgs.creationStageRequestUriBase?.let {
+            "${it.trimEnd('/')}/oid4vp/request-uri/${persisted.correlationId}"
+        }
+        pendingHistorySession =
+            if (directHook != null && creationContext != null && requestUri != null && persisted.sessionId == sessionId) {
+                val walletLink = "openid4vp://?client_id=${persisted.authorizationRequest.clientId.encodeUrlGraph()}&request_uri=${requestUri.encodeUrlGraph()}"
+                directHook.completeCreation(authorizationSessionStore, exchangeHook, creationContext, persisted, requestUri, walletLink)
+                    .getOrElse { return Err(it) }
+            } else {
+                persisted
+            }
 
         return Ok(
             CreatedAuthorizationRequest(
                 request = persisted.authorizationRequest,
+                requestUri = requestUri,
                 sessionId = persisted.correlationId,
             ),
         )

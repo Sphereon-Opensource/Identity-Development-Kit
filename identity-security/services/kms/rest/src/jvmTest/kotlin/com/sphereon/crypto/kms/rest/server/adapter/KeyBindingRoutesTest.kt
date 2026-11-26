@@ -66,6 +66,7 @@ import com.sphereon.crypto.kms.rest.server.service.ProviderKeyReferenceInspector
 import com.sphereon.crypto.kms.rest.server.sqliteKeyReferenceStore
 import com.sphereon.crypto.kms.rest.server.testSessionExecution
 import com.sphereon.crypto.kms.rest.server.unusedInstance
+import com.sphereon.crypto.kms.rest.server.unusedLazy
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -370,6 +371,8 @@ class KeyBindingRoutesTest {
             registrar = registrar,
             bindCommand = BindKeyServiceCommandImpl(execution, registrar),
             unbindCommand = UnbindKeyServiceCommandImpl(execution, registrar),
+            importKeyCommand = unusedLazy(),
+            deleteKeyCommand = unusedLazy(),
         )
 
     /** A key manager in persistent mode: listing is served by the key reference store. */

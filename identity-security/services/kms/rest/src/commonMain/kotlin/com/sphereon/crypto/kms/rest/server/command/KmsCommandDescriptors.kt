@@ -13,6 +13,8 @@ import com.sphereon.crypto.kms.rest.api.command.ImportKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateFromCsrServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ListKeysServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.ProviderDeleteKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.ProviderImportKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.RegisterCertificateReferenceServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.GetCertificateReferenceServiceCommand
@@ -54,6 +56,14 @@ interface KmsCommandDescriptors {
     @Provides @IntoMap
     @StringKey(DeleteKeyServiceCommand.COMMAND_ID)
     fun deleteKeyService(impl: DeleteKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(ProviderImportKeyServiceCommand.COMMAND_ID)
+    fun providerImportKeyService(impl: ProviderImportKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(ProviderDeleteKeyServiceCommand.COMMAND_ID)
+    fun providerDeleteKeyService(impl: ProviderDeleteKeyServiceCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides @IntoMap
     @StringKey(IssueCertificateServiceCommand.COMMAND_ID)

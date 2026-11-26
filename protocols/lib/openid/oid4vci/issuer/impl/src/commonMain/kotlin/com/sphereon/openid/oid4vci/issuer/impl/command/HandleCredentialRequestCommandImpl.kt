@@ -82,6 +82,9 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciWalletInitiatedLifecycleArgs
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciFailureEndpoint
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceFailure
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reportIssuanceFailure
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
@@ -279,6 +282,13 @@ class HandleCredentialRequestCommandImpl(
     private var pendingHistoryCredentialConfigurationId: String? = null
 
     /**
+     * The lifecycle correlation and protocol session of the issuance this request belongs to, once its access token was
+     * validated. A request that ends without a credential records the FAILED phase for it; one refused before its token
+     * was validated names no issuance and records nothing.
+     */
+    private var pendingFailureLifecycle: Pair<String, String>? = null
+
+    /**
      * The signing step the deferred poll shares, so a credential is signed the same way whether it is issued now or after
      * a deferral.
      */
@@ -319,6 +329,7 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryInstanceId = null
         pendingHistoryOldState = null
         pendingHistoryCredentialConfigurationId = null
+        pendingFailureLifecycle = null
         val claim = SigningClaim()
         val result =
             try {
@@ -329,6 +340,7 @@ class HandleCredentialRequestCommandImpl(
                 withContext(NonCancellable) { releaseSigningClaimUnlessDelivered(claim) }
             }
         emitOutcome(result)
+        if (result.isErr) reportCredentialRequestFailure(result.error)
         // OID4VCI 1.0 §8.3.4: a 202 deferral envelope (transactionId set, credentials null) is NOT
         // an issuance — no credential exists yet, so notification/webhook hooks must NOT fire. The
         // eventual issuance fires post-issuance hooks from the /deferred_credential poll command
@@ -343,7 +355,25 @@ class HandleCredentialRequestCommandImpl(
         pendingHistoryInstanceId = null
         pendingHistoryOldState = null
         pendingHistoryCredentialConfigurationId = null
+        pendingFailureLifecycle = null
         return result
+    }
+
+    /**
+     * Records the FAILED phase for a credential request that ended without a credential, after the Wallet's answer was
+     * decided; it never changes that answer (see [reportIssuanceFailure]).
+     */
+    private suspend fun reportCredentialRequestFailure(refusal: IdkError) {
+        val hook = lifecycleHook ?: return
+        val (correlationId, protocolSessionId) = pendingFailureLifecycle ?: return
+        // A run-once stage refuses a holder other than the one it ran for with FORBIDDEN; the issuance itself goes on.
+        if (refusal.code == FORBIDDEN_CODE) return
+        hook.reportIssuanceFailure(
+            correlationId = correlationId,
+            protocolSessionId = protocolSessionId,
+            failure = Oid4vciIssuanceFailure(Oid4vciFailureEndpoint.CREDENTIAL, error = refusal.code, errorDescription = refusal.message.defaultMessage),
+            credentialConfigurationId = pendingHistoryCredentialConfigurationId,
+        )
     }
 
     /**
@@ -681,7 +711,6 @@ class HandleCredentialRequestCommandImpl(
             } else {
                 null
             }
-
         // The session as last written; a deferral extends this copy, so it must not carry the pre-request status.
         var currentSession = session
         if (session != null) {
@@ -770,6 +799,13 @@ class HandleCredentialRequestCommandImpl(
                     walletInstanceAttestation = tokenContext.walletInstanceAttestation,
                 )
         }
+
+        // From here the request is the issuance's own: it was admitted for this holder, so a refusal from now on ends the
+        // issuance and records the FAILED phase. A refusal before this point (another holder, a token that does not
+        // validate) says nothing about the issuance and records nothing.
+        pendingFailureLifecycle =
+            session?.let { offered -> offered.lifecycleCorrelationId?.let { it to offered.sessionId } }
+                ?: walletInitiated?.let { it.correlationId to protocolSessionId }
 
         contributeOid4vciPhase(
             session = session,
@@ -1506,6 +1542,9 @@ class HandleCredentialRequestCommandImpl(
     private companion object {
         const val INVALID_CREDENTIAL_REQUEST = "invalid_credential_request"
         const val DEFAULT_NOTIFICATION_TTL_SECONDS = 24L * 60L * 60L
+
+        /** The code of a refusal for a holder other than the one the issuance's run-once stage ran for. */
+        val FORBIDDEN_CODE: String = IdkError.FORBIDDEN_ERROR().code
 
         /** How long a deferred entry lives when no deferral policy sets it, as for a format handler that defers. */
         val HANDLER_DEFERRAL_LIFETIME: Duration = 1.hours

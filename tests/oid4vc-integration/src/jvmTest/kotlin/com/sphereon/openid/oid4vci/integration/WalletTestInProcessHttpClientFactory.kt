@@ -100,28 +100,28 @@ class WalletTestInProcessHttpClientFactory(
                 val resp =
                     WalletTestInProcessHttpCannedResponses.lookup(method, url.protocol.name + "://" + host + path)
                         ?: when (val selection = routeSelector.select(method, path)) {
-                        is HttpAdapterRouteSelection.Selected -> {
-                            dispatcher.dispatch(genericRequest, selection.match)
-                        }
+                            is HttpAdapterRouteSelection.Selected -> {
+                                dispatcher.dispatch(genericRequest, selection.match)
+                            }
 
-                        is HttpAdapterRouteSelection.NotFound -> {
-                            com.sphereon.core.api.http.GenericHttpResponse(
-                                404,
-                                emptyMap(),
-                                "Not found by WalletTestInProcessHttpClientFactory",
-                            )
-                        }
+                            is HttpAdapterRouteSelection.NotFound -> {
+                                com.sphereon.core.api.http.GenericHttpResponse(
+                                    404,
+                                    emptyMap(),
+                                    "Not found by WalletTestInProcessHttpClientFactory",
+                                )
+                            }
 
-                        is HttpAdapterRouteSelection.Ambiguous -> {
-                            com.sphereon.core.api.http
-                                .GenericHttpResponse(500, emptyMap(), "Ambiguous in-process HTTP route")
-                        }
+                            is HttpAdapterRouteSelection.Ambiguous -> {
+                                com.sphereon.core.api.http
+                                    .GenericHttpResponse(500, emptyMap(), "Ambiguous in-process HTTP route")
+                            }
 
-                        is HttpAdapterRouteSelection.Misconfigured -> {
-                            com.sphereon.core.api.http
-                                .GenericHttpResponse(500, emptyMap(), selection.message)
+                            is HttpAdapterRouteSelection.Misconfigured -> {
+                                com.sphereon.core.api.http
+                                    .GenericHttpResponse(500, emptyMap(), selection.message)
+                            }
                         }
-                    }
 
                 WalletTestInProcessHttpCapture.record(genericRequest, resp)
 

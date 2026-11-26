@@ -29,6 +29,7 @@ import com.sphereon.data.store.kv.InMemoryKvStoreConfig
 import com.sphereon.data.store.kv.KotlinxSerializationJsonKvCodec
 import com.sphereon.data.store.kv.KvNamespace
 import com.sphereon.data.store.kv.KvStore
+import com.sphereon.data.store.kv.KvStoreListing
 import com.sphereon.data.store.kv.KvStoreVersioning
 import com.sphereon.data.store.kv.KvVersionAppendResult
 import com.sphereon.data.store.kv.KvStoreConfigBase
@@ -81,6 +82,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -106,6 +109,7 @@ class KvAuthorizationSessionStore(
     private val execution: SessionExecution,
     private val clock: Clock,
     private val eventService: SessionEventService? = null,
+    private val expiryRetention: com.sphereon.openid.oid4vp.verifier.store.AuthorizationSessionExpiryRetention? = null,
 ) : AuthorizationSessionStore {
     private val log = appLogManager.withTag("Oid4vpAuthorizationSessionStore")
     private val json = Json
@@ -134,6 +138,67 @@ class KvAuthorizationSessionStore(
 
     private val kv: KvStore by lazy {
         kvStoreManager.createFromKvStoreConfig(resolveEffectiveStoreConfig(), execution)
+    }
+
+    private val deadlines = KvNamespace(
+        name = "oid4vp.authorization_session.deadline",
+        codec = KotlinxSerializationJsonKvCodec(json, String.serializer()),
+    )
+    private val expiryClaims = KvNamespace(
+        name = "oid4vp.authorization_session.expiry_claim",
+        codec = KotlinxSerializationJsonKvCodec(json, Boolean.serializer()),
+    )
+
+    override val reportsAbandonedPresentations: Boolean
+        get() = expiryRetention != null && kv is KvStoreListing && kv is KvStoreVersioning
+
+    private fun storageTtl(protocolTtl: Duration, status: String): Duration =
+        if (reportsAbandonedPresentations && status in EXPIRABLE_STATUSES) protocolTtl + EXPIRY_GRACE else protocolTtl
+
+    private fun deadlineKey(entry: AuthorizationSessionEntry): String = "${entry.expiresAt}:${entry.sessionId}"
+
+    private suspend fun trackExpiry(entry: AuthorizationSessionEntry, protocolTtl: Duration): IdkResult<Unit, IdkError> {
+        if (!reportsAbandonedPresentations || entry.status !in EXPIRABLE_STATUSES) return Ok(Unit)
+        return kv.put(
+            deadlines,
+            deadlineKey(entry),
+            entry.correlationId,
+            protocolTtl + EXPIRY_GRACE,
+        ).map { }
+    }
+
+    override suspend fun claimAbandonedPresentations(limit: Int): IdkResult<List<AuthorizationSession>, IdkError> {
+        if (!reportsAbandonedPresentations || limit <= 0) return Ok(emptyList())
+        val now = clock.now().toEpochMilliseconds()
+        val due = (kv as KvStoreListing).listKeys(deadlines).getOrElse { return Err(it) }
+            .filter { (it.substringBefore(':').toLongOrNull() ?: Long.MAX_VALUE) <= now }
+            .sorted()
+            .take(limit)
+        val versioning = kv as KvStoreVersioning
+        val claimed = mutableListOf<AuthorizationSession>()
+        for (key in due) {
+            val deadline = kv.get(deadlines, key)
+            if (deadline.isErr) {
+                log.warn("Could not read presentation deadline: code=${deadline.error.code}")
+                continue
+            }
+            val correlation = deadline.value ?: continue
+            sessionLock(correlation).withLock {
+                val entry = readEntry(correlation).getOrElse {
+                    log.warn("Could not read expiring presentation: code=${it.code}")
+                    return@withLock
+                }
+                if (entry != null && deadlineKey(entry) == key && entry.status in EXPIRABLE_STATUSES) {
+                    val outcome = versioning.append(expiryClaims, entry.sessionId, null, true, EXPIRY_GRACE).getOrElse {
+                        log.warn("Could not claim expiring presentation: code=${it.code}")
+                        return@withLock
+                    }
+                    if (outcome is KvVersionAppendResult.Applied) claimed += entry.toPublic(json)
+                }
+                kv.delete(deadlines, key).onFailure { log.warn("Could not remove presentation expiry index: code=${it.code}") }
+            }
+        }
+        return Ok(claimed)
     }
 
     /**
@@ -425,8 +490,9 @@ class KvAuthorizationSessionStore(
             )
 
         indexState(state, effectiveCorrelationId, ttlSeconds).getOrElse { return Err(it) }
+        trackExpiry(entry, ttlSeconds.seconds).getOrElse { return Err(it) }
         return kv
-            .put(namespace, effectiveCorrelationId, entry, ttlSeconds.seconds)
+            .put(namespace, effectiveCorrelationId, entry, storageTtl(ttlSeconds.seconds, entry.status))
             .map {
                 val created = entry.toPublic(json)
                 dispatchIfConfigured(created)
@@ -599,7 +665,7 @@ class KvAuthorizationSessionStore(
             } ?: return Ok(null)
 
         if (existing.expiresAt <= now) {
-            kv.delete(namespace, correlationId)
+            if (!reportsAbandonedPresentations) kv.delete(namespace, correlationId)
             return Ok(null)
         }
 
@@ -611,12 +677,40 @@ class KvAuthorizationSessionStore(
             return Ok(existing.toPublic(json))
         }
 
+        var markedRetrieved = false
         return update(correlationId) { entry, updatedNow ->
-            entry.copy(
-                status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED.name,
-                updatedAt = updatedNow,
-            )
-        }.map { it }
+            if (entry.status == AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED.name) {
+                markedRetrieved = true
+                entry.copy(
+                    status = AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED.name,
+                    updatedAt = updatedNow,
+                )
+            } else {
+                entry
+            }
+        }.map { session -> session.takeIf { markedRetrieved } }
+    }
+
+    /** Merges under the session lock; the status does not change, so no status event or callback follows. */
+    override suspend fun mergeCreationFields(
+        correlationId: String,
+        fields: Map<String, JsonElement>,
+        unlessPresent: String?,
+    ): IdkResult<AuthorizationSession?, IdkError> {
+        var skipped = false
+        val result =
+            update(correlationId, dispatch = false, allowCompleted = true) { existing, now ->
+                when {
+                    unlessPresent != null && unlessPresent in existing.creationFields -> {
+                        skipped = true
+                        existing
+                    }
+                    fields.isEmpty() -> existing
+                    else -> existing.copy(creationFields = existing.creationFields + fields, updatedAt = now)
+                }
+            }
+        if (result.isErr) return Err(result.error)
+        return Ok(result.value.takeUnless { skipped })
     }
 
     override suspend fun put(
@@ -631,11 +725,12 @@ class KvAuthorizationSessionStore(
 
         val entry = toEntry(value, now, expiresAt)
         indexState(value.authorizationRequest.state, key, ttlSeconds).getOrElse { return Err(it) }
+        trackExpiry(entry, ttlSeconds.seconds).getOrElse { return Err(it) }
         return kv
-            .put(namespace, key, entry, ttlSeconds.seconds)
+            .put(namespace, key, entry, storageTtl(ttlSeconds.seconds, entry.status))
             .map { putResult ->
                 dispatchIfConfigured(entry.toPublic(json))
-                StoreMetadata(createdAt = putResult.metadata.createdAtEpochMillis, expiresAt = putResult.metadata.expiresAtEpochMillis)
+                StoreMetadata(createdAt = putResult.metadata.createdAtEpochMillis, expiresAt = expiresAt)
             }.mapError { e ->
                 IdkError.fromString(message = "Failed to put authorization session: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR")
             }
@@ -701,7 +796,7 @@ class KvAuthorizationSessionStore(
     }
 
     override suspend fun get(key: String): IdkResult<AuthorizationSession?, IdkError> =
-        readEntry(key).map { it?.toPublic(json) }.mapError { e ->
+        readEntry(key).map { it?.takeIf { entry -> entry.expiresAt > clock.now().toEpochMilliseconds() }?.toPublic(json) }.mapError { e ->
             IdkError.fromString(
                 message = "Failed to read authorization session: ${e.message}",
                 exception = IllegalStateException(e.toString()),
@@ -710,17 +805,17 @@ class KvAuthorizationSessionStore(
         }
 
     override suspend fun getEntry(key: String): IdkResult<com.sphereon.openid.oid4vp.common.store.StoredEntry<AuthorizationSession>?, IdkError> {
-        if (isClaimed(key)) return readEntry(key).map { entry -> entry?.let {
+        if (isClaimed(key)) return readEntry(key).map { entry -> entry?.takeIf { it.expiresAt > clock.now().toEpochMilliseconds() }?.let {
             com.sphereon.openid.oid4vp.common.store.StoredEntry(it.toPublic(json), it.createdAt, it.expiresAt)
         } }
         return kv
             .getEntry(namespace, key)
             .map { entry ->
-                entry?.let {
+                entry?.takeIf { it.value.expiresAt > clock.now().toEpochMilliseconds() }?.let {
                     com.sphereon.openid.oid4vp.common.store.StoredEntry(
                         value = it.value.toPublic(json),
                         createdAt = it.metadata.createdAtEpochMillis,
-                        expiresAt = it.metadata.expiresAtEpochMillis,
+                        expiresAt = it.value.expiresAt,
                     )
                 }
             }.mapError { e ->
@@ -739,7 +834,7 @@ class KvAuthorizationSessionStore(
         }
 
     override suspend fun exists(key: String): IdkResult<Boolean, IdkError> =
-        readEntry(key).map { it != null }.mapError { e ->
+        readEntry(key).map { it != null && it.expiresAt > clock.now().toEpochMilliseconds() }.mapError { e ->
             IdkError.fromString(message = "Failed to check authorization session existence: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR")
         }
 
@@ -749,7 +844,9 @@ class KvAuthorizationSessionStore(
     ): IdkResult<Boolean, IdkError> {
         if (isClaimed(key)) return Err(IdkError.INVALID_STATE(message = "Claimed verification expiry is immutable"))
         authorizationSessionExpiresAt(clock.now().toEpochMilliseconds(), ttlSeconds).getOrElse { return Err(it) }
-        return kv.touch(namespace, key, ttlSeconds.seconds).mapError { e ->
+        val entry = readEntry(key).getOrElse { return Err(it) } ?: return Ok(false)
+        if (entry.expiresAt <= clock.now().toEpochMilliseconds()) return Ok(false)
+        return kv.touch(namespace, key, storageTtl(ttlSeconds.seconds, entry.status)).mapError { e ->
             IdkError.fromString(message = "Failed to touch authorization session: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR")
         }
     }
@@ -879,9 +976,13 @@ class KvAuthorizationSessionStore(
         val expires = authorizationSessionExpiresAt(now, ttlSeconds).getOrElse { return Err(it) }
         val entry = toEntry(session, now, expires).copy(claimFingerprint = fingerprint)
         indexState(session.authorizationRequest.state, session.correlationId, ttlSeconds).getOrElse { return Err(it) }
-        return when (val result = store.append(namespace, claimedStorageKey(session.correlationId), null, entry, ttlSeconds.seconds).getOrElse { return Err(it) }) {
+        trackExpiry(entry, ttlSeconds.seconds).getOrElse { return Err(it) }
+        return when (val result = store.append(namespace, claimedStorageKey(session.correlationId), null, entry, storageTtl(ttlSeconds.seconds, entry.status)).getOrElse { return Err(it) }) {
             is KvVersionAppendResult.Applied -> Ok(result.entry.value.toPublic(json))
             is KvVersionAppendResult.Conflict -> {
+                if (reportsAbandonedPresentations && result.currentHead?.value?.sessionId != entry.sessionId) {
+                    kv.delete(deadlines, deadlineKey(entry)).onFailure { log.warn("Could not remove unused presentation expiry index: code=${it.code}") }
+                }
                 val original = result.currentHead?.value
                 if (original == null || original.claimFingerprint != fingerprint || original.instanceId != entry.instanceId ||
                     original.dcqlQuery != entry.dcqlQuery || original.dcqlQueryId != entry.dcqlQueryId ||
@@ -912,7 +1013,7 @@ class KvAuthorizationSessionStore(
         val now = clock.now().toEpochMilliseconds()
         if (now >= existing.expiresAt) return Err(IdkError.INVALID_STATE(message = "Claimed session expired"))
         val updated = toEntry(value, now, existing.expiresAt).copy(claimFingerprint = existing.claimFingerprint)
-        return when (store.append(namespace, claimedStorageKey(key), head.versionId, updated, (existing.expiresAt - now).milliseconds).getOrElse { return Err(it) }) {
+        return when (store.append(namespace, claimedStorageKey(key), head.versionId, updated, storageTtl((existing.expiresAt - now).milliseconds, updated.status)).getOrElse { return Err(it) }) {
             is KvVersionAppendResult.Applied -> Ok(StoreMetadata(existing.createdAt, existing.expiresAt))
             is KvVersionAppendResult.Conflict -> Err(IdkError.INVALID_STATE(message = "Concurrent claimed session update"))
         }
@@ -929,10 +1030,11 @@ class KvAuthorizationSessionStore(
     private suspend fun update(
         correlationId: String,
         dispatch: Boolean = true,
+        allowCompleted: Boolean = false,
         transform: (AuthorizationSessionEntry, nowEpochMillis: Long) -> AuthorizationSessionEntry,
     ): IdkResult<AuthorizationSession, IdkError> {
         val transition =
-            sessionLock(correlationId).withLock { applyUpdate(correlationId, transform) }.getOrElse { return Err(it) }
+            sessionLock(correlationId).withLock { applyUpdate(correlationId, allowCompleted, transform) }.getOrElse { return Err(it) }
         val (previous, public) = transition
         if (dispatch && previous != null) {
             emitStatusTransition(previous, public)
@@ -949,6 +1051,7 @@ class KvAuthorizationSessionStore(
     /** @return the previous and the stored session, or a null previous when nothing changed. */
     private suspend fun applyUpdate(
         correlationId: String,
+        allowCompleted: Boolean,
         transform: (AuthorizationSessionEntry, nowEpochMillis: Long) -> AuthorizationSessionEntry,
     ): IdkResult<Pair<AuthorizationSession?, AuthorizationSession>, IdkError> {
         val now = clock.now().toEpochMilliseconds()
@@ -967,7 +1070,7 @@ class KvAuthorizationSessionStore(
             } ?: return Err(IdkError.NOT_FOUND_ERROR(resource = "authorizationSession:$correlationId", message = "Authorization session not found"))
 
         if (existing.expiresAt <= now) {
-            kv.delete(namespace, correlationId)
+            if (!reportsAbandonedPresentations) kv.delete(namespace, correlationId)
             return Err(IdkError.fromString(message = "Authorization session expired", code = "OID4VP_AUTH_SESSION_EXPIRED"))
         }
 
@@ -990,19 +1093,19 @@ class KvAuthorizationSessionStore(
             existing.status == AuthorizationSessionStatus.ERROR.name &&
                 existing.error?.source == AuthorizationSessionErrorSource.WALLET &&
                 updated.status == AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED.name
-        if (!softDecline &&
+        if (!softDecline && !allowCompleted &&
             existing.status in setOf(AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED.name, AuthorizationSessionStatus.ERROR.name)
         ) {
             return Err(IdkError.INVALID_STATE(message = "Completed authorization verification is immutable"))
         }
         if (versionStore != null) {
-            val result = versionStore.append(namespace, claimedStorageKey(correlationId), head?.versionId, updated, (existing.expiresAt - now).milliseconds).getOrElse { return Err(it) }
+            val result = versionStore.append(namespace, claimedStorageKey(correlationId), head?.versionId, updated, storageTtl((existing.expiresAt - now).milliseconds, updated.status)).getOrElse { return Err(it) }
             if (result is KvVersionAppendResult.Conflict) return Err(IdkError.INVALID_STATE(message = "Concurrent claimed verification update"))
             return Ok(existing.toPublic(json) to updated.toPublic(json))
         }
         val ttlSecondsRemaining = ((updated.expiresAt - now).coerceAtLeast(0L) / AUTHORIZATION_SESSION_MILLIS_PER_SECOND).coerceAtLeast(1L)
 
-        kv.put(namespace, correlationId, updated, ttlSecondsRemaining.seconds).getOrElse { e ->
+        kv.put(namespace, correlationId, updated, storageTtl(ttlSecondsRemaining.seconds, updated.status)).getOrElse { e ->
             return Err(IdkError.fromString(message = "Failed to update authorization session: ${e.message}", exception = IllegalStateException(e.toString()), code = "OID4VP_AUTH_SESSION_STORE_ERROR"))
         }
         return Ok(existing.toPublic(json) to updated.toPublic(json))
@@ -1086,6 +1189,12 @@ class KvAuthorizationSessionStore(
     }
 
     private companion object {
+        val EXPIRY_GRACE = 1.hours
+        val EXPIRABLE_STATUSES = setOf(
+            AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED.name,
+            AuthorizationSessionStatus.AUTHORIZATION_REQUEST_RETRIEVED.name,
+            AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_RECEIVED.name,
+        )
         /**
          * Process-wide striped locks for session transitions. The store is session-scoped (one instance per request),
          * so the locks live here to serialise the transitions of one session across concurrent requests.

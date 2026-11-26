@@ -28,12 +28,25 @@ enum class Oid4vciIssuancePhase {
     START,
     AUTHORIZATION,
     PRE_AUTHORIZED,
+
+    /**
+     * The Credential Offer and its URI exist and are about to be handed out. The phase fields carry the offer as the
+     * Wallet receives it, its URI and, for a Pre-Authorized Code offer with one, the Transaction Code (see
+     * [Oid4vciLifecycleFieldKeys]). A refusal at this phase refuses the offer.
+     */
+    OFFER_CREATED,
     TOKEN,
     CREDENTIAL_REQUEST,
     DEFERRED,
     PRE_ISSUE,
     POST_ISSUANCE,
     NOTIFICATION_RECEIPT,
+
+    /**
+     * The issuance ended without a Credential. The phase fields carry why ([Oid4vciLifecycleFieldKeys.FAILURE]). It is
+     * recorded best effort through [reportIssuanceFailure]: its outcome never changes what the Wallet is answered.
+     */
+    FAILED,
 }
 
 @JsExportCompat

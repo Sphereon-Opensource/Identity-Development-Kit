@@ -542,8 +542,19 @@ internal class HandleCredentialRequestHarness(
             notificationStore = notifications,
             clock = Clock.System,
             reExecutorFactory = reExecutorFactory(),
+            lifecycleHook = lifecycleHook,
         )
     }
+
+    /** The notification command over this harness's session store and token, the notifications answered by [store]. */
+    fun notificationCommand(store: NotificationStateStore): HandleNotificationCommandImpl =
+        HandleNotificationCommandImpl(
+            execution = execution,
+            asBridge = bridge,
+            notificationStore = store,
+            sessionStore = sessions,
+            lifecycleHook = lifecycleHook,
+        )
 
     /** A poll of [transactionId] through the deferred-credential command. */
     suspend fun poll(transactionId: String): IdkResult<CredentialResponse, IdkError> =

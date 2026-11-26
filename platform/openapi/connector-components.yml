@@ -559,26 +559,43 @@ components:
       type: string
       description: >-
         Product or protocol lifecycle stage at which a connector invocation can run. OID4VCI_START runs when an offer
-        is created, OID4VCI_PRE_AUTHORIZED for a pre-authorized offer, OID4VCI_AUTHORIZATION when the hosted
+        is created, OID4VCI_PRE_AUTHORIZED for a pre-authorized offer, OID4VCI_OFFER_CREATED after the Credential
+        Offer is created, OID4VCI_AUTHORIZATION when the hosted
         authorization server is about to issue the authorization code for an offer (it can refuse the authorization),
         OID4VCI_TOKEN once per issuance when the token is issued (hosted authorization server) or first reaches the
         issuer (external authorization server), OID4VCI_CREDENTIAL_REQUEST at the credential request,
         OID4VCI_DEFERRED when a deferred credential is retried, OID4VCI_PRE_ISSUE right before signing (its outputs
-        feed the claim mapping), OID4VCI_POST_ISSUANCE after issuance and OID4VCI_NOTIFICATION_RECEIPT on a wallet
-        notification. A wallet-initiated issuance runs from OID4VCI_TOKEN on. GET /invocation/stages lists which scope
-        kinds and purposes each stage accepts.
+        feed the claim mapping), OID4VCI_POST_ISSUANCE after issuance, OID4VCI_NOTIFICATION_RECEIPT on a wallet
+        notification and OID4VCI_FAILED when an issuance ends without a credential (a refused or failed request, a
+        token or authorization refusal, a deferred issuance that cannot be issued, or a wallet reporting failure or
+        deletion). A wallet-initiated issuance runs from OID4VCI_TOKEN on, so OID4VCI_OFFER_CREATED is not part of
+        it. OID4VP_PRE_REQUEST_ENRICHMENT runs before an Authorization Request is built, OID4VP_NONCE_CREATED after
+        its nonce is generated, OID4VP_REQUEST_CREATED after the Authorization Request and its links exist,
+        OID4VP_WALLET_METADATA when the wallet posts its metadata to the Request URI endpoint (request_uri_method
+        post), OID4VP_REQUEST_RETRIEVAL when the wallet fetches the Request Object by reference (GET or POST),
+        OID4VP_AFTER_VALIDATION after the presentation is validated and OID4VP_FAILED when a presentation ends
+        without an accepted result (a wallet error, failed validation, a refused request or expiry). GET
+        /invocation/stages lists which scope kinds and purposes each stage accepts and the context objects it
+        provides.
       enum:
         - OID4VCI_START
         - OID4VCI_AUTHORIZATION
         - OID4VCI_PRE_AUTHORIZED
+        - OID4VCI_OFFER_CREATED
         - OID4VCI_TOKEN
         - OID4VCI_CREDENTIAL_REQUEST
         - OID4VCI_DEFERRED
         - OID4VCI_PRE_ISSUE
         - OID4VCI_POST_ISSUANCE
         - OID4VCI_NOTIFICATION_RECEIPT
+        - OID4VCI_FAILED
         - OID4VP_AFTER_VALIDATION
         - OID4VP_PRE_REQUEST_ENRICHMENT
+        - OID4VP_NONCE_CREATED
+        - OID4VP_REQUEST_CREATED
+        - OID4VP_WALLET_METADATA
+        - OID4VP_REQUEST_RETRIEVAL
+        - OID4VP_FAILED
         - FORM_FIELD_LOOKUP
         - FORM_SUBMIT
         - WORKFLOW_STEP_EXECUTION
@@ -3652,6 +3669,9 @@ components:
             $ref: '#/components/schemas/ConnectorFieldSelector'
         selectedFields:
           type: array
+          description: >-
+            For a protocol stage, copies available exchange fields to the invocation under each selector key.
+            An explicit source can name a field and an optional member path.
           items:
             $ref: '#/components/schemas/ConnectorFieldSelector'
         producedFields:
@@ -3750,6 +3770,8 @@ components:
         contract). With both, `field` is tried first. `invocationBindingId` and `stage` narrow the producer.
         Without a source an input reads the field named by its selector's key.
       properties:
+        path:
+          $ref: '#/components/schemas/ConnectorInputMemberPath'
         field:
           type: string
           minLength: 1
@@ -3762,6 +3784,17 @@ components:
           $ref: '#/components/schemas/ConnectorInvocationBindingId'
         stage:
           $ref: '#/components/schemas/ConnectorInvocationStage'
+
+    ConnectorInputMemberPath:
+      type: array
+      description: Claim path components relative to the source field. A string reads an object member and a nonnegative integer reads an array index. An empty path reads the whole field.
+      items:
+        oneOf:
+          - type: string
+          - type: integer
+            minimum: 0
+            maximum: 2147483647
+      example: [recipient, address]
 
     ConnectorKeyComponentSelector:
       type: object
@@ -6636,7 +6669,9 @@ components:
     ConnectorStageCatalogEntry:
       type: object
       additionalProperties: false
-      description: One stage, the scope kinds that may carry an attachment at it (most specific first) and the purposes it runs for.
+      description: >-
+        One stage, the scope kinds that may carry an attachment at it (most specific first), the purposes it runs for
+        and the context objects it adds to the exchange.
       required: [stage, scopeKinds, purposes]
       properties:
         stage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
@@ -6646,6 +6681,8 @@ components:
         purposes:
           type: array
           items: { $ref: '#/components/schemas/ConnectorAttachmentPurpose' }
+        provides:
+          $ref: '#/components/schemas/ConnectorContextObjectKeys'
     ConnectorStageCatalogProtocol:
       type: object
       additionalProperties: false
@@ -6659,7 +6696,9 @@ components:
     ConnectorGateCatalogEntry:
       type: object
       additionalProperties: false
-      description: One gate, the scope kinds that may carry an attachment at it and the purposes it runs for.
+      description: >-
+        One gate, the scope kinds that may carry an attachment at it, the purposes it runs for and the context objects
+        it adds to the exchange.
       required: [gate, scopeKinds, purposes]
       properties:
         gate: { $ref: '#/components/schemas/ConnectorAttachmentGate' }
@@ -6669,6 +6708,26 @@ components:
         purposes:
           type: array
           items: { $ref: '#/components/schemas/ConnectorAttachmentPurpose' }
+        provides:
+          $ref: '#/components/schemas/ConnectorContextObjectKeys'
+    ConnectorContextObjectKeys:
+      type: array
+      uniqueItems: true
+      default: []
+      description: >-
+        The context objects a stage or gate adds to the exchange, by field key. Later stages of the same exchange
+        still see them, so a connector builds on a context that grows through the exchange; a connector receives an
+        object only when its configuration selects it. Known keys: invitation (the invitation the exchange started
+        from, from the INVITATION gate); oid4vci.offer (the Credential Offer object), oid4vci.offerUri and
+        oid4vci.txCode (the transaction code, for a second channel), from OID4VCI_OFFER_CREATED; oid4vci.failure
+        (endpoint, error, errorDescription and event), from OID4VCI_FAILED; oid4vp.nonce, from OID4VP_NONCE_CREATED;
+        oid4vp.authorizationRequest (the request parameters object), oid4vp.requestUri and
+        oid4vp.authorizationRequestUri (the link for the user), from OID4VP_REQUEST_CREATED; oid4vp.walletMetadata
+        and oid4vp.walletNonce, from OID4VP_WALLET_METADATA; oid4vp.requestRetrieval (method and
+        walletMetadataPosted), from OID4VP_REQUEST_RETRIEVAL; oid4vp.failure (reason, error and errorDescription),
+        from OID4VP_FAILED.
+      items: { type: string, minLength: 1 }
+      example: [oid4vci.offer, oid4vci.offerUri, oid4vci.txCode]
     ConnectorStageCatalog:
       type: object
       additionalProperties: false
@@ -6806,8 +6865,9 @@ components:
           type: boolean
           default: false
           description: >-
-            Plans an issuance the wallet starts without an offer. OID4VCI_START, OID4VCI_PRE_AUTHORIZED and
-            OID4VCI_AUTHORIZATION do not run, and a required input only they provide is a STAGE_NOT_IN_FLOW conflict.
+            Plans an issuance the wallet starts without an offer. OID4VCI_START, OID4VCI_PRE_AUTHORIZED,
+            OID4VCI_OFFER_CREATED and OID4VCI_AUTHORIZATION do not run, and a required input only they provide is a
+            STAGE_NOT_IN_FLOW conflict.
         drafts:
           type: array
           maxItems: 20
@@ -6857,9 +6917,10 @@ components:
       type: object
       description: >-
         For a stage preview: the plan of the exchange's whole protocol flow, every stage with attachments at the
-        scopes in stage order (OID4VCI START, PRE_AUTHORIZED, AUTHORIZATION, TOKEN, CREDENTIAL_REQUEST, DEFERRED,
-        PRE_ISSUE, POST_ISSUANCE, NOTIFICATION_RECEIPT; OID4VP PRE_REQUEST_ENRICHMENT, AFTER_VALIDATION; forms
-        FIELD_LOOKUP, SUBMIT), with each binding's resolved inputs and dependency layer, and every conflict.
+        scopes in stage order (OID4VCI START, PRE_AUTHORIZED, OFFER_CREATED, AUTHORIZATION, TOKEN,
+        CREDENTIAL_REQUEST, DEFERRED, PRE_ISSUE, POST_ISSUANCE, NOTIFICATION_RECEIPT, FAILED; OID4VP
+        PRE_REQUEST_ENRICHMENT, NONCE_CREATED, REQUEST_CREATED, WALLET_METADATA, REQUEST_RETRIEVAL, AFTER_VALIDATION,
+        FAILED; forms FIELD_LOOKUP, SUBMIT), with each binding's resolved inputs and dependency layer, and every conflict.
       required: [stages, conflicts]
       properties:
         stages:
@@ -6907,6 +6968,7 @@ components:
         name: { type: string }
         required: { type: boolean }
         field: { type: string }
+        path: { $ref: '#/components/schemas/ConnectorInputMemberPath' }
         keyType: { type: string }
         producerBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
         producerStage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
@@ -6920,6 +6982,7 @@ components:
       properties:
         name: { type: string }
         field: { type: string }
+        path: { $ref: '#/components/schemas/ConnectorInputMemberPath' }
         producerBindingId: { $ref: '#/components/schemas/ConnectorInvocationBindingId' }
         producerStage: { $ref: '#/components/schemas/ConnectorInvocationStage' }
     ConnectorPlanConflictKind:

@@ -27,6 +27,7 @@ import com.sphereon.crypto.kms.rest.api.command.RegisterKeyReferenceServiceComma
 import com.sphereon.crypto.kms.rest.api.generated.models.GetKeyResponse
 import com.sphereon.crypto.kms.rest.server.service.KmsRestService
 import com.sphereon.crypto.kms.rest.server.unusedInstance
+import com.sphereon.crypto.kms.rest.server.unusedLazy
 import com.sphereon.crypto.kms.rest.server.unusedRegistrar
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -41,7 +42,7 @@ class KeysHttpAdapterGetTest {
     @Test
     fun liveGetRouteReturnsPersistedLifecycleAndSanitizedProviderMetadata() =
         runTest {
-            val adapter = KeysHttpAdapter(keyService(), unusedRegisterCommand(), unusedRegistrar(), unusedInstance(), unusedInstance())
+            val adapter = KeysHttpAdapter(keyService(), unusedRegisterCommand(), unusedRegistrar(), unusedInstance(), unusedInstance(), unusedLazy(), unusedLazy())
 
             val response = adapter.handleResolvedRequest(request(), route())
 
@@ -64,7 +65,7 @@ class KeysHttpAdapterGetTest {
     fun liveGetRouteFailsWhenPersistedLifecycleLookupFails() =
         runTest {
             val service = keyService(metadataFailure = IllegalStateException("reference database unavailable"))
-            val adapter = KeysHttpAdapter(service, unusedRegisterCommand(), unusedRegistrar(), unusedInstance(), unusedInstance())
+            val adapter = KeysHttpAdapter(service, unusedRegisterCommand(), unusedRegistrar(), unusedInstance(), unusedInstance(), unusedLazy(), unusedLazy())
 
             val response = adapter.handleResolvedRequest(request(), route())
 

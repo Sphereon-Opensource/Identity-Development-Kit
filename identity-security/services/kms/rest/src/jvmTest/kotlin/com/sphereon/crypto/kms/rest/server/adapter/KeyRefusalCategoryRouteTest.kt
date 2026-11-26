@@ -35,12 +35,11 @@ import com.sphereon.crypto.core.x509.Certificate
 import com.sphereon.crypto.key.persistence.KeyReferenceResolutionException
 import com.sphereon.crypto.kms.command.DeleteKeyCommandImpl
 import com.sphereon.crypto.kms.command.StoreKeyCommandImpl
-import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
+import com.sphereon.crypto.kms.rest.server.keysAdapterWithRouteCommands
+import com.sphereon.crypto.kms.rest.server.providersAdapterWithRouteCommands
 import com.sphereon.crypto.kms.rest.server.service.KmsRestService
 import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
 import com.sphereon.crypto.kms.rest.server.testSessionExecution
-import com.sphereon.crypto.kms.rest.server.unusedInstance
-import com.sphereon.crypto.kms.rest.server.unusedRegistrar
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
@@ -59,14 +58,7 @@ class KeyRefusalCategoryRouteTest {
         runTest {
             for ((category, status) in REFUSALS) {
                 val refusal = KeyReferenceResolutionException(code(category), MESSAGE, category)
-                val adapter =
-                    KeysHttpAdapter(
-                        keyService(delete = { throw refusal }),
-                        unusedInstance(),
-                        unusedRegistrar(),
-                        unusedInstance(),
-                        unusedInstance(),
-                    )
+                val adapter = keysAdapterWithRouteCommands(keyService(delete = { throw refusal }))
 
                 val response = adapter.handleResolvedRequest(deleteKeyRequest(), deleteKeyRoute())
 
@@ -83,12 +75,7 @@ class KeyRefusalCategoryRouteTest {
                     .execute(DeleteKeyArgs(keyInfo = KeyInfo<Jwk>(alias = "key-1", providerId = "resource-1")))
                 assertTrue(deletion.isErr)
                 assertEquals(category, deletion.error.category)
-                val adapter =
-                    ProvidersHttpAdapter(
-                        providersService(delete = { throw IdkErrorException(deletion.error) }),
-                        unusedPresentation(),
-                        unusedRegistrar(),
-                    )
+                val adapter = providersAdapterWithRouteCommands(providersService(delete = { throw IdkErrorException(deletion.error) }))
 
                 val response = adapter.handleResolvedRequest(providerDeleteRequest(), providerDeleteRoute())
 
@@ -112,14 +99,7 @@ class KeyRefusalCategoryRouteTest {
         runTest {
             for ((category, status) in REFUSALS) {
                 val thrown = refusedStore(category)
-                val adapter =
-                    KeysHttpAdapter(
-                        keyService(store = { throw thrown }),
-                        unusedInstance(),
-                        unusedRegistrar(),
-                        unusedInstance(),
-                        unusedInstance(),
-                    )
+                val adapter = keysAdapterWithRouteCommands(keyService(store = { throw thrown }))
 
                 val response = adapter.handleResolvedRequest(importRequest("/keys/import"), importRoute())
 
@@ -132,12 +112,7 @@ class KeyRefusalCategoryRouteTest {
         runTest {
             for ((category, status) in REFUSALS) {
                 val thrown = refusedStore(category)
-                val adapter =
-                    ProvidersHttpAdapter(
-                        providersService(import = { throw thrown }),
-                        unusedPresentation(),
-                        unusedRegistrar(),
-                    )
+                val adapter = providersAdapterWithRouteCommands(providersService(import = { throw thrown }))
 
                 val response = adapter.handleResolvedRequest(importRequest("/providers/resource-1/keys/import"), providerImportRoute())
 
@@ -292,13 +267,6 @@ class KeyRefusalCategoryRouteTest {
                 else -> error("ProvidersRestService.${method.name} must not be called")
             }
         } as ProvidersRestService
-
-    private fun unusedPresentation(): KeyProviderPresentationSource =
-        Proxy.newProxyInstance(
-            KeyProviderPresentationSource::class.java.classLoader,
-            arrayOf(KeyProviderPresentationSource::class.java),
-        ) { _, method, _ -> error("KeyProviderPresentationSource.${method.name} must not be called") }
-            as KeyProviderPresentationSource
 
     private fun unexpected(method: String): Nothing = error("$method must not be called")
 

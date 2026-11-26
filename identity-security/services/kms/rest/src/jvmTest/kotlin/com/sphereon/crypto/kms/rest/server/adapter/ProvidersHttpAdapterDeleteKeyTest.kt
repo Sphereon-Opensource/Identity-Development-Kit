@@ -11,9 +11,8 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.dispatch.HttpAdapterRouteMatch
-import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
 import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
-import com.sphereon.crypto.kms.rest.server.unusedRegistrar
+import com.sphereon.crypto.kms.rest.server.providersAdapterWithRouteCommands
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
@@ -24,7 +23,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
     @Test
     fun deleteThatRemovedNothingIsNotFound() =
         runTest {
-            val response = ProvidersHttpAdapter(providersService(deleted = false), unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
+            val response = providersAdapterWithRouteCommands(providersService(deleted = false)).handleResolvedRequest(request(), route())
 
             assertEquals(404, response.statusCode)
         }
@@ -32,7 +31,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
     @Test
     fun deleteThatRemovedTheKeyIsNoContent() =
         runTest {
-            val response = ProvidersHttpAdapter(providersService(deleted = true), unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
+            val response = providersAdapterWithRouteCommands(providersService(deleted = true)).handleResolvedRequest(request(), route())
 
             assertEquals(204, response.statusCode)
         }
@@ -47,7 +46,7 @@ class ProvidersHttpAdapterDeleteKeyTest {
                 )
             val service = providersService { throw IdkErrorException(refusal) }
 
-            val response = ProvidersHttpAdapter(service, unusedPresentation(), unusedRegistrar()).handleResolvedRequest(request(), route())
+            val response = providersAdapterWithRouteCommands(service).handleResolvedRequest(request(), route())
 
             assertEquals(403, response.statusCode)
             assertTrue(response.body?.contains("COMMAND_NOT_AUTHORIZED") == true)
@@ -83,11 +82,4 @@ class ProvidersHttpAdapterDeleteKeyTest {
                 else -> error("ProvidersRestService.${method.name} must not be called")
             }
         } as ProvidersRestService
-
-    private fun unusedPresentation(): KeyProviderPresentationSource =
-        Proxy.newProxyInstance(
-            KeyProviderPresentationSource::class.java.classLoader,
-            arrayOf(KeyProviderPresentationSource::class.java),
-        ) { _, method, _ -> error("KeyProviderPresentationSource.${method.name} must not be called") }
-            as KeyProviderPresentationSource
 }

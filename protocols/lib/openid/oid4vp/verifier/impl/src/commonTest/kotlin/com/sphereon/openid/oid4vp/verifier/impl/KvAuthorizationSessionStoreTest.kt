@@ -17,6 +17,7 @@
 package com.sphereon.openid.oid4vp.verifier.impl
 
 import com.sphereon.openid.oid4vp.verifier.store.AuthorizationSessionStore
+import com.sphereon.openid.oid4vp.verifier.store.AuthorizationSessionExpiryRetention
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
@@ -81,6 +82,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /**
@@ -103,6 +105,25 @@ class KvAuthorizationSessionStoreTest {
         assertEquals(fields, store.getByCorrelationId(correlation).value!!.creationFields)
         assertEquals(true, store.storeValidationResult(correlation, ValidationResult(true, emptyList())).isOk)
         assertEquals(fields, store.getByCorrelationId(correlation).value!!.creationFields)
+    }
+
+    @Test
+    fun mergedCreationFieldsKeepTheStatusApplyToAFinishedSessionAndRecordOnceWhenAsked() = runTest {
+        val store = createOrdinaryStoreWithRealBackend()
+        val key = "creation-fields-merge"
+        val first = mapOf("start.value" to Json.parseToJsonElement("\"s\""))
+        assertEquals(true, store.put(key, session(null, key).copy(creationFields = first), 600).isOk)
+
+        val merged = store.mergeCreationFields(key, mapOf("later.value" to Json.parseToJsonElement("\"l\""))).getOrThrow()
+        assertEquals(setOf("start.value", "later.value"), merged?.creationFields?.keys)
+        assertEquals(AuthorizationSessionStatus.AUTHORIZATION_REQUEST_CREATED, merged?.status)
+
+        assertEquals(true, store.storeValidationResult(key, ValidationResult(valid = false, errors = listOf("failed"))).isOk)
+        val marker = mapOf("oid4vp.failure" to Json.parseToJsonElement("""{"reason":"validation_failed"}"""))
+        val recorded = store.mergeCreationFields(key, marker, unlessPresent = "oid4vp.failure").getOrThrow()
+        assertEquals(AuthorizationSessionStatus.ERROR, recorded?.status)
+        assertEquals(marker["oid4vp.failure"], recorded?.creationFields?.get("oid4vp.failure"))
+        assertEquals(null, store.mergeCreationFields(key, marker, unlessPresent = "oid4vp.failure").getOrThrow())
     }
 
     @Test
@@ -425,7 +446,32 @@ class KvAuthorizationSessionStoreTest {
         assertEquals(completed, store.getEntry(key).getOrElse { error(it.toString()) })
     }
 
-    private fun createOrdinaryStoreWithRealBackend(): KvAuthorizationSessionStore {
+    @Test
+    fun claimsAbandonedPresentationsOnceWithoutExtendingWalletAccess() = runTest {
+        var now = Clock.System.now()
+        val store = createOrdinaryStoreWithRealBackend(
+            clock = object : Clock { override fun now(): Instant = now },
+            retainExpiry = true,
+        )
+        val abandoned = session(null, "abandoned")
+        val completed = session(null, "completed").copy(status = AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED)
+        assertTrue(store.put(abandoned.correlationId, abandoned, 1).isOk)
+        assertTrue(store.put(completed.correlationId, completed, 1).isOk)
+        assertTrue(store.claimAbandonedPresentations(100).value.isEmpty())
+
+        now += 2.seconds
+        assertNull(store.get(abandoned.correlationId).value)
+        assertNull(store.getEntry(abandoned.correlationId).value)
+        assertEquals(false, store.exists(abandoned.correlationId).value)
+        val claims = List(2) { async { store.claimAbandonedPresentations(100).value } }.awaitAll().flatten()
+        assertEquals(listOf(abandoned.sessionId), claims.map { it.sessionId })
+        assertTrue(store.claimAbandonedPresentations(100).value.isEmpty())
+    }
+
+    private fun createOrdinaryStoreWithRealBackend(
+        clock: Clock = Clock.System,
+        retainExpiry: Boolean = false,
+    ): KvAuthorizationSessionStore {
         val execution =
             object : SessionExecution by KvStoreTestSessionExecution() {
                 override val sessionContext: SessionContext = NoOpSessionContext
@@ -453,7 +499,8 @@ class KvAuthorizationSessionStoreTest {
             statusResponseMapper = AuthorizationSessionStatusResponseMapperImpl(),
             appLogManager = KvStoreTestAppLogManager(),
             execution = execution,
-            clock = Clock.System,
+            clock = clock,
+            expiryRetention = if (retainExpiry) object : AuthorizationSessionExpiryRetention {} else null,
         )
     }
 

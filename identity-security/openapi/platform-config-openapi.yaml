@@ -4675,7 +4675,7 @@ paths:
       tags: [Oid4vciIssuerCredentialConfigurationSettings]
       summary: Get a single OID4VCI issuer instance credential-configuration's non-display settings
       operationId: getOid4vciIssuerInstanceCredentialConfigurationSetting
-      x-products: [vdx]
+      x-products: [edk, vdx]
       responses:
         '200':
           description: The credential configuration's non-display settings.
@@ -4748,7 +4748,7 @@ paths:
         stay unchanged. Explicit null clears the field. Design-authored display and claim metadata for
         the same configuration are left untouched.
       operationId: updateOid4vciIssuerInstanceCredentialConfigurationSetting
-      x-products: [vdx]
+      x-products: [edk, vdx]
       requestBody:
         required: true
         content:

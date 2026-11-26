@@ -39,6 +39,8 @@ import com.sphereon.openid.oid4vci.issuer.command.MintDeferralScopedTokenArgs
 import com.sphereon.openid.oid4vci.issuer.command.MintDeferralScopedTokenResult
 import com.sphereon.openid.oid4vci.issuer.format.CredentialEnvelope
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciCompletenessLifecycleResult
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciLifecycleFieldKeys
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedKeyAttestation
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialEntry
@@ -880,6 +882,12 @@ class DeferredIssuanceHolderBindingTest {
         assertTrue(result.isErr)
         assertEquals(Oid4vciErrors.CREDENTIAL_REQUEST_DENIED, result.error.code)
         assertEquals(0, harness.handler.issueCalls)
+        val failed = hookOf(harness).phaseArgs.single { it.phase == Oid4vciIssuancePhase.FAILED }
+        val failure = assertIs<JsonObject>(failed.fields[Oid4vciLifecycleFieldKeys.FAILURE])
+        assertEquals(JsonPrimitive("deferred"), failure["endpoint"])
+        assertEquals(JsonPrimitive(Oid4vciErrors.CREDENTIAL_REQUEST_DENIED), failure["error"])
+        assertEquals(harness.sessionId, failed.protocolSessionId)
+        assertEquals(configId, failed.credentialConfigurationId)
     }
 
     @Test

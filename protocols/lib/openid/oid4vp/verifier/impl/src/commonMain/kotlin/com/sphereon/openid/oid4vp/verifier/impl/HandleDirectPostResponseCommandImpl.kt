@@ -43,6 +43,10 @@ import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionError
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionErrorSource
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.openid.oid4vp.verifier.hook.AcceptedCredential
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureContext
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureReason
+import com.sphereon.openid.oid4vp.verifier.hook.reportPresentationFailure
 import com.sphereon.openid.oid4vp.verifier.hook.PostPresentationHookArgs
 import com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptance
 import com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceRequest
@@ -116,6 +120,8 @@ class HandleDirectPostResponseCommandImpl(
     private val clock: Clock = Clock.System,
     /** Decides whether a verified presentation is accepted, such as a single-use redemption. None accepts all. */
     private val acceptanceGate: com.sphereon.openid.oid4vp.verifier.hook.PresentationAcceptanceGate? = null,
+    /** Told about a presentation that ended without an accepted result; none binds no behaviour. */
+    private val exchangeHook: AuthorizationExchangeHook? = null,
 ) : TypedServiceCommandAdapter<HandleDirectPostResponseArgs, DirectPostHandledResponse, IdkError>(
         commandId = HandleDirectPostResponseCommand.COMMAND_ID,
         execution = execution,
@@ -127,6 +133,9 @@ class HandleDirectPostResponseCommandImpl(
     override val commandId: String get() = HandleDirectPostResponseCommand.COMMAND_ID
     private var pendingHistorySession: AuthorizationSession? = null
 
+    /** Whether the session this response is for was still open when the response arrived. */
+    private var openAtStart: Boolean = false
+
     override suspend fun supports(args: Any): Boolean = args is HandleDirectPostResponseArgs
 
     override suspend fun handleDirectPostResponse(args: HandleDirectPostResponseArgs): IdkResult<DirectPostHandledResponse, IdkError> = execute(args)
@@ -136,9 +145,11 @@ class HandleDirectPostResponseCommandImpl(
         applyDuring: (HandleDirectPostResponseArgs) -> HandleDirectPostResponseArgs,
     ): IdkResult<DirectPostHandledResponse, IdkError> {
         pendingHistorySession = null
+        openAtStart = false
         val result = doExecuteInternal(args, applyDuring)
         if (pendingHistorySession != null) {
             emitOutcome(result)
+            reportFailure(result)
         }
         // Post-presentation hooks fire only for an accepted presentation, never for a wallet error response.
         if (result.isOk && result.value.error == null) {
@@ -203,6 +214,38 @@ class HandleDirectPostResponseCommandImpl(
         )
     }
 
+    /**
+     * Tells the exchange hook about a presentation that ended without an accepted result: a recorded wallet error
+     * response, or a response that failed to parse or validate, or arrived after the session expired. A response for a
+     * session that had already finished is refused without a report, so a stray post never reports a failure for a
+     * completed presentation. A repeated wallet error for an already declined session is not reported again.
+     */
+    private suspend fun reportFailure(result: IdkResult<DirectPostHandledResponse, IdkError>) {
+        val hook = exchangeHook ?: return
+        val session = pendingHistorySession ?: return
+        if (!openAtStart) return
+        val context =
+            if (result.isOk) {
+                val walletError = result.value.error ?: return
+                PresentationFailureContext(
+                    session = session,
+                    reason = PresentationFailureReason.WALLET_ERROR,
+                    error = walletError,
+                    errorDescription = session.error?.walletDescription,
+                )
+            } else {
+                val error = result.error
+                if (error.code == SESSION_EXPIRED_CODE && authorizationSessionStore.reportsAbandonedPresentations) return
+                PresentationFailureContext(
+                    session = session,
+                    reason = if (error.code == SESSION_EXPIRED_CODE) PresentationFailureReason.EXPIRED else PresentationFailureReason.VALIDATION_FAILED,
+                    error = error.code,
+                    errorDescription = error.message.defaultMessage,
+                )
+            }
+        hook.reportPresentationFailure(context)
+    }
+
     private suspend fun emitOutcome(result: IdkResult<DirectPostHandledResponse, IdkError>,) {
         if (result.isOk) return
         val es = eventService ?: return
@@ -235,6 +278,11 @@ class HandleDirectPostResponseCommandImpl(
                         message = "OID4VP authorization session not found",
                     ),
                 )
+        // Only a presentation that was still open can end without an accepted result; a soft decline is still open.
+        openAtStart = pendingHistorySession?.let { started ->
+            started.status != AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED &&
+                (started.status != AuthorizationSessionStatus.ERROR || started.error?.source == AuthorizationSessionErrorSource.WALLET)
+        } ?: false
 
         log.debug("Handling direct_post authorization response")
         // Raw form params received from the wallet — the actual authorization response on the wire.
@@ -531,6 +579,9 @@ class HandleDirectPostResponseCommandImpl(
     private companion object {
         private const val HEX_BYTE_MASK = 0xFF
         private const val HEX_RADIX = 16
+
+        /** The store's code for a session whose lifetime ended. */
+        private const val SESSION_EXPIRED_CODE = "OID4VP_AUTH_SESSION_EXPIRED"
 
         private val LENGTH_ONLY_LOGGED_PARAMS = setOf("vp_token", "response", "error_description", "error_uri")
 

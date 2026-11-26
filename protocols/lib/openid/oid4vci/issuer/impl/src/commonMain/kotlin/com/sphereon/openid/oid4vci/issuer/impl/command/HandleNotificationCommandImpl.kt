@@ -40,6 +40,9 @@ import com.sphereon.openid.oid4vci.issuer.impl.event.emitOid4vciSessionHistoryEv
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceLifecycleHook
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuancePhase
 import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciFailureEndpoint
+import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciIssuanceFailure
+import com.sphereon.openid.oid4vci.issuer.lifecycle.reportIssuanceFailure
 import com.sphereon.openid.oid4vci.issuer.store.CredentialIssuanceSessionStore
 import com.sphereon.openid.oid4vci.issuer.store.IssuanceSession
 import com.sphereon.openid.oid4vci.issuer.store.NotificationStateStore
@@ -208,10 +211,35 @@ class HandleNotificationCommandImpl(
             failure = { failure -> log.warn("OID4VCI_NOTIFIED_OUTCOME_NOT_STORED event=${notification.event.value} code=${failure.code}") },
         )
 
-        contributeNotificationReceiptPhase(tokenContext, notification, pendingHistorySession).getOrElse { return Err(it) }
+        val receiptPhase = contributeNotificationReceiptPhase(tokenContext, notification, pendingHistorySession)
+        // A Wallet that did not keep the credential ends the issuance without one. Only the first receipt of a
+        // notification gets here, so the FAILED phase runs once for it; it never changes the answer.
+        if (notification.event != CredentialNotificationEvent.CREDENTIAL_ACCEPTED) {
+            reportNotifiedFailure(notification, pendingHistorySession)
+        }
+        receiptPhase.getOrElse { return Err(it) }
 
         // 4. Return success
         return Ok(Unit)
+    }
+
+    private suspend fun reportNotifiedFailure(
+        notification: CredentialNotification,
+        session: IssuanceSession?,
+    ) {
+        val hook = lifecycleHook ?: return
+        session ?: return
+        val correlationId = session.lifecycleCorrelationId ?: return
+        hook.reportIssuanceFailure(
+            correlationId = correlationId,
+            protocolSessionId = session.sessionId,
+            failure =
+                Oid4vciIssuanceFailure(
+                    endpoint = Oid4vciFailureEndpoint.NOTIFICATION,
+                    errorDescription = notification.eventDescription,
+                    event = notification.event.value,
+                ),
+        )
     }
 
     private suspend fun contributeNotificationReceiptPhase(

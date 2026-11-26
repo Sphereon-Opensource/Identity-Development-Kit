@@ -32,6 +32,10 @@ import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
+import com.sphereon.crypto.kms.rest.api.command.ProviderDeleteKeyInput
+import com.sphereon.crypto.kms.rest.api.command.ProviderDeleteKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.ProviderImportKeyInput
+import com.sphereon.crypto.kms.rest.api.command.ProviderImportKeyServiceCommand
 import com.sphereon.crypto.kms.rest.server.command.generateKeyWithBinding
 import com.sphereon.crypto.kms.rest.server.command.keyBindingErrorMessage
 import com.sphereon.crypto.kms.rest.server.command.keyBindingHttpStatus
@@ -46,7 +50,6 @@ import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRest
 import com.sphereon.crypto.kms.rest.api.mapper.toRestResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRestOrNull
-import com.sphereon.crypto.kms.rest.api.mapper.toSdk
 import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
 import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
 import com.sphereon.di.session.SessionScope
@@ -82,6 +85,8 @@ class ProvidersHttpAdapter(
     private val providersService: ProvidersRestService,
     private val presentation: KeyProviderPresentationSource,
     private val registrar: ManagedKeyReferenceRegistrar,
+    private val importKeyCommand: ProviderImportKeyServiceCommand,
+    private val deleteKeyCommand: ProviderDeleteKeyServiceCommand,
 ) : RoutedHttpAdapter() {
     companion object {
         const val ID = "KMS-PROVIDERS"
@@ -131,14 +136,14 @@ class ProvidersHttpAdapter(
             }
             post("/{providerId}/keys/import") {
                 operationId("providerImportKey")
-                handlerCommandId("kms.providers.import-key")
+                handlerCommandId(ProviderImportKeyServiceCommand.COMMAND_ID)
                 consumes(MediaType.ApplicationJson)
                 produces(MediaType.ApplicationJson)
                 handle { req -> handleImportKey(req) }
             }
             delete("/{providerId}/keys/{aliasOrKid}") {
                 operationId("providerDeleteKey")
-                handlerCommandId("kms.providers.delete-key")
+                handlerCommandId(ProviderDeleteKeyServiceCommand.COMMAND_ID)
                 handle { req -> handleDeleteKey(req) }
             }
         }
@@ -232,19 +237,21 @@ class ProvidersHttpAdapter(
                 return errorResponse(400, "Invalid request body: ${expected.message}")
             }
 
-        val key =
-            try {
-                providersService.providerImportKey(
-                    providerId = providerId,
-                    keyInfo = storeKeyRequest.keyInfo.toSdk(),
-                    certChain = storeKeyRequest.certChain,
-                )
-            } catch (expected: Exception) {
-                return errorResponse(expected)
+        // The route runs as its own command, so the store command it reaches is not the one the
+        // transport dispatched.
+        val input =
+            ProviderImportKeyInput(
+                providerId = providerId,
+                keyInfo = storeKeyRequest.keyInfo,
+                certChain = storeKeyRequest.certChain?.toList(),
+            )
+        val response =
+            importKeyCommand.execute(input).getOrElse { error ->
+                return keyCommandErrorResponse(error)
             }
         return createdResponse(
-            "/providers/$providerId/keys/${key.alias}",
-            json.encodeToString<ImportKeyResponse>(ImportKeyResponse(keyInfo = key.toRest())),
+            "/providers/$providerId/keys/${response.keyInfo.alias}",
+            json.encodeToString<ImportKeyResponse>(response),
         )
     }
 
@@ -301,12 +308,12 @@ class ProvidersHttpAdapter(
             req.pathParams["aliasOrKid"]
                 ?: return errorResponse(400, "Missing path parameter: aliasOrKid")
 
-        try {
-            if (!providersService.providerDeleteKey(providerId, aliasOrKid)) {
-                return keyDeleteNotFoundResponse(aliasOrKid)
+        val output =
+            deleteKeyCommand.execute(ProviderDeleteKeyInput(providerId = providerId, aliasOrKid = aliasOrKid)).getOrElse { error ->
+                return keyCommandErrorResponse(error)
             }
-        } catch (expected: Exception) {
-            return errorResponse(expected)
+        if (!output.deleted) {
+            return keyDeleteNotFoundResponse(aliasOrKid)
         }
         return noContentResponse()
     }

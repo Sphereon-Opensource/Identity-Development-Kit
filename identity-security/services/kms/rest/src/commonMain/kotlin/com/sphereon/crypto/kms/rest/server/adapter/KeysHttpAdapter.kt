@@ -41,6 +41,9 @@ import com.sphereon.crypto.key.persistence.KeyReferenceStoreErrorCodes
 import com.sphereon.crypto.key.persistence.impl.ManagedKeyReferenceRegistrar
 import com.sphereon.crypto.kms.rest.api.command.BindKeyInput
 import com.sphereon.crypto.kms.rest.api.command.BindKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.DeleteKeyInput
+import com.sphereon.crypto.kms.rest.api.command.DeleteKeyServiceCommand
+import com.sphereon.crypto.kms.rest.api.command.ImportKeyServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.ListKeysInput
 import com.sphereon.crypto.kms.rest.api.command.UnbindKeyInput
 import com.sphereon.crypto.kms.rest.api.command.UnbindKeyServiceCommand
@@ -55,7 +58,6 @@ import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyGlobal
 import com.sphereon.crypto.kms.rest.api.generated.models.GenerateKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.GetKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.ImportKey
-import com.sphereon.crypto.kms.rest.api.generated.models.ImportKeyResponse
 import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRest
 import com.sphereon.crypto.kms.rest.api.mapper.toSdk
@@ -97,6 +99,10 @@ class KeysHttpAdapter(
     private val registrar: ManagedKeyReferenceRegistrar,
     private val bindCommand: BindKeyServiceCommand,
     private val unbindCommand: UnbindKeyServiceCommand,
+    // These two are resolved through the session command registry. They are resolved on first use, so
+    // a registry that cannot supply one fails that route alone and not every key route.
+    private val importKeyCommand: Lazy<ImportKeyServiceCommand>,
+    private val deleteKeyCommand: Lazy<DeleteKeyServiceCommand>,
 ) : RoutedHttpAdapter() {
     companion object {
         const val ID = "KMS-KEYS"
@@ -135,7 +141,7 @@ class KeysHttpAdapter(
             }
             post("/import") {
                 operationId("importKey")
-                handlerCommandId("kms.keys.import")
+                handlerCommandId(ImportKeyServiceCommand.COMMAND_ID)
                 consumes(MediaType.ApplicationJson)
                 produces(MediaType.ApplicationJson)
                 handle { req -> handleImportKey(req) }
@@ -149,7 +155,7 @@ class KeysHttpAdapter(
             }
             delete("/{aliasOrKid}") {
                 operationId("deleteKey")
-                handlerCommandId("kms.keys.delete")
+                handlerCommandId(DeleteKeyServiceCommand.COMMAND_ID)
                 handle { req -> handleDeleteKey(req) }
             }
             post("/{aliasOrKid}/bindings") {
@@ -313,18 +319,15 @@ class KeysHttpAdapter(
                 return errorResponse(400, "Invalid request body: ${expected.message}")
             }
 
-        val key =
-            try {
-                kmsService.storeKey(
-                    keyInfo = storeKeyRequest.keyInfo.toSdk(),
-                    certChain = storeKeyRequest.certChain,
-                )
-            } catch (expected: Exception) {
-                return errorResponse(expected)
+        // The route runs as its own command, so the store command it reaches is not the one the
+        // transport dispatched.
+        val response =
+            importKeyCommand.value.execute(storeKeyRequest).getOrElse { error ->
+                return keyCommandErrorResponse(error)
             }
         return createdResponse(
-            "/keys/${key.alias}",
-            json.encodeToString(ImportKeyResponse(keyInfo = key.toRest())),
+            "/keys/${response.keyInfo.alias}",
+            json.encodeToString(response),
         )
     }
 
@@ -400,16 +403,33 @@ class KeysHttpAdapter(
                 ?: return errorResponse(400, "Missing path parameter: aliasOrKid")
         val providerId = req.queryParams["providerId"]
 
-        try {
-            val deleted = kmsService.deleteKey(aliasOrKid, providerId)
-            if (!deleted) {
-                return keyDeleteNotFoundResponse(aliasOrKid)
+        val output =
+            deleteKeyCommand.value.execute(DeleteKeyInput(aliasOrKid = aliasOrKid, providerId = providerId)).getOrElse { error ->
+                return keyCommandErrorResponse(error, ::keyDeleteErrorResponse)
             }
-        } catch (expected: Exception) {
-            return keyDeleteErrorResponse(expected)
+        if (!output.deleted) {
+            return keyDeleteNotFoundResponse(aliasOrKid)
         }
         return noContentResponse()
     }
+}
+
+/**
+ * Answers a failed key route command. A failure the command caught keeps the response its cause had
+ * before the route was backed by a command. A refusal raised before the command body ran, such as a
+ * denied authorization or licence check, has no cause and is answered by its category with its own
+ * code, so it is never reported as a missing key.
+ */
+internal fun keyCommandErrorResponse(
+    error: IdkError,
+    causeResponse: (Throwable) -> GenericHttpResponse = { cause -> errorResponse(cause) },
+): GenericHttpResponse {
+    error.exception?.let { cause -> return causeResponse(cause) }
+    return ResponseBuilder.error(
+        statusCode = categoryToHttpStatus(error.category),
+        code = error.code,
+        message = error.message.defaultMessage,
+    )
 }
 
 internal fun registrationHttpStatus(error: IdkError): Int =

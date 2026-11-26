@@ -38,10 +38,15 @@ import kotlinx.coroutines.launch
  * - DROP_OLDEST overflow policy (prevents backpressure issues)
  *
  * This is an AppScope singleton shared across all scope levels.
+ *
+ * It is also bound as `EventHub?`. A Metro constructor parameter `eventHub: EventHub? = null` is keyed
+ * on the nullable type, so without that binding the graph passes null and the consumer silently never
+ * sees an event, for example a cache that should drop entries when an invalidation event arrives.
  */
 @Inject
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class, binding = binding<EventHub>())
+@ContributesBinding(AppScope::class, binding = binding<EventHub?>())
 class EventHubImpl : EventHub {
     private val _events =
         MutableSharedFlow<Event>(

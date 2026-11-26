@@ -156,6 +156,15 @@ paths:
             application/json:
               schema:
                 $ref: './oid4vci-issuer-session-components.yml#/components/schemas/CreateCredentialOfferOutput'
+        '409':
+          description: >
+            Offer creation conflicts with the current issuance state. If the credential design requires review or
+            recovery, the response uses `error.code` `issuance_design_rebind_required`. Resolve the design binding
+            before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
 
 components:
   securitySchemes:

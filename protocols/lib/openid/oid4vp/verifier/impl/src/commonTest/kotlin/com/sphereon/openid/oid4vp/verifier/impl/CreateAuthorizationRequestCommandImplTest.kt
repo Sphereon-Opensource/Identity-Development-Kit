@@ -33,6 +33,10 @@ import com.sphereon.openid.oid4vp.dcql.mdocMeta
 import com.sphereon.openid.oid4vp.dcql.sdJwtVcMeta
 import com.sphereon.openid.oid4vp.verifier.CreateAuthorizationRequestArgs
 import com.sphereon.openid.oid4vp.verifier.impl.testutil.Oid4vpVerifierTestContext
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreatedContext
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationContext
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationHook
+import com.sphereon.openid.oid4vp.universal.AuthorizationRequestCreationResult
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -53,6 +57,61 @@ class CreateAuthorizationRequestCommandImplTest {
     private val sessionStore = TestAuthorizationSessionStore()
     private val command = createTestCommand(sessionStore)
     private val BASE64URL = Regex("^[A-Za-z0-9_-]+$")
+
+    @Test
+    fun directInvitationRunsCreationStagesWithThePersistedBinding() = runTest {
+        val stages = mutableListOf<String>()
+        val invitation = JsonObject(mapOf("id" to JsonPrimitive("invitation")))
+        val hook = object : AuthorizationRequestCreationHook {
+            override suspend fun beforeCreate(context: AuthorizationRequestCreationContext): IdkResult<AuthorizationRequestCreationResult, IdkError> {
+                stages += "start"
+                assertEquals(invitation, context.fields["invitation"])
+                assertNull(sessionStore.getByCorrelationId(context.correlationId).getOrThrow())
+                return Ok(AuthorizationRequestCreationResult(mapOf("stage" to JsonPrimitive("start"))))
+            }
+
+            override suspend fun afterNonce(
+                context: AuthorizationRequestCreationContext,
+                nonce: String,
+                fields: Map<String, kotlinx.serialization.json.JsonElement>,
+            ): IdkResult<AuthorizationRequestCreationResult, IdkError> {
+                stages += "nonce"
+                assertEquals("invitationNonce", nonce)
+                assertEquals(JsonPrimitive("start"), fields["stage"])
+                return Ok(AuthorizationRequestCreationResult(mapOf("stage" to JsonPrimitive("nonce"))))
+            }
+
+            override suspend fun afterCreate(context: AuthorizationRequestCreatedContext): IdkResult<AuthorizationRequestCreationResult, IdkError> {
+                stages += "created"
+                val stored = assertNotNull(sessionStore.getByCorrelationId(context.creation.correlationId).getOrThrow())
+                assertEquals("bound-token", stored.boundInvitationToken)
+                assertEquals(listOf("hook.redeem"), stored.postPresentationHookAllowList)
+                assertEquals(stored.sessionId, context.sessionId)
+                assertEquals(JsonPrimitive("nonce"), context.fields["stage"])
+                assertEquals("https://verifier.example.com/t/acme/oid4vp/request-uri/correlation", context.requestUri)
+                return Ok(AuthorizationRequestCreationResult(mapOf("stage" to JsonPrimitive("created"))))
+            }
+        }
+        val result = createTestCommand(sessionStore, hook).createAuthorizationRequest(
+            CreateAuthorizationRequestArgs(
+                instanceId = "verifier-invitation",
+                dcqlQuery = DcqlQuery(credentials = listOf(DcqlCredentialQuery(
+                    id = "identity", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:identity"),
+                ))),
+                clientId = "https://verifier.example.com",
+                responseUri = "https://verifier.example.com/t/acme/oid4vp/response",
+                nonce = "invitationNonce",
+                correlationId = "correlation",
+                boundInvitationToken = "bound-token",
+                postPresentationHookAllowList = listOf("hook.redeem"),
+                creationFields = mapOf("invitation" to invitation),
+                creationStageRequestUriBase = "https://verifier.example.com/t/acme",
+            ),
+        ).getOrThrow()
+        assertEquals(listOf("start", "nonce", "created"), stages)
+        assertEquals("correlation", result.sessionId)
+        assertEquals(JsonPrimitive("created"), sessionStore.getByCorrelationId("correlation").getOrThrow()?.creationFields?.get("stage"))
+    }
 
     @Test
     fun claimedReplayReturnsPersistedCorrelationAndOriginalRequest() = runTest {
@@ -746,11 +805,15 @@ class CreateAuthorizationRequestCommandImplTest {
         return ClientIdScheme.entries.first { it.prefix == scheme }
     }
 
-    private fun createTestCommand(sessionStore: AuthorizationSessionStore): CreateAuthorizationRequestCommandImpl =
+    private fun createTestCommand(
+        sessionStore: AuthorizationSessionStore,
+        creationHook: AuthorizationRequestCreationHook? = null,
+    ): CreateAuthorizationRequestCommandImpl =
         CreateAuthorizationRequestCommandImpl(
             parseTransactionDataCommand = com.sphereon.openid.oid4vp.common.impl.ParseTransactionDataCommandImpl(testContext.execution),
             execution = testContext.execution,
             authorizationSessionStore = sessionStore,
+            creationHook = creationHook,
             requestObjectSigningConfig =
                 com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
                     .disabled(),

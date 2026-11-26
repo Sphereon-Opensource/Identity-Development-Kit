@@ -973,6 +973,7 @@ paths:
                       - birth_date
                     deferralRecommended: true
                     awaitingApproval: false
+                    maxDeferralSeconds: 600
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':

@@ -199,6 +199,8 @@ data class CreateAuthorizationRequestArgs(
      * resulting [com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession.creationFields]; never sent to the wallet.
      */
     val creationFields: Map<String, JsonElement> = emptyMap(),
+    /** The request URI base for direct invitation creation. Null leaves stage dispatch to the caller. */
+    val creationStageRequestUriBase: String? = null,
 )
 
 /**

@@ -50,11 +50,6 @@ import com.sphereon.wallet.interaction.protocol.oid4vci.Oid4vciPrivateSessionSta
 import com.sphereon.wallet.interaction.protocol.oid4vci.Oid4vciWalletInteractionProtocolAdapter
 import com.sphereon.wallet.interaction.protocol.oid4vci.WalletStoreOid4vciCredentialResponseReceiver
 import dev.zacsweers.metro.ContributesTo
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertNotEquals
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -62,6 +57,11 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 @ContributesTo(SessionScope::class)
 interface Ob3LdpVcReceiveTestGraph {
@@ -232,7 +232,12 @@ class Ob3LdpVcExactIssuerBytesReceiveE2ETest {
                 .keyManagerService
         val generated = kms.generateKeyResult(alias = ISSUER_KEY_ALIAS, use = JwkUse.sig, alg = SignatureAlgorithm.ED25519)
         assertTrue(generated.isOk, "issuer Ed25519 key generation must succeed")
-        val publicJwk = assertNotNull(generated.value.keyPair?.jose?.publicJwk)
+        val publicJwk =
+            assertNotNull(
+                generated.value.keyPair
+                    ?.jose
+                    ?.publicJwk
+            )
         val did = JwkDidProviderImpl.didFromJwk(publicJwk)
         // Credential issuer trust is explicit: the wallet admits this issuer through its issuer authentication resolver.
         issuerAuthentication =
@@ -255,21 +260,22 @@ class Ob3LdpVcExactIssuerBytesReceiveE2ETest {
                     ),
             )
         val subject =
-            Json.parseToJsonElement(
-                """
-                {
-                  "id": "$LEARNER_DID",
-                  "type": ["AchievementSubject"],
-                  "achievement": {
-                    "id": "https://badges.example.edu/achievements/data-literacy",
-                    "type": ["Achievement"],
-                    "name": "$ACHIEVEMENT_NAME",
-                    "description": "Completed the data literacy course.",
-                    "criteria": {"narrative": "Pass the final assessment."}
-                  }
-                }
-                """.trimIndent(),
-            ).jsonObject
+            Json
+                .parseToJsonElement(
+                    """
+                    {
+                      "id": "$LEARNER_DID",
+                      "type": ["AchievementSubject"],
+                      "achievement": {
+                        "id": "https://badges.example.edu/achievements/data-literacy",
+                        "type": ["Achievement"],
+                        "name": "$ACHIEVEMENT_NAME",
+                        "description": "Completed the data literacy course.",
+                        "criteria": {"narrative": "Pass the final assessment."}
+                      }
+                    }
+                    """.trimIndent(),
+                ).jsonObject
         val result =
             (ctx.session.graph as VcdmDataIntegrityIssuerTestGraph).vcFormatHandler.issueCredential(
                 CredentialRequest(format = CredentialFormat.VC.value),
@@ -327,17 +333,23 @@ class Ob3LdpVcExactIssuerBytesReceiveE2ETest {
     ): String {
         val indent = "\t".repeat(depth)
         return when (element) {
-            is JsonObject ->
+            is JsonObject -> {
                 element.entries.reversed().joinToString(prefix = "{\n", separator = " ,\n", postfix = "\n$indent}") { (key, value) ->
                     "$indent\t${JsonPrimitive(key)} :  ${render(value, depth + 1)}"
                 }
-            is JsonArray -> element.joinToString(prefix = "[ ", separator = " ,  ", postfix = " ]") { render(it, depth + 1) }
-            else -> element.toString()
+            }
+
+            is JsonArray -> {
+                element.joinToString(prefix = "[ ", separator = " ,  ", postfix = " ]") { render(it, depth + 1) }
+            }
+
+            else -> {
+                element.toString()
+            }
         }
     }
 
-    private fun sha256Hex(text: String): String =
-        hash(text.encodeToByteArray(), DigestAlg.SHA256).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+    private fun sha256Hex(text: String): String = hash(text.encodeToByteArray(), DigestAlg.SHA256).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
 
     private data class IssuerMaterial(
         val did: String,

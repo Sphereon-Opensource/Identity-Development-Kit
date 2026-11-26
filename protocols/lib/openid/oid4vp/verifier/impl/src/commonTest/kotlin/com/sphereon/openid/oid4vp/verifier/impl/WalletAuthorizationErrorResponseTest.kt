@@ -57,7 +57,10 @@ import com.sphereon.openid.oid4vp.verifier.ValidateAuthorizationResponseCommand
 import com.sphereon.openid.oid4vp.verifier.ValidationResult
 import com.sphereon.openid.oid4vp.verifier.WalletAuthorizationError
 import com.sphereon.openid.oid4vp.verifier.callback.AuthorizationSessionCallbackDispatcher
+import com.sphereon.openid.oid4vp.verifier.hook.AuthorizationExchangeHook
 import com.sphereon.openid.oid4vp.verifier.hook.CallerSessionPostPresentationHookExecutor
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureContext
+import com.sphereon.openid.oid4vp.verifier.hook.PresentationFailureReason
 import com.sphereon.openid.oid4vp.verifier.impl.testutil.Oid4vpVerifierTestContext
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSession
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionCallbackConfig
@@ -94,6 +97,7 @@ class WalletAuthorizationErrorResponseTest {
         jarm: VerifyJarmResponseCommand = UnusedJarmCommand(),
         kvStoreManager: KvStoreManager = KvStoreTestKvStoreManager(Clock.System),
         validate: CountingValidateCommand = CountingValidateCommand(),
+        exchangeHook: AuthorizationExchangeHook? = null,
     ): Rig {
         val execution = Oid4vpVerifierTestContext("wallet-error-response-test", this).execution
         val callbacks = mutableListOf<GetAuthorizationRequestStatusOutput>()
@@ -131,9 +135,50 @@ class WalletAuthorizationErrorResponseTest {
                         clock = Clock.System,
                     ),
                 postPresentationHookExecutor = CallerSessionPostPresentationHookExecutor(),
+                exchangeHook = exchangeHook,
             )
         return Rig(handle, sessions, validate, callbacks)
     }
+
+    private class FailureRecorder : AuthorizationExchangeHook {
+        val failures = mutableListOf<PresentationFailureContext>()
+
+        override suspend fun onPresentationFailed(context: PresentationFailureContext) {
+            failures += context
+        }
+    }
+
+    @Test
+    fun aWalletErrorIsReportedOnceAsAFailedPresentationWithTheWalletsCode() =
+        runTest {
+            val recorder = FailureRecorder()
+            val rig = rig(exchangeHook = recorder)
+            rig.liveSession("reported-state")
+            val decline = args("reported-state", mapOf("error" to "access_denied", "error_description" to "The holder declined", "state" to "reported-state"))
+
+            rig.handle.handleDirectPostResponse(decline).getOrThrow()
+            // A repeated decline keeps the first one and is not reported again.
+            rig.handle.handleDirectPostResponse(decline).getOrThrow()
+
+            val failure = recorder.failures.single()
+            assertEquals(PresentationFailureReason.WALLET_ERROR, failure.reason)
+            assertEquals("access_denied", failure.error)
+            assertEquals("The holder declined", failure.errorDescription)
+            assertEquals("reported-state", failure.session.correlationId)
+        }
+
+    @Test
+    fun anErrorForAFinishedSessionIsNotReportedAsAFailure() =
+        runTest {
+            val recorder = FailureRecorder()
+            val rig = rig(exchangeHook = recorder)
+            rig.liveSession("finished-reported", status = AuthorizationSessionStatus.AUTHORIZATION_RESPONSE_VERIFIED)
+
+            val result = rig.handle.handleDirectPostResponse(args("finished-reported", mapOf("error" to "access_denied", "state" to "finished-reported")))
+
+            assertTrue(result.isErr)
+            assertTrue(recorder.failures.isEmpty())
+        }
 
     private fun request(state: String) = AuthorizationRequest(clientId = clientId, redirectUri = "$clientId/response", state = state)
 

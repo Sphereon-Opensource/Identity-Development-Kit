@@ -23,11 +23,14 @@ import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.defaults.random.defaultSecureRandom
+import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
+import com.sphereon.credential.claims.mapper.impl.mapper.ClaimsMappingServiceImpl
+import com.sphereon.credential.claims.mapper.impl.resolver.SdJwtClaimResolver
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.Jwk
-import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.core.jose.JwkUse
+import com.sphereon.crypto.core.jose.generateJwkThumbprintUri
 import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.command.DpopProofAssembly
@@ -90,9 +93,6 @@ import com.sphereon.wallet.interaction.protocol.oid4vp.Oid4vpWalletConfigProvide
 import com.sphereon.wallet.interaction.protocol.oid4vp.Oid4vpWalletInteractionProtocolAdapter
 import com.sphereon.wallet.interaction.protocol.oid4vp.SecureComponentOid4vpSdJwtHolderBindingProvider
 import com.sphereon.wallet.interaction.protocol.oid4vp.WalletCredentialClaimValuesResolver
-import com.sphereon.credential.claims.mapper.api.resolver.CredentialClaimResolver
-import com.sphereon.credential.claims.mapper.impl.mapper.ClaimsMappingServiceImpl
-import com.sphereon.credential.claims.mapper.impl.resolver.SdJwtClaimResolver
 import com.sphereon.wallet.unit.SecureComponentUsage
 import com.sphereon.wallet.unit.WalletAttestedKeyRef
 import com.sphereon.wallet.unit.attestation.LocalWalletProviderAttestationSignerResolver

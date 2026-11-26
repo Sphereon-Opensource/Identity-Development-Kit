@@ -21,11 +21,13 @@ import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.openid.oid4vc.common.QrCodeOptions
 import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
+import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionInvitationBinding
 import com.sphereon.openid.oid4vp.verifier.model.AuthorizationSessionStatus
 import com.sphereon.statuslist.CredentialStatusPolicy
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -215,6 +217,17 @@ data class CreateAuthorizationRequestInput(
      */
     @SerialName("intended_use_id")
     val intendedUseId: String? = null,
+    /**
+     * Named values a command caller already holds about the exchange. These values reach creation hooks and session
+     * storage, including over the command transport, and are included in the operation fingerprint. HTTP endpoints
+     * remove this field from request bodies.
+     */
+    @SerialName("exchange_fields")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val exchangeFields: Map<String, JsonElement> = emptyMap(),
+    /** Supplied by an authenticated server flow alongside the request. */
+    @SerialName("invitation_binding")
+    val invitationBinding: AuthorizationSessionInvitationBinding? = null,
 )
 
 /**
