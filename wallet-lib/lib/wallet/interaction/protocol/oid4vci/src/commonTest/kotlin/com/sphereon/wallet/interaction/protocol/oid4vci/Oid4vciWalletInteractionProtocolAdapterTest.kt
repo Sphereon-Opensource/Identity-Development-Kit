@@ -1782,6 +1782,47 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun authorizationServerDiscoveryOverlapsHolderKeyProvisioningBeforeRedemption() =
+        runTest {
+            val keysStarted = CompletableDeferred<Unit>()
+            val discoveryStarted = CompletableDeferred<Unit>()
+            val finishKeys = CompletableDeferred<Unit>()
+            val finishDiscovery = CompletableDeferred<Unit>()
+            val holder = RecordingOid4vciHolderService()
+            val provider = LazyHolderKeyOptionsProvider()
+            val adapter = lazyKeyAdapter(holder, provider)
+            val context = lazyKeyContext("key-and-discovery")
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+            provider.beforeProvisioning = {
+                keysStarted.complete(Unit)
+                finishKeys.await()
+            }
+            holder.beforeAuthorizationServerSelection = {
+                discoveryStarted.complete(Unit)
+                finishDiscovery.await()
+            }
+            val issuance = async { adapter.handle(context, session.state, session.state.acceptOfferAction()) }
+
+            try {
+                runCurrent()
+                assertTrue(keysStarted.isCompleted, "key provisioning started")
+                assertTrue(discoveryStarted.isCompleted, "discovery started while provisioning was suspended")
+                assertTrue(holder.exchangedDpopProofJwtHistory.isEmpty())
+
+                finishKeys.complete(Unit)
+                runCurrent()
+                assertTrue(holder.exchangedDpopProofJwtHistory.isEmpty(), "the grant is unspent while discovery is suspended")
+
+                finishDiscovery.complete(Unit)
+                assertEquals(WalletInteractionStatus.Completed, issuance.await().status)
+                assertEquals(1, holder.exchangedDpopProofJwtHistory.size)
+            } finally {
+                issuance.cancelAndJoin()
+            }
+        }
+
+    @Test
     fun holderKeysAreProvisionedBeforeTheTokenExchangeAndSignTheProof() =
         runTest {
             val holder = RecordingOid4vciHolderService()
@@ -4115,6 +4156,7 @@ private class RecordingOid4vciHolderService(
     /** The deferred endpoint answers `invalid_token` to the first request (an expired access token). */
     private val deferredInvalidTokenOnce: Boolean = false,
 ) : Oid4vciHolderService {
+    var beforeAuthorizationServerSelection: suspend () -> Unit = {}
     var lastRawOffer: String? = null
     var exchangedTxCode: String? = null
     var exchangedAuthorizationCode: String? = null
@@ -4176,8 +4218,9 @@ private class RecordingOid4vciHolderService(
     override suspend fun selectAuthorizationServer(
         issuerMetadata: CredentialIssuerMetadata,
         preferredAuthorizationServer: String?,
-    ): IdkResult<ResolvedAuthorizationServer, IdkError> =
-        Ok(
+    ): IdkResult<ResolvedAuthorizationServer, IdkError> {
+        beforeAuthorizationServerSelection()
+        return Ok(
             ResolvedAuthorizationServer(
                 authorizationServerUrl = "https://as.example",
                 metadata =
@@ -4191,6 +4234,7 @@ private class RecordingOid4vciHolderService(
                     ),
             ),
         ).asResult()
+    }
 
     override suspend fun requestNonce(nonceEndpoint: String): IdkResult<NonceResponse, IdkError> = error("requestNonce is not used in these tests")
 
@@ -4645,7 +4689,7 @@ private class LazyHolderKeyOptionsProvider(
 ) : Oid4vciIssuanceOptionsProvider {
     var optionsCalls = 0
     var holderKeyCalls = 0
-    var beforeProvisioning: () -> Unit = {}
+    var beforeProvisioning: suspend () -> Unit = {}
 
     override suspend fun options(
         context: WalletInteractionContext,

@@ -59,6 +59,8 @@ import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
 import com.sphereon.wallet.interaction.toDiagnosticDetails
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletNestedPresentationExecutionResult
@@ -803,17 +805,26 @@ class Oid4vciHolderIssuanceExecutor(
             return buildAuthorizationRequest(context, state, resolved.value, options)
         }
 
-        // The pre-authorized code is single use (OID4VCI 1.0 section 4.1.1). The holder keys exist
-        // before it is redeemed, so a key failure leaves the offer unspent and genuinely retryable.
-        val keyedOptions =
-            walletInteractionStage("oid4vci.holder-key-provisioning") {
-                provisionHolderKeysBeforeRedemption(context, state, options)
+        // Discovery only reads metadata. Let it overlap provisioning and defer its failure
+        // until provisioning finishes, so it cannot interrupt a key operation in progress.
+        // Both must succeed before the single-use grant is redeemed.
+        val (keyedOptions, authorizationServer) =
+            supervisorScope {
+                val discovery = async {
+                    walletInteractionStage("oid4vci.authorization-server-metadata") {
+                        holder.selectAuthorizationServer(resolved.value.issuerMetadata, preAuthorizedGrant.authorizationServer)
+                    }
+                }
+                val keyed =
+                    walletInteractionStage("oid4vci.holder-key-provisioning") {
+                        provisionHolderKeysBeforeRedemption(context, state, options)
+                    }
+                if (keyed.isErr) {
+                    discovery.cancel()
+                    return@supervisorScope Err(keyed.error)
+                }
+                Ok(keyed.value to discovery.await())
             }.getOrElse { return holderKeysBeforeRedemptionFailure(it) }
-
-        val authorizationServer =
-            walletInteractionStage("oid4vci.authorization-server-metadata") {
-                holder.selectAuthorizationServer(resolved.value.issuerMetadata, preAuthorizedGrant.authorizationServer)
-            }
         if (authorizationServer.isErr) {
             return failed(WalletInteractionFailureCodes.OID4VCI_AUTHORIZATION_SERVER_RESOLVE_FAILED, "wallet.interaction.error.oid4vci_authorization_server_resolve_failed", authorizationServer.error)
         }

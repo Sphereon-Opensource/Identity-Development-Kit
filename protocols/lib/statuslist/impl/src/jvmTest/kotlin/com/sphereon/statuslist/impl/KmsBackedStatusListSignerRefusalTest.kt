@@ -16,6 +16,7 @@
 
 package com.sphereon.statuslist.impl
 
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.session.asCoreApiServiceGraph
 import com.sphereon.crypto.core.CoseCryptoService
 import com.sphereon.crypto.core.CryptoServices
@@ -23,11 +24,20 @@ import com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl
 import com.sphereon.crypto.core.kms.KeyManagerService
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.crypto.core.jose.JwaCurve
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.kms.asKeyManagerServiceGraph
 import com.sphereon.crypto.jose.jws.JwtService
 import com.sphereon.crypto.jose.jws.JwtServiceImpl
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderConfig
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderFactoryImpl
+import com.sphereon.did.models.DidDocument
+import com.sphereon.did.models.VerificationMethod
+import com.sphereon.did.models.VerificationMethodOrReference
+import com.sphereon.did.resolver.DidResolutionOptions
+import com.sphereon.did.resolver.DidResolutionResult
+import com.sphereon.did.resolver.DidResolverRegistry
 import com.sphereon.statuslist.StatusListSpec
 import com.sphereon.statuslist.StatusProofFormat
 import com.sphereon.statuslist.StatusPurpose
@@ -35,9 +45,13 @@ import com.sphereon.statuslist.impl.sign.CwtStatusListSigner
 import com.sphereon.statuslist.impl.sign.JwsStatusListSigner
 import com.sphereon.statuslist.impl.sign.LocalStatusListJwsSigningService
 import com.sphereon.statuslist.impl.sign.MdocCwtStatusListSigner
+import com.sphereon.statuslist.impl.sign.StatusListJwsSigningRequest
+import com.sphereon.statuslist.impl.sign.StatusListJwsSigningService
 import com.sphereon.statuslist.spi.SignStatusListTokenArgs
 import dev.whyoleg.cryptography.CryptographyProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -83,11 +97,14 @@ class KmsBackedStatusListSignerRefusalTest {
         coseCryptoService = (session.graph as CryptoServices.Graph).cryptoServices.cose
     }
 
-    private fun signer(): JwsStatusListSigner =
+    private fun signer(
+        jws: StatusListJwsSigningService = LocalStatusListJwsSigningService(jwtService, keyManagerService),
+        resolver: DidResolverRegistry = NoopDidResolverRegistry,
+    ): JwsStatusListSigner =
         JwsStatusListSigner(
-            LocalStatusListJwsSigningService(jwtService, keyManagerService),
+            jws,
             NoopDidProviderRegistry,
-            NoopDidResolverRegistry,
+            resolver,
             CwtStatusListSigner(coseCryptoService, CoseSign1CborCodecImpl(), keyManagerService, NoopDidProviderRegistry),
             MdocCwtStatusListSigner(coseCryptoService, CoseSign1CborCodecImpl(), keyManagerService),
         )
@@ -107,6 +124,58 @@ class KmsBackedStatusListSignerRefusalTest {
         encodedList = "eNrbuRgAAhcBXQ",
         issuedAtEpochSeconds = 1_700_000_000L,
     )
+
+    @Test
+    fun configuredDidResolutionOverlapsTheKeyReadAndStillRefusesAMismatchedKey() = runTest {
+        val did = "did:web:issuer.example"
+        val method = "$did#assertion"
+        val publicKey = Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "issuer-x", y = "issuer-y")
+        val didStarted = CompletableDeferred<Unit>()
+        val keyStarted = CompletableDeferred<Unit>()
+        val resolver = object : DidResolverRegistry by NoopDidResolverRegistry {
+            override suspend fun resolve(did: String, options: DidResolutionOptions): Ok<DidResolutionResult> {
+                didStarted.complete(Unit)
+                keyStarted.await()
+                return Ok(
+                    DidResolutionResult.success(
+                        DidDocument(
+                            id = did,
+                            verificationMethod = listOf(
+                                VerificationMethod(
+                                    id = method,
+                                    type = "JsonWebKey2020",
+                                    controller = did,
+                                    publicKeyJwk = publicKey.copy(x = "different-x"),
+                                ),
+                            ),
+                            assertionMethod = listOf(VerificationMethodOrReference.fromReference(method)),
+                        ),
+                    ),
+                )
+            }
+        }
+        val jws = object : StatusListJwsSigningService {
+            override suspend fun publicJwk(keyName: String, keyInstanceId: String?): Jwk {
+                keyStarted.complete(Unit)
+                didStarted.await()
+                return publicKey
+            }
+
+            override suspend fun createCompactJws(request: StatusListJwsSigningRequest): Nothing =
+                error("A mismatched assertion method must never reach the signer")
+        }
+
+        val result = withTimeout(1_000) {
+            signer(jws, resolver).signStatusListToken(
+                args(signingKeyName = "issuer-key").copy(
+                    signingKeyMode = "did:web",
+                    signingVerificationMethodId = method,
+                ),
+            )
+        }
+        assertTrue(result.isErr)
+        assertEquals("statuslist_did_assertion_method_mismatch", result.error.code)
+    }
 
     @Test
     fun bitstringCredentialSigningDoesNotInjectAnUnrelatedKeyIdAsIssuer() =

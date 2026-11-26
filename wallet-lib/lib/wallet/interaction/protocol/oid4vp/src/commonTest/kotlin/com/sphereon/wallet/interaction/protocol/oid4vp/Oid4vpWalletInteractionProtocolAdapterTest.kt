@@ -1505,7 +1505,7 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             assertEquals(mapOf("mdl" to listOf("mdl-record")), resolver.candidateCredentialIds(walletContext(), resolved))
             assertEquals(emptyList(), store.verifiedReads)
 
-            // Prepare and submit both resolve the selection; each reads the presented copy verified.
+            // Repeated submission resolution reads the presented copy verified each time.
             val state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true))
             repeat(2) {
                 val selected = resolver.resolveSelectedCredentials(walletContext(), state, resolved, mapOf("mdl" to listOf("mdl-record")))
@@ -2313,6 +2313,47 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             assertEquals("wallet.sign", securityGate.lastRequest?.operationType)
             assertEquals("hash-1", securityGate.lastRequest?.operationHash)
             assertEquals("nonce-1", securityGate.lastRequest?.nonce)
+        }
+
+    @Test
+    fun presentationPreparesOnAnOrdinaryReadAndRefusesWhenFinalVerificationFails() =
+        runTest {
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "pid-record",
+                        format = CredentialFormat.SD_JWT_VC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                    ),
+                ).apply { failVerifiedReads = true }
+            val privateStore = RecordingPrivateSessionStore()
+            val context = walletContext(privateSessionStore = privateStore)
+            privateStore.put(
+                context.sessionId,
+                WalletInteractionPrivateSessionData(
+                    namespace = Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    values =
+                        mapOf(
+                            "entry_point.raw" to "openid4vp://?client_id=verifier&response_type=vp_token",
+                            "selected_credential_ids_by_requirement" to
+                                Oid4vpWalletInteractionProtocolAdapter.json.encodeToString(mapOf("identity" to listOf("pid-record"))),
+                        ),
+                ),
+            )
+            val holder = RecordingOid4vpHolderService()
+            val executor = Oid4vpHolderPresentationExecutor(holder, WalletStoreOid4vpCredentialResolver(store), preparedOnlyHolderBindingProvider)
+            val state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true))
+
+            assertTrue(executor.preparePresentation(context, state) is Oid4vpPresentationPreparation.Ready)
+            assertEquals(listOf("pid-record"), store.credentialReads)
+            assertTrue(store.verifiedReads.isEmpty())
+            assertEquals(0, holder.submitCalls)
+
+            val submission = executor.submitPresentation(context, state)
+            assertTrue(submission is Oid4vpPresentationExecutionResult.Failed)
+            assertEquals(WalletInteractionFailureCodes.OID4VP_CREDENTIAL_RESOLUTION_FAILED, submission.code)
+            assertEquals(listOf<Pair<String, String?>>("pid-record" to "pid-record-instance"), store.verifiedReads)
+            assertEquals(0, holder.submitCalls)
         }
 
     @Test

@@ -44,6 +44,8 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -203,25 +205,38 @@ class JwsStatusListSigner(
         args: SignStatusListTokenArgs,
         keyName: String,
         method: String,
-    ): IdkResult<String, IdkError> {
+    ): IdkResult<String, IdkError> = supervisorScope {
         val totalStarted = TimeSource.Monotonic.markNow()
+        val configuredId = args.signingVerificationMethodId
+        val configuredDid = configuredId?.let { id ->
+            id.substringBefore('#').takeIf { did ->
+                did.startsWith("did:") && '#' in id && did.substringAfter("did:").substringBefore(':') == method
+            }
+        }
+        // A configured DID is known before the key read. Both results are required for the exact assertion-method match.
+        val configuredResolution = configuredDid?.let { did ->
+            async {
+                val started = TimeSource.Monotonic.markNow()
+                val result = didResolverRegistry.resolve(did)
+                result to started.elapsedNow().inWholeMilliseconds
+            }
+        }
         val publicKeyStarted = TimeSource.Monotonic.markNow()
-        // A configured kid MUST be a full absolute DID URL (`did:<method>:...#<fragment>`) — never a
-        // hostname or a bare fragment. Anything else is ignored in favour of the derived absolute kid.
-        val jwk =
-            publicJwk(args, keyName)
-                ?: return didKidFailure(
-                    code = "statuslist_did_public_key_unavailable",
-                    message = "The exact status-list signing key has no resolvable public JWK.",
-                    method = method,
-                    totalStarted = totalStarted,
-                    publicKeyMs = publicKeyStarted.elapsedNow().inWholeMilliseconds,
-                )
+        val jwk = publicJwk(args, keyName)
+        if (jwk == null) {
+            configuredResolution?.cancel()
+            return@supervisorScope didKidFailure(
+                code = "statuslist_did_public_key_unavailable",
+                message = "The exact status-list signing key has no resolvable public JWK.",
+                method = method,
+                totalStarted = totalStarted,
+                publicKeyMs = publicKeyStarted.elapsedNow().inWholeMilliseconds,
+            )
+        }
         val publicKeyMs = publicKeyStarted.elapsedNow().inWholeMilliseconds
-        args.signingVerificationMethodId?.let { configuredId ->
-            val did = configuredId.substringBefore('#')
-            if (!configuredId.startsWith("did:") || '#' !in configuredId || did.substringAfter("did:").substringBefore(':') != method) {
-                return didKidFailure(
+        if (configuredId != null) {
+            if (configuredResolution == null) {
+                return@supervisorScope didKidFailure(
                     code = "statuslist_did_verification_method_invalid",
                     message = "The configured status-list verification-method ID is not an absolute did:$method URL.",
                     method = method,
@@ -229,11 +244,9 @@ class JwsStatusListSigner(
                     publicKeyMs = publicKeyMs,
                 )
             }
-            val didResolutionStarted = TimeSource.Monotonic.markNow()
-            val resolutionResult = didResolverRegistry.resolve(did)
-            val didResolutionMs = didResolutionStarted.elapsedNow().inWholeMilliseconds
+            val (resolutionResult, didResolutionMs) = configuredResolution.await()
             if (resolutionResult.isErr) {
-                return didKidFailure(
+                return@supervisorScope didKidFailure(
                     code = "statuslist_did_resolution_failed",
                     message = "The configured status-list DID could not be resolved (${resolutionResult.error.code}).",
                     method = method,
@@ -248,7 +261,7 @@ class JwsStatusListSigner(
             val matchMs = matchStarted.elapsedNow().inWholeMilliseconds
             val vmId = match.id
             if (vmId == null) {
-                return didKidFailure(
+                return@supervisorScope didKidFailure(
                     code = "statuslist_did_assertion_method_mismatch",
                     message =
                         "The configured status-list verification method '$configuredId' is not the unique assertionMethod " +
@@ -272,11 +285,11 @@ class JwsStatusListSigner(
                 assertionMethodCount = match.assertionMethodCount,
                 keyMatchCount = match.keyMatchCount,
             )
-            return Ok(vmId)
+            return@supervisorScope Ok(vmId)
         }
         val provider =
             didProviderRegistry.getProvider(method)
-                ?: return didKidFailure(
+                ?: return@supervisorScope didKidFailure(
                     code = "statuslist_did_provider_unavailable",
                     message = "No DID provider is registered for status-list signing method '$method'.",
                     method = method,
@@ -296,7 +309,7 @@ class JwsStatusListSigner(
                     ),
                 )
         if (createdResult.isErr) {
-            return didKidFailure(
+            return@supervisorScope didKidFailure(
                 code = "statuslist_did_creation_failed",
                 message = "The status-list signing DID could not be created: ${createdResult.error.code}.",
                 method = method,
@@ -308,7 +321,7 @@ class JwsStatusListSigner(
         val resolutionResult = didResolverRegistry.resolve(createdResult.value.did)
         val didResolutionMs = didResolutionStarted.elapsedNow().inWholeMilliseconds
         if (resolutionResult.isErr) {
-            return didKidFailure(
+            return@supervisorScope didKidFailure(
                 code = "statuslist_did_resolution_failed",
                 message = "The status-list signing DID could not be resolved: ${resolutionResult.error.code}.",
                 method = method,
@@ -322,7 +335,7 @@ class JwsStatusListSigner(
         val matchMs = matchStarted.elapsedNow().inWholeMilliseconds
         val vmId =
             match.id
-                ?: return didKidFailure(
+                ?: return@supervisorScope didKidFailure(
                     code = "statuslist_did_assertion_method_mismatch",
                     message =
                         "The resolved DID document does not contain one unique assertionMethod bound to the exact " +
@@ -345,7 +358,7 @@ class JwsStatusListSigner(
             assertionMethodCount = match.assertionMethodCount,
             keyMatchCount = match.keyMatchCount,
         )
-        return Ok(vmId)
+        Ok(vmId)
     }
 
     private suspend fun didKidFailure(

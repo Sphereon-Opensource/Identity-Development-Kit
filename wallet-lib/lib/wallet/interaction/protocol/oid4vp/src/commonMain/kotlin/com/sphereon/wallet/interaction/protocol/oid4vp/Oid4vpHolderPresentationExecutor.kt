@@ -42,6 +42,15 @@ interface Oid4vpSelectedCredentialResolver {
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
     ): List<SelectedCredential>
 
+    /** Resolves the selection for approval preparation. Submission resolves it again. */
+    suspend fun resolveSelectedCredentialsForPreparation(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedRequest: ResolvedOid4vpRequest,
+        selectedCredentialIdsByRequirement: Map<String, List<String>>,
+    ): List<SelectedCredential> =
+        resolveSelectedCredentials(context, state, resolvedRequest, selectedCredentialIdsByRequirement)
+
     suspend fun recordPresentationSubmitted(
         context: WalletInteractionContext,
         state: WalletInteractionState,
@@ -163,7 +172,7 @@ class Oid4vpHolderPresentationExecutor(
         val selectedCredentials =
             try {
                 walletInteractionStage("oid4vp.selected-credentials") {
-                    selectedCredentialResolver.resolveSelectedCredentials(
+                    selectedCredentialResolver.resolveSelectedCredentialsForPreparation(
                         context = context,
                         state = state,
                         resolvedRequest = resolved,

@@ -84,6 +84,22 @@ class WalletStoreOid4vpCredentialResolver(
         state: WalletInteractionState,
         resolvedRequest: ResolvedOid4vpRequest,
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
+    ): List<SelectedCredential> =
+        resolveSelection(context, resolvedRequest, selectedCredentialIdsByRequirement, verified = true)
+
+    override suspend fun resolveSelectedCredentialsForPreparation(
+        context: WalletInteractionContext,
+        state: WalletInteractionState,
+        resolvedRequest: ResolvedOid4vpRequest,
+        selectedCredentialIdsByRequirement: Map<String, List<String>>,
+    ): List<SelectedCredential> =
+        resolveSelection(context, resolvedRequest, selectedCredentialIdsByRequirement, verified = false)
+
+    private suspend fun resolveSelection(
+        context: WalletInteractionContext,
+        resolvedRequest: ResolvedOid4vpRequest,
+        selectedCredentialIdsByRequirement: Map<String, List<String>>,
+        verified: Boolean,
     ): List<SelectedCredential> {
         val operationMatcher = authorityMatcher?.forOperation()
         val queries = resolvedRequest.dcqlQuery?.credentials.orEmpty()
@@ -92,15 +108,13 @@ class WalletStoreOid4vpCredentialResolver(
 
         for (query in queries) {
             for (credentialRecordId in selectedCredentialIdsByRequirement[query.id].orEmpty().distinct()) {
-                // The envelope picks the copy; only the copy that is presented is opened. This runs right before the
-                // presentation (prepare and submit), so the record and that copy are read with every store check: a copy
-                // that fails one is not presented and the presentation fails. Matching reads above stay ordinary reads.
+                // The envelope picks the copy. Submission performs the full store checks before using the selected copy.
                 val envelope = credentialStore.requireEnvelope(context.walletUnitId, credentialRecordId)
                 val candidateInstance =
                     if (query.normalizedTrustedAuthorities == null) {
-                        envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified = true))
+                        envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified))
                     } else {
-                        eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher, verified = true)
+                        eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher, verified)
                     }
                 val selectedInstance = candidateInstance ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
                 val instance = selectedInstance.instance

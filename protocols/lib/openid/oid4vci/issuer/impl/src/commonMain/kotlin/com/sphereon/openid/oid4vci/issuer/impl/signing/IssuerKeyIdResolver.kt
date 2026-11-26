@@ -36,6 +36,8 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Provider
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
@@ -135,15 +137,19 @@ class DefaultIssuerKeyIdResolver(
     override suspend fun validateDidVerificationMethodId(
         keyAlias: String,
         verificationMethodId: String,
-    ): IdkResult<String, IdkError> {
+    ): IdkResult<String, IdkError> = supervisorScope {
         val did = verificationMethodId.substringBefore('#')
         if (!did.startsWith("did:") || '#' !in verificationMethodId) {
-            return Err(IdkError.fromString(code = "invalid_signing_verification_method", message = SIGNING_IDENTIFIER_INVALID))
+            return@supervisorScope Err(IdkError.fromString(code = "invalid_signing_verification_method", message = SIGNING_IDENTIFIER_INVALID))
         }
-        val jwk = loadPublicJwk(keyAlias).getOrElse { return Err(it) }
-        val resolution = didResolverRegistry.resolve(did).getOrElse { return Err(it) }
+        val didResolution = async { didResolverRegistry.resolve(did) }
+        val jwk = loadPublicJwk(keyAlias).getOrElse {
+            didResolution.cancel()
+            return@supervisorScope Err(it)
+        }
+        val resolution = didResolution.await().getOrElse { return@supervisorScope Err(it) }
         val exactMatch = findPublishedAssertionMethodId(resolution, jwk)
-        return exactMatch?.takeIf { it == verificationMethodId }?.let(::Ok)
+        exactMatch?.takeIf { it == verificationMethodId }?.let(::Ok)
             ?: Err(IdkError.fromString(code = "invalid_signing_verification_method", message = SIGNING_IDENTIFIER_INVALID))
     }
 
