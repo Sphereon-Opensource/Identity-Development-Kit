@@ -17,17 +17,12 @@
 
 package com.sphereon.crypto.core.kms
 
-import com.sphereon.core.api.conf.CachedConfigValue
 import com.sphereon.core.api.conf.CamelCaseKeyDenormalizerImpl
 import com.sphereon.core.api.conf.ConfigBootstrapGuard
 import com.sphereon.core.api.conf.ConfigEnvironment
-import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.conf.ConfigService
-import com.sphereon.core.api.conf.ConfigSnapshot
 import com.sphereon.core.api.conf.DefaultPolymorphicConfigBinder
 import com.sphereon.core.api.conf.PropertyKeyNormalizerImpl
-import com.sphereon.core.api.conf.ResolutionMetadata
-import com.sphereon.core.api.conf.SnapshotKey
 import com.sphereon.core.api.conf.SyncConfigSnapshotCache
 import com.sphereon.core.api.conf.TypeSuffixEntryDetection
 import com.sphereon.core.api.conf.refreshableContentRevision
@@ -42,12 +37,8 @@ import dev.zacsweers.metro.ExposeImplBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
-import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
-import kotlin.time.Clock
 
 @Inject
 @SingleIn(AppScope::class)
@@ -71,18 +62,18 @@ class NoOpKmsProviderFactoryImpl : KmsProviderFactory {
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
 @ExposeImplBinding
-@OptIn(ExperimentalObjCName::class, ExperimentalAtomicApi::class)
+@OptIn(ExperimentalObjCName::class)
 @ObjCName("KmsProviderManagerImpl", exact = true)
 class KmsProviderManagerImpl(
     factories: Set<KmsProviderFactory>,
     private val binder: KmsProviderConfigBinder,
-    private val snapshotCache: SyncConfigSnapshotCache,
-    appLogManager: AppLogManager,
+    // Keep the published constructor signature for existing platform bindings.
+    @Suppress("UNUSED_PARAMETER") snapshotCache: SyncConfigSnapshotCache,
+    @Suppress("UNUSED_PARAMETER") appLogManager: AppLogManager,
 ) : KmsProviderManager {
     // Filter out the NO OP Factory which is only there to ensure injection works at all times
     private val factories =
         factories.filter { it.kmsProviderType != NoOpKmsProviderFactoryImpl.KMS_PROVIDER_TYPE }.toSet()
-    private val log = appLogManager.withTag("KmsProviderManager")
 
     /**
      * ==================================================================================================================================
@@ -107,173 +98,21 @@ class KmsProviderManagerImpl(
     override fun createFromProperties(
         configService: ConfigService,
         execution: SessionExecution,
-    ): Set<KmsProvider> =
-        getBoundKmsProviderConfigs(configService, execution)
-            .map {
-                createFromProviderConfig(it, execution)
-            }.toSet()
-
-    private fun getBoundKmsProviderConfigs(
-        configService: ConfigService,
-        execution: SessionExecution,
-    ): Array<KmsProviderConfigBase> {
-        val allowSnapshotCache = !ConfigBootstrapGuard.isContextRegistrationInProgress()
-        val snapshotKey = providerConfigSnapshotKey(configService, execution, refresh = allowSnapshotCache)
-        if (!allowSnapshotCache) {
-            log.debug(
-                "VDX_KMS_PROVIDER_CONFIG_CACHE_BYPASS_BOOTSTRAP scope=${snapshotKey.scope} " +
-                    "tenant=${snapshotKey.tenantId ?: "none"} principal=${snapshotKey.principalId ?: "none"} " +
-                    "prefix=${snapshotKey.prefix}",
-            )
-            return binder.getKmsProviderConfigs(configService)
+    ): Set<KmsProvider> {
+        if (!ConfigBootstrapGuard.isContextRegistrationInProgress()) {
+            refreshPropertySources(configService)
         }
-
-        readProviderConfigSnapshot(snapshotKey)?.let {
-            log.debug(
-                "VDX_KMS_PROVIDER_CONFIG_CACHE_HIT scope=${snapshotKey.scope} tenant=${snapshotKey.tenantId ?: "none"} " +
-                    "principal=${snapshotKey.principalId ?: "none"} prefix=${snapshotKey.prefix} size=${it.size}",
-            )
-            return it
-        }
-
-        log.debug(
-            "VDX_KMS_PROVIDER_CONFIG_CACHE_MISS scope=${snapshotKey.scope} tenant=${snapshotKey.tenantId ?: "none"} " +
-                "principal=${snapshotKey.principalId ?: "none"} prefix=${snapshotKey.prefix}",
-        )
-        val configs = binder.getKmsProviderConfigs(configService)
-        writeProviderConfigSnapshot(snapshotKey, configs)
-        return configs
+        // Bound provider configurations can contain credentials. Bind them on demand
+        // without consulting a generic snapshot cache.
+        return binder.getKmsProviderConfigs(configService)
+            .map { createFromProviderConfig(it, execution) }
+            .toSet()
     }
 
-    private fun providerConfigSnapshotKey(
-        configService: ConfigService,
-        execution: SessionExecution,
-        refresh: Boolean,
-    ): SnapshotKey {
-        val revision = configRevision(configService, refresh)
-        return SnapshotKey(
-            scope = configService.configLevel,
-            tenantId =
-                when (configService.configLevel) {
-                    ConfigLevel.APP -> null
-                    ConfigLevel.TENANT, ConfigLevel.PRINCIPAL -> execution.tenantId
-                },
-            principalId =
-                when (configService.configLevel) {
-                    ConfigLevel.PRINCIPAL -> execution.principalId
-                    ConfigLevel.APP, ConfigLevel.TENANT -> null
-                },
-            prefix = "$KMS_PROVIDER_CONFIG_SNAPSHOT_PREFIX.$revision",
-        )
-    }
-
-    private fun readProviderConfigSnapshot(snapshotKey: SnapshotKey): Array<KmsProviderConfigBase>? {
-        val value =
-            snapshotCache
-                .getSnapshot(snapshotKey)
-                ?.values
-                ?.get(KMS_PROVIDER_CONFIGS_SNAPSHOT_VALUE)
-                ?.value as? Array<*> ?: return null
-        return value
-            .filterIsInstance<KmsProviderConfigBase>()
-            .takeIf { it.size == value.size }
-            ?.toTypedArray()
-    }
-
-    private fun writeProviderConfigSnapshot(
-        snapshotKey: SnapshotKey,
-        configs: Array<KmsProviderConfigBase>,
-    ) {
-        val now = Clock.System.now()
-        val snapshot =
-            ConfigSnapshot(
-                values =
-                    mapOf(
-                        KMS_PROVIDER_CONFIGS_SNAPSHOT_VALUE to
-                            CachedConfigValue(
-                                value = configs,
-                                metadata =
-                                    ResolutionMetadata(
-                                        source = "KmsProviderConfigBinder",
-                                        scope = snapshotKey.scope,
-                                        originalKey = KMS_PROVIDERS_PREFIX,
-                                        normalizedKey = KMS_PROVIDERS_PREFIX,
-                                        order = 0,
-                                        isSecret = false,
-                                        isInterpolated = false,
-                                        resolvedAt = now,
-                                        ttl = null,
-                                    ),
-                                cachedAt = now,
-                                expiresAt = null,
-                                preserveType = true,
-                            ),
-                    ),
-                createdAt = now,
-                expiresAt = null,
-            )
-        val safeSnapshot = snapshot.safeCopyOrNull()
-        if (safeSnapshot == null) {
-            // Provider configs are composite values and may contain credentials. The generic
-            // configuration cache intentionally rejects them. Keep that fail-closed boundary and
-            // report the rejection instead of claiming that an entry was stored.
-            //
-            // The rejection is invariant, not incidental: this value type is composite by
-            // construction, so every write attempt is refused and the line fires once per
-            // (scope, tenant, principal, config-revision). Repeating an unchanging fact once
-            // per resolution buries the lines that do carry information, so it is stated once
-            // per process and counted thereafter. The count is emitted on the powers of two so
-            // the signal never disappears entirely while staying flat under sustained load.
-            val occurrence = cacheRejectionsLogged.incrementAndFetch()
-            if (occurrence == 1) {
-                log.debug(
-                    "VDX_KMS_PROVIDER_CONFIG_CACHE_REJECTED scope=${snapshotKey.scope} " +
-                        "tenant=${snapshotKey.tenantId ?: "none"} principal=${snapshotKey.principalId ?: "none"} " +
-                        "prefix=${snapshotKey.prefix} size=${configs.size} reason=unsafe-composite-value. " +
-                        "This is the fail-closed cache boundary working as designed; provider configs are " +
-                        "resolved fresh on every use. Further rejections are counted, not logged.",
-                )
-            } else if (occurrence and (occurrence - 1) == 0) {
-                log.debug(
-                    "VDX_KMS_PROVIDER_CONFIG_CACHE_REJECTED count=$occurrence (reason=unsafe-composite-value, " +
-                        "expected; see the first occurrence for detail)",
-                )
-            }
-            return
-        }
-
-        snapshotCache.putSnapshot(snapshotKey, safeSnapshot)
-        log.debug(
-            "VDX_KMS_PROVIDER_CONFIG_CACHE_WRITE_ATTEMPTED scope=${snapshotKey.scope} tenant=${snapshotKey.tenantId ?: "none"} " +
-                "principal=${snapshotKey.principalId ?: "none"} prefix=${snapshotKey.prefix} size=${configs.size}",
-        )
-    }
-
-    private fun configRevision(
-        config: ConfigEnvironment?,
-        refresh: Boolean,
-    ): Long {
-        if (config == null) {
-            return 0L
-        }
-        val sources = config.getPropertySources(includeParents = false)
-        val localRevision = (sources.revision * 31L) + sources.refreshableContentRevision(refresh)
-        return (localRevision * 31L) + configRevision(config.parent, refresh)
-    }
-
-    private companion object {
-        const val KMS_PROVIDER_CONFIGS_SNAPSHOT_VALUE = "configs"
-        const val KMS_PROVIDER_CONFIG_SNAPSHOT_PREFIX = "_derived.kms.provider-configs.bound"
-
-        /**
-         * How many times the config cache has refused a provider-config snapshot.
-         *
-         * A log-deduplication counter, deliberately not provider or configuration state: it is
-         * never read by resolution, never affects which providers are built, and losing or
-         * duplicating a count changes nothing but log volume. That is why it does not breach
-         * the no-state rule this class is annotated with.
-         */
-        val cacheRejectionsLogged = AtomicInt(0)
+    private fun refreshPropertySources(config: ConfigEnvironment?) {
+        if (config == null) return
+        config.getPropertySources(includeParents = false).refreshableContentRevision(refresh = true)
+        refreshPropertySources(config.parent)
     }
 }
 

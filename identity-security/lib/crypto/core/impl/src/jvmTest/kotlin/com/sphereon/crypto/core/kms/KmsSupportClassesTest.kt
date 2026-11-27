@@ -341,7 +341,7 @@ class KmsSupportClassesTest {
     }
 
     @Test
-    fun kmsProviderManagerRejectsUnsafeCompositeProviderConfigSnapshots() {
+    fun kmsProviderManagerBindsProviderConfigsWithoutUsingTheSnapshotCache() {
         app as JvmCryptoTestAppGraph
         val configService = (app as AppConfigService.Graph).appConfigService
         val execution = session.asCoreApiServiceGraph().serviceExecution
@@ -355,7 +355,6 @@ class KmsSupportClassesTest {
                 kmsProviderType = "cached-type",
             )
 
-        every { snapshotCache.getSnapshot(any()) } returns null
         every { mockBinder.getKmsProviderConfigs(configService) } returns arrayOf(config)
         every { mockFactory.kmsProviderType } returns "cached-type"
         every { mockFactory.create(config, execution) } returns mockProvider
@@ -371,7 +370,7 @@ class KmsSupportClassesTest {
         manager.createFromProperties(configService, execution)
         manager.createFromProperties(configService, execution)
 
-        verify(exactly = 2) { snapshotCache.getSnapshot(any()) }
+        verify(exactly = 0) { snapshotCache.getSnapshot(any()) }
         verify(exactly = 0) { snapshotCache.putSnapshot(any(), any()) }
         verify(exactly = 2) { mockBinder.getKmsProviderConfigs(configService) }
         verify(exactly = 2) { mockFactory.create(config, execution) }
