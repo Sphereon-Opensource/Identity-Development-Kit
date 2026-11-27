@@ -304,9 +304,7 @@ class DefaultHttpAdapterDispatcherTest {
             assertEquals(500, response.statusCode)
             assertTrue(response.body?.contains("Internal server error") == true)
             assertTrue(response.body?.contains("missing-adapter") != true)
-            val resolution = log.messages.single { it.message == "VDX_HTTP_ROUTE_FIRST_RESOLUTION" }
-            assertEquals("selected-adapter-resolution", resolution.metadata?.get("stage"))
-            assertEquals("missing", resolution.metadata?.get("outcome"))
+            assertTrue(log.messages.none { it.message == "VDX_HTTP_ROUTE_FIRST_RESOLUTION" })
             val failure = log.messages.single { it.message == "HTTP_DISPATCH_FAILED" }
             assertEquals("HTTP_DISPATCH_FAILED", failure.message)
             assertEquals("runtime_adapter_missing", failure.metadata?.get("reason"))

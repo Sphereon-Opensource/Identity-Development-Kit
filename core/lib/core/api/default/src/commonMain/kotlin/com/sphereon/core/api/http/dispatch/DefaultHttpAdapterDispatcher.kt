@@ -21,6 +21,7 @@ import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
 import com.sphereon.core.api.http.HttpAdapter
 import com.sphereon.core.api.http.response.errorResponse
+import com.sphereon.core.api.session.CommandStageLog
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -51,21 +52,27 @@ class DefaultHttpAdapterDispatcher(
         }
         return try {
             val adapterProvider = adapters[route.adapterId]
-            val alreadyInitialized = adapterProvider?.isInitialized()
-            val resolutionStarted = TimeSource.Monotonic.markNow()
-            val adapter = adapterProvider?.value
-            execution.log.info(
-                message = "VDX_HTTP_ROUTE_FIRST_RESOLUTION",
-                metadata =
-                    mapOf(
-                        "stage" to "selected-adapter-resolution",
-                        "adapterId" to route.adapterId,
-                        "handlerCommandId" to route.handlerCommandId,
-                        "outcome" to if (adapter == null) "missing" else "success",
-                        "alreadyInitialized" to (alreadyInitialized?.toString() ?: "false"),
-                        "durationMs" to resolutionStarted.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L).toString(),
-                    ),
-            )
+            val adapter =
+                if (CommandStageLog.isEnabledFor(route.handlerCommandId)) {
+                    val alreadyInitialized = adapterProvider?.isInitialized() ?: false
+                    val resolutionStarted = TimeSource.Monotonic.markNow()
+                    val resolved = adapterProvider?.value
+                    execution.log.info(
+                        message = "VDX_HTTP_ROUTE_FIRST_RESOLUTION",
+                        metadata =
+                            mapOf(
+                                "stage" to "selected-adapter-resolution",
+                                "adapterId" to route.adapterId,
+                                "handlerCommandId" to route.handlerCommandId,
+                                "outcome" to if (resolved == null) "missing" else "success",
+                                "alreadyInitialized" to alreadyInitialized.toString(),
+                                "durationMs" to resolutionStarted.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L).toString(),
+                            ),
+                    )
+                    resolved
+                } else {
+                    adapterProvider?.value
+                }
             if (adapter == null) {
                 logFailure(reason = "runtime_adapter_missing", route = route)
                 return errorResponse(500, "Internal server error")

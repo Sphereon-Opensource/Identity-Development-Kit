@@ -17,6 +17,7 @@
 package com.sphereon.core.api.http.command
 
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.session.CommandStageLog
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -33,6 +34,7 @@ class DefaultHttpEndpointCommandRegistry(
 ) : HttpEndpointCommandRegistry {
     override fun get(handlerCommandId: String): HttpEndpointCommand? {
         val commandProvider = commands[handlerCommandId]
+        if (!CommandStageLog.isEnabledFor(handlerCommandId)) return commandProvider?.value
         if (commandProvider == null) {
             execution.log.info(
                 message = "VDX_HTTP_ROUTE_FIRST_RESOLUTION",
