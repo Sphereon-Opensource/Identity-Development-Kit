@@ -477,20 +477,21 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         )
 
     /**
-     * The command id under which this execution opens a stage timing scope, or null (the default)
-     * to open none. Only consulted when the caller runs outside a scope; inside one, the command
-     * reports its lifecycle stages into the caller's scope. See [CommandStageLog].
+     * The command id under which this execution opens a stage timing scope when configured for
+     * lab diagnostics. A command running inside an existing scope reports into that scope.
      */
     @JsExportIgnoreCompat
-    protected open fun stageTimingRoot(args: Any): String? = null
+    protected open fun stageTimingRoot(args: Any): String? = if (CommandStageLog.isEnabledFor(id)) id else null
 
     /** Where the lines of a scope this command opens are written. */
     @JsExportIgnoreCompat
-    protected open val stageTimingSink: (String) -> Unit get() = CommandStageLog.logSink
+    protected open val stageTimingSink: (String) -> Unit get() = CommandStageLog.executionLogSink()
 
     override suspend fun execute(args: Arg): IdkResult<SuccessResult, ErrorResult> {
         val inheritedStageScope = currentCoroutineContext()[CommandStageTimingScope]
-        if (inheritedStageScope != null) return executeLifecycle(args, inheritedStageScope, null)
+        if (inheritedStageScope != null) {
+            return inheritedStageScope.stage(id, "total", "") { executeLifecycle(args, inheritedStageScope, null) }
+        }
         val rootStageCommand = stageTimingRoot(args) ?: return executeLifecycle(args, null, null)
         return executeTimedRoot(args, CommandStageTimingScope(rootStageCommand, stageTimingSink))
     }
@@ -500,14 +501,11 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         args: Arg,
         scope: CommandStageTimingScope,
     ): IdkResult<SuccessResult, ErrorResult> {
-        var threw = false
+        var failed = true
         try {
-            return executeLifecycle(args, scope, scope)
-        } catch (failure: Throwable) {
-            threw = true
-            throw failure
+            return executeLifecycle(args, scope, scope).also { failed = it.isErr }
         } finally {
-            scope.finish(threw)
+            scope.finish(failed)
         }
     }
 

@@ -25,6 +25,7 @@ import com.sphereon.core.api.http.HttpAdapter
 import com.sphereon.core.api.http.command.RoutableSlugLookup
 import com.sphereon.core.api.http.command.TenantPathPolicy
 import com.sphereon.core.api.http.describe.HttpAdapterMount
+import com.sphereon.core.api.session.CommandStageLog
 import com.sphereon.di.context.MutableResolvedTenantIdProvider
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.MutableOAuth2ServerInstanceIdProvider
@@ -68,8 +69,9 @@ class OAuth2TokenHttpAdapter(
         // /token, /introspect, /revoke, /par are issuer-path-prefixed.
         tenantPathPolicy = TenantPathPolicy.LeadingSlug(maxDepth = 2),
     ) {
-    /** Times a token endpoint request as one stage timing scope; the other routes of this adapter open none. */
-    override fun stageTimingRoot(args: Any): String? = tokenEndpointStageTimingRoot((args as? ResolvedHttpRequest)?.route)
+    /** The explicit lab timing root on this adapter applies to token requests alone. */
+    override fun stageTimingRoot(args: Any): String? =
+        tokenEndpointStageTimingRoot((args as? ResolvedHttpRequest)?.route)?.takeIf(CommandStageLog::isEnabledFor)
 
     companion object {
         const val ID: String = "oauth2.as.token"

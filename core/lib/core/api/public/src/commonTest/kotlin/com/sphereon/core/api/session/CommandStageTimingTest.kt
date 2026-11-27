@@ -19,6 +19,9 @@ package com.sphereon.core.api.session
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -34,6 +37,18 @@ import kotlin.time.TestTimeSource
 class CommandStageTimingTest {
     private val lines = mutableListOf<String>()
     private val sink: (String) -> Unit = { line -> lines += line }
+
+    @Test
+    fun configuredCommandRootsAreLimitedToExplicitLabProfiles() {
+        val roots = " kms.sign.digest, tenant.admin.register, *, kms.sign.digest "
+        val expected = setOf("kms.sign.digest", "tenant.admin.register")
+        assertEquals(expected, CommandStageLog.configuredRoots("development", roots))
+        assertEquals(expected, CommandStageLog.configuredRoots("test", roots))
+        assertEquals(emptySet(), CommandStageLog.configuredRoots("production", roots))
+        assertEquals(emptySet(), CommandStageLog.configuredRoots("container", roots))
+        assertEquals(emptySet(), CommandStageLog.configuredRoots(null, roots))
+        assertEquals(emptySet(), CommandStageLog.configuredRoots("development", null))
+    }
 
     @Test
     fun stageAndSummaryLinesCarryOnlyFixedFields() {
@@ -69,6 +84,41 @@ class CommandStageTimingTest {
                 "COMMAND_STAGE command=test.stage.nested stage=inner elapsedMs=2",
                 "COMMAND_STAGE stage=outer elapsedMs=5",
                 "COMMAND_SUMMARY command=test.stage.root totalMs=6 stagesMs=5 unaccountedMs=1",
+            ),
+            lines,
+        )
+    }
+
+    @Test
+    fun overlappingStagesCountTheirUnionWhenTheFirstFinishesEarlier() = runTest {
+        val time = TestTimeSource()
+        val scope = CommandStageTimingScope("test.stage.root", sink, time)
+        val firstDone = CompletableDeferred<Unit>()
+        val secondDone = CompletableDeferred<Unit>()
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            scope.stage(null, "first", "") {
+                time += 2.milliseconds
+                firstDone.await()
+            }
+        }
+        val second = async(start = CoroutineStart.UNDISPATCHED) {
+            scope.stage(null, "second", "") {
+                time += 3.milliseconds
+                secondDone.await()
+            }
+        }
+        firstDone.complete(Unit)
+        first.await()
+        time += 2.milliseconds
+        secondDone.complete(Unit)
+        second.await()
+        scope.finish(failed = false)
+
+        assertEquals(
+            listOf(
+                "COMMAND_STAGE stage=first elapsedMs=5",
+                "COMMAND_STAGE stage=second elapsedMs=5",
+                "COMMAND_SUMMARY command=test.stage.root totalMs=7 stagesMs=7 unaccountedMs=0",
             ),
             lines,
         )
@@ -164,7 +214,7 @@ class CommandStageTimingTest {
         }
 
     @Test
-    fun nestedCommandReportsOnlyItsBodyWithItsOwnCommandId() =
+    fun nestedCommandReportsItsBodyAndTotalWithItsOwnCommandId() =
         runTest {
             val time = TestTimeSource()
             val scope = CommandStageTimingScope("test.stage.root", sink, time)
@@ -183,6 +233,7 @@ class CommandStageTimingTest {
             assertEquals(
                 listOf(
                     "COMMAND_STAGE command=test.stage.nested stage=body elapsedMs=5",
+                    "COMMAND_STAGE command=test.stage.nested stage=total elapsedMs=5",
                     "COMMAND_STAGE stage=root-work elapsedMs=5",
                     "COMMAND_SUMMARY command=test.stage.root totalMs=5 stagesMs=5 unaccountedMs=0",
                 ),
@@ -220,11 +271,11 @@ class CommandStageTimingTest {
             assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=before.alpha ") })
             assertTrue(lines.none { it.startsWith("COMMAND_STAGE command=test.stage.root stage=body ") })
             assertEquals(
-                listOf("body"),
+                listOf("body", "total"),
                 lines
                     .filter { it.startsWith("COMMAND_STAGE command=test.stage.nested ") }
                     .map { it.substringAfter("stage=").substringBefore(' ') },
-                "a nested command reports its body and no interceptor stage",
+                "a nested command reports its body and total without individual interceptor stages",
             )
             assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=preflight ") })
             assertTrue(lines.any { it.startsWith("COMMAND_STAGE command=test.stage.root stage=context.alpha ") })

@@ -16,10 +16,15 @@
 
 package com.sphereon.core.api.session
 
+import com.sphereon.core.api.conf.Env
 import com.sphereon.core.api.log.Log
+import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.currentCoroutineContext
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 /**
@@ -28,29 +33,46 @@ import kotlin.time.TimeSource
  * A command opts in through [CommandAdapter.stageTimingRoot]. For that execution it opens a
  * [CommandStageTimingScope] and carries it in the coroutine context, so every command and every
  * [commandStage] block that runs inside it reports. The command that opened the scope reports its
- * preflight, interceptor and extension stages; a command nested in it reports its body as one
- * stage. Without a scope nothing is measured and nothing is logged.
+ * preflight, interceptor and extension stages. A nested command reports its total and body
+ * durations. Without a scope nothing is measured and nothing is logged.
  *
  * Every timed stage writes one INFO line when it ends:
  * `COMMAND_STAGE command=<commandId> stage=<name> elapsedMs=<n>`, where `command` is present for
  * the lifecycle stages of a command and ` failed=true` is appended when the stage ended with an
  * exception. The command that opened the scope writes one summary line when it ends:
- * `COMMAND_SUMMARY command=<commandId> totalMs=<n> stagesMs=<n> unaccountedMs=<n>`. Only stages
- * that start while no other stage of the scope is open count towards `stagesMs`, so the counted
- * stages never overlap and `unaccountedMs` is the time no top-level stage covers. Nested stages
- * still write their lines and break a top-level stage down.
+ * `COMMAND_SUMMARY command=<commandId> totalMs=<n> stagesMs=<n> unaccountedMs=<n>`. Overlapping
+ * stages count towards `stagesMs` once. Nested and concurrent stages still write their own lines.
  *
- * The lines carry only fixed command ids, fixed stage names and durations: never arguments,
- * bodies, URLs, tokens, principals, tenants or client identifiers. A failed log write is dropped,
- * and the timed block's result and exception pass through unchanged.
+ * Lines carry command ids, stage names, durations and a process-local timing id. A failed log
+ * write is dropped, and the timed block's result and exception pass through unchanged.
  */
 object CommandStageLog {
     const val STAGE_TOKEN: String = "COMMAND_STAGE"
     const val SUMMARY_TOKEN: String = "COMMAND_SUMMARY"
     private const val TAG: String = "CommandStage"
+    private val commandIdPattern by lazy { Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$") }
+    private val executionSequence = atomic(0L)
+    private val enabledRoots by lazy {
+        configuredRoots(Env.get("APP_PROFILE"), Env.get("SPHEREON_COMMAND_TIMING_ROOTS"))
+    }
+
+    internal fun configuredRoots(profile: String?, roots: String?): Set<String> =
+        if (profile == "development" || profile == "test") {
+            roots.orEmpty().split(',').map(String::trim).filter(commandIdPattern::matches).toSet()
+        } else {
+            emptySet()
+        }
+
+    /** Explicit deployment opt-in is accepted only on the development and test profiles. */
+    fun isEnabledFor(command: String): Boolean = command in enabledRoots
 
     /** Writes a line to the application log at INFO. */
     val logSink: (String) -> Unit = { line -> Log.app().withTag(TAG).info(line) }
+
+    internal fun executionLogSink(): (String) -> Unit {
+        val timingId = executionSequence.incrementAndGet()
+        return { line -> logSink("$line timingId=$timingId") }
+    }
 
     fun stageLine(
         command: String?,
@@ -94,8 +116,8 @@ object CommandStageLog {
 /**
  * The stage timing of one command execution, carried in the coroutine context of that execution.
  *
- * The scope assumes the stages it times run one after another, as the commands of one request do.
- * [finish] writes the summary line with the total since construction.
+ * [finish] writes the summary line with the total since construction. The stage counters cover
+ * the union of time spent in stages, including concurrent work.
  */
 class CommandStageTimingScope(
     val command: String,
@@ -105,12 +127,31 @@ class CommandStageTimingScope(
     companion object Key : CoroutineContext.Key<CommandStageTimingScope>
 
     private val started = timeSource.markNow()
+    private val stageLock = SynchronizedObject()
+    private var coveredSince: TimeMark? = null
 
     @PublishedApi
     internal var openStages: Int = 0
 
     @PublishedApi
     internal var stagesMs: Long = 0
+
+    @PublishedApi
+    internal fun beginStage(): TimeMark = synchronized(stageLock) {
+        val mark = timeSource.markNow()
+        if (openStages++ == 0) coveredSince = mark
+        mark
+    }
+
+    @PublishedApi
+    internal fun endStage(mark: TimeMark): Long = synchronized(stageLock) {
+        val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+        if (--openStages == 0) {
+            coveredSince?.let { stagesMs += it.elapsedNow().inWholeMilliseconds }
+            coveredSince = null
+        }
+        elapsedMs
+    }
 
     /**
      * Runs [block] as the stage `prefix + suffix` of [stageCommand] and writes its line when it
@@ -123,9 +164,7 @@ class CommandStageTimingScope(
         suffix: String,
         block: () -> T,
     ): T {
-        val topLevel = openStages == 0
-        openStages += 1
-        val stageStarted = timeSource.markNow()
+        val stageStarted = beginStage()
         var threw = false
         try {
             return block()
@@ -133,19 +172,17 @@ class CommandStageTimingScope(
             threw = true
             throw failure
         } finally {
-            val elapsedMs = stageStarted.elapsedNow().inWholeMilliseconds
-            openStages -= 1
-            if (topLevel) stagesMs += elapsedMs
+            val elapsedMs = endStage(stageStarted)
             CommandStageLog.report(sink, CommandStageLog.stageLine(stageCommand, prefix + suffix, elapsedMs, threw))
         }
     }
 
     /** Writes the summary line for this scope. */
     fun finish(failed: Boolean) {
-        CommandStageLog.report(
-            sink,
-            CommandStageLog.summaryLine(command, started.elapsedNow().inWholeMilliseconds, stagesMs, failed),
-        )
+        val line = synchronized(stageLock) {
+            CommandStageLog.summaryLine(command, started.elapsedNow().inWholeMilliseconds, stagesMs, failed)
+        }
+        CommandStageLog.report(sink, line)
     }
 
     override fun toString(): String = "CommandStageTimingScope($command)"
