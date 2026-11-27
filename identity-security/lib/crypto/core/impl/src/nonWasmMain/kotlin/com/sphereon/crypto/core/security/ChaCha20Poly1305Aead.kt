@@ -10,10 +10,7 @@
 
 package com.sphereon.crypto.core.security
 
-import com.ionspin.kotlin.crypto.LibsodiumInitializer
 import com.ionspin.kotlin.crypto.aead.AuthenticatedEncryptionWithAssociatedData
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 /**
  * JVM / native AEAD backed by libsodium's `crypto_aead_chacha20poly1305_ietf_*`
@@ -21,21 +18,16 @@ import kotlinx.coroutines.sync.withLock
  * `ChaCha20-Poly1305` cipher, which rejects re-init with a previously-seen key+nonce — an
  * encrypt-then-decrypt round-trip under the same key and nonce works as expected.
  *
- * libsodium must be initialised once before use; [ensureInitialised] does that lazily under a
- * [Mutex] (the same idiom as `Argon2idPasswordHasher`). Per-instance state is only ever
- * touched while holding the lock.
+ * [LibsodiumRuntime] shares initialization with the service's other crypto consumers.
  */
 internal actual class ChaCha20Poly1305Aead actual constructor() {
-    private val initLock = Mutex()
-    private var initialised = false
-
     actual suspend fun seal(
         key: ByteArray,
         nonce: ByteArray,
         plaintext: ByteArray,
         associatedData: ByteArray?,
     ): ByteArray {
-        ensureInitialised()
+        LibsodiumRuntime.initialize()
         // Param order matches libsodium's crypto_aead_chacha20poly1305_ietf_encrypt:
         // (message, additionalData, nonce, key). Returns ciphertext || 16-byte tag.
         return AuthenticatedEncryptionWithAssociatedData.chaCha20Poly1305IetfEncrypt(
@@ -52,7 +44,7 @@ internal actual class ChaCha20Poly1305Aead actual constructor() {
         ciphertextAndTag: ByteArray,
         associatedData: ByteArray?,
     ): ByteArray {
-        ensureInitialised()
+        LibsodiumRuntime.initialize()
         // Throws AeadCorrupedOrTamperedDataException on tag / AAD mismatch — propagated to the
         // service's runCatching, which maps it to an Err.
         return AuthenticatedEncryptionWithAssociatedData.chaCha20Poly1305IetfDecrypt(
@@ -61,17 +53,6 @@ internal actual class ChaCha20Poly1305Aead actual constructor() {
             nonce.toUByteArray(),
             key.toUByteArray(),
         ).toByteArray()
-    }
-
-    private suspend fun ensureInitialised() {
-        // Always under the lock (uncontended once initialised) so `initialised` is never
-        // read or written without synchronisation — avoids a data race without @Volatile.
-        initLock.withLock {
-            if (!initialised) {
-                LibsodiumInitializer.initialize()
-                initialised = true
-            }
-        }
     }
 
     private companion object {
