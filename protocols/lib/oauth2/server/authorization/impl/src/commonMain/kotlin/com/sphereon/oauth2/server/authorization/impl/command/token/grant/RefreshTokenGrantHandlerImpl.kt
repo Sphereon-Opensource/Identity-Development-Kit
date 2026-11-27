@@ -266,6 +266,7 @@ class RefreshTokenGrantHandlerImpl(
                         authTime = verified.authTime,
                         acr = verified.acr,
                         amr = verified.amr,
+                        loginSessionHash = loginSessionHash(verified.loginSessionId),
                         additionalClaims = refreshedAccessTokenClaims,
                         baseUrlOverride = applied.baseUrlOverride,
                     ),

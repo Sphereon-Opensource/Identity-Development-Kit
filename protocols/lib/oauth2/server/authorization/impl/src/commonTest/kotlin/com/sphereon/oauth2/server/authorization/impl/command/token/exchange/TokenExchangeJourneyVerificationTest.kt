@@ -37,6 +37,7 @@ import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.TokenTypeIdentifier
+import com.sphereon.oauth2.server.authorization.claims.LOGIN_SESSION_HASH_CLAIM
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthorization
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
@@ -403,6 +404,7 @@ class TokenExchangeJourneyVerificationTest {
         val authTime: Long?,
         val acr: String?,
         val amr: List<String>?,
+        val loginSessionHash: String?,
         val additionalClaims: Map<String, Any>,
     )
 
@@ -513,6 +515,7 @@ class TokenExchangeJourneyVerificationTest {
                     authTime = mint.authTime,
                     acr = mint.acr,
                     amr = mint.amr,
+                    loginSessionHash = mint.loginSessionHash,
                     additionalClaims = mint.additionalClaims - "act",
                 ),
             ).asResult()
@@ -831,7 +834,7 @@ class TokenExchangeJourneyVerificationTest {
         runTest {
             val result =
                 executeLocalSubject(
-                    localSubjectClaims(),
+                    localSubjectClaims() + (LOGIN_SESSION_HASH_CLAIM to "ldFQlfOJEQpS_ymqojb6OQ2_qo_K4pcTCbQ6alviYTM"),
                     actorTokenClaims =
                         localSubjectClaims(
                             subject = tokenExchangeClient.clientId,
@@ -841,6 +844,7 @@ class TokenExchangeJourneyVerificationTest {
                 )
 
             assertTrue(result.isOk, "The exchanging client may present its own workload token as actor")
+            assertNull(result.value.loginSessionHash)
         }
 
     @Test
@@ -1031,6 +1035,7 @@ class TokenExchangeJourneyVerificationTest {
     fun realHumanAccessTokenMintWithStringAudienceIsAcceptedByDifferentAuthorizedExchanger() =
         runTest {
             val kid = "authorization-code-human-key"
+            val loginSessionHash = "ldFQlfOJEQpS_ymqojb6OQ2_qo_K4pcTCbQ6alviYTM"
             val loginClient =
                 tokenExchangeClient.copy(
                     clientId = "platform-operator-cli",
@@ -1059,6 +1064,7 @@ class TokenExchangeJourneyVerificationTest {
                         clientId = loginClient.clientId,
                         scope = "openid",
                         audience = listOf("enterprise-platform"),
+                        loginSessionHash = loginSessionHash,
                     ),
                 )
             assertTrue(minted.isOk, "The authorization-code-shaped human access token must mint")
@@ -1066,6 +1072,8 @@ class TokenExchangeJourneyVerificationTest {
             val mintedClaims = JwsUtils.decodeBase64UrlToJson(accessToken.split('.')[1])
             assertTrue(mintedClaims["aud"] is JsonPrimitive, "A single RFC 9068 audience must be a JSON string")
             assertEquals("enterprise-platform", mintedClaims["aud"]?.jsonPrimitive?.content)
+            assertEquals(loginSessionHash, mintedClaims[LOGIN_SESSION_HASH_CLAIM]?.jsonPrimitive?.content)
+            assertNull(mintedClaims["sid"])
 
             val store = InMemorySigningKeyStore()
             assertTrue(store.register(signingKey(kid)).isOk)
@@ -1081,6 +1089,7 @@ class TokenExchangeJourneyVerificationTest {
             assertTrue(exchanged.isOk, "A policy-authorized different client must exchange the audience-bound human token")
             assertEquals("platform-admin-user", exchanged.value.subject)
             assertEquals(tokenExchangeClient.clientId, exchanged.value.clientId)
+            assertEquals(loginSessionHash, exchanged.value.loginSessionHash)
         }
 
     @Test
@@ -1248,6 +1257,7 @@ class TokenExchangeJourneyVerificationTest {
                         "sub" to "user123",
                         "iss" to "https://idp.example.com",
                         "aud" to "https://api.example.com",
+                        LOGIN_SESSION_HASH_CLAIM to "ldFQlfOJEQpS_ymqojb6OQ2_qo_K4pcTCbQ6alviYTM",
                     ),
                 )
 
@@ -1272,6 +1282,7 @@ class TokenExchangeJourneyVerificationTest {
             assertEquals(tokenExchangeClient.clientId, grant.clientId)
             assertEquals(TokenTypeIdentifier.ACCESS_TOKEN, grant.issuedTokenType)
             assertNull(grant.actorClaim, "Impersonation should not have actor claim")
+            assertNull(grant.loginSessionHash)
         }
 
     // --- Delegation flow tests ---

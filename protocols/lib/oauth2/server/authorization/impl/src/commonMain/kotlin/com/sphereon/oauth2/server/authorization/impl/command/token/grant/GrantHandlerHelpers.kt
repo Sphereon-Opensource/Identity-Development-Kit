@@ -19,7 +19,10 @@ package com.sphereon.oauth2.server.authorization.impl.command.token.grant
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.crypto.core.generic.DigestAlg
+import com.sphereon.crypto.core.generic.hash
 import com.sphereon.oauth2.server.authorization.command.VerifiedAuthorizationCodeGrant
 import com.sphereon.oauth2.server.authorization.command.token.GrantContext
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
@@ -33,6 +36,10 @@ import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
  * RFC 9449 §4: tokens bound to a DPoP proof advertise `token_type: DPoP`, otherwise `Bearer`.
  */
 internal fun tokenTypeFor(boundJkt: String?): String = if (boundJkt != null) "DPoP" else "Bearer"
+
+/** Keep the login cookie's credential out of access tokens and token exchanges. */
+internal suspend fun loginSessionHash(loginSessionId: String?): String? =
+    loginSessionId?.takeIf(String::isNotBlank)?.let { hash(it.encodeToByteArray(), DigestAlg.SHA256).encodeToBase64Url() }
 
 /**
  * Wrap an [AuthorizationServerError] DTO as an [IdkError] in an [Err] for early-return convenience.

@@ -30,6 +30,7 @@ import com.sphereon.oauth2.common.model.ActorClaim
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.common.model.TokenTypeIdentifier
+import com.sphereon.oauth2.server.authorization.claims.LOGIN_SESSION_HASH_CLAIM
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.command.CreateTokenResponseArgs
@@ -109,6 +110,7 @@ internal val RESERVED_ISSUED_TOKEN_CLAIMS: Set<String> =
         "auth_time",
         "acr",
         "amr",
+        LOGIN_SESSION_HASH_CLAIM,
     )
 
 /** Command-framework failures inside the journey are server errors, never client errors. */
@@ -602,6 +604,7 @@ internal class TokenExchangeStepCommands(
         val actor = principals.actor
         val priorActor = principals.priorActor
         val policyDelegation = authorized.authorization.isDelegation
+        val isDelegation = policyDelegation || actor != null || priorActor != null
 
         val insertsCurrentActor = actor != null || policyDelegation
         if (insertsCurrentActor && priorActor != null && actorChainDepth(priorActor) >= MAX_ACTOR_CHAIN_DEPTH) {
@@ -648,12 +651,17 @@ internal class TokenExchangeStepCommands(
                 scope = authorized.authorization.grantedScope,
                 audience = bounded.grantedTargets,
                 resources = parsed.parameters.resources,
-                isDelegation = policyDelegation || actor != null || priorActor != null,
+                isDelegation = isDelegation,
                 actorSubject = actorSubject,
                 actorClaim = actorClaim,
                 authTime = subject.claims.numericDate("auth_time"),
                 acr = subject.claims.strictString("acr"),
                 amr = subject.claims.stringValuesLenient("amr"),
+                loginSessionHash = subject.claims.strictString(LOGIN_SESSION_HASH_CLAIM).takeIf {
+                    !isDelegation &&
+                        subject.tokenType == TokenTypeIdentifier.ACCESS_TOKEN &&
+                        subject.issuer.anchor == TokenIssuerAnchor.THIS_AUTHORIZATION_SERVER
+                },
                 subjectCnfJkt = principals.subjectCnfJkt,
                 sender = parsed.sender,
             ),
@@ -693,6 +701,7 @@ internal class TokenExchangeStepCommands(
                         authTime = grant.authTime,
                         acr = grant.acr,
                         amr = grant.amr,
+                        loginSessionHash = grant.loginSessionHash,
                         additionalClaims =
                             buildMap {
                                 putAll(grant.mapped.additionalClaims)

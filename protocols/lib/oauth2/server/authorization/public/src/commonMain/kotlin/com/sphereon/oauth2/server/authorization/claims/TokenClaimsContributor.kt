@@ -21,6 +21,9 @@ import com.sphereon.core.api.error.IdkError
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
+/** Access-token claim for the SHA-256 digest of the server-side login session identifier. */
+const val LOGIN_SESSION_HASH_CLAIM = "login_session_hash"
+
 /**
  * Extension point for adding server-resolved claims to the tokens and responses of the authorization server.
  *
@@ -81,6 +84,7 @@ interface TokenClaimsContributor {
                 "acr",
                 "amr",
                 "sid",
+                LOGIN_SESSION_HASH_CLAIM,
                 "nonce",
                 "auth_time",
                 "azp",

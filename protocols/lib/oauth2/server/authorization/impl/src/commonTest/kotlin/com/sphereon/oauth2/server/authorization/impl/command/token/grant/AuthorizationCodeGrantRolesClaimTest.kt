@@ -617,7 +617,7 @@ class AuthorizationCodeGrantRolesClaimTest {
         val authCommands = CapturingCommands(
             verifyStub(
                 VerifiedAuthorizationCodeGrant(
-                    codeData = codeData().copy(admittedClient = admittedClient, admittedAudiences = boundAudiences),
+                    codeData = codeData().copy(admittedClient = admittedClient, admittedAudiences = boundAudiences, sessionId = "login-session"),
                     subject = "operator-1",
                     clientId = "client-1",
                 ),
@@ -627,6 +627,8 @@ class AuthorizationCodeGrantRolesClaimTest {
         val initial = newHandler(authCommands).handle(grantContext().tokenRequest.grantParameters, grantContext())
         assertTrue(initial.isOk)
         assertEquals(boundAudiences, authCommands.capturedRefreshTokenArgs?.resource)
+        val loginSessionHash = "ldFQlfOJEQpS_ymqojb6OQ2_qo_K4pcTCbQ6alviYTM"
+        assertEquals(loginSessionHash, authCommands.capturedAccessTokenArgs?.loginSessionHash)
         val refreshToken = assertNotNull(initial.value.refreshToken)
         val verifier = VerifyRefreshTokenGrantCommandImpl(
             execution,
@@ -655,6 +657,7 @@ class AuthorizationCodeGrantRolesClaimTest {
         ).handle(refreshParams, context)
         assertTrue(refreshed.isOk)
         assertEquals(boundAudiences, commands.capturedAccessTokenArgs?.audience)
+        assertEquals(loginSessionHash, commands.capturedAccessTokenArgs?.loginSessionHash)
 
         val wrongClient = verifier.execute(VerifyRefreshTokenGrantArgs(refreshToken, "different-wallet"))
         assertTrue(wrongClient.isErr)

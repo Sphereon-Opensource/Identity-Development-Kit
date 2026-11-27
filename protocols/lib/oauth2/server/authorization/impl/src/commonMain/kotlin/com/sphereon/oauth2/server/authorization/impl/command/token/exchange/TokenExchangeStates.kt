@@ -139,6 +139,7 @@ internal class ExchangeGrant(
     val authTime: Long?,
     val acr: String?,
     amr: List<String>?,
+    val loginSessionHash: String?,
     val subjectCnfJkt: String?,
     val sender: TokenExchangeSender,
 ) {

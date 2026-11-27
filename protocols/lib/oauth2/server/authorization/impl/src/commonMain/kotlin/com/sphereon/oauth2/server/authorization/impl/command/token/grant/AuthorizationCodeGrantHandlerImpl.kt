@@ -312,6 +312,7 @@ class AuthorizationCodeGrantHandlerImpl(
                         authTime = verified.codeData.authTime,
                         acr = verified.codeData.acr,
                         amr = verified.codeData.amr,
+                        loginSessionHash = loginSessionHash(verified.codeData.sessionId),
                         additionalClaims = accessTokenAdditional,
                         baseUrlOverride = applied.baseUrlOverride,
                     ),

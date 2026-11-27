@@ -20,6 +20,7 @@ import com.sphereon.oauth2.common.model.ActorClaim
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import com.sphereon.oauth2.server.authorization.claims.LOGIN_SESSION_HASH_CLAIM
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -46,6 +47,7 @@ val JWT_RESERVED_CLAIMS =
         "azp",
         "typ",
         "sid",
+        LOGIN_SESSION_HASH_CLAIM,
         "acr",
         "amr",
         "scope",

@@ -209,6 +209,8 @@ data class CreateAccessTokenArgs(
      * [dpopJkt] when both bindings apply (RFC 8705 §3 + RFC 9449 §6).
      */
     val certificateThumbprintS256: String? = null,
+    /** A login-session digest supplied by a grant that verified the same signed-in subject. */
+    val loginSessionHash: String? = null,
 )
 
 /**

@@ -40,6 +40,7 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.config.MutableOAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.TokenFormat
+import com.sphereon.oauth2.server.authorization.claims.LOGIN_SESSION_HASH_CLAIM
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
@@ -207,6 +208,7 @@ class CreateAccessTokenCommandImpl(
                 applied.authTime,
                 applied.acr,
                 applied.amr,
+                applied.loginSessionHash,
                 mergedClaims,
                 issuerUrl,
                 captured,
@@ -258,6 +260,7 @@ class CreateAccessTokenCommandImpl(
         authTime: Long?,
         acr: String?,
         amr: List<String>?,
+        loginSessionHash: String?,
         additionalClaims: Map<String, Any>,
         issuerUrl: String,
         captured: CapturedAsServerConfig,
@@ -273,10 +276,11 @@ class CreateAccessTokenCommandImpl(
             val expiresAt = now + expiresInSeconds.seconds
             val tokenMetadataClaims =
                 buildMap<String, Any> {
-                    putAll(additionalClaims)
+                    putAll(additionalClaims.filterKeys { it != LOGIN_SESSION_HASH_CLAIM })
                     authTime?.let { put("auth_time", it) }
                     acr?.let { put("acr", it) }
                     amr?.takeIf { it.isNotEmpty() }?.let { put("amr", it) }
+                    loginSessionHash?.let { put(LOGIN_SESSION_HASH_CLAIM, it) }
                 }
 
             // RFC 9068 §2.2: `sub` and `client_id` are REQUIRED. A grant that has neither value is a grant defect; it must name
@@ -332,6 +336,7 @@ class CreateAccessTokenCommandImpl(
                     put("jti", jti)
                     authTime?.let { put("auth_time", it) }
                     acr?.let { put("acr", it) }
+                    loginSessionHash?.let { put(LOGIN_SESSION_HASH_CLAIM, it) }
                     amr
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { methods ->
