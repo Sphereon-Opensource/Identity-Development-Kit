@@ -23,6 +23,7 @@ import com.sphereon.crypto.core.kms.KeyManagerService
 import com.sphereon.crypto.resolution.managed.ManagedIdentifierService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.did.manager.DidProviderRegistry
+import com.sphereon.did.resolver.DidResolverRegistry
 import com.sphereon.openid.oid4vp.verifier.impl.config.AbstractConfigOid4vpVerifierConfigProvider
 import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
 import com.sphereon.openid.oid4vp.verifier.spi.VerifierSigningKeyNameResolver
@@ -55,6 +56,7 @@ class ConfigDrivenRequestObjectSigningConfig @JvmOverloads constructor(
     didProviderRegistry: DidProviderRegistry,
     signingKeyNameResolver: Provider<VerifierSigningKeyNameResolver>? = null,
     requestObjectCrypto: Provider<VerifierRequestObjectCrypto>? = null,
+    didResolverRegistry: Provider<DidResolverRegistry>? = null,
 ) : AbstractConfigOid4vpVerifierConfigProvider(
         execution = execution,
         managedIdentifierService = managedIdentifierService,
@@ -62,6 +64,7 @@ class ConfigDrivenRequestObjectSigningConfig @JvmOverloads constructor(
         didProviderRegistry = didProviderRegistry,
         signingKeyNameResolver = signingKeyNameResolver,
         requestObjectCrypto = requestObjectCrypto,
+        didResolverRegistry = didResolverRegistry,
         namespaceProvider = { NAMESPACE },
     ) {
     companion object {

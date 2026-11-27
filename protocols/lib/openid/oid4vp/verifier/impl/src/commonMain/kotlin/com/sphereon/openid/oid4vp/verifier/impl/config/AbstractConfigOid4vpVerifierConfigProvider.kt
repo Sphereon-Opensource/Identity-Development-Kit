@@ -44,7 +44,10 @@ import com.sphereon.crypto.resolution.managed.ManagedIdentifierService
 import com.sphereon.crypto.resolution.managed.ManagedOptsAlias
 import com.sphereon.did.manager.DidCreateOptions
 import com.sphereon.did.manager.DidProviderRegistry
+import com.sphereon.did.models.DidDocument
 import com.sphereon.did.models.VerificationPurpose
+import com.sphereon.did.resolver.DidResolverRegistry
+import com.sphereon.did.utils.ParsedDid
 import com.sphereon.openid.oid4vp.common.ClientIdScheme
 import com.sphereon.openid.oid4vp.common.qualifyDidJarVerificationMethodId
 import com.sphereon.openid.oid4vp.verifier.requesturi.RequestObjectSigningConfig
@@ -52,6 +55,7 @@ import com.sphereon.openid.oid4vp.verifier.federation.VerifierFederationMetadata
 import com.sphereon.openid.oid4vp.verifier.requesturi.VerifierSignerBinding
 import com.sphereon.openid.oid4vp.verifier.spi.VerifierSigningKeyNameResolver
 import dev.zacsweers.metro.Provider
+import kotlin.time.Clock
 
 /**
  * Config-backed [RequestObjectSigningConfig] whose entire keyspace is rooted at a runtime-supplied
@@ -88,6 +92,7 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider @JvmOverloads construc
      */
     private val signingKeyNameResolver: Provider<VerifierSigningKeyNameResolver>? = null,
     private val requestObjectCrypto: Provider<VerifierRequestObjectCrypto>? = null,
+    private val didResolverRegistry: Provider<DidResolverRegistry>? = null,
 ) : RequestObjectSigningConfig {
     private val configService: PrincipalConfigService
         get() = execution.conf.conf(ConfigLevel.PRINCIPAL) as PrincipalConfigService
@@ -251,6 +256,12 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider @JvmOverloads construc
         method: String,
     ): VerifierSignerBinding.Did {
         val jwk = loadJwk(keyName)
+        val absoluteOverride = configService.getPropertyAsString("$signingNamespace.signing.verification-method-id")
+        if (method in WEB_RESOLVED_METHODS && absoluteOverride?.startsWith("did:") == true) {
+            didResolverRegistry?.invoke()?.let { registry ->
+                return resolveRegisteredVerifierDidBinding(registry, method, absoluteOverride, jwk)
+            }
+        }
         val provider =
             didProviderRegistry.getProvider(method)
                 ?: error("No DID provider registered for method '$method' — cannot derive verifier client_id")
@@ -282,7 +293,6 @@ abstract class AbstractConfigOid4vpVerifierConfigProvider @JvmOverloads construc
                     ),
                 ).getOrElse { error("Failed to derive did:$method from the verifier signing key: ${it.message.defaultMessage}") }
 
-        val absoluteOverride = configService.getPropertyAsString("$signingNamespace.signing.verification-method-id")
         val fragmentOverride = configService.getPropertyAsString("$signingNamespace.signing.verification-method-fragment")
 
         val vmId =
@@ -546,3 +556,40 @@ internal fun requireAbsoluteVerificationMethodIdForDid(
             "Verifier request-object kid must be a full assertionMethod id rooted in issuer DID '$did' " +
                 "or a relative fragment '#…' (got '$verificationMethodId')",
         )
+
+/** Use the existing DID rather than asking a method provider to construct or publish a new DID. */
+internal suspend fun resolveRegisteredVerifierDidBinding(
+    registry: DidResolverRegistry,
+    method: String,
+    verificationMethodId: String,
+    signingKey: Jwk,
+): VerifierSignerBinding.Did {
+    val parsed = ParsedDid.tryParse(verificationMethodId)
+    require(parsed != null && parsed.method == method && parsed.path == null && parsed.query == null && !parsed.fragment.isNullOrBlank()) {
+        "The selected verification method must be an absolute DID URL for did:$method"
+    }
+    val did = "did:${parsed.method}:${parsed.methodSpecificId}"
+    val resolution = registry.resolve(did).getOrElse { error("The verifier DID could not be resolved") }
+    val document = resolution.didDocument
+    check(resolution.isSuccess() && resolution.didDocumentMetadata.deactivated != true && document != null && document.id == did) {
+        "The verifier DID could not be resolved to an active document"
+    }
+    requireVerifierAuthenticationKey(document, verificationMethodId, signingKey)
+    return VerifierSignerBinding.Did(did, verificationMethodId)
+}
+
+internal suspend fun requireVerifierAuthenticationKey(document: DidDocument, methodId: String, signingKey: Jwk) {
+    fun matches(id: String): Boolean = qualifyDidJarVerificationMethodId(document.id, id) == methodId
+    val relationship = document.authentication.orEmpty().singleOrNull { matches(it.reference ?: requireNotNull(it.embedded).id) }
+    val method = relationship?.embedded ?: relationship?.reference?.let {
+        document.verificationMethod.orEmpty().singleOrNull { candidate -> matches(candidate.id) }
+    }
+    check(method != null && method.controller == document.id && method.revokedAt == null &&
+        method.expiresAt?.let { it <= Clock.System.now() } != true) {
+        "The selected verification method is not an active authentication method of the verifier DID"
+    }
+    val publicJwk = method.publicKeyJwk ?: error("The selected verifier DID authentication method has no public JWK")
+    check(generateJwkThumbprint(publicJwk.toPublicKey()) == generateJwkThumbprint(signingKey.toPublicKey())) {
+        "The verifier DID authentication method does not match the signing key"
+    }
+}

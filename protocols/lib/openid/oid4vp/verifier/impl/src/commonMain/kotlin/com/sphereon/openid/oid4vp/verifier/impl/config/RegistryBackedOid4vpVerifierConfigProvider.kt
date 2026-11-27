@@ -23,6 +23,7 @@ import com.sphereon.crypto.core.kms.KeyManagerService
 import com.sphereon.crypto.resolution.managed.ManagedIdentifierService
 import com.sphereon.di.session.SessionScope
 import com.sphereon.did.manager.DidProviderRegistry
+import com.sphereon.did.resolver.DidResolverRegistry
 import com.sphereon.openid.oid4vp.verifier.config.INSTANCES_NAMESPACE
 import com.sphereon.openid.oid4vp.verifier.config.Oid4vpVerifierInstanceIdProvider
 import com.sphereon.openid.oid4vp.verifier.impl.ConfigDrivenRequestObjectSigningConfig
@@ -78,6 +79,7 @@ class RegistryBackedOid4vpVerifierConfigProvider @JvmOverloads constructor(
     private val instanceIdProvider: Oid4vpVerifierInstanceIdProvider,
     signingKeyNameResolver: Provider<VerifierSigningKeyNameResolver>? = null,
     requestObjectCrypto: Provider<VerifierRequestObjectCrypto>? = null,
+    didResolverRegistry: Provider<DidResolverRegistry>? = null,
 ) : AbstractConfigOid4vpVerifierConfigProvider(
         execution = execution,
         managedIdentifierService = managedIdentifierService,
@@ -86,6 +88,7 @@ class RegistryBackedOid4vpVerifierConfigProvider @JvmOverloads constructor(
         instanceIdProvider = { instanceIdProvider.currentInstanceId() },
         signingKeyNameResolver = signingKeyNameResolver,
         requestObjectCrypto = requestObjectCrypto,
+        didResolverRegistry = didResolverRegistry,
         namespaceProvider = {
             instanceIdProvider
                 .currentInstanceId()
