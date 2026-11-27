@@ -50,6 +50,7 @@ import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRest
 import com.sphereon.crypto.kms.rest.api.mapper.toRestResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRestOrNull
+import com.sphereon.crypto.kms.rest.server.service.KeyProviderInventoryRestService
 import com.sphereon.crypto.kms.rest.server.service.KeyProviderPresentationSource
 import com.sphereon.crypto.kms.rest.server.service.ProvidersRestService
 import com.sphereon.di.session.SessionScope
@@ -162,10 +163,13 @@ class ProvidersHttpAdapter(
     private suspend fun handleListProviders(request: GenericHttpRequest): GenericHttpResponse {
         val providers =
             try {
-                providersService
-                    .listKeyProviders()
-                    .mapNotNull { it.toRestOrNull(presentation.presentationFor(it)) }
-                    .toTypedArray()
+                if (providersService is KeyProviderInventoryRestService) {
+                    providersService.listKeyProviderViews()
+                } else {
+                    providersService.listKeyProviders()
+                        .mapNotNull { it.toRestOrNull(presentation.presentationFor(it)) }
+                        .toTypedArray()
+                }
             } catch (expected: Exception) {
                 return errorResponse(expected)
             }

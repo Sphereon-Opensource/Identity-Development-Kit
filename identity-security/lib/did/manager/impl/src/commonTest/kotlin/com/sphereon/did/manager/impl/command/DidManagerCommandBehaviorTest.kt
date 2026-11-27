@@ -11,12 +11,14 @@ package com.sphereon.did.manager.impl.command
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.conf.DefaultPrincipalMapPropertySource
+import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.crypto.core.generic.Curve
 import com.sphereon.crypto.core.generic.KeyTypeMapping
 import com.sphereon.di.app.AppGraph
 import com.sphereon.di.session.SessionScope
 import com.sphereon.did.manager.DidFilter
 import com.sphereon.did.manager.DidManager
+import com.sphereon.did.manager.DidRole
 import com.sphereon.did.manager.command.GetCachedDidDocumentServiceCommand
 import com.sphereon.did.manager.command.ListDidsServiceCommand
 import com.sphereon.did.manager.command.ListVerificationRelationshipsInput
@@ -28,6 +30,9 @@ import com.sphereon.did.manager.impl.DidManagerServiceImpl
 import com.sphereon.did.manager.impl.testutil.createDidManagerTestAppGraph
 import com.sphereon.did.models.VerificationMethodConfig
 import com.sphereon.did.models.VerificationPurpose
+import com.sphereon.did.persistence.DidDetail
+import com.sphereon.did.persistence.DidRecord
+import com.sphereon.did.persistence.DidRepository
 import dev.zacsweers.metro.ContributesTo
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
@@ -35,7 +40,9 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 /**
  * Command-layer behavioural tests for IDK-20:
@@ -51,6 +58,8 @@ class DidManagerCommandBehaviorTest {
     @ContributesTo(SessionScope::class)
     interface CommandsGraph {
         val listDids: ListDidsServiceCommand
+        val didRepository: DidRepository
+        val didExecution: SessionExecution
         val listRelationships: ListVerificationRelationshipsServiceCommand
         val getCachedDoc: GetCachedDidDocumentServiceCommand
         val resolveAndCache: ResolveAndCacheDidServiceCommand
@@ -148,6 +157,42 @@ class DidManagerCommandBehaviorTest {
             val out = commands.listDids.execute(DidFilter(size = null)).getOrThrow()
             assertEquals(out.items.size.toLong(), out.page.total)
         }
+
+    @Test
+    fun listDidsResolvesExternalOnlyWhenProjectionRequestsIt() = runTest {
+        val now = Instant.parse("2026-01-01T00:00:00Z")
+        val tenant = commands.didExecution.tenantId
+        val record = DidRecord(
+            id = "01abccba-1234-5678-9012-123456789abc",
+            tenantId = tenant,
+            did = "did:unregistered:stored-record",
+            method = "unregistered",
+            alias = "stored-record",
+            role = DidRole.EXTERNAL,
+            createdAt = now,
+            updatedAt = now,
+        )
+        commands.didRepository.save(DidDetail(record)).getOrThrow()
+        commands.didRepository.save(
+            DidDetail(record.copy(
+                id = "01abccba-1234-5678-9012-123456789abd",
+                tenantId = "a-different-tenant",
+            )),
+        ).getOrThrow()
+
+        val listing = commands.listDids.execute(DidFilter(alias = record.alias)).getOrThrow()
+        assertEquals(1L, listing.page.total)
+        val item = listing.items.single()
+        assertEquals(record.did, item.did)
+        assertEquals(DidRole.EXTERNAL, item.role)
+        assertEquals(record.alias, item.alias)
+        assertEquals(now.toString(), item.createdAt)
+        assertNull(item.document)
+        assertNull(item.keys)
+
+        val expanded = commands.listDids.execute(DidFilter(alias = record.alias, expand = "document"))
+        assertTrue(expanded.isErr, "An explicitly requested external DID document still requires resolution")
+    }
 
     // ============ ListVerificationRelationshipsServiceCommand purpose filter ============
 

@@ -28,6 +28,7 @@ import com.sphereon.core.api.conf.getProperty
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.crypto.core.jose.Jwk
@@ -56,6 +57,7 @@ import com.sphereon.did.manager.ServicePatch
 import com.sphereon.did.manager.VerificationMethodPatch
 import com.sphereon.did.manager.VerificationRelationship
 import com.sphereon.did.manager.applyOr
+import com.sphereon.did.manager.command.Did
 import com.sphereon.did.manager.impl.command.normalizeServiceDidUrl
 import com.sphereon.did.manager.impl.command.toServiceWireService
 import com.sphereon.did.models.DidDocument
@@ -99,6 +101,10 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+
+internal interface DidSummaryListing {
+    suspend fun listSummaries(filter: DidFilter): IdkResult<List<Did>, IdkError>
+}
 
 /**
  * Default [DidManager] implementation — persists DIDs as normalized aggregates via
@@ -144,7 +150,7 @@ class DidManagerServiceImpl(
     // Methods (e.g. did:webvh) whose minting can't go through DidProvider.create contribute a
     // generator; the manager routes create() through it. Empty when no such method is on the classpath.
     private val managedDidGenerators: Set<ManagedDidGenerator> = emptySet(),
-) : DidManager {
+) : DidManager, DidSummaryListing {
     private val managedDidGeneratorsByMethod: Map<String, ManagedDidGenerator> by lazy {
         managedDidGenerators.associateBy { it.method }
     }
@@ -266,14 +272,36 @@ class DidManagerServiceImpl(
         return loaded.toManagedDidWithJwks()
     }
 
+    override suspend fun listSummaries(filter: DidFilter): IdkResult<List<Did>, IdkError> {
+        val summaries = commandStage("did.list.read-records") {
+            repository.findAll(filter.toDidRecordFilter(tenantId = tenantId))
+        }.getOrElse { return Err(it) }
+        return Ok(
+            summaries.map { (record) ->
+                Did(
+                    did = record.did,
+                    method = record.method,
+                    alias = record.alias,
+                    role = record.role,
+                    createdAt = record.createdAt.toString(),
+                    updatedAt = record.updatedAt.toString(),
+                )
+            },
+        )
+    }
+
     override suspend fun list(filter: DidFilter?): IdkResult<List<ManagedDid>, IdkError> {
         val recordFilter = (filter ?: DidFilter()).toDidRecordFilter(tenantId = tenantId)
-        val aggregates = repository.findAll(recordFilter).getOrElse { return Err(it) }
-        val managed = mutableListOf<ManagedDid>()
-        for (aggregate in aggregates) {
-            managed += aggregate.toManagedDidWithJwks().getOrElse { return Err(it) }
+        val aggregates = commandStage("did.list.read-records") {
+            repository.findAll(recordFilter)
+        }.getOrElse { return Err(it) }
+        return commandStage("did.list.hydrate-documents") {
+            val managed = mutableListOf<ManagedDid>()
+            for (aggregate in aggregates) {
+                managed += aggregate.toManagedDidWithJwks().getOrElse { return Err(it) }
+            }
+            Ok(managed)
         }
-        return Ok(managed)
     }
 
     override suspend fun count(filter: DidFilter?): IdkResult<Long, IdkError> {

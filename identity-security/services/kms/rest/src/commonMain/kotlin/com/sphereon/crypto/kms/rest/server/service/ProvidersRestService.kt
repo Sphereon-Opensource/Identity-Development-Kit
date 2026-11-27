@@ -26,8 +26,14 @@ import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.kms.KmsProvider
+import com.sphereon.crypto.kms.rest.api.generated.models.KeyProvider
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
+
+/** Supplies a provider inventory whose availability and presentation share a single read. */
+interface KeyProviderInventoryRestService : ProvidersRestService {
+    suspend fun listKeyProviderViews(): Array<KeyProvider>
+}
 
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("ProvidersRestService", exact = true)

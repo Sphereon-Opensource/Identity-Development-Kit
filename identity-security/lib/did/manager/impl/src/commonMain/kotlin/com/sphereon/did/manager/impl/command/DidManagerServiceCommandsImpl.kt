@@ -32,6 +32,7 @@ import com.sphereon.did.manager.DidFilter
 import com.sphereon.did.manager.DidManager
 import com.sphereon.did.manager.DidProviderRegistry
 import com.sphereon.did.manager.DidRelationshipReplacement
+import com.sphereon.did.manager.impl.DidSummaryListing
 import com.sphereon.did.manager.KeyInfoPatch
 import com.sphereon.did.manager.ManagedDid
 import com.sphereon.did.manager.PatchValue
@@ -587,7 +588,12 @@ class ListDidsServiceCommandImpl(
     ): IdkResult<ListDidsOutput, IdkError> {
         val filter = applyDuring(args)
         val expand = parseExpand(filter.expand).getOrElse { return Err(it) }
-        val items = didManager.list(filter).getOrElse { return Err(it) }
+        val summaries = didManager as? DidSummaryListing
+        val items = if (expand.isEmpty() && summaries != null) {
+            summaries.listSummaries(filter).getOrElse { return Err(it) }
+        } else {
+            didManager.list(filter).getOrElse { return Err(it) }.map { it.toWire(expand) }
+        }
         val pageSize = filter.size
         val totalElements =
             if (pageSize == null) {
@@ -602,7 +608,7 @@ class ListDidsServiceCommandImpl(
         val hasMore = offset + items.size < totalElements
         return Ok(
             ListDidsOutput(
-                items = items.map { it.toWire(expand) },
+                items = items,
                 page =
                     PageMeta(
                         limit = effectiveSize,
