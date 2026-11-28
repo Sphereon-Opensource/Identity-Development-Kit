@@ -42,8 +42,7 @@ import dev.zacsweers.metro.binding
 /**
  * HTTP endpoint for deleting credential offer sessions.
  *
- * DELETE /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id}, and the same route without the
- * instance segment for callers that predate it.
+ * DELETE /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id}.
  */
 @Inject
 @SingleIn(SessionScope::class)

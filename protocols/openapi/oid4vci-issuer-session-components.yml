@@ -258,7 +258,7 @@ components:
           description: |
             Absolute URL of the status endpoint for this session. Present when an external base URL
             is configured for the issuer. A GET against it returns the current session status.
-          example: 'https://issuer.example.com/api/oid4vci/v1/backend/credential/offers/order-2026-000931'
+          example: 'https://issuer.example.com/api/oid4vci/v1/instances/3f9c2b64-6d2e-4a57-9c1a-0b7e5d8a1f42/backend/credential/offers/order-2026-000931'
         qr_uri:
           type: string
           format: dataurl

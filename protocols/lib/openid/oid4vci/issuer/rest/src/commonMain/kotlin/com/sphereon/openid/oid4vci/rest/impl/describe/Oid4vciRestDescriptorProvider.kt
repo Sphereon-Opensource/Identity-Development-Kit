@@ -36,9 +36,9 @@ import dev.zacsweers.metro.binding
  * HttpAdapterCatalog can route incoming requests to this adapter.
  *
  * Endpoints:
- * - POST /api/oid4vci/v1/backend/credential/offers — Create credential offer
- * - GET /api/oid4vci/v1/backend/credential/offers/{correlation_id} — Get offer status
- * - DELETE /api/oid4vci/v1/backend/credential/offers/{correlation_id} — Delete offer
+ * - POST /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers — Create credential offer
+ * - GET /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id} — Get offer status
+ * - DELETE /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id} — Delete offer
  */
 @Inject
 @SingleIn(AppScope::class)

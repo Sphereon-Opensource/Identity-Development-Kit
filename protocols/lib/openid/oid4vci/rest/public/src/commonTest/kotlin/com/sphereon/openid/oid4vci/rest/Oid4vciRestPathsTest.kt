@@ -25,13 +25,13 @@ class Oid4vciRestPathsTest {
     private val instanceId = "3f9c2b64-6d2e-4a57-9c1a-0b7e5d8a1f42"
 
     @Test
-    fun shouldListTheInstanceScopedRouteFirstAndKeepTheRouteWithoutAnInstance() {
+    fun shouldPublishOnlyInstanceScopedOfferRoutes() {
         assertEquals(
-            listOf("/instances/{instanceId}/backend/credential/offers", "/backend/credential/offers"),
+            listOf("/instances/{instanceId}/backend/credential/offers"),
             CreateCredentialOfferEndpointCommand.ENDPOINT.pathPatterns,
         )
         assertEquals(
-            listOf("/instances/{instanceId}/backend/credential/offers/{correlation_id}", "/backend/credential/offers/{correlation_id}"),
+            listOf("/instances/{instanceId}/backend/credential/offers/{correlation_id}"),
             GetCredentialOfferStatusEndpointCommand.ENDPOINT.pathPatterns,
         )
         assertEquals(
@@ -51,12 +51,12 @@ class Oid4vciRestPathsTest {
     }
 
     @Test
-    fun shouldExtractOnlyTheCorrelationIdFromTheRouteWithoutAnInstance() {
+    fun shouldLeaveTheRetiredRouteUnmatched() {
         val request =
             GenericHttpRequest(method = "GET", path = "/backend/credential/offers/order-1")
                 .withRouteParams(GetCredentialOfferStatusEndpointCommand.ENDPOINT)
 
         assertNull(request.pathParams[Oid4vciRestPaths.INSTANCE_ID_PARAM])
-        assertEquals("order-1", request.pathParams[Oid4vciRestPaths.CORRELATION_ID_PARAM])
+        assertNull(request.pathParams[Oid4vciRestPaths.CORRELATION_ID_PARAM])
     }
 }

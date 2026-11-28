@@ -1,13 +1,18 @@
 {
   "info": {
     "name": "IDK OID4VCI + OID4VP E2E",
-    "description": "End-to-end testing collection for OID4VCI credential issuance and OID4VP credential presentation.\n\nRequires the IDK E2E docker-compose environment running.\n\nSet the `base_url` variable to your EXTERNAL_BASE_URL (e.g., http://192.168.1.100:8080).",
+    "description": "End-to-end testing collection for OID4VCI credential issuance and OID4VP credential presentation.\n\nRequires the IDK E2E docker-compose environment running.\n\nSet the `base_url` variable to your EXTERNAL_BASE_URL (e.g., http://192.168.1.100:8080) and set the issuer_instance_id variable to the issuer instance UUID.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
     {
       "key": "base_url",
       "value": "http://localhost:8080",
+      "type": "string"
+    },
+    {
+      "key": "issuer_instance_id",
+      "value": "",
       "type": "string"
     },
     {
@@ -204,14 +209,14 @@
               "mode": "raw",
               "raw": "{\n  \"credential_configuration_ids\": [\"TestCredential\"],\n  \"grants\": {\n    \"pre_authorized_code\": {\n      \"tx_code\": {\n        \"input_mode\": \"numeric\",\n        \"length\": 6\n      }\n    }\n  },\n  \"qr_code\": {\n    \"size\": 300\n  }\n}"
             },
-            "url": "{{base_url}}/api/oid4vci/v1/backend/credential/offers"
+            "url": "{{base_url}}/api/oid4vci/v1/instances/{{issuer_instance_id}}/backend/credential/offers"
           }
         },
         {
           "name": "2. Get Offer Status",
           "request": {
             "method": "GET",
-            "url": "{{base_url}}/api/oid4vci/v1/backend/credential/offers/{{correlation_id}}"
+            "url": "{{base_url}}/api/oid4vci/v1/instances/{{issuer_instance_id}}/backend/credential/offers/{{correlation_id}}"
           }
         },
         {
@@ -330,7 +335,7 @@
               "mode": "raw",
               "raw": "{\n  \"credential_configuration_ids\": [\"TestCredential\"],\n  \"grants\": {\n    \"authorization_code\": {\n      \"issuer_state\": \"test-state-123\"\n    }\n  },\n  \"qr_code\": {\n    \"size\": 300\n  }\n}"
             },
-            "url": "{{base_url}}/api/oid4vci/v1/backend/credential/offers"
+            "url": "{{base_url}}/api/oid4vci/v1/instances/{{issuer_instance_id}}/backend/credential/offers"
           }
         },
         {

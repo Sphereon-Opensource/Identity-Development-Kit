@@ -41,8 +41,7 @@ import kotlinx.serialization.json.Json
 /**
  * HTTP endpoint for creating credential offer sessions.
  *
- * POST /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers, and the same route without the instance segment
- * for callers that predate it.
+ * POST /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers.
  */
 @Inject
 @SingleIn(SessionScope::class)

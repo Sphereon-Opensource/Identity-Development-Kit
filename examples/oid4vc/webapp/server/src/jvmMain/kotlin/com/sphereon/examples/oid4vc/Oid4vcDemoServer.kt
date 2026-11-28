@@ -9,6 +9,7 @@ import io.ktor.client.statement.readRawBytes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.http.encodeURLPathPart
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
@@ -30,6 +31,7 @@ import io.ktor.client.engine.cio.CIO as ClientCIO
 
 fun main() {
     val issuerUrl = System.getenv("ISSUER_URL") ?: "http://localhost:8082"
+    val issuerInstanceId = System.getenv("ISSUER_INSTANCE_ID")?.takeIf { it.isNotBlank() }
     val verifierUrl = System.getenv("VERIFIER_URL") ?: "http://localhost:8083"
     val externalBaseUrl = System.getenv("EXTERNAL_BASE_URL") ?: "http://localhost:8080"
     // Demo profile name. Surfaces HAIP / x509-* compose env-files to the frontend so the
@@ -44,7 +46,7 @@ fun main() {
     println("  Profile:      $demoProfile")
 
     embeddedServer(CIO, port = 8080, host = "0.0.0.0") {
-        configureOid4vcDemo(issuerUrl, verifierUrl, externalBaseUrl, demoProfile)
+        configureOid4vcDemo(issuerUrl, verifierUrl, externalBaseUrl, demoProfile, issuerInstanceId)
     }.start(wait = true)
 }
 
@@ -53,7 +55,9 @@ fun Application.configureOid4vcDemo(
     verifierUrl: String,
     externalBaseUrl: String,
     demoProfile: String = "default",
+    issuerInstanceId: String? = null,
 ) {
+    val issuerOffersUrl = issuerInstanceId?.let { "$issuerUrl/api/oid4vci/v1/instances/${it.encodeURLPathPart()}/backend/credential/offers" }
     val httpClient =
         HttpClient(ClientCIO) {
             install(io.ktor.client.plugins.contentnegotiation.ContentNegotiation) {
@@ -106,9 +110,10 @@ fun Application.configureOid4vcDemo(
 
             // Create credential offer
             post("/issuer/offers") {
+                val offersUrl = issuerOffersUrl ?: return@post call.respondText("Set ISSUER_INSTANCE_ID", status = HttpStatusCode.ServiceUnavailable)
                 val body = call.receiveText()
                 val response =
-                    httpClient.post("$issuerUrl/api/oid4vci/v1/backend/credential/offers") {
+                    httpClient.post(offersUrl) {
                         contentType(ContentType.Application.Json)
                         setBody(body)
                     }
@@ -117,8 +122,9 @@ fun Application.configureOid4vcDemo(
 
             // Get offer status
             get("/issuer/offers/{id}/status") {
+                val offersUrl = issuerOffersUrl ?: return@get call.respondText("Set ISSUER_INSTANCE_ID", status = HttpStatusCode.ServiceUnavailable)
                 val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-                val response = httpClient.get("$issuerUrl/api/oid4vci/v1/backend/credential/offers/$id")
+                val response = httpClient.get("$offersUrl/${id.encodeURLPathPart()}")
                 call.respondBytes(response.readRawBytes(), ContentType.Application.Json, HttpStatusCode(response.status.value, ""))
             }
 

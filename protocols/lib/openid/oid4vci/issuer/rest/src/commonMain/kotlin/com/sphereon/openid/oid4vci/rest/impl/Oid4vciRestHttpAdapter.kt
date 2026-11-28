@@ -30,9 +30,9 @@ import dev.zacsweers.metro.binding
 /**
  * Command-backed HTTP adapter for OID4VCI backend REST API endpoints.
  *
- * - **POST /api/oid4vci/v1/backend/credential/offers** - Create credential offer
- * - **GET /api/oid4vci/v1/backend/credential/offers/{correlation_id}** - Get status
- * - **DELETE /api/oid4vci/v1/backend/credential/offers/{correlation_id}** - Delete session
+ * - **POST /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers** - Create credential offer
+ * - **GET /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id}** - Get status
+ * - **DELETE /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers/{correlation_id}** - Delete session
  *
  * Framework-agnostic. Authentication is delegated to the platform server.
  * All operations are tenant-scoped via session context.
@@ -55,7 +55,7 @@ class Oid4vciRestHttpAdapter(
     companion object {
         const val ID: String = "oid4vci.backend.http"
 
-        const val BACKEND_BASE_PATH: String = "/api/oid4vci/v1/backend/credential/offers"
+        const val BACKEND_BASE_PATH: String = "/api/oid4vci/v1/instances/{instanceId}/backend/credential/offers"
     }
 
     @ContributesTo(SessionScope::class)

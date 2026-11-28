@@ -33,6 +33,7 @@ services:
     environment:
       - EXTERNAL_BASE_URL=${EXTERNAL_BASE_URL}
       - ISSUER_URL=http://oid4vci-issuer:8080
+      - ISSUER_INSTANCE_ID=${ISSUER_INSTANCE_ID:-}
       - VERIFIER_URL=http://oid4vp-verifier:8080
       # Compose env-file profile (default / did-jwk / x509-san-dns / x509-hash / haip).
       # The webapp surfaces this to the frontend via /api/config so the verifier UI can

@@ -118,7 +118,7 @@ class ModelSerializationTest {
                 correlationId = "corr-123",
                 sessionId = "session-abc",
                 offerUri = "openid-credential-offer://?credential_offer=...",
-                statusUri = "https://issuer.example.com/api/oid4vci/v1/backend/credential/offers/corr-123",
+                statusUri = "https://issuer.example.com/api/oid4vci/v1/instances/916db5c4-c268-4fb6-a02a-af2d4bdb7462/backend/credential/offers/corr-123",
                 qrUri = "data:image/png;base64,abc123",
                 txCode = "1234",
             )

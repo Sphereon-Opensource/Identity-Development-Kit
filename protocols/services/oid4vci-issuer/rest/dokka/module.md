@@ -9,7 +9,7 @@ The issuer itself needs an Authorization Server: either delegate to an external 
 The service exposes two distinct HTTP surfaces:
 
 - Wallet-facing OID4VCI protocol endpoints such as issuer metadata, nonce, credential, deferred credential, and credential-offer retrieval.
-- Backend issuer-session endpoints under `/api/oid4vci/v1/backend/credential/offers`. These create a tracked offer session, report status by `correlation_id`, and delete session state.
+- Backend issuer-session endpoints under `/api/oid4vci/v1/instances/{instanceId}/backend/credential/offers`. These create a tracked offer session, report status by `correlation_id`, and delete session state.
 
 The backend create-offer request accepts `credential_configuration_ids`, optional `credential_subject_data`, optional `initial_connector_fields`, grant selection, QR-code options, callback configuration, and offer URI lifecycle controls. `initial_connector_fields` are passed only to the IDK lifecycle extension hook; EDK binds that hook to the connector-backed issuance pipeline.
 

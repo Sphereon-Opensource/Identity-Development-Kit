@@ -397,7 +397,7 @@ Offer creation can seed connector fields so sources can resolve data before or d
 the wallet credential request:
 
 ```http
-POST /api/oid4vci/v1/backend/credential/offers
+POST /api/oid4vci/v1/instances/{instanceId}/backend/credential/offers
 Authorization: Bearer <issuer-backend access token>
 Content-Type: application/json
 ```

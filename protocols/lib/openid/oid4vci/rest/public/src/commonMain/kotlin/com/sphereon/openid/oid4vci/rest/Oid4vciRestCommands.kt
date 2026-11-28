@@ -25,9 +25,7 @@ import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
 /**
- * Route templates of the credential-offer backend API. The instance-scoped form is the published contract and is listed
- * first. The form without an instance stays mounted for callers that predate it and is published as deprecated. It
- * dispatches to the same commands; the deployment's instance resolver selects the issuer instance for it.
+ * Route templates of the instance-scoped credential-offer backend API.
  */
 object Oid4vciRestPaths {
     const val INSTANCE_ID_PARAM: String = "instanceId"
@@ -41,8 +39,7 @@ object Oid4vciRestPaths {
 }
 
 /**
- * Extracts the path parameters of whichever of the [endpoint]'s routes this request was made on. A pattern the request
- * does not match contributes nothing, so a request on the route without an instance carries no [Oid4vciRestPaths.INSTANCE_ID_PARAM].
+ * Extracts the path parameters from the matching route pattern of [endpoint].
  */
 fun GenericHttpRequest.withRouteParams(endpoint: HttpEndpointDescriptor): GenericHttpRequest =
     endpoint.pathPatterns.fold(this) { request, pattern -> request.withExtractedParams(pattern) }
@@ -61,7 +58,7 @@ interface CreateCredentialOfferEndpointCommand : HttpEndpointCommand {
         val ENDPOINT =
             HttpEndpointDescriptor(
                 method = HttpMethod.POST,
-                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFERS, Oid4vciRestPaths.OFFERS),
+                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFERS),
                 consumes = setOf(MediaType.ApplicationJson),
                 produces = setOf(MediaType.ApplicationJson),
                 operationId = "createCredentialOffer",
@@ -87,7 +84,7 @@ interface GetCredentialOfferStatusEndpointCommand : HttpEndpointCommand {
         val ENDPOINT =
             HttpEndpointDescriptor(
                 method = HttpMethod.GET,
-                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFER, Oid4vciRestPaths.OFFER),
+                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFER),
                 produces = setOf(MediaType.ApplicationJson),
                 operationId = "getCredentialOfferStatus",
                 commandId = COMMAND_ID,
@@ -112,7 +109,7 @@ interface DeleteCredentialOfferEndpointCommand : HttpEndpointCommand {
         val ENDPOINT =
             HttpEndpointDescriptor(
                 method = HttpMethod.DELETE,
-                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFER, Oid4vciRestPaths.OFFER),
+                pathPatterns = listOf(Oid4vciRestPaths.INSTANCE_OFFER),
                 produces = setOf(MediaType.ApplicationJson),
                 operationId = "deleteCredentialOffer",
                 commandId = COMMAND_ID,

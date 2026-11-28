@@ -55,7 +55,7 @@ class CreateCredentialOfferEndpointErrorTest {
                 command.execute(
                     GenericHttpRequest(
                         method = "POST",
-                        path = "/backend/credential/offers",
+                        path = "/instances/916db5c4-c268-4fb6-a02a-af2d4bdb7462/backend/credential/offers",
                         bodyContent = GenericHttpBody.ofText("""{"credential_configuration_ids":["Pid"]}"""),
                     ),
                 )
