@@ -22,6 +22,7 @@ import com.sphereon.core.api.conf.PropertyKeyNormalizerImpl
 import com.sphereon.core.api.conf.configContentRevision
 import com.sphereon.core.api.conf.reloadFromBackingSources
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.di.context.IdentityConstants
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.AuthorizationServerMode
 import com.sphereon.oauth2.common.config.ClientRegistrySourcePrecedence
@@ -31,16 +32,19 @@ import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.common.config.OAuth2PublicDiscoveryConfigProvider
 import com.sphereon.oauth2.common.config.SessionConfig
 import com.sphereon.oauth2.common.config.TokenFormat
 import com.sphereon.oauth2.common.config.WebAuthnLoginConfig
 import com.sphereon.oauth2.common.model.GrantType
+import com.sphereon.oauth2.server.authorization.impl.command.discovery.HostedDiscoveryMetadataCache
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlin.jvm.JvmOverloads
 import kotlin.reflect.KClass
 import kotlin.time.TimeSource
 
@@ -61,13 +65,79 @@ import kotlin.time.TimeSource
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<OAuth2ServersConfigProvider>())
 @ContributesBinding(SessionScope::class, binding = binding<OAuth2ServersConfigProvider?>())
-class OAuth2ServersConfigBinder(
+class OAuth2ServersConfigBinder @JvmOverloads constructor(
     private val execution: SessionExecution,
     private val asInstanceIdProvider: OAuth2ServerInstanceIdProvider,
-) : OAuth2ServersConfigProvider {
+    private val hostedDiscoveryCache: HostedDiscoveryMetadataCache? = null,
+) : OAuth2ServersConfigProvider, OAuth2PublicDiscoveryConfigProvider {
     private val keyNormalizer = PropertyKeyNormalizerImpl.Default
     private val configCacheLock = SynchronizedObject()
     private var cachedConfig: RevisionedServersConfig? = null
+    private var cachedDiscoveryConfig: RevisionedServersConfig? = null
+
+    private val discoveryView: OAuth2ServersConfigProvider by lazy { DiscoveryView() }
+
+    override fun publicDiscoveryView(): OAuth2ServersConfigProvider = discoveryView
+
+    override suspend fun publicDiscoveryRoutingView(): OAuth2ServersConfigProvider {
+        val cache = hostedDiscoveryCache?.routing ?: return discoveryView
+        if (!execution.isAnonymous()) return discoveryView
+        val tenantId = execution.tenantId.takeUnless { it.isBlank() || it == IdentityConstants.ANONYMOUS_TENANT_ID }
+            ?: return discoveryView
+        val principalConfig = configService
+        suspend fun loadRouting(reload: Boolean): OAuth2ServersConfig {
+            if (reload) {
+                principalConfig.reloadFromBackingSources()
+            } else {
+                val revision = principalConfig.configContentRevision(refresh = false)
+                val cached = cache.getTenant(tenantId, revision.toString())
+                if (cached != null && principalConfig.configContentRevision(refresh = false) == revision) return cached
+            }
+            val entry = resolveConfig(publicDiscovery = true)
+            val routing = entry.config.copy(
+                servers = entry.config.servers.mapValues { (_, config) ->
+                    OAuth2ServerInstanceConfig(
+                        mode = config.mode,
+                        issuer = config.issuer,
+                        issuerTemplate = config.issuerTemplate,
+                        oidc = config.oidc,
+                        trustForwardedHeaders = config.trustForwardedHeaders,
+                    )
+                },
+            )
+            if (principalConfig.configContentRevision(refresh = false) == entry.revision) {
+                cache.putTenant(tenantId, entry.revision.toString(), routing)
+            }
+            return routing
+        }
+        return DiscoveryView(loadRouting(reload = false)) { loadRouting(reload = true) }
+    }
+
+    private inner class DiscoveryView(
+        private var preparedRouting: OAuth2ServersConfig? = null,
+        private val reloadRouting: (suspend () -> OAuth2ServersConfig)? = null,
+    ) : OAuth2ServersConfigProvider {
+        override fun getConfig(): OAuth2ServersConfig = preparedRouting ?: resolveConfig(publicDiscovery = true).config
+
+        override suspend fun reloadConfig(): OAuth2ServersConfig {
+            reloadRouting?.let { reload ->
+                return reload().also { preparedRouting = it }
+            }
+            configService.reloadFromBackingSources()
+            return getConfig()
+        }
+
+        override fun getServer(id: String): OAuth2ServerInstanceConfig? = getConfig().getServer(id)
+
+        override val serverConfig: OAuth2ServerInstanceConfig
+            get() = selectActiveServer(getConfig())
+
+        override fun getDefaultServer(): OAuth2ServerInstanceConfig = getConfig().getDefaultServer()
+
+        override fun resolveIssuer(serverId: String, tenantId: String): String =
+            requireNotNull(getServer(serverId)) { "OAuth2 server '$serverId' not found in configuration" }
+                .resolveIssuer(serverId, tenantId)
+    }
 
     private val configService: PrincipalConfigService
         get() = execution.conf.conf(ConfigLevel.PRINCIPAL) as PrincipalConfigService
@@ -84,7 +154,9 @@ class OAuth2ServersConfigBinder(
      * so this cache cannot cross a principal boundary or extend secret lifetime beyond the
      * request. A content-revision change within the request invalidates it immediately.
      */
-    override fun getConfig(): OAuth2ServersConfig {
+    override fun getConfig(): OAuth2ServersConfig = resolveConfig(publicDiscovery = false).config
+
+    private fun resolveConfig(publicDiscovery: Boolean): RevisionedServersConfig {
         while (true) {
             val principalConfig = configService
             val refreshStarted = TimeSource.Monotonic.markNow()
@@ -97,18 +169,18 @@ class OAuth2ServersConfigBinder(
                     if (principalConfig.configContentRevision(refresh = false) != refreshedRevision) {
                         return@synchronized null
                     }
-                    cachedConfig
+                    (if (publicDiscovery) cachedDiscoveryConfig else cachedConfig)
                         ?.takeIf { it.revision == refreshedRevision }
-                        ?.config
                         ?: run {
                             val bindStarted = TimeSource.Monotonic.markNow()
-                            val loaded = loadConfig()
+                            val loaded = loadConfig(publicDiscovery)
                             reportBind(revisionRefreshMs, bindStarted.elapsedNow().inWholeMilliseconds, loaded.servers.size)
                             if (principalConfig.configContentRevision(refresh = false) != refreshedRevision) {
                                 null
                             } else {
-                                cachedConfig = RevisionedServersConfig(refreshedRevision, loaded)
-                                loaded
+                                val entry = RevisionedServersConfig(refreshedRevision, loaded)
+                                if (publicDiscovery) cachedDiscoveryConfig = entry else cachedConfig = entry
+                                entry
                             }
                         }
                 }
@@ -142,12 +214,14 @@ class OAuth2ServersConfigBinder(
     override fun getServer(id: String): OAuth2ServerInstanceConfig? = getConfig().getServer(id)
 
     override val serverConfig: OAuth2ServerInstanceConfig
-        get() {
-            val activeId = asInstanceIdProvider.currentAsInstanceId() ?: return getDefaultServer()
-            return requireNotNull(getServer(activeId)) {
-                "Active OAuth2 server '$activeId' not found in configuration"
-            }
+        get() = selectActiveServer(getConfig())
+
+    private fun selectActiveServer(root: OAuth2ServersConfig): OAuth2ServerInstanceConfig {
+        val activeId = asInstanceIdProvider.currentAsInstanceId() ?: return root.getDefaultServer()
+        return requireNotNull(root.getServer(activeId)) {
+            "Active OAuth2 server '$activeId' not found in configuration"
         }
+    }
 
     override fun getDefaultServer(): OAuth2ServerInstanceConfig = getConfig().getDefaultServer()
 
@@ -161,7 +235,7 @@ class OAuth2ServersConfigBinder(
         return server.resolveIssuer(serverId, tenantId)
     }
 
-    private fun loadConfig(): OAuth2ServersConfig {
+    private fun loadConfig(publicDiscovery: Boolean): OAuth2ServersConfig {
         // One scan of the oauth2.servers.* keyspace per bind. It discovers the server ids and
         // answers every later read of this bind; the map is dropped when this call returns.
         val principalConfig = configService
@@ -188,7 +262,7 @@ class OAuth2ServersConfigBinder(
             if (serverIds.isEmpty()) {
                 mapOf("default" to OAuth2ServerInstanceConfig())
             } else {
-                serverIds.associateWith { id -> loadServerConfig(id, keyspace) }
+                serverIds.associateWith { id -> loadServerConfig(id, keyspace, publicDiscovery) }
             }
 
         return OAuth2ServersConfig(
@@ -425,6 +499,7 @@ class OAuth2ServersConfigBinder(
     private fun loadServerConfig(
         id: String,
         keyspace: ServersKeyspace,
+        publicDiscovery: Boolean,
     ): OAuth2ServerInstanceConfig {
         val serverPrefix = "$prefix.$id"
         val defaults = OAuth2ServerInstanceConfig()
@@ -643,12 +718,12 @@ class OAuth2ServersConfigBinder(
             tokenEndpointAuthMethod = keyspace.getPropertyAsString("$serverPrefix.token-endpoint-auth-method", null),
             clientId = keyspace.getPropertyAsString("$serverPrefix.client-id", null),
             // Secret: read through the config service, as before, not from the keyspace scan.
-            clientSecret = keyspace.getSecretAsString("$serverPrefix.client-secret"),
+            clientSecret = if (publicDiscovery) null else keyspace.getSecretAsString("$serverPrefix.client-secret"),
             tokenEndpoint = keyspace.getPropertyAsString("$serverPrefix.token-endpoint", null),
             introspectionEndpoint = keyspace.getPropertyAsString("$serverPrefix.introspection-endpoint", null),
             revocationEndpoint = keyspace.getPropertyAsString("$serverPrefix.revocation-endpoint", null),
             jwksUri = keyspace.getPropertyAsString("$serverPrefix.jwks-uri", null),
-            internalClients = loadInternalClients(serverPrefix, keyspace),
+            internalClients = if (publicDiscovery) emptyMap() else loadInternalClients(serverPrefix, keyspace),
             // OAuth2 Attestation-Based Client Authentication
             // (draft-ietf-oauth-attestation-based-client-auth). Discovery hides the surface
             // entirely until [attestation] is opted in; [attestationChallengeRequired] toggles

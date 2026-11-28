@@ -67,9 +67,11 @@ class AuthorizationDetailsProcessor(
     }
 
     /** Section 10 `authorization_details_types_supported`, sorted; empty when no type is supported. */
-    fun supportedTypes(): List<String> {
+    fun supportedTypes(): List<String> =
+        supportedTypes(runCatching { configProvider.serverConfig.authorizationDetailsTypesSupported }.getOrNull())
+
+    internal fun supportedTypes(configured: List<String>?): List<String> {
         val registered = byType.keys.sorted()
-        val configured = runCatching { configProvider.serverConfig.authorizationDetailsTypesSupported }.getOrNull()
         return if (configured == null) registered else registered.filter { it in configured }
     }
 

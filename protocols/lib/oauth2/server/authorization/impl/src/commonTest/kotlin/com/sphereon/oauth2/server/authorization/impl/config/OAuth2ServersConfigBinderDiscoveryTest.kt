@@ -16,11 +16,19 @@
 
 package com.sphereon.oauth2.server.authorization.impl.config
 
+import com.sphereon.core.api.cache.DefaultCacheManager
+import com.sphereon.core.api.cache.MapCacheBackend
+import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.oauth2.common.config.AuthorizationServerMode
+import com.sphereon.oauth2.common.config.DefaultOAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
+import com.sphereon.oauth2.common.config.forPublicDiscovery
+import com.sphereon.oauth2.common.config.forPublicDiscoveryRouting
 import com.sphereon.oauth2.common.config.isEnabled
+import com.sphereon.oauth2.server.authorization.impl.command.discovery.HostedDiscoveryMetadataCache
 import com.sphereon.oauth2.server.authorization.signing.CapturedAsServerConfig
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -45,6 +53,79 @@ import kotlin.test.assertTrue
  */
 class OAuth2ServersConfigBinderDiscoveryTest {
     private val prefix = OAuth2ServerInstanceConfig.CONFIG_PREFIX
+
+    @Test
+    fun publicDiscoveryViewSkipsSecretsAndLeavesFullConfigurationAvailable() {
+        val server = "$prefix.default"
+        val binder = newBinder(
+            mapOf(
+                "$server.issuer" to "https://as.example",
+                "$server.oidc" to "SUPPORTED",
+                "$server.client-secret" to "synthetic-test-value",
+                "$server.internal-clients.worker.client-id" to "internal-client",
+                "$server.internal-clients.worker.client-secret" to "synthetic-test-client-secret",
+            ),
+        )
+        val projected = binder.forPublicDiscovery().serverConfig
+        assertEquals("https://as.example", projected.issuer)
+        assertTrue(projected.oidc.isEnabled)
+        assertNull(projected.clientSecret)
+        assertTrue(projected.internalClients.isEmpty())
+
+        val complete = binder.serverConfig
+        assertEquals("synthetic-test-value", complete.clientSecret)
+        assertEquals("internal-client", complete.internalClients.getValue("worker").clientId)
+    }
+
+    @Test
+    fun publicRoutingSkipsConfigurationReadsAcrossRequestsUntilRevisionChanges() = runTest {
+        val issuer = "$prefix.default.issuer"
+        val server = "$prefix.default"
+        val properties = TypeAwarePrincipalConfigService(
+            mapOf(
+                issuer to "https://old-as.example",
+                "$server.oidc" to "SUPPORTED",
+                "$server.trust-forwarded-headers" to true,
+                "$server.client-secret" to "synthetic-test-value",
+            ),
+        )
+        val otherTenant = TypeAwarePrincipalConfigService(mapOf(issuer to "https://other-as.example"))
+        val manager = DefaultCacheManager().apply { registerBackend(MapCacheBackend()) }
+        val cache = HostedDiscoveryMetadataCache(manager)
+        fun binder(
+            tenantId: String,
+            config: TypeAwarePrincipalConfigService = properties,
+            anonymous: Boolean = true,
+        ): OAuth2ServersConfigBinder {
+            val execution = object : SessionExecution by TestSessionExecution(config, tenantId = tenantId) {
+                override fun isAnonymous(): Boolean = anonymous
+            }
+            return OAuth2ServersConfigBinder(execution, DefaultOAuth2ServerInstanceIdProvider(), cache)
+        }
+
+        val initial = binder("tenant-a").forPublicDiscoveryRouting().serverConfig
+        assertEquals("https://old-as.example", initial.issuer)
+        assertTrue(initial.oidc.isEnabled)
+        assertTrue(initial.trustForwardedHeaders)
+        assertNull(initial.clientSecret)
+        val reads = properties.propertyReadCount
+
+        val warm = binder("tenant-a").forPublicDiscoveryRouting()
+        assertEquals(initial, warm.serverConfig)
+        assertEquals(reads, properties.propertyReadCount)
+        assertEquals("https://other-as.example", binder("tenant-b", otherTenant).forPublicDiscoveryRouting().serverConfig.issuer)
+        val principalConfig = TypeAwarePrincipalConfigService(mapOf(issuer to "https://principal-as.example"))
+        assertEquals(
+            "https://principal-as.example",
+            binder("tenant-a", principalConfig, anonymous = false).forPublicDiscoveryRouting().serverConfig.issuer,
+        )
+
+        properties.putProperty(issuer, "https://new-as.example")
+        val updated = binder("tenant-a").forPublicDiscoveryRouting().serverConfig
+        assertEquals("https://new-as.example", updated.issuer)
+        assertTrue(properties.propertyReadCount > reads)
+        assertEquals(updated, warm.reloadConfig().getDefaultServer())
+    }
 
     private fun distinctIssuerHostedBinder() = newBinder(
         mapOf(

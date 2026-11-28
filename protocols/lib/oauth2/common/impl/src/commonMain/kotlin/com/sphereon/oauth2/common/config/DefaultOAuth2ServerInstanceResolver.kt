@@ -59,27 +59,32 @@ class DefaultOAuth2ServerInstanceResolver(
     private val configProvider: OAuth2ServersConfigProvider,
 ) : OAuth2ServerInstanceResolver {
     override suspend fun resolve(request: GenericHttpRequest): IdkResult<String, IdkError> {
+        val discoveryName = request.path.substringAfter("/.well-known/", "").substringBefore('/')
+        val provider = if (request.method.equals("GET", ignoreCase = true) &&
+            discoveryName in PUBLIC_DISCOVERY_NAMES
+        ) configProvider.forPublicDiscoveryRouting() else configProvider
+
         // A URL that names an issuer path (metadata suffix or prefix form, or `/as/{issuer}`) is
         // answered only by the server whose issuer has exactly that path. It never falls back to
         // the single, default or bare-origin server. The host is not compared: east-west calls
         // carry the platform host while naming the tenant issuer path.
         namedIssuerPath(request.path)?.let { named ->
-            val current = readConfig()
-            val selected = current.serverPublishing(named) ?: reloadConfig().serverPublishing(named)
+            val current = readConfig(provider)
+            val selected = current.serverPublishing(named) ?: reloadConfig(provider).serverPublishing(named)
             if (selected != null) return Ok(selected)
             // A server without a static issuer or template takes its identity from the request
             // (the base URL resolver), so configuration cannot tell which path it owns; leave
             // that deployment shape to the selection below. Statically issued servers fail closed.
-            if (configProvider.getConfig().servers.values.none { it.issuer == null && it.issuerTemplate == null }) {
+            if (provider.getConfig().servers.values.none { it.issuer == null && it.issuerTemplate == null }) {
                 return Err(IdkError.NOT_FOUND_ERROR(message = "No authorization server is hosted at issuer path '$named'"))
             }
         }
 
         val requestUrl = request.requestUrl()
-        val current = readConfig()
+        val current = readConfig(provider)
         val all =
             if (current.matchingServerId(requestUrl) == null && current.addressesUnknownSiblingIssuer(requestUrl)) {
-                reloadConfig()
+                reloadConfig(provider)
             } else {
                 current
             }
@@ -119,9 +124,11 @@ class DefaultOAuth2ServerInstanceResolver(
      * [commandStage]. The reload stage is reported only when a reload happens; neither stage names
      * the request, the issuer or the server.
      */
-    private suspend fun readConfig(): OAuth2ServersConfig = commandStage(STAGE_CONFIG_READ) { configProvider.getConfig() }
+    private suspend fun readConfig(provider: OAuth2ServersConfigProvider): OAuth2ServersConfig =
+        commandStage(STAGE_CONFIG_READ) { provider.getConfig() }
 
-    private suspend fun reloadConfig(): OAuth2ServersConfig = commandStage(STAGE_CONFIG_RELOAD) { configProvider.reloadConfig() }
+    private suspend fun reloadConfig(provider: OAuth2ServersConfigProvider): OAuth2ServersConfig =
+        commandStage(STAGE_CONFIG_RELOAD) { provider.reloadConfig() }
 
     /** Id of the server whose issuer (or issuer template) path is exactly [issuerPath]. */
     private fun OAuth2ServersConfig.serverPublishing(issuerPath: String): String? =
@@ -204,6 +211,7 @@ class DefaultOAuth2ServerInstanceResolver(
         }
 
     private companion object {
+        val PUBLIC_DISCOVERY_NAMES = setOf("openid-configuration", "oauth-authorization-server")
         const val STAGE_CONFIG_READ = "as-instance.config-read"
         const val STAGE_CONFIG_RELOAD = "as-instance.config-reload"
         private val REGEX_META = setOf('.', '+', '*', '?', '(', ')', '[', ']', '{', '}', '|', '^', '$', '\\', '/')

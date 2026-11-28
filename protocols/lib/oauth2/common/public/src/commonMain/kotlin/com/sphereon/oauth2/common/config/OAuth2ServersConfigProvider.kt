@@ -71,6 +71,21 @@ interface OAuth2ServersConfigProvider {
     ): String
 }
 
+/** Optional configuration view for routing and building public discovery documents. */
+interface OAuth2PublicDiscoveryConfigProvider {
+    fun publicDiscoveryView(): OAuth2ServersConfigProvider
+
+    /** Captures the issuer selection and public URL settings for a discovery request. */
+    suspend fun publicDiscoveryRoutingView(): OAuth2ServersConfigProvider = publicDiscoveryView()
+}
+
+/** Providers with a single configuration view keep their existing behavior. */
+fun OAuth2ServersConfigProvider.forPublicDiscovery(): OAuth2ServersConfigProvider =
+    (this as? OAuth2PublicDiscoveryConfigProvider)?.publicDiscoveryView() ?: this
+
+suspend fun OAuth2ServersConfigProvider.forPublicDiscoveryRouting(): OAuth2ServersConfigProvider =
+    (this as? OAuth2PublicDiscoveryConfigProvider)?.publicDiscoveryRoutingView() ?: this
+
 /**
  * Exposes [OAuth2ServersConfigProvider] as an optional graph accessor so that consumers declaring
  * `OAuth2ServersConfigProvider? = null` constructor parameters resolve cleanly under the Metro

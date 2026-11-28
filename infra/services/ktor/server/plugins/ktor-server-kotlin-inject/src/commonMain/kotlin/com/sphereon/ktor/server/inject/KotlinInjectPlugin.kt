@@ -38,6 +38,7 @@ import io.ktor.server.request.header
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.routing
 import io.ktor.util.AttributeKey
@@ -151,7 +152,9 @@ class KotlinInjectPlugin(
                         ) {
                             return@onCall
                         }
-                        if (plugin.ignoredPathPrefixes.any { call.request.path().startsWith(it) }) {
+                        if (call.hasHandlerOwnedSessionScope() ||
+                            plugin.ignoredPathPrefixes.any { call.request.path().startsWith(it) }
+                        ) {
                             return@onCall
                         }
 
@@ -222,6 +225,22 @@ class KotlinInjectPlugin(
             return plugin
         }
     }
+}
+
+private val HandlerOwnedSessionScopeAttribute = AttributeKey<Boolean>("sphereon.inject.handlerOwnedSession")
+
+/** The route handler authenticates and owns the session's lifetime through completion. */
+fun Route.markHandlerOwnedSessionScope() {
+    attributes.put(HandlerOwnedSessionScopeAttribute, true)
+}
+
+private fun io.ktor.server.application.ApplicationCall.hasHandlerOwnedSessionScope(): Boolean {
+    var route = (this as? RoutingPipelineCall)?.route
+    while (route != null) {
+        if (route.attributes.getOrNull(HandlerOwnedSessionScopeAttribute) == true) return true
+        route = route.parent
+    }
+    return false
 }
 
 private fun io.ktor.server.application.ApplicationCall.isUniversalHttpAdapterRoute(): Boolean {

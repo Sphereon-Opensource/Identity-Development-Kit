@@ -140,7 +140,9 @@ class KmsProviderRegistryImpl(
         if (!force && lastProviderConfigRevision == revision) {
             return
         }
-        if (force || (lastProviderConfigRevision != null && lastProviderConfigRevision != revision)) {
+        // Opening a fresh request registry does not change any configuration source.
+        // Keep the shared snapshot cache warm across requests and tenants.
+        if (lastProviderConfigRevision != null && (force || lastProviderConfigRevision != revision)) {
             snapshotCache.invalidateByPrefix(KMS_PROVIDERS_PREFIX)
         }
         // Provider selection is tenant-scoped. Include tenant providers in a

@@ -31,6 +31,8 @@ import dev.zacsweers.metro.Provider
 import dev.zacsweers.metro.SingleIn
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.HttpClientEngineFactory
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.cache.HttpCache
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -77,15 +79,20 @@ class HttpClientFactoryJvmKmsImpl(
         require(isSupportedOptions(options)) { "Provided http client options are not supported on this platform" }
 
         with(options) {
-            val engine =
-                when (engine ?: getEngineTypeDefault()) {
-                    HttpClientEngineType.CIO -> TODO("CIO engine is only supported via LegacyHttpClientFactory at present")
-                    HttpClientEngineType.OKHTTP -> createOkHttpEngine(options)
-                    HttpClientEngineType.DARWIN -> TODO("Jvm darwin not supported yet. Please use native, or CIO/OKHTTP with Jvm on MacOs")
-                    HttpClientEngineType.JS -> TODO("JS engine is not supported on JVM, use CIO or OKHTTP")
-                }
+            val selectedEngine = engine ?: getEngineTypeDefault()
+            // Ktor closes engines created through this factory with their owning client.
+            // Keep TLS and egress configuration under this factory's control.
+            val engineFactory = object : HttpClientEngineFactory<HttpClientEngineConfig> {
+                override fun create(block: HttpClientEngineConfig.() -> Unit): HttpClientEngine =
+                    when (selectedEngine) {
+                        HttpClientEngineType.CIO -> TODO("CIO engine is only supported via LegacyHttpClientFactory at present")
+                        HttpClientEngineType.OKHTTP -> createOkHttpEngine(options)
+                        HttpClientEngineType.DARWIN -> TODO("Jvm darwin not supported yet. Please use native, or CIO/OKHTTP with Jvm on MacOs")
+                        HttpClientEngineType.JS -> TODO("JS engine is not supported on JVM, use CIO or OKHTTP")
+                    }
+            }
 
-            return HttpClient(engine) {
+            return HttpClient(engineFactory) {
                 followRedirects = options.followRedirects
                 if (enableHttpCache) {
                     install(HttpCache) {

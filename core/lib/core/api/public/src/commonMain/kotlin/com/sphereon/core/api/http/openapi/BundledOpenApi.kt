@@ -35,31 +35,37 @@ data class BundledOpenApiSpecEntry(
     }
 }
 
+private val pathParameter = Regex("\\{[^}]*\\}")
+private val pathSeparators = Regex("/+")
+
 /** Same normalization used by the service build's bundled-index generator. */
 fun normalizeBundledOpenApiPath(path: String): String {
-    var normalized = path.replace(Regex("\\{[^}]*\\}"), "{}")
+    var normalized = path.replace(pathParameter, "{}")
     if (!normalized.startsWith("/")) normalized = "/$normalized"
-    normalized = normalized.replace(Regex("/+"), "/")
+    normalized = normalized.replace(pathSeparators, "/")
     if (normalized.length > 1) normalized = normalized.trimEnd('/')
     return normalized
 }
 
 /** Shared path-overlap semantics for generic bundled index consumers. */
-fun bundledOpenApiPathsOverlap(specPath: String, mountedPath: String): Boolean {
-    val spec = normalizeBundledOpenApiPath(specPath)
-    val mounted = normalizeBundledOpenApiPath(mountedPath)
-    return spec == mounted ||
-        mounted.startsWith("$spec/") ||
-        spec.startsWith("$mounted/") ||
+fun bundledOpenApiPathsOverlap(specPath: String, mountedPath: String): Boolean =
+    normalizedBundledOpenApiPathsOverlap(normalizeBundledOpenApiPath(specPath), normalizeBundledOpenApiPath(mountedPath))
+
+private fun normalizedBundledOpenApiPathsOverlap(spec: String, mounted: String): Boolean =
+    spec == mounted ||
+        mounted.extendsPath(spec) ||
+        spec.extendsPath(mounted) ||
         mounted.endsWith(spec) ||
         spec.endsWith(mounted)
-}
 
-fun isUniversalBundledOpenApiPath(path: String): Boolean {
-    val normalized = normalizeBundledOpenApiPath(path)
-    return normalized == "/health" || normalized == "/ready" || normalized == "/metrics" ||
-        normalized.startsWith("/.well-known")
-}
+private fun String.extendsPath(prefix: String): Boolean =
+    length > prefix.length && this[prefix.length] == '/' && startsWith(prefix)
+
+fun isUniversalBundledOpenApiPath(path: String): Boolean =
+    isUniversalNormalizedBundledOpenApiPath(normalizeBundledOpenApiPath(path))
+
+private fun isUniversalNormalizedBundledOpenApiPath(path: String): Boolean =
+    path == "/health" || path == "/ready" || path == "/metrics" || path.startsWith("/.well-known")
 
 /**
  * Selects the representative bundled specs for a concrete mounted route set. A majority of
@@ -71,10 +77,14 @@ fun selectBundledOpenApiSpecs(
 ): List<BundledOpenApiSpecEntry> {
     val normalizedMounted = mounted.map(::normalizeBundledOpenApiPath).distinct()
     val candidates = all.mapNotNull { entry ->
-        val distinctive = entry.paths.filterNot(::isUniversalBundledOpenApiPath)
+        val distinctive = entry.paths.map(::normalizeBundledOpenApiPath).filterNot(::isUniversalNormalizedBundledOpenApiPath)
         if (distinctive.isEmpty()) return@mapNotNull null
-        val covered = normalizedMounted.filter { route -> distinctive.any { bundledOpenApiPathsOverlap(it, route) } }.toSet()
-        val matched = distinctive.count { path -> covered.any { bundledOpenApiPathsOverlap(path, it) } }
+        val covered = normalizedMounted.filter { route ->
+            distinctive.any { normalizedBundledOpenApiPathsOverlap(it, route) }
+        }.toSet()
+        val matched = distinctive.count { path ->
+            covered.any { normalizedBundledOpenApiPathsOverlap(path, it) }
+        }
         if (matched > 0 && matched * 2 >= distinctive.size) entry to covered else null
     }
     val divisionOrder = mapOf("idk" to 0, "edk" to 1, "vdx" to 2)

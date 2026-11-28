@@ -17,19 +17,51 @@
 
 package com.sphereon.crypto.kms
 
+import com.sphereon.core.api.conf.ConfigLevel
+import com.sphereon.core.api.conf.ConfigSnapshot
+import com.sphereon.core.api.conf.DefaultSyncConfigSnapshotCache
 import com.sphereon.core.api.conf.MutableMapPropertySource
+import com.sphereon.core.api.conf.SnapshotKey
 import com.sphereon.core.api.conf.RefreshablePropertySource
 import com.sphereon.core.api.session.asCoreApiServiceGraph
 import com.sphereon.crypto.core.kms.KmsProviderRegistryGraph
 import com.sphereon.crypto.core.testutil.createCryptoTestAppGraph
+import com.sphereon.di.context.PrincipalType
 import dev.whyoleg.cryptography.CryptographyProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlinx.coroutines.test.runTest
 
 class KmsProviderRegistryImplTest {
+    @Test
+    fun openingANewRegistryPreservesAnExistingProviderConfigSnapshot() {
+        val app = createCryptoTestAppGraph(this)
+        val cache = (app as DefaultSyncConfigSnapshotCache.Graph).syncConfigSnapshotCache
+        val key = SnapshotKey(ConfigLevel.TENANT, "other-tenant", null, "kms.providers")
+        val snapshot = ConfigSnapshot(emptyMap(), Clock.System.now(), expiresAt = null)
+        cache.putSnapshot(key, snapshot)
+        val before = cache.getSnapshot(key)
+        assertTrue(before != null)
+
+        try {
+            val user = app.userContextManager.getAnonymous()
+            for (request in listOf("first-registry-request", "second-registry-request")) {
+                val session = user.sessionContextManager.createOrGetFromId(request, principalType = PrincipalType.ANONYMOUS)
+                try {
+                    (session.graph as KmsProviderRegistryGraph).kmsProviderRegistry.getProviderIds()
+                    assertEquals(before, cache.getSnapshot(key))
+                } finally {
+                    session.destroy()
+                }
+            }
+        } finally {
+            cache.invalidateTenant("other-tenant")
+        }
+    }
+
     @Test
     fun resolvesProviderAddedAfterInitialSnapshot() =
         runTest {

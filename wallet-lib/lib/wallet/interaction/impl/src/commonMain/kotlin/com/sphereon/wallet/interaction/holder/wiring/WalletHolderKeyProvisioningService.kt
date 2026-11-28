@@ -6,6 +6,7 @@
 
 package com.sphereon.wallet.interaction.holder.wiring
 
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.di.session.SessionScope
@@ -111,32 +112,37 @@ class WalletHolderKeyProvisioningServiceImpl(
         walletUnitId: String,
         signingAlgorithm: SignatureAlgorithm,
     ): WalletAttestedKeyRef {
-        walletUnitStore
-            .resolveStorageProfile(walletUnitId)
-            .getOrElse { error ->
+        commandStage("wallet.holder-key.storage-profile") {
+            walletUnitStore.resolveStorageProfile(walletUnitId).getOrElse { error ->
                 throw failure(STAGE_STORAGE_PROFILE, walletUnitId, "Wallet unit could not resolve its storage profile: ${error.code}", error.toDiagnosticDetails("error"))
             }
+        }
         val attestedKey =
-            walletUnitCryptoSurface
-                .createCredentialKey(
+            commandStage("wallet.holder-key.create") {
+                walletUnitCryptoSurface.createCredentialKey(
                     walletUnitId = walletUnitId,
                     usage = SecureComponentUsage.WALLET_CREDENTIAL_PROOF,
                     algorithm = signingAlgorithm,
                 ).getOrElse { error ->
                     throw failure(STAGE_CREATE_KEY, walletUnitId, "Wallet unit could not provision the holder proof key: ${error.code}", error.toDiagnosticDetails("error"))
                 }
+            }
         try {
             val keyAlias = attestedKey.keyRef ?: attestedKey.keyId
             require(keyAlias.isNotBlank()) { "WSCA returned a blank holder key reference" }
-            val method = verificationMethodProvisioner.provision(walletUnitId, keyAlias, attestedKey, signingAlgorithm)
-            verificationMethodRegistrar
-                .register(walletUnitId, keyAlias, method)
-                .getOrElse { error ->
+            val method = commandStage("wallet.holder-key.verification-method") {
+                verificationMethodProvisioner.provision(walletUnitId, keyAlias, attestedKey, signingAlgorithm)
+            }
+            commandStage("wallet.holder-key.register") {
+                verificationMethodRegistrar.register(walletUnitId, keyAlias, method).getOrElse { error ->
                     throw IllegalStateException("Wallet unit could not register holder verification metadata: ${error.code}", error.exception)
                 }
+            }
         } catch (cause: Exception) {
             diagnostics.warn(EVENT_FAILED, null, details(STAGE_VERIFICATION_METHOD, walletUnitId) + cause.toDiagnosticDetails("cause"))
-            val discarded = walletUnitCryptoSurface.discardCredentialKey(walletUnitId, attestedKey)
+            val discarded = commandStage("wallet.holder-key.rollback") {
+                walletUnitCryptoSurface.discardCredentialKey(walletUnitId, attestedKey)
+            }
             if (discarded.isErr) {
                 throw failure(
                     STAGE_ROLLBACK,

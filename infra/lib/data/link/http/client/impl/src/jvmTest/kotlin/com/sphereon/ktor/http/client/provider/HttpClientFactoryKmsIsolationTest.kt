@@ -7,9 +7,13 @@
 package com.sphereon.ktor.http.client.provider
 
 import com.sphereon.ktor.http.client.TestSessionExecution
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * Proves the default factory no longer takes KMS providers and fails closed on mTLS
@@ -17,9 +21,13 @@ import kotlin.test.assertFailsWith
  */
 class HttpClientFactoryKmsIsolationTest {
     @Test
-    fun defaultClientCreationDoesNotRequireKmsProviders() {
+    fun defaultClientCreationDoesNotRequireKmsProvidersAndClosesItsEngine() = runBlocking {
         val factory = HttpClientFactoryJvmImpl(execution = TestSessionExecution())
-        factory.createClient(HttpClientOptions.createDefault()).close()
+        val client = factory.createClient(HttpClientOptions.createDefault())
+        val engineJob = client.engine.coroutineContext.job
+        assertTrue(engineJob.isActive)
+        client.close()
+        withTimeout(3_000) { engineJob.join() }
         assertEquals(HttpClientEngineType.OKHTTP, factory.getEngineTypeDefault())
     }
 

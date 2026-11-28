@@ -27,6 +27,7 @@ import com.sphereon.core.api.http.command.HttpEndpointCommandAdapter
 import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.common.config.forPublicDiscoveryRouting
 import com.sphereon.oauth2.server.authorization.command.discovery.HandleDiscoveryRequestArgs
 import com.sphereon.oauth2.server.authorization.command.discovery.HandleDiscoveryRequestCommand
 import com.sphereon.oauth2.server.authorization.command.discovery.OAuth2ServerMetadataHttpEndpointCommand
@@ -85,7 +86,7 @@ class OAuth2ServerMetadataHttpEndpointCommandImpl(
         // See the OIDC discovery endpoint: route matching peels hosted prefixes, while the
         // base URL resolver needs the retained ingress path to select the requested AS.
         val baseUrlRequest = request.originalPath?.let { request.copy(path = it) } ?: request
-        val baseUrlOverride = baseUrlResolver.resolveBaseUrl(baseUrlRequest, configProvider, tenantPath)
+        val baseUrlOverride = baseUrlResolver.resolveBaseUrl(baseUrlRequest, configProvider.forPublicDiscoveryRouting(), tenantPath)
 
         val result =
             handleDiscoveryRequestCommand.execute(

@@ -27,6 +27,7 @@ import com.sphereon.core.api.http.command.HttpEndpointCommandAdapter
 import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.common.config.forPublicDiscoveryRouting
 import com.sphereon.oauth2.common.config.isEnabled
 import com.sphereon.oauth2.server.authorization.command.discovery.HandleDiscoveryRequestArgs
 import com.sphereon.oauth2.server.authorization.command.discovery.HandleDiscoveryRequestCommand
@@ -83,7 +84,8 @@ class OpenidDiscoveryHttpEndpointCommandImpl(
         applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
     ): IdkResult<GenericHttpResponse, IdkError> {
         val request = applyDuring(args)
-        if (!configProvider.serverConfig.oidc.isEnabled) {
+        val discoveryConfig = configProvider.forPublicDiscoveryRouting()
+        if (!discoveryConfig.serverConfig.oidc.isEnabled) {
             return Ok(
                 GenericHttpResponse(
                     statusCode = 404,
@@ -97,7 +99,7 @@ class OpenidDiscoveryHttpEndpointCommandImpl(
         // ingress route in originalPath. Base URL resolution must see that route so discovery
         // cannot fall back to the tenant default AS.
         val baseUrlRequest = request.originalPath?.let { request.copy(path = it) } ?: request
-        val baseUrlOverride = baseUrlResolver.resolveBaseUrl(baseUrlRequest, configProvider, tenantPath)
+        val baseUrlOverride = baseUrlResolver.resolveBaseUrl(baseUrlRequest, discoveryConfig, tenantPath)
 
         val result =
             handleDiscoveryRequestCommand.execute(

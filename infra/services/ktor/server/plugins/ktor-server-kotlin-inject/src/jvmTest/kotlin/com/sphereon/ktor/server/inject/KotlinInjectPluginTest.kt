@@ -41,6 +41,7 @@ import com.sphereon.core.defaults.context.markValidated
 import com.sphereon.di.context.IdentityConstants
 import com.sphereon.di.context.PrincipalType
 import com.sphereon.ktor.server.inject.http.respondWithGeneric
+import com.sphereon.ktor.server.inject.interceptor.UserContextInterceptor
 import com.sphereon.ktor.server.inject.resolver.FixedTenantResolver
 import com.sphereon.ktor.server.inject.resolver.PrincipalResolver
 import com.sphereon.ktor.server.inject.resolver.TenantResolver
@@ -76,6 +77,28 @@ import kotlin.test.assertTrue
  * Test suite for the KotlinInject Ktor plugin.
  */
 class KotlinInjectPluginTest {
+    @Test
+    fun handlerOwnedSessionAppliesOnlyToTheMarkedRoute() = testApplication {
+        val app = createTestAppGraph(application = Unit, appId = "test-app", profile = "test", version = "1.0.0")
+        install(KotlinInjectPlugin) {
+            this.appGraph = app
+            tenantResolver = FixedTenantResolver(IdentityConstants.ANONYMOUS_TENANT_ID)
+        }
+        routing {
+            post("/api/command") {
+                assertFalse(call.attributes.contains(UserContextInterceptor.RequestContextKey))
+                call.respondText("handler")
+            }.markHandlerOwnedSessionScope()
+            post("/api/command/sibling") {
+                assertTrue(call.attributes.contains(UserContextInterceptor.RequestContextKey))
+                call.respondText("plugin")
+            }
+        }
+
+        assertEquals("handler", client.post("/api/command").bodyAsText())
+        assertEquals("plugin", client.post("/api/command/sibling").bodyAsText())
+    }
+
     @Test
     fun `cors preflight bypasses tenant and principal session resolution`() =
         testApplication {

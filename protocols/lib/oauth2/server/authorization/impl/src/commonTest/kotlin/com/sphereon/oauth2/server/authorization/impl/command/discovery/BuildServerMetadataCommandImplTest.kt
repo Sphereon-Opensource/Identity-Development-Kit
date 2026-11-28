@@ -16,13 +16,26 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.discovery
 
+import com.sphereon.core.api.cache.DefaultCacheManager
+import com.sphereon.core.api.cache.MapCacheBackend
+import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.crypto.core.KeyInfo
+import com.sphereon.crypto.core.KeyType
+import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.crypto.resolution.managed.ManagedOptsKeyInfo
 import com.sphereon.oauth2.common.config.AuthorizationServerMode
+import com.sphereon.oauth2.common.config.DefaultOAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.FeaturePolicy
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.server.authorization.command.BuildServerMetadataArgs
+import com.sphereon.oauth2.server.authorization.impl.config.OAuth2ServersConfigBinder
+import com.sphereon.oauth2.server.authorization.impl.config.TestSessionExecution
+import com.sphereon.oauth2.server.authorization.impl.config.TypeAwarePrincipalConfigService
 import com.sphereon.oauth2.server.authorization.impl.testutil.OAuth2ServerTestContext
+import com.sphereon.oauth2.server.authorization.impl.testutil.StubBuildSignedAuthorizationServerMetadataCommand
 import com.sphereon.oauth2.server.authorization.impl.testutil.TestOAuth2ServersConfigProvider
+import com.sphereon.oauth2.server.authorization.impl.testutil.fixedSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.impl.testutil.newBuildServerMetadataCommand
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -33,6 +46,44 @@ import kotlin.test.assertTrue
 
 class BuildServerMetadataCommandImplTest {
     private val ctx = OAuth2ServerTestContext("discovery-test", this)
+
+    @Test
+    fun anonymousDiscoveryReusesMetadataAcrossRequestsAndRebuildsAfterConfigChange() = runTest {
+        val issuerKey = "${OAuth2ServerInstanceConfig.CONFIG_PREFIX}.default.issuer"
+        val properties = TypeAwarePrincipalConfigService(mapOf(issuerKey to "https://auth.example.com"))
+        val manager = DefaultCacheManager().apply { registerBackend(MapCacheBackend()) }
+        val metadataCache = HostedDiscoveryMetadataCache(manager)
+        fun command(tenantId: String): BuildServerMetadataCommandImpl {
+            val execution = object : SessionExecution by TestSessionExecution(properties, tenantId = tenantId) {
+                override fun isAnonymous(): Boolean = true
+            }
+            val instanceIds = DefaultOAuth2ServerInstanceIdProvider()
+            return BuildServerMetadataCommandImpl(
+                execution = execution,
+                configProvider = OAuth2ServersConfigBinder(execution, instanceIds),
+                asInstanceIdProvider = instanceIds,
+                signingIdentifierResolver = fixedSigningIdentifierResolver(
+                    ManagedOptsKeyInfo(KeyInfo<KeyType>(signatureAlgorithm = SignatureAlgorithm.RSA_SHA256, alias = "key")),
+                ),
+                grantHandlers = emptyMap(),
+                kmsProviderRegistry = ctx.kmsProviderRegistry,
+                buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
+                hostedDiscoveryMetadataCache = metadataCache,
+            )
+        }
+
+        val args = BuildServerMetadataArgs()
+        assertEquals("https://auth.example.com", command("tenant-a").execute(args).value.issuer)
+        val loaded = properties.propertyReadCount
+        assertEquals("https://auth.example.com", command("tenant-a").execute(args).value.issuer)
+        assertEquals(loaded, properties.propertyReadCount)
+
+        assertEquals("https://auth.example.com", command("tenant-b").execute(args).value.issuer)
+        assertTrue(properties.propertyReadCount > loaded)
+
+        properties.putProperty(issuerKey, "https://new-auth.example.com")
+        assertEquals("https://new-auth.example.com", command("tenant-a").execute(args).value.issuer)
+    }
 
     @Test
     fun testMetadataReflectsConfig() =

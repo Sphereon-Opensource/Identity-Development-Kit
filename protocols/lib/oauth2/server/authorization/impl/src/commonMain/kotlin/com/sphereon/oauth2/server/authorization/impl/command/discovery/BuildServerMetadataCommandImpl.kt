@@ -20,17 +20,24 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
+import com.sphereon.core.api.cache.CacheManager
+import com.sphereon.core.api.cache.CacheRequirements
+import com.sphereon.core.api.cache.CacheSerializers
+import com.sphereon.core.api.conf.configContentRevision
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.crypto.core.kms.KmsProviderRegistry
+import com.sphereon.di.context.IdentityConstants
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.AuthorizationServerMode
 import com.sphereon.oauth2.common.config.FeaturePolicy
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
+import com.sphereon.oauth2.common.config.OAuth2ServersConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
 import com.sphereon.oauth2.common.config.TokenFormat
+import com.sphereon.oauth2.common.config.forPublicDiscovery
 import com.sphereon.oauth2.common.config.isEnabled
 import com.sphereon.oauth2.common.config.isRequired
 import com.sphereon.oauth2.common.model.AuthorizationServerMetadata
@@ -39,19 +46,50 @@ import com.sphereon.oauth2.server.authorization.command.BuildServerMetadataComma
 import com.sphereon.oauth2.server.authorization.command.token.GrantHandler
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationDetailsProcessor
+import com.sphereon.oauth2.server.authorization.impl.config.OAuth2ServersConfigBinder
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapperImpl
 import com.sphereon.oauth2.server.authorization.signing.AsServerSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.signing.AsSigningRequirement
 import com.sphereon.oauth2.server.authorization.signing.CapturedAsServerConfig
+import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Named
+import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.CancellationException
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
 import dev.zacsweers.metro.ExposeImplBinding
+
+/** Bounded, process-local caches for public discovery. */
+@Inject
+@SingleIn(AppScope::class)
+class HostedDiscoveryMetadataCache(private val manager: CacheManager) {
+    internal val documents by lazy {
+        if (manager.hasLocalBackend()) manager.createStringCache(
+            CacheRequirements.localOnly("oauth2.hosted-discovery").copy(maxLocalEntries = 2048),
+            CacheSerializers.json(AuthorizationServerMetadata.serializer()),
+        ) else null
+    }
+
+    internal val routing by lazy {
+        if (manager.hasLocalBackend()) manager.createStringCache(
+            CacheRequirements.localOnly("oauth2.hosted-discovery-routing").copy(maxLocalEntries = 2048),
+            CacheSerializers.json(OAuth2ServersConfig.serializer()),
+        ) else null
+    }
+}
+
+@ContributesTo(AppScope::class)
+interface HostedDiscoveryMetadataCacheBinding {
+    /** Bind the nullable constructor dependency used by standalone discovery builders. */
+    @Provides
+    fun discoveryMetadataCache(cache: HostedDiscoveryMetadataCache): HostedDiscoveryMetadataCache? = cache
+}
+
 /**
  * Implementation of [BuildServerMetadataCommand]: builds the authorization server metadata
  * document (RFC 8414 plus OIDC Discovery 1.0) from the current server configuration. Only valid
@@ -105,6 +143,7 @@ class BuildServerMetadataCommandImpl(
     private val scopeClaimsMapper: OidcScopeClaimsMapper = OidcScopeClaimsMapperImpl(),
     /** Supplies `authorization_details_types_supported` from the registered type handlers. */
     private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(configProvider = configProvider),
+    private val hostedDiscoveryMetadataCache: HostedDiscoveryMetadataCache? = null,
 ) : TypedServiceCommandAdapter<BuildServerMetadataArgs, AuthorizationServerMetadata, IdkError>(
         commandId = BuildServerMetadataCommand.COMMAND_ID,
         execution = execution,
@@ -131,8 +170,28 @@ class BuildServerMetadataCommandImpl(
         baseUrlOverride: String?,
         includeSignedMetadata: Boolean,
     ): IdkResult<AuthorizationServerMetadata, AuthorizationServerError> {
-        val root = configProvider.getConfig()
-        val exactKey = serverId ?: asInstanceIdProvider.currentAsInstanceId() ?: root.defaultServer
+        val requestedServer = serverId ?: asInstanceIdProvider.currentAsInstanceId()
+        val cacheOwner = hostedDiscoveryMetadataCache?.takeIf {
+            configProvider is OAuth2ServersConfigBinder && execution.isAnonymous() && (baseUrlOverride?.length ?: 0) <= 2048
+        }
+        val tenantId = cacheOwner?.let { execution.tenantId }
+            ?.takeIf { it.isNotBlank() && it != IdentityConstants.ANONYMOUS_TENANT_ID }
+        val cache = cacheOwner?.documents
+        // Explicit config invalidation advances this revision without refreshing the DB-backed
+        // source. The bounded tenant cache also expires entries when a replica misses an event.
+        val principalConfig = if (cache != null && tenantId != null) execution.conf.principal else null
+        val revision = principalConfig?.configContentRevision(refresh = false)
+        val cacheKey = revision?.let {
+            val selector = requestedServer?.let { id -> "${id.length}:$id" } ?: "-"
+            "$it:$includeSignedMetadata:$selector:${baseUrlOverride.orEmpty()}"
+        }
+        if (cache != null && tenantId != null && cacheKey != null) {
+            val hit = cache.getTenant(tenantId, cacheKey)
+            if (hit != null && principalConfig.configContentRevision(refresh = false) == revision) return Ok(hit)
+        }
+
+        val root = configProvider.forPublicDiscovery().getConfig()
+        val exactKey = requestedServer ?: root.defaultServer
         val captured =
             try {
                 CapturedAsServerConfig.select(root, exactKey)
@@ -143,7 +202,16 @@ class BuildServerMetadataCommandImpl(
             }
         val assembly = assembleCaptured(captured, baseUrlOverride, includeSignedMetadata, strictCapabilities = false)
         if (assembly.isErr) return Err(assembly.error)
-        return Ok(assembly.value.metadata)
+        val metadata = assembly.value.metadata
+        // Signed discovery stays on the live path, including optional signing failures.
+        // Internal observations and actual signing still use their authoritative key checks.
+        if (cache != null && tenantId != null && cacheKey != null &&
+            (!includeSignedMetadata || captured.server?.signedMetadata?.isEnabled == false) &&
+            principalConfig.configContentRevision(refresh = false) == revision
+        ) {
+            cache.putTenant(tenantId, cacheKey, metadata)
+        }
+        return Ok(metadata)
     }
 
     override suspend fun assembleCaptured(
@@ -313,7 +381,8 @@ class BuildServerMetadataCommandImpl(
                     },
                 // RFC 9396 section 10: the registered authorization details types, narrowed to the configured list
                 // when the server has one. Absent when no type is supported.
-                authorizationDetailsTypesSupported = authorizationDetailsProcessor.supportedTypes().ifEmpty { null },
+                authorizationDetailsTypesSupported =
+                    authorizationDetailsProcessor.supportedTypes(config.authorizationDetailsTypesSupported).ifEmpty { null },
                 // RFC 8705 §5: extend the advertised list with the mTLS auth methods when the
                 // mTLS feature is enabled, so clients discover that `tls_client_auth` and
                 // `self_signed_tls_client_auth` are accepted at the (mTLS) token endpoint.
