@@ -119,6 +119,7 @@ class OidfSuiteEnvironment private constructor(
                             ?: error("Provide matching upstream source fixtures with oidf.suite.dir or OIDF_SUITE_SOURCE_DIR"),
                     ).toAbsolutePath()
                     .normalize()
+            verifyOidfSuiteSourceDirectory(suiteSourceDirectory, lock.upstreamCommit)
             OidfSuiteConfigPreprocessor.requiredSourceFiles.forEach { relativePath ->
                 require(Files.isRegularFile(suiteSourceDirectory.resolve(relativePath))) {
                     "Missing locked upstream fixture: $relativePath"

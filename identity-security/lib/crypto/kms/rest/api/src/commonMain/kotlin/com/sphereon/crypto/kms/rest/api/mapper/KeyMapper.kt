@@ -93,7 +93,7 @@ fun JwaCurve?.toRest() = this?.let { CurveRest.decode(it) }
 
 fun CurveRest?.toSdk() = this?.let { JwaCurve.fromValue(it.value) }
 
-fun SignatureAlgorithm?.toRest() = this?.let { SignatureAlgorithmRest.decode(it::class.simpleName) }
+fun SignatureAlgorithm?.toRest() = this?.let { SignatureAlgorithmRest.decode(it.serialName) }
 
 fun Origin.toRest(): OriginRest =
     OriginRest.decode(name.lowercase())
@@ -290,10 +290,7 @@ fun ManagedKeyInfoType<*>.toRest(reference: ManagedKeyReference?): ManagedKeyInf
         alias = this.alias,
         providerId = this.providerId,
         kid = this.kid,
-        signatureAlgorithm =
-            this.signatureAlgorithm
-                ?.let { algo -> algo::class.simpleName }
-                ?.let { name -> SignatureAlgorithmRest.decode(name) },
+        signatureAlgorithm = this.signatureAlgorithm.toRest(),
         keyVisibility = this.keyVisibility?.let { KeyVisibilityRest.valueOf(it.name) },
         x5c = this.x5c,
         origin = reference?.origin?.toRest(),
@@ -332,10 +329,7 @@ fun ResolvedKeyInfoType<*>.toRest(): ResolvedKeyInfoRest =
     ResolvedKeyInfoRest(
         key = (this.key as Jwk).toRest(),
         kid = this.kid,
-        signatureAlgorithm =
-            this.signatureAlgorithm
-                ?.let { algo -> algo::class.simpleName }
-                ?.let { name -> SignatureAlgorithmRest.decode(name) },
+        signatureAlgorithm = this.signatureAlgorithm.toRest(),
         keyVisibility = this.keyVisibility?.let { KeyVisibilityRest.valueOf(it.name) },
         x5c = this.x5c,
         alias = this.alias,
@@ -386,7 +380,7 @@ fun ManagedKeyReference.toRest(): KeyInfoRest =
         alias = alias,
         providerId = providerId,
         kid = kid,
-        signatureAlgorithm = signatureAlgorithm?.let { SignatureAlgorithmRest.decode(it::class.simpleName) },
+        signatureAlgorithm = signatureAlgorithm.toRest(),
         keyVisibility = keyVisibility?.let { KeyVisibilityRest.valueOf(it.name) },
         x5c = null,
         origin = origin?.toRest(),
@@ -404,10 +398,7 @@ fun KeyInfoType<*>.toRest(): KeyInfoRest {
         alias = this.alias,
         providerId = this.providerId,
         kid = this.kid,
-        signatureAlgorithm =
-            this.signatureAlgorithm
-                ?.let { algo -> algo::class.simpleName }
-                ?.let { name -> SignatureAlgorithmRest.decode(name) },
+        signatureAlgorithm = this.signatureAlgorithm.toRest(),
         keyVisibility = this.keyVisibility?.let { KeyVisibilityRest.valueOf(it.name) },
         x5c = this.x5c,
         keyType = this.keyType?.let { KeyTypeRest.valueOf(it.jose.value.uppercase()) },

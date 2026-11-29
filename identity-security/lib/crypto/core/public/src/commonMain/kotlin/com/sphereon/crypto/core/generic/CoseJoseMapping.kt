@@ -58,7 +58,7 @@ internal object KeyTypeSerializer : KSerializer<KeyTypeMapping> {
         encoder: Encoder,
         value: KeyTypeMapping,
     ) {
-        encoder.encodeString(value::class.simpleName ?: value.toString())
+        encoder.encodeString(value.serialName)
     }
 
     override fun deserialize(decoder: Decoder): KeyTypeMapping {
@@ -69,10 +69,13 @@ internal object KeyTypeSerializer : KSerializer<KeyTypeMapping> {
 
 /**
  * Represents a mapping between COSE key types and JWA key types.
+ *
+ * @property serialName Stable key type name used in serialized values and persistence.
  */
 @JsExportCompat
 @Serializable(with = KeyTypeSerializer::class)
 sealed class KeyTypeMapping(
+    val serialName: String,
     private val coseKeyType: CoseKeyTypeEnum,
     private val joseKeyType: JwaKeyType,
 ) {
@@ -83,7 +86,7 @@ sealed class KeyTypeMapping(
      * It ensures that cryptographic operations involving OKPs are correctly mapped between
      * COSE and JWA specifications.
      */
-    object OKP : KeyTypeMapping(CoseKeyTypeEnum.OKP, JwaKeyType.OKP)
+    object OKP : KeyTypeMapping("OKP", CoseKeyTypeEnum.OKP, JwaKeyType.OKP)
 
     /**
      * The `EC2` object is a specific instance of `KeyTypeMapping` for Elliptic Curve Keys (EC) as per COSE (CBOR Object Signing and Encryption) and JWA (JSON Web Algorithms) specifications
@@ -92,7 +95,7 @@ sealed class KeyTypeMapping(
      * This object maps the `CoseKeyType.EC2`, which represents Elliptic Curve Keys with x- and y-coordinate pairs, to the `JwaKeyType.EC`, which are used for cryptographic operations
      * .
      */
-    object EC : KeyTypeMapping(CoseKeyTypeEnum.EC2, JwaKeyType.EC)
+    object EC : KeyTypeMapping("EC", CoseKeyTypeEnum.EC2, JwaKeyType.EC)
 
     /**
      * The `RSA` object represents the RSA key type mapping between COSE (CBOR Object Signing and Encryption)
@@ -105,14 +108,14 @@ sealed class KeyTypeMapping(
      * The mapping allows for interoperability between different key representation standards, ensuring
      * RSA keys can be correctly interpreted and utilized within COSE and JWA frameworks.
      */
-    object RSA : KeyTypeMapping(CoseKeyTypeEnum.RSA, JwaKeyType.RSA)
+    object RSA : KeyTypeMapping("RSA", CoseKeyTypeEnum.RSA, JwaKeyType.RSA)
 
     /**
      * Represents a specific key type mapping for Symmetric keys (e.g., HMAC, AES).
      *
      * This object links the COSE key type `Symmetric` with its corresponding JWA key type `oct`.
      */
-    object Symmetric : KeyTypeMapping(CoseKeyTypeEnum.Symmetric, JwaKeyType.oct)
+    object Symmetric : KeyTypeMapping("Symmetric", CoseKeyTypeEnum.Symmetric, JwaKeyType.oct)
 
     /**
      * Represents a key type for the 'jose' variable, used in the context of
@@ -146,6 +149,8 @@ sealed class KeyTypeMapping(
         @JsStatic
         val asList: List<KeyTypeMapping>
             get() = listOf(OKP, EC, RSA, Symmetric)
+
+        private val keyTypesByName by lazy { asList.associateBy { it.serialName } }
 
         // Safe (non-throwing) variants - return IdkResult
 
@@ -383,9 +388,8 @@ sealed class KeyTypeMapping(
         @JsStatic
         @JvmStatic
         fun fromValue(value: String?): KeyTypeMapping? =
-            asList.firstOrNull {
-                val name = it::class.simpleName
-                name != null && value != null && name.equals(value, ignoreCase = true)
+            value?.let { name ->
+                keyTypesByName[name] ?: keyTypesByName.values.firstOrNull { it.serialName.equals(name, ignoreCase = true) }
             }
     }
 }
@@ -425,14 +429,14 @@ internal object SignatureAlgorithmSerializer : KSerializer<SignatureAlgorithm> {
         encoder: Encoder,
         value: SignatureAlgorithm,
     ) {
-        encoder.encodeString(value::class.simpleName ?: value.toString())
+        encoder.encodeString(value.serialName)
     }
 
     override fun deserialize(decoder: Decoder): SignatureAlgorithm {
         val value = decoder.decodeString()
         // Every algorithm this serializer writes reads back, including the raw and key-agreement
         // ones a provider reports as capabilities but that have no JOSE/COSE mapping.
-        return SignatureAlgorithm.serialized.find { it::class.simpleName == value }
+        return SignatureAlgorithm.fromSerializedName(value)
             ?: throw SerializationException("Unknown signature algorithm: $value")
     }
 }
@@ -440,6 +444,7 @@ internal object SignatureAlgorithmSerializer : KSerializer<SignatureAlgorithm> {
 /**
  * Represents a Signature Algorithm with various algorithm properties and identifiers.
  *
+ * @property serialName Stable algorithm name used in serialized values and persistence.
  * @property coseAlgorithm The COSE (CBOR Object Signing and Encryption) algorithm identifier.
  * @property joseAlgorithm The JOSE (JSON Object Signing and Encryption) algorithm identifier.
  * @property cryptoAlgorithm The cryptographic algorithm used for the signature.
@@ -449,6 +454,7 @@ internal object SignatureAlgorithmSerializer : KSerializer<SignatureAlgorithm> {
 @JsExportCompat
 @Serializable(with = SignatureAlgorithmSerializer::class)
 sealed class SignatureAlgorithm(
+    val serialName: String,
     private val coseAlgorithm: CoseAlgorithm? = null, // we expose this as cose
     private val joseAlgorithm: JwaAlgorithm? = null, // we expose this as jose
     val cryptoAlgorithm: CryptoAlg,
@@ -464,13 +470,13 @@ sealed class SignatureAlgorithm(
      * This class is used for cryptographic operations involving the EdDSA signature scheme, enabling interoperability
      * between different cryptographic frameworks and standards that support EdDSA.
      */
-    object ED25519 : SignatureAlgorithm(CoseAlgorithm.EdDSA, JwaAlgorithm.EdDSA, cryptoAlgorithm = CryptoAlg.ED25519, curve = Curve.Ed25519)
+    object ED25519 : SignatureAlgorithm("ED25519", CoseAlgorithm.EdDSA, JwaAlgorithm.EdDSA, cryptoAlgorithm = CryptoAlg.ED25519, curve = Curve.Ed25519)
 
     /**
      * EdDSA over Curve448-Goldilocks (Ed448) per RFC 8032 §5.2. JWA `crv = "Ed448"` (RFC 8037 update),
      * COSE `alg = -8 (EdDSA)` with `crv = 7 (Ed448)`. Signatures are 114 bytes.
      */
-    object ED448 : SignatureAlgorithm(CoseAlgorithm.EdDSA, JwaAlgorithm.EdDSA, cryptoAlgorithm = CryptoAlg.ED448, curve = Curve.Ed448)
+    object ED448 : SignatureAlgorithm("ED448", CoseAlgorithm.EdDSA, JwaAlgorithm.EdDSA, cryptoAlgorithm = CryptoAlg.ED448, curve = Curve.Ed448)
 
     /**
      * Represents the ECDSA algorithm with SHA-256 hashing.
@@ -479,6 +485,7 @@ sealed class SignatureAlgorithm(
      * COSE (CBOR Object Signing and Encryption) algorithm identifier -7 and the corresponding JWA (JSON Web Algorithm) identifier ES256.
      */
     object ECDSA_SHA256 : SignatureAlgorithm(
+        "ECDSA_SHA256",
         CoseAlgorithm.ES256,
         JwaAlgorithm.ES256,
         cryptoAlgorithm = CryptoAlg.ECDSA,
@@ -495,6 +502,7 @@ sealed class SignatureAlgorithm(
      * JWA Algorithm: ES384
      */
     object ECDSA_SHA384 : SignatureAlgorithm(
+        "ECDSA_SHA384",
         CoseAlgorithm.ES384,
         JwaAlgorithm.ES384,
         cryptoAlgorithm = CryptoAlg.ECDSA,
@@ -511,6 +519,7 @@ sealed class SignatureAlgorithm(
      * @see JwaAlgorithm.ES512
      */
     object ECDSA_SHA512 : SignatureAlgorithm(
+        "ECDSA_SHA512",
         CoseAlgorithm.ES512,
         JwaAlgorithm.ES512,
         cryptoAlgorithm = CryptoAlg.ECDSA,
@@ -526,7 +535,7 @@ sealed class SignatureAlgorithm(
      * signatures in environments where both COSE (CBOR Object Signing and Encryption) and JWA
      * (JSON Web Algorithms) standards are supported.
      */
-    object ES256K : SignatureAlgorithm(CoseAlgorithm.ES256K, JwaAlgorithm.ES256K, cryptoAlgorithm = CryptoAlg.ECDSA, curve = Curve.Secp256k1)
+    object ES256K : SignatureAlgorithm("ES256K", CoseAlgorithm.ES256K, JwaAlgorithm.ES256K, cryptoAlgorithm = CryptoAlg.ECDSA, curve = Curve.Secp256k1)
 
     /**
      * Placeholder for ECDH key agreement algorithm.
@@ -535,6 +544,7 @@ sealed class SignatureAlgorithm(
      * ECDH key agreement requires proper algorithm support in a future version.
      */
     object ECKA_DH_SHA256 : SignatureAlgorithm(
+        "ECKA_DH_SHA256",
         CoseAlgorithm.HMAC256_256, // Placeholder - proper ECDH COSE algorithm needed
         JwaAlgorithm.ECDH_ES, // Placeholder - this is key agreement, not signature
         cryptoAlgorithm = CryptoAlg.ECDSA,
@@ -549,13 +559,13 @@ sealed class SignatureAlgorithm(
      * to the JWA algorithm `JwaAlgorithm.HS256`. This class can be used to handle cryptographic
      * operations that require HMAC with SHA-256.
      */
-    object HMAC_SHA256 : SignatureAlgorithm(CoseAlgorithm.HMAC256_256, JwaAlgorithm.HS256, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA256)
+    object HMAC_SHA256 : SignatureAlgorithm("HMAC_SHA256", CoseAlgorithm.HMAC256_256, JwaAlgorithm.HS256, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA256)
 
     /**
      * HS384 object represents the algorithm mapping configuration for the HMAC with SHA-384 signature algorithm.
      * It extends the AlgorithmMapping class and links the COSE and JWA algorithm identifiers for HS384.
      */
-    object HMAC_SHA384 : SignatureAlgorithm(CoseAlgorithm.HMAC384_384, JwaAlgorithm.HS384, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA384)
+    object HMAC_SHA384 : SignatureAlgorithm("HMAC_SHA384", CoseAlgorithm.HMAC384_384, JwaAlgorithm.HS384, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA384)
 
     /**
      * An object that provides a mapping between COSE and JOSE algorithms for the HS512 (HMAC with SHA-512) algorithm.
@@ -563,7 +573,7 @@ sealed class SignatureAlgorithm(
      * This object is used to map the COSE algorithm identifier `CoseAlgorithm.HS512` to the
      * corresponding JOSE algorithm identifier `JwaAlgorithm.HS512`.
      */
-    object HMAC_SHA512 : SignatureAlgorithm(CoseAlgorithm.HMAC512_512, JwaAlgorithm.HS512, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA512)
+    object HMAC_SHA512 : SignatureAlgorithm("HMAC_SHA512", CoseAlgorithm.HMAC512_512, JwaAlgorithm.HS512, cryptoAlgorithm = CryptoAlg.HMAC, curve = null, digestAlgorithm = DigestAlg.SHA512)
 
     /**
      * Object PS256 represents an algorithm mapping for the PS256 algorithm.
@@ -579,6 +589,7 @@ sealed class SignatureAlgorithm(
      * Identifier for the JWA algorithm.
      */
     object RSA_SSA_PSS_SHA256_MGF1 : SignatureAlgorithm(
+        "RSA_SSA_PSS_SHA256_MGF1",
         CoseAlgorithm.PS256,
         JwaAlgorithm.PS256,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -598,6 +609,7 @@ sealed class SignatureAlgorithm(
      * recognized by JOSE (RFC 7518).
      */
     object RSA_SSA_PSS_SHA384_MGF1 : SignatureAlgorithm(
+        "RSA_SSA_PSS_SHA384_MGF1",
         CoseAlgorithm.PS384,
         JwaAlgorithm.PS384,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -613,6 +625,7 @@ sealed class SignatureAlgorithm(
      * Primarily used in contexts requiring RSASSA-PSS signature with SHA-512 as specified by COSE and JOSE standards.
      */
     object RSA_SSA_PSS_SHA512_MGF1 : SignatureAlgorithm(
+        "RSA_SSA_PSS_SHA512_MGF1",
         CoseAlgorithm.PS512,
         JwaAlgorithm.PS512,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -621,11 +634,12 @@ sealed class SignatureAlgorithm(
         maskGenFunction = MaskGenFunction.MGF1,
     )
 
-    object RSA_RAW : SignatureAlgorithm(cryptoAlgorithm = CryptoAlg.RSA, curve = null)
+    object RSA_RAW : SignatureAlgorithm("RSA_RAW", cryptoAlgorithm = CryptoAlg.RSA, curve = null)
 
-    object RSA_SSA_PSS_RAW_MGF1 : SignatureAlgorithm(cryptoAlgorithm = CryptoAlg.RSA, curve = null, maskGenFunction = MaskGenFunction.MGF1)
+    object RSA_SSA_PSS_RAW_MGF1 : SignatureAlgorithm("RSA_SSA_PSS_RAW_MGF1", cryptoAlgorithm = CryptoAlg.RSA, curve = null, maskGenFunction = MaskGenFunction.MGF1)
 
     object RSA_SHA256 : SignatureAlgorithm(
+        "RSA_SHA256",
         coseAlgorithm = CoseAlgorithm.RS256,
         joseAlgorithm = JwaAlgorithm.RS256,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -634,6 +648,7 @@ sealed class SignatureAlgorithm(
     )
 
     object RSA_SHA384 : SignatureAlgorithm(
+        "RSA_SHA384",
         coseAlgorithm = CoseAlgorithm.RS384,
         joseAlgorithm = JwaAlgorithm.RS384,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -642,6 +657,7 @@ sealed class SignatureAlgorithm(
     )
 
     object RSA_SHA512 : SignatureAlgorithm(
+        "RSA_SHA512",
         coseAlgorithm = CoseAlgorithm.RS512,
         joseAlgorithm = JwaAlgorithm.RS512,
         cryptoAlgorithm = CryptoAlg.RSA,
@@ -1182,7 +1198,13 @@ sealed class SignatureAlgorithm(
 
         @JsStatic
         @JvmStatic
-        fun fromValue(value: String): SignatureAlgorithm? = asList.find { it::class.simpleName == value }
+        fun fromValue(value: String): SignatureAlgorithm? = mappedAlgorithmsByName[value]
+
+        private val mappedAlgorithmsByName by lazy { asList.associateBy { it.serialName } }
+
+        private val serializedAlgorithmsByName by lazy { serialized.associateBy { it.serialName } }
+
+        internal fun fromSerializedName(value: String): SignatureAlgorithm? = serializedAlgorithmsByName[value]
 
         /**
          * Every defined algorithm, for the wire format: [asList] plus the raw RSA and key-agreement

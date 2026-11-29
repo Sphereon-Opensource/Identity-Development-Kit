@@ -911,7 +911,7 @@ class MdocReaderEngagementManagerImpl(
                         is com.sphereon.mdoc.transfer.MdocRetrievalEvent.SessionDataReceived -> listener.onSessionDataReceived(event)
                         is com.sphereon.mdoc.transfer.MdocRetrievalEvent.SessionTerminationReceived -> listener.onSessionTerminationReceived(event)
                         is com.sphereon.mdoc.transfer.MdocRetrievalEvent.Error -> listener.onError(event)
-                        else -> log.warn("Unhandled event type for reader: ${event::class.simpleName}")
+                        else -> log.warn("Unhandled reader event for engagement ${event.engagementId}")
                     }
                 } catch (expected: Exception) {
                     log.error("Error in retrieval event listener", exception = expected)

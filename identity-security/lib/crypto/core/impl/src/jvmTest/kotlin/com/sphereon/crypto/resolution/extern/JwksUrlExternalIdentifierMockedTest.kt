@@ -793,6 +793,31 @@ class JwksUrlExternalIdentifierMockedTest {
         }
 
     @Test
+    fun testWarmDocumentCacheLeavesKeySelectionAndRotationIntact() = runTest {
+        val execution = mockk<SessionExecution>(relaxed = true)
+        every { execution.sessionContext } returns mockSessionContext
+        val retired = ecKey1.replace("key-1", "retired")
+        var fetchCount = 0
+        val factory = mockk<HttpClientFactory>()
+        every { factory.createClient(any<HttpClientOptions>()) } answers {
+            fetchCount++
+            val keys = if (fetchCount == 1) "$ecKey1,$retired" else "$ecKey1,$ecKey2"
+            HttpClient(MockEngine {
+                respond("""{"keys":[$keys]}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+            })
+        }
+
+        val service = JwksUrlExternalIdentifierResolutionServiceImpl(execution, factory, statefulCacheManager())
+        val url = "https://example.com/.well-known/jwks.json"
+        assertTrue(service.warmDocumentCache(url))
+        assertEquals(1, fetchCount)
+        assertEquals("key-1", service.resolve(ExternalIdentifierJwksUrlOpts(identifier = url, lookup = kidLookup("key-1"))).value.selectedKid)
+        assertEquals(1, fetchCount)
+        assertEquals("key-2", service.resolve(ExternalIdentifierJwksUrlOpts(identifier = url, lookup = kidLookup("key-2"))).value.selectedKid)
+        assertEquals(2, fetchCount)
+    }
+
+    @Test
     fun testResolveKidMissRefetches() =
         runTest {
             val mockExecution = mockk<SessionExecution>(relaxed = true)

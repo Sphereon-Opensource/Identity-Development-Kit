@@ -49,6 +49,9 @@ interface JwkExternalIdentifierResolutionService : ExternalIdentifierService {
  * Interface for JWKS URL external identifier resolution service
  */
 interface JwksUrlExternalIdentifierResolutionService : ExternalIdentifierService {
+    /** Loads usable public keys for a fixed trusted JWKS URI and prepares its supported verifier. */
+    suspend fun warmDocumentCache(uri: String): Boolean = false
+
     override suspend fun resolve(opts: ExternalIdentifierOptsOrResult): IdkResult<ExternalIdentifierResult.JwksUrl, IdkErrorType>
 
     @ContributesTo(SessionScope::class)

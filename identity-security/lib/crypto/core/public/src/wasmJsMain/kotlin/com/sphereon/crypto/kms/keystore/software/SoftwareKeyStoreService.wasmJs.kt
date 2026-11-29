@@ -762,7 +762,7 @@ actual class SoftwareKeyStoreService actual constructor(
                 type = "key",
                 jwk = json.encodeToString(Jwk.serializer(), jwk),
                 certChain = certificates.toList(),
-                keyType = keyInfo.keyType?.let { it::class.simpleName },
+                keyType = keyInfo.keyType?.serialName,
                 signatureAlgorithm = keyInfo.signatureAlgorithm?.jose?.value,
             )
 

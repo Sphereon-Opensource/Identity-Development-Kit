@@ -24,9 +24,32 @@ class SignatureAlgorithmSerializationTest {
     private val serializer = SetSerializer(SignatureAlgorithm.serializer())
 
     @Test
+    fun storedKeyTypeNamesRemainCompatible() {
+        val names = listOf("OKP", "EC", "RSA", "Symmetric")
+        assertEquals(names, KeyTypeMapping.asList.map { it.serialName })
+        for ((keyType, name) in KeyTypeMapping.asList.zip(names)) {
+            assertEquals(keyType, KeyTypeMapping.fromValue(name.lowercase()))
+            assertEquals("\"$name\"", Json.encodeToString(KeyTypeMapping.serializer(), keyType))
+            assertEquals(keyType, Json.decodeFromString(KeyTypeMapping.serializer(), "\"$name\""))
+        }
+        assertEquals(null, KeyTypeMapping.fromValue(null))
+        assertEquals(null, KeyTypeMapping.fromValue("oct"))
+    }
+
+    @Test
     fun everyDefinedAlgorithmRoundTrips() {
+        assertEquals(
+            listOf(
+                "ED25519", "ED448", "ES256K", "ECDSA_SHA256", "ECDSA_SHA384", "ECDSA_SHA512",
+                "HMAC_SHA256", "HMAC_SHA384", "HMAC_SHA512", "RSA_SHA256", "RSA_SHA384", "RSA_SHA512",
+                "RSA_SSA_PSS_SHA256_MGF1", "RSA_SSA_PSS_SHA384_MGF1", "RSA_SSA_PSS_SHA512_MGF1",
+                "RSA_RAW", "RSA_SSA_PSS_RAW_MGF1", "ECKA_DH_SHA256",
+            ),
+            SignatureAlgorithm.serialized.map { it.serialName },
+        )
         for (algorithm in SignatureAlgorithm.serialized) {
             val encoded = Json.encodeToString(SignatureAlgorithm.serializer(), algorithm)
+            assertEquals("\"${algorithm.serialName}\"", encoded)
             assertEquals(algorithm, Json.decodeFromString(SignatureAlgorithm.serializer(), encoded), encoded)
         }
     }

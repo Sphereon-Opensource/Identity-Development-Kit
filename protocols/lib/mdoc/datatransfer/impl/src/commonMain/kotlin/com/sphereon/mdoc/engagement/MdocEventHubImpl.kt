@@ -397,7 +397,7 @@ class MdocEventHubImpl(
                             is MdocRetrievalEvent.SessionTerminationReceived -> listener.onSessionTerminationReceived(actual)
                             is MdocRetrievalEvent.Error -> listener.onError(actual)
                             is MdocRetrievalEvent.Terminated -> listener.onTerminated(actual)
-                            else -> log.warn("Received unsupported event type: ${actual::class.simpleName}")
+                            else -> log.warn("Received unsupported retrieval event")
                         }
                     }
                 }

@@ -26,15 +26,20 @@ import com.sphereon.core.api.cache.CacheManager
 import com.sphereon.core.api.cache.CacheRequirements
 import com.sphereon.core.api.cache.CacheSerializers
 import com.sphereon.core.api.cache.ScopedCache
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
 import com.sphereon.crypto.core.ResolvedKeyInfo
 import com.sphereon.crypto.core.ResolvedKeyInfoType
 import com.sphereon.crypto.core.jose.JoseKeyOperations
+import com.sphereon.crypto.core.jose.JwaAlgorithm
+import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwkSet
 import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.jose.jws.command.jwsAlgorithmCompatibilityFailure
+import com.sphereon.crypto.jose.jws.command.verifyResolvedPublicJwkSignature
 import com.sphereon.crypto.resolution.IdentifierMethodDefaults
 import com.sphereon.di.session.SessionContext
 import com.sphereon.di.session.SessionScope
@@ -53,6 +58,7 @@ import io.ktor.client.plugins.HttpRequestRetry
 import io.ktor.client.request.get
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
+import kotlinx.coroutines.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -106,6 +112,34 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
         }
     }
 
+    private class AdmittedJwks(
+        val document: JwkSet,
+        val keys: Array<ResolvedKeyInfoType<JwkType>>,
+    )
+    override suspend fun warmDocumentCache(uri: String): Boolean {
+        if (jwksCache == null || !isAllowedJwksUrl(uri)) return false
+        val document = resolveJwkSetCached(uri.trim(), requestedKid = null).getOrElse { return false }
+        val algorithm = JwaAlgorithm.ES256.value
+        val p256 = document.keys.firstOrNull {
+            it.key?.crv == JwaCurve.P_256 && it.jwsAlgorithmCompatibilityFailure(algorithm) == null
+        }
+        if (p256 != null) {
+            // Exercise the real provider once at boot using public material only. The
+            // fixed probe has no token and its result cannot grant access or change trust.
+            val probe = ByteArray(64).apply {
+                this[31] = 1
+                this[63] = 1
+            }
+            try {
+                verifyResolvedPublicJwkSignature(p256, algorithm, byteArrayOf(1), probe)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                log.debug("JWKS_VERIFIER_PRELOAD unavailable=true algorithm=ES256")
+            }
+        }
+        return document.keys.isNotEmpty()
+    }
     override suspend fun doExecute(
         args: ExternalIdentifierOptsOrResult,
         applyDuring: (ExternalIdentifierOptsOrResult) -> ExternalIdentifierOptsOrResult,
@@ -119,23 +153,13 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
         }
 
         val requestedKid = opts.lookup.kid
-        val jwkSet = resolveJwkSetCached(url, requestedKid).getOrElse {
+        val admitted = resolveJwkSetCached(url, requestedKid).getOrElse {
             val code = it.code.takeIf { value -> value.matches(Regex("[A-Za-z0-9_.:-]{1,160}")) } ?: "unavailable"
             log.warn("JWKS_RESOLUTION_REFUSED stage=document-resolution code=$code")
             return it.asErrorResult()
         }
 
-        @Suppress("UNCHECKED_CAST")
-        val resolvedKeys =
-            jwkSet.keys
-                .mapNotNull {
-                    try {
-                        ResolvedKeyInfo.fromKey(it) as ResolvedKeyInfoType<JwkType>
-                    } catch (expected: Exception) {
-                        log.debug("JWKS key skipped stage=key-admission exception_type=${expected::class.simpleName}")
-                        null
-                    }
-                }.toTypedArray()
+        val resolvedKeys = admitted.keys
         if (resolvedKeys.isEmpty()) {
             return IdkError.NOT_FOUND_ERROR(message = "JWKS from $url contains no keys").asErrorResult()
         }
@@ -173,7 +197,7 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
                     // The default purpose verifies a signature, so keys published for
                     // encryption only (RFC 7517 `use: enc`) are not candidates; providers such
                     // as Keycloak publish one signing and one encryption key side by side.
-                    val encryptionOnlyKids = jwkSet.keys.filter { it.use == JwkUse.enc.value }.mapNotNull { it.kid }.toSet()
+                    val encryptionOnlyKids = admitted.document.keys.filter { it.use == JwkUse.enc.value }.mapNotNull { it.kid }.toSet()
                     purposeKeys.singleOrNull {
                         opts.purpose == JwksKeySelectionPurpose.ENCRYPTION ||
                             it.kid == null || it.kid !in encryptionOnlyKids
@@ -195,10 +219,8 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
             ).asOkResult()
     }
 
-    private fun logDocumentFailure(stage: String, exception: Exception) {
-        val type = exception::class.simpleName
-            ?.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,160}")) } ?: "Exception"
-        log.warn("JWKS_RESOLUTION_REFUSED stage=$stage exception_type=$type")
+    private fun logDocumentFailure(stage: String) {
+        log.warn("JWKS_RESOLUTION_REFUSED stage=$stage")
     }
 
     /**
@@ -215,7 +237,7 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
             try {
                 httpClient.get(url)
             } catch (expected: Exception) {
-                logDocumentFailure("transport", expected)
+                logDocumentFailure("transport")
                 return IdkError
                     .UNKNOWN_ERROR(
                         message = "JWKS endpoint $url unavailable after ${MAX_FETCH_RETRIES + 1} attempts (transport error: ${expected.message})",
@@ -237,7 +259,7 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
         return try {
             response.body<String>().asOkResult()
         } catch (expected: Exception) {
-            logDocumentFailure("body-read", expected)
+            logDocumentFailure("body-read")
             IdkError
                 .UNKNOWN_ERROR(
                     message = "JWKS endpoint $url returned an unreadable response body: ${expected.message}",
@@ -256,29 +278,33 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
     private suspend fun resolveJwkSetCached(
         url: String,
         requestedKid: String?,
-    ): IdkResult<JwkSet, IdkErrorType> {
+    ): IdkResult<AdmittedJwks, IdkErrorType> {
         // A holder call and a server call never share a cached key set: the entry is keyed by the egress mode.
         val cacheKey = if (isCounterpartyEgress()) "holder|$url" else url
-        jwksCache?.getApp(cacheKey)?.let { cached ->
-            if (jwkSetContainsUsableKey(cached, requestedKid)) {
-                return cached.asOkResult()
+        commandStage("jwks.cache.read") { jwksCache?.getApp(cacheKey) }?.let { cached ->
+            val admitted = commandStage("jwks.cache.key-admission") { admitJwks(cached) }
+            if (admitted.keys.isNotEmpty() && (requestedKid.isNullOrBlank() || admitted.keys.any { it.kid == requestedKid })) {
+                return admitted.asOkResult()
             }
         }
 
         val httpClient =
             try {
-                httpClientFactory.createClient(jwksHttpClientOptions().counterpartyEgressWhenHolder())
+                commandStage("jwks.http-client.create") {
+                    httpClientFactory.createClient(jwksHttpClientOptions().counterpartyEgressWhenHolder())
+                }
             } catch (expected: Exception) {
-                logDocumentFailure("client-create", expected)
+                logDocumentFailure("client-create")
                 return IdkError.UNKNOWN_ERROR(message = "Failed to create HTTP client: ${expected.message}", exception = expected).asErrorResult()
             }
 
         val jwksJson =
             try {
-                fetchJwksJson(httpClient, url).getOrElse { return it.asErrorResult() }
+                commandStage("jwks.http-fetch") { fetchJwksJson(httpClient, url) }
+                    .getOrElse { return it.asErrorResult() }
             } finally {
                 try {
-                    httpClient.close()
+                    commandStage("jwks.http-client.close") { httpClient.close() }
                 } catch (expected: Exception) {
                     log.debug("HTTP client close failed: ${expected.message}")
                 }
@@ -286,37 +312,37 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
 
         val jwkSet =
             try {
-                JwkSet.fromJsonString(jwksJson)
+                commandStage("jwks.document.parse") { JwkSet.fromJsonString(jwksJson) }
             } catch (expected: Exception) {
-                logDocumentFailure("invalid-json", expected)
+                logDocumentFailure("invalid-json")
                 return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Invalid JWKS JSON from $url: ${expected.message}", throwable = expected).asErrorResult()
             }
 
         // Cache only a freshly-fetched JWKS that yields at least one usable key. Never cache a
         // failure or an empty/unusable result — that would reintroduce the durable-failure-cache
         // anti-pattern (a transient outage pinning a 401 until restart).
-        if (jwkSetContainsUsableKey(jwkSet, requestedKid = null)) {
-            jwksCache?.putApp(cacheKey, jwkSet, JWKS_CACHE_TTL)
+        val admitted = commandStage("jwks.document.key-admission") { admitJwks(jwkSet) }
+        if (admitted.keys.isNotEmpty()) {
+            commandStage("jwks.cache.write") { jwksCache?.putApp(cacheKey, jwkSet, JWKS_CACHE_TTL) }
         }
-        return jwkSet.asOkResult()
+        return admitted.asOkResult()
     }
 
-    /**
-     * True when [jwkSet] yields at least one supported key and — when [requestedKid] is given —
-     * a key carrying that `kid`. A requested `kid` absent from a cached set means it is stale
-     * (rotation) and must be re-resolved, never rejected from the cache.
-     */
-    private fun jwkSetContainsUsableKey(
-        jwkSet: JwkSet,
-        requestedKid: String?,
-    ): Boolean {
-        val resolved =
-            jwkSet.keys.mapNotNull {
-                runCatching { ResolvedKeyInfo.fromKey(it) }.getOrNull()
+    /** Build the certificate and key representation once for both admission and selection. */
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun admitJwks(jwkSet: JwkSet): AdmittedJwks = AdmittedJwks(
+        jwkSet,
+        jwkSet.keys.mapNotNull {
+            try {
+                ResolvedKeyInfo.fromKey(it) as ResolvedKeyInfoType<JwkType>
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (expected: Exception) {
+                log.debug("JWKS key skipped stage=key-admission exception_type=${expected::class.simpleName}")
+                null
             }
-        if (resolved.isEmpty()) return false
-        return requestedKid.isNullOrBlank() || resolved.any { it.kid == requestedKid }
-    }
+        }.toTypedArray(),
+    )
 
     private fun jwksHttpClientOptions(): HttpClientOptions =
         HttpClientOptions.createDefault().copy(

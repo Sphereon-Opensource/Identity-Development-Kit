@@ -112,8 +112,8 @@ class SqliteKeyReferenceStoreImpl(
                 kid = record.kid,
                 origin = record.origin.name.lowercase(),
                 controlMode = record.controlMode.toStorageValue(),
-                keyType = record.keyType?.let { it::class.simpleName },
-                signatureAlgorithm = record.signatureAlgorithm?.let { it::class.simpleName },
+                keyType = record.keyType?.serialName,
+                signatureAlgorithm = record.signatureAlgorithm?.serialName,
                 keyVisibility = record.keyVisibility?.name,
                 keyEncoding = record.keyEncoding?.name,
                 publicKeyJwk = record.publicKeyJwk,
@@ -275,7 +275,7 @@ class SqliteKeyReferenceStoreImpl(
                                 alias = filter.alias,
                                 kid = filter.kid,
                                 origin = filter.origin?.name?.lowercase(),
-                                keyType = filter.keyType?.let { it::class.simpleName },
+                                keyType = filter.keyType?.serialName,
                             ).executeAsList()
                     } else {
                         queries.findAll(tenantId = tenantId).executeAsList()
@@ -370,8 +370,8 @@ class SqliteKeyReferenceStoreImpl(
             providerId = record.providerId,
             origin = record.origin.name.lowercase(),
             controlMode = record.controlMode.toStorageValue(),
-            keyType = record.keyType?.let { it::class.simpleName },
-            signatureAlgorithm = record.signatureAlgorithm?.let { it::class.simpleName },
+            keyType = record.keyType?.serialName,
+            signatureAlgorithm = record.signatureAlgorithm?.serialName,
             keyVisibility = record.keyVisibility?.name,
             keyEncoding = record.keyEncoding?.name,
             publicKeyJwk = record.publicKeyJwk,
