@@ -129,6 +129,10 @@ internal fun PropertySource<*>.unwrappedPropertySource(): PropertySource<*> =
         this
     }
 
+// A scope wrapper exposes a zero revision for an unversioned delegate.
+internal fun PropertySource<*>.revisionedPropertySource(): RefreshablePropertySource? =
+    unwrappedPropertySource() as? RefreshablePropertySource
+
 internal fun PropertySource<*>.isDirectEnvironmentPropertySource(): Boolean {
     val unwrapped = unwrappedPropertySource()
     return unwrapped is EnvPropertySource ||

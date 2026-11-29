@@ -433,6 +433,52 @@ class DefaultPropertySourcesSortingTest {
 
 class DefaultPropertySourcesCopyTest {
     @Test
+    fun copiesReuseValidationUntilTheSourceRevisionChanges() {
+        val source = RefreshingSource()
+        val parent = DefaultPropertySources(mutableListOf(source))
+        val child = DefaultPropertySources()
+
+        val first = child.copy(parent.copy())
+        first.remove(source)
+        assertTrue(parent.contains(source.getName()))
+        assertTrue(child.copy(parent.copy()).contains(source.getName()))
+        assertEquals(1, source.enumerations)
+
+        source.pendingValue = "replacement"
+        assertEquals("replacement", child.copy(parent.copy()).get(source.getName())?.getPropertyAsString("setting"))
+        assertEquals(2, source.enumerations)
+
+        source.pendingValue = "\${env:CONFIG_TEST_VARIABLE}"
+        assertFailsWith<IllegalArgumentException> { child.copy(parent.copy()) }
+        assertFailsWith<IllegalArgumentException> { child.copy(parent.copy()) }
+        assertEquals(4, source.enumerations)
+    }
+
+    private class RefreshingSource :
+        MutableMapPropertySource("tenant-refreshing"),
+        ScopedPropertySource<MutableMap<String, Any>>,
+        RefreshablePropertySource {
+        override val configLevel = ConfigLevel.TENANT
+        override var contentRevision = 0L
+            private set
+        var pendingValue: String? = null
+        var enumerations = 0
+            private set
+
+        override fun refreshIfNeeded() {
+            val value = pendingValue ?: return
+            addProperty("setting", value)
+            contentRevision++
+            pendingValue = null
+        }
+
+        override fun getAllPropertyNames(): Set<String> {
+            enumerations++
+            return super.getAllPropertyNames()
+        }
+    }
+
+    @Test
     fun copyCreatesNewInstance() {
         val sources = DefaultPropertySources()
         val source = MutableMapPropertySource("test")

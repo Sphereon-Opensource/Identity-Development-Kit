@@ -621,117 +621,115 @@ class TenantPropertySourcesImpl :
         sorting = SortOrder.ASC,
     )
 
-@Inject
-open class DefaultPropertySources(
-    sources: MutableList<PropertySource<*>> = mutableListOf(),
-    val sorting: SortOrder = SortOrder.ASC,
+open class DefaultPropertySources private constructor(
+    private var sources: List<SourceEntry>,
+    val sorting: SortOrder,
+    private var _revision: Long,
 ) : kotlinx.atomicfu.locks.SynchronizedObject(),
     PropertySources {
-    private var sources = mutableListOf(*sources.toTypedArray())
-    private var _revision: Long = 0L
-    private var dirty: Boolean = true
+    @Inject
+    constructor(
+        sources: MutableList<PropertySource<*>> = mutableListOf(),
+        sorting: SortOrder = SortOrder.ASC,
+    ) : this(sources.map(::SourceEntry), sorting, 1L)
+
+    constructor() : this(mutableListOf(), SortOrder.ASC)
 
     override val revision: Long
         get() = kotlinx.atomicfu.locks.synchronized(this) { _revision }
 
     init {
-        sources.forEach(::validatePropertySourceEnvironmentReferencesForWrite)
-        sort()
-        _revision = 1L
+        sources.forEach(SourceEntry::validate)
+        sources = sort(sources)
     }
 
     override fun add(source: PropertySource<*>) =
         apply {
-            validatePropertySourceEnvironmentReferencesForWrite(source)
+            val entry = SourceEntry(source)
+            entry.validate()
             kotlinx.atomicfu.locks.synchronized(this@DefaultPropertySources) {
-                sources.add(source)
-                dirty = true
-                sort()
-                incrementRevision()
+                sources = sort(sources + entry)
+                _revision++
             }
         }
 
     override fun remove(source: PropertySource<*>): PropertySources =
         apply {
             kotlinx.atomicfu.locks.synchronized(this@DefaultPropertySources) {
-                if (sources.remove(source)) {
-                    dirty = true
-                    sort()
-                    incrementRevision()
-                }
+                removeFirst { source == it }
             }
         }
 
     override fun copy(additionalSources: PropertySources?): PropertySources {
         val ownSnapshot = snapshotForCopy()
-        // Snapshot collections independently. Neither another collection's monitor nor a scoped
-        // source's lazy validation/loading may be entered while this collection is locked.
+        // Validation may load a scoped source. Never hold a collection lock while
+        // validating or while acquiring another collection's snapshot.
         val additionalSnapshot =
             when {
                 additionalSources == null -> null
                 additionalSources === this -> ownSnapshot
                 additionalSources is DefaultPropertySources -> additionalSources.snapshotForCopy()
-                else -> additionalSources.toList() to additionalSources.revision
+                else -> additionalSources.map(::SourceEntry) to additionalSources.revision
             }
         return DefaultPropertySources(
-            sources = (ownSnapshot.first + additionalSnapshot?.first.orEmpty()).toMutableList(),
+            sources = additionalSnapshot?.let { ownSnapshot.first + it.first } ?: ownSnapshot.first,
             sorting = sorting,
-        ).also { copiedSources ->
-            copiedSources._revision =
-                additionalSnapshot?.let { (ownSnapshot.second * 31L) + it.second }
-                    ?: ownSnapshot.second
-        }
+            _revision = additionalSnapshot?.let { (ownSnapshot.second * 31L) + it.second } ?: ownSnapshot.second,
+        )
     }
 
-    private fun snapshotForCopy(): Pair<List<PropertySource<*>>, Long> =
-        kotlinx.atomicfu.locks.synchronized(this) { sources.toList() to _revision }
+    private fun snapshotForCopy(): Pair<List<SourceEntry>, Long> =
+        kotlinx.atomicfu.locks.synchronized(this) { sources to _revision }
 
     fun removeByName(name: String): Boolean =
         kotlinx.atomicfu.locks.synchronized(this) {
-            val removed = get(name)?.let { sources.remove(it) } ?: false
-            if (removed) {
-                dirty = true
-                sort()
-                incrementRevision()
-            }
-            removed
+            removeFirst { it.getName() == name }
         }
 
-    override fun contains(name: String): Boolean =
-        kotlinx.atomicfu.locks.synchronized(this) {
-            sources.any { it.getName() == name }
-        }
+    private inline fun removeFirst(predicate: (PropertySource<*>) -> Boolean): Boolean {
+        val index = sources.indexOfFirst { predicate(it.source) }
+        if (index < 0) return false
+        sources = sort(sources.toMutableList().apply { removeAt(index) })
+        _revision++
+        return true
+    }
+
+    override fun contains(name: String): Boolean = get(name) != null
 
     override fun get(name: String): PropertySource<*>? =
         kotlinx.atomicfu.locks.synchronized(this) {
-            sources.firstOrNull { it.getName() == name }
+            sources.firstOrNull { it.source.getName() == name }?.source
         }
 
     override fun iterator(): MutableIterator<PropertySource<*>> =
-        kotlinx.atomicfu.locks.synchronized(this) {
-            sort()
-            sources.toMutableList().iterator()
-        }
+        snapshotForCopy().first.mapTo(mutableListOf()) { it.source }.iterator()
 
-    private fun sort() {
-        if (!dirty) {
-            return
-        }
+    private fun sort(entries: List<SourceEntry>): List<SourceEntry> =
         when (sorting) {
-            SortOrder.ASC -> {
-                this.sources = sources.sortedWith(naturalOrder()).toMutableList()
-            }
-
-            SortOrder.DESC -> {
-                this.sources = sources.sortedWith(reverseOrder()).toMutableList()
-            }
-
-            else -> { /* NONE: keep insertion order, no copy needed */ }
+            SortOrder.ASC -> entries.sortedWith { a, b -> a.source.compareTo(b.source) }
+            SortOrder.DESC -> entries.sortedWith { a, b -> b.source.compareTo(a.source) }
+            else -> entries
         }
-        dirty = false
-    }
 
-    private fun incrementRevision() {
-        _revision++
+    private class SourceEntry(val source: PropertySource<*>) {
+        private val revisioned = source.revisionedPropertySource()
+        private val validatedRevision = kotlinx.atomicfu.atomic<Long?>(null)
+
+        fun validate() {
+            if (source !is ScopedPropertySource<*> || source.configLevel == ConfigLevel.APP || !source.isPlatformSupported) return
+            if (revisioned == null) {
+                validatePropertySourceEnvironmentReferencesForWrite(source)
+                return
+            }
+
+            revisioned.refreshIfNeeded()
+            val revision = revisioned.contentRevision
+            if (validatedRevision.value == revision) return
+
+            validatePropertySourceEnvironmentReferencesForWrite(source)
+            if (revisioned.contentRevision == revision) {
+                validatedRevision.value = revision
+            }
+        }
     }
 }

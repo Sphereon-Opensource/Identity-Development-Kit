@@ -16,6 +16,8 @@
 
 package com.sphereon.core.defaults.log
 
+import com.sphereon.core.api.conf.ConfigLevel
+import com.sphereon.core.api.conf.ProtectedMutableMapPropertySource
 import com.sphereon.core.api.context.IdkScope
 import com.sphereon.core.api.context.asCoreApiContextGraph
 import com.sphereon.core.api.log.LogLevel
@@ -25,11 +27,13 @@ import com.sphereon.core.api.testutil.appLogger
 import com.sphereon.core.api.testutil.createCoreApiTestAppGraph
 import com.sphereon.core.defaults.context.DefaultPrincipalInputString
 import com.sphereon.core.defaults.context.DefaultTenantInputString
+import com.sphereon.di.context.PrincipalType
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class LoggingTest {
@@ -203,6 +207,41 @@ class LoggingTest {
                 sessionLogger.info("Info message")
                 sessionLogger.warn("Warn message")
                 sessionLogger.error("Error message")
+            } finally {
+                appGraph.destroy()
+            }
+        }
+
+    @Test
+    fun freshSessionsReuseTheGlobalPolicyUntilPrincipalConfigChanges() =
+        runTest {
+            val appGraph = createAppGraph()
+            try {
+                val context =
+                    appGraph.userContextManager.createOrGetFromInputs(
+                        DefaultTenantInputString("logging-tenant"),
+                        DefaultPrincipalInputString("logging-user"),
+                    )
+                val config = context.asCoreApiContextGraph().conf.principal
+                val policySource = ProtectedMutableMapPropertySource("logging-test-policy", ConfigLevel.PRINCIPAL)
+                policySource.addProperty("logging.policy.by.scope.session", "ERROR")
+                config.addPropertySource(policySource)
+
+                val first =
+                    context.sessionContextManager.createOrGetFromId("policy-1", principalType = PrincipalType.USER)
+                        .asCoreApiServiceGraph().logManager.getGlobalPolicy()
+                val second =
+                    context.sessionContextManager.createOrGetFromId("policy-2", principalType = PrincipalType.USER)
+                        .asCoreApiServiceGraph().logManager.getGlobalPolicy()
+                assertSame(first, second)
+                assertEquals(LogLevel.ERROR, second.minLevelByScope[IdkScope.SESSION])
+
+                policySource.addProperty("logging.policy.by.scope.session", "WARN")
+                val updated =
+                    context.sessionContextManager.createOrGetFromId("policy-3", principalType = PrincipalType.USER)
+                        .asCoreApiServiceGraph().logManager.getGlobalPolicy()
+                assertEquals(LogLevel.WARN, updated.minLevelByScope[IdkScope.SESSION])
+                assertEquals(LogLevel.ERROR, first.minLevelByScope[IdkScope.SESSION])
             } finally {
                 appGraph.destroy()
             }

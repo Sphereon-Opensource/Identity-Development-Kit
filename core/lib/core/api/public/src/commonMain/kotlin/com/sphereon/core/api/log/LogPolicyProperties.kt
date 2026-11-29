@@ -18,7 +18,13 @@ package com.sphereon.core.api.log
 
 import com.sphereon.core.api.conf.CommandConfigScope
 import com.sphereon.core.api.conf.CommandScopedConfigBinder
+import com.sphereon.core.api.conf.ConfigLevel
+import com.sphereon.core.api.conf.PropertySource
+import com.sphereon.core.api.conf.PropertySources
+import com.sphereon.core.api.conf.StaticProtectedEnvPropertySourceObject
+import com.sphereon.core.api.conf.commandPropertyResolver
 import com.sphereon.core.api.conf.getConfig
+import com.sphereon.core.api.conf.revisionedPropertySource
 import com.sphereon.core.api.conf.toCommandScopedBinder
 import com.sphereon.core.api.context.ContextConfig
 import com.sphereon.core.api.context.IdkScope
@@ -27,6 +33,7 @@ import com.sphereon.di.context.UserScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.atomicfu.atomic
 import kotlinx.serialization.Serializable
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
@@ -166,19 +173,67 @@ interface LogPolicyConfigResolver {
 class LogPolicyConfigResolverImpl(
     private val contextConfig: ContextConfig,
 ) : LogPolicyConfigResolver {
+    private val globalPolicy = atomic<CachedPolicy?>(null)
+
     override fun resolve(): LogPolicy {
-        val binder = contextConfig.toCommandScopedBinder(CommandConfigScope.GLOBAL)
-        val props =
-            binder.getConfig<LogPolicyProperties>(LogPolicyProperties.CONFIG_SUFFIX)
-                ?: return LogPolicy.AllowAll
-        return props.toLogPolicy()
+        val config = contextConfig.principal
+        val sources = config.getPropertySources(includeParents = true)
+        val revisions = sources.policyRevisions(config.level, refresh = true)
+        val cached = globalPolicy.value
+        if (revisions != null && cached != null && cached.matches(config.level, revisions)) {
+            return cached.policy
+        }
+
+        val binder = CommandScopedConfigBinder(config.commandPropertyResolver(sources), CommandConfigScope.GLOBAL)
+        val (properties, literalInputs) =
+            binder.getGlobalConfigWithLiteralInputs(LogPolicyProperties.CONFIG_SUFFIX, LogPolicyProperties.serializer())
+        val policy = properties?.toLogPolicy() ?: LogPolicy.AllowAll
+        if (literalInputs && revisions != null) {
+            val result = CachedPolicy(config.level, revisions, policy)
+            val endingRevisions = sources.policyRevisions(config.level, refresh = false)
+            if (endingRevisions != null && result.matches(config.level, endingRevisions)) {
+                globalPolicy.compareAndSet(cached, result)
+            }
+        }
+        return policy
     }
 
     override fun resolve(scope: CommandConfigScope): LogPolicy {
+        if (scope == CommandConfigScope.GLOBAL) return resolve()
         val binder = contextConfig.toCommandScopedBinder(scope)
-        val props =
-            binder.getConfig<LogPolicyProperties>(LogPolicyProperties.CONFIG_SUFFIX)
-                ?: return LogPolicy.AllowAll
-        return props.toLogPolicy()
+        return binder.getConfig<LogPolicyProperties>(LogPolicyProperties.CONFIG_SUFFIX)?.toLogPolicy() ?: LogPolicy.AllowAll
+    }
+
+    private fun PropertySources.policyRevisions(level: ConfigLevel, refresh: Boolean): List<SourceRevision>? {
+        val revisions = mutableListOf<SourceRevision>()
+        for (source in this) {
+            // The singleton's protection rules are fixed after loading. Its live values
+            // are visible directly only at APP, and interpolated results are never stored.
+            if (source === StaticProtectedEnvPropertySourceObject && level != ConfigLevel.APP) {
+                revisions.add(SourceRevision(source, 0L))
+                continue
+            }
+            val revisioned = source.revisionedPropertySource() ?: return null
+            if (refresh) revisioned.refreshIfNeeded()
+            revisions.add(SourceRevision(source, revisioned.contentRevision))
+        }
+        return revisions
+    }
+
+    private class SourceRevision(val source: PropertySource<*>, val revision: Long)
+
+    private class CachedPolicy(
+        val level: ConfigLevel,
+        val revisions: List<SourceRevision>,
+        val policy: LogPolicy,
+    ) {
+        fun matches(level: ConfigLevel, other: List<SourceRevision>): Boolean =
+            this.level == level &&
+                revisions.size == other.size &&
+                revisions.indices.all { index ->
+                    val current = revisions[index]
+                    val candidate = other[index]
+                    current.source === candidate.source && current.revision == candidate.revision
+                }
     }
 }

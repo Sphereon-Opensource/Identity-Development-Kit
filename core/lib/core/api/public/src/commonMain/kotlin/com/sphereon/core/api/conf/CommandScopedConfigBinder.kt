@@ -26,6 +26,13 @@ import kotlinx.serialization.serializer
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
+private val commandConfigJson =
+    Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
 /**
  * A ConfigBinder that resolves properties with module/service/command overlay.
  *
@@ -53,12 +60,7 @@ import kotlin.native.ObjCName
 class CommandScopedConfigBinder(
     private val resolver: PropertyResolver,
     private val scope: CommandConfigScope,
-    private val json: Json =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            coerceInputValues = true
-        },
+    private val json: Json = commandConfigJson,
     private val mergeStrategy: JsonMergeStrategy = JsonMergeStrategy.DEEP_MERGE_REPLACE_ARRAYS,
 ) {
     private val keyNormalizer = PropertyKeyNormalizerImpl.Default
@@ -83,6 +85,27 @@ class CommandScopedConfigBinder(
             return null
         }
         return bindFromMergedProperties(merged, serializer)
+    }
+
+    internal fun <T> getGlobalConfigWithLiteralInputs(
+        configSuffix: String,
+        serializer: KSerializer<T>,
+    ): Pair<T?, Boolean> {
+        val protectedResolver = resolver as? ProtectedPropertyResolver ?: return getConfig(configSuffix, serializer) to false
+        val prefix = keyNormalizer.normalize(configSuffix)
+        val resolved = protectedResolver.resolveCanonicalPropertiesInternal(setOf(prefix))
+        if (resolved.isEmpty()) return null to true
+
+        val merged = resolved.map { (key, entry) -> key.removePrefix(prefix).removePrefix(".") to entry.value }.toMap()
+        val literal =
+            resolved.values.all { entry ->
+                !entry.metadata.isInterpolated &&
+                    when (entry.value) {
+                        is String, is Boolean, is Int, is Long, is Float, is Double -> true
+                        else -> false
+                    }
+            }
+        return bindFromMergedProperties(merged, serializer) to literal
     }
 
     /**
@@ -192,32 +215,29 @@ inline fun <reified T> CommandScopedConfigBinder.getConfigResult(configSuffix: S
  */
 fun ConfigService.toCommandScopedBinder(
     scope: CommandConfigScope,
-    json: Json =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            coerceInputValues = true
-        },
+    json: Json = commandConfigJson,
     mergeStrategy: JsonMergeStrategy = JsonMergeStrategy.DEEP_MERGE_REPLACE_ARRAYS,
     interpolate: Boolean = true,
     interpolationPolicyProvider: InterpolationPolicyProvider? = null,
-): CommandScopedConfigBinder {
-    val sources = getPropertySources(includeParents = true)
-    val effectivePolicyProvider = interpolationPolicyProvider ?: this.interpolationPolicyProvider
-    val resolver =
-        PropertyResolverFactory.create(
-            propertySources = sources,
-            interpolator =
-                if (interpolate) {
-                    DefaultPropertyInterpolator()
-                } else {
-                    null
-                },
-            resolverLevel = level,
-            interpolationPolicyProvider = effectivePolicyProvider,
-        )
-    return CommandScopedConfigBinder(resolver, scope, json, mergeStrategy)
-}
+): CommandScopedConfigBinder =
+    CommandScopedConfigBinder(
+        resolver = commandPropertyResolver(getPropertySources(includeParents = true), interpolate, interpolationPolicyProvider),
+        scope = scope,
+        json = json,
+        mergeStrategy = mergeStrategy,
+    )
+
+internal fun ConfigService.commandPropertyResolver(
+    sources: PropertySources,
+    interpolate: Boolean = true,
+    interpolationPolicyProvider: InterpolationPolicyProvider? = null,
+): ProtectedPropertyResolver =
+    PropertyResolverFactory.create(
+        propertySources = sources,
+        interpolator = if (interpolate) DefaultPropertyInterpolator() else null,
+        resolverLevel = level,
+        interpolationPolicyProvider = interpolationPolicyProvider ?: this.interpolationPolicyProvider,
+    )
 
 /**
  * Create a [CommandScopedConfigBinder] from a [ContextConfig].
@@ -227,12 +247,7 @@ fun ConfigService.toCommandScopedBinder(
  */
 fun ContextConfig.toCommandScopedBinder(
     scope: CommandConfigScope,
-    json: Json =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            coerceInputValues = true
-        },
+    json: Json = commandConfigJson,
     mergeStrategy: JsonMergeStrategy = JsonMergeStrategy.DEEP_MERGE_REPLACE_ARRAYS,
     interpolate: Boolean = true,
     interpolationPolicyProvider: InterpolationPolicyProvider? = null,
