@@ -19,6 +19,7 @@ package com.sphereon.core.api.log
 
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.asVoid
+import com.sphereon.core.api.conf.Env
 import com.sphereon.core.api.context.IdkScope
 import com.sphereon.core.api.error.ErrorDefinitionType
 import com.sphereon.core.api.error.IdkError
@@ -183,11 +184,26 @@ data class LogPolicy(
     }
 }
 
+/**
+ * Process-wide default minimum level for the console loggers.
+ *
+ * Normal operation logs INFO and above. Set the `SPHEREON_LOG_LEVEL` environment variable (or, on the JVM,
+ * the system property of the same name) to TRACE, DEBUG, INFO, WARN, ERROR or OFF to change it for the app,
+ * user and session loggers without rebuilding. Unknown values fall back to INFO.
+ */
+object LogDefaults {
+    const val LEVEL_ENV = "SPHEREON_LOG_LEVEL"
+
+    fun parseLevel(value: String?): LogLevel? = value?.trim()?.let { v -> LogLevel.entries.find { it.name.equals(v, ignoreCase = true) } }
+
+    fun minLevel(): LogLevel = parseLevel(Env.get(LEVEL_ENV)) ?: LogLevel.INFO
+}
+
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("LoggerConfig", exact = true)
 @JsExportCompat
 data class LoggerConfig(
-    val minLevel: LogLevel = LogLevel.DEBUG,
+    val minLevel: LogLevel = LogDefaults.minLevel(),
     val tag: String = "sphereon",
     /** Output format for log messages */
     val outputFormat: LogOutputFormat = LogOutputFormat.TEXT,
@@ -206,7 +222,7 @@ data class LoggerConfig(
         val Debug = LoggerConfig(minLevel = LogLevel.DEBUG)
 
         @JsStatic
-        val Default = LoggerConfig(minLevel = LogLevel.DEBUG)
+        val Default = LoggerConfig()
 
         @JsStatic
         val JsonWithTimestamp =

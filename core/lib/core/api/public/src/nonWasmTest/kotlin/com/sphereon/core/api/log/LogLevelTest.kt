@@ -79,9 +79,19 @@ class LogLevelValuesTest {
 
 class LoggerConfigTest {
     @Test
-    fun defaultConfigUsesDebugLevel() {
-        val config = LoggerConfig.Default
-        assertEquals(LogLevel.DEBUG, config.minLevel)
+    fun defaultConfigUsesInfoLevelUnlessEnvironmentOverrides() {
+        // SPHEREON_LOG_LEVEL is the documented runtime switch; without it production logging is INFO.
+        val expected = LogDefaults.parseLevel(com.sphereon.core.api.conf.Env.get(LogDefaults.LEVEL_ENV)) ?: LogLevel.INFO
+        assertEquals(expected, LoggerConfig.Default.minLevel)
+        assertEquals(false, LoggerConfig().copy(minLevel = LogLevel.INFO).isEnabled(LogLevel.DEBUG))
+    }
+
+    @Test
+    fun logDefaultsParsesLevelsCaseInsensitively() {
+        assertEquals(LogLevel.DEBUG, LogDefaults.parseLevel(" debug "))
+        assertEquals(LogLevel.WARN, LogDefaults.parseLevel("WARN"))
+        assertEquals(null, LogDefaults.parseLevel("verbose"))
+        assertEquals(null, LogDefaults.parseLevel(null))
     }
 
     @Test
