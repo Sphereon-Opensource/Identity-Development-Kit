@@ -23,6 +23,7 @@ import com.sphereon.crypto.core.ManagedKeyReference
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
 import com.sphereon.crypto.core.hasBindingCriteria
 import com.sphereon.crypto.core.matchesBindings
+import com.sphereon.crypto.core.RegisteredManagedKeyInfo
 import com.sphereon.crypto.core.ResolvedKeyInfoType
 import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.ManagedKeyPair
@@ -94,6 +95,18 @@ interface KmsRestService {
         providerId: String? = null,
     ): Boolean
 }
+
+/**
+ * A canonical stored alias can reuse the reference its key resolution already read.
+ * Kid-based and provider-synthetic results still perform the normal lifecycle lookup.
+ */
+internal suspend fun KmsRestService.resolveKeyReference(
+    aliasOrKid: String,
+    key: ManagedKeyInfoType<*>,
+): ManagedKeyReference? =
+    (key as? RegisteredManagedKeyInfo<*>)?.registeredReference
+        ?.takeIf { it.providerId == key.providerId && it.alias == aliasOrKid }
+        ?: getKeyReference(aliasOrKid, key.providerId)
 
 /**
  * Builds the reference filter for binding criteria and rejects the combination that has no

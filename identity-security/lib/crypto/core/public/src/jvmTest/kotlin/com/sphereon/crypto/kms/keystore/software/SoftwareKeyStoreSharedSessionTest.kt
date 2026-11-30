@@ -36,6 +36,7 @@ import kotlin.test.Test
 import java.security.KeyStore
 import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -91,6 +92,57 @@ class SoftwareKeyStoreSharedSessionTest {
         val file = java.io.File(path)
         if (file.exists()) {
             file.setLastModified(file.lastModified() + 2_000L)
+        }
+    }
+
+    @Test
+    fun processOwnedReadersSeeDurableWritesThroughAnotherWrapper() = runTest {
+        val root = Files.createTempDirectory("sks-process-owner")
+        val path = root.resolve("managed.p12").toFile().canonicalPath
+        try {
+            val config = configFor(path).copy(processOwnedFile = true)
+            val reader = SoftwareKeyStoreService(config)
+            val writer = SoftwareKeyStoreService(config)
+            assertTrue(reader.listKeys().isEmpty())
+
+            val alias = "same-alias"
+            val first = ecRecipientKey(alias)
+            writer.storeKey(first, "license", alias)
+            val lookup = KeyInfo<JwkType>(alias = alias, keyVisibility = KeyVisibility.PRIVATE)
+            assertEquals(first.key.d, (reader.getKey(lookup).key as Jwk).d)
+
+            val replacement = ecRecipientKey(alias)
+            SoftwareKeyStoreService(configFor(path)).storeKey(replacement, "license", alias)
+            assertEquals(replacement.key.d, (reader.getKey(lookup).key as Jwk).d)
+            assertTrue(writer.deleteKey(lookup))
+            assertFalse(reader.hasKeyReference(alias))
+            assertTrue(SoftwareKeyStoreService(configFor(path)).listKeys().isEmpty())
+        } finally {
+            ProcessOwnedFileKeyStores.invalidateFile(path)
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun processOwnedWarmSnapshotsSurviveWithoutOpeningTheFileAgain() = runTest {
+        val root = Files.createTempDirectory("sks-process-owner-warm")
+        val file = root.resolve("managed.p12")
+        val moved = root.resolve("renamed.p12")
+        val path = file.toFile().canonicalPath
+        try {
+            val config = configFor(path).copy(processOwnedFile = true)
+            val reader = SoftwareKeyStoreService(config)
+            val alias = "warm-alias"
+            val stored = ecRecipientKey(alias)
+            SoftwareKeyStoreService(config).storeKey(stored, "license", alias)
+            val lookup = KeyInfo<JwkType>(alias = alias, keyVisibility = KeyVisibility.PRIVATE)
+            assertEquals(stored.key.d, (reader.getKey(lookup).key as Jwk).d)
+            Files.move(file, moved)
+            assertEquals(stored.key.d, (reader.getKey(lookup).key as Jwk).d)
+            assertEquals(stored.key.d, (SoftwareKeyStoreService(config).getKey(lookup).key as Jwk).d)
+        } finally {
+            ProcessOwnedFileKeyStores.invalidateFile(path)
+            root.toFile().deleteRecursively()
         }
     }
 

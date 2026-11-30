@@ -59,6 +59,7 @@ import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRest
 import com.sphereon.crypto.kms.rest.api.mapper.toSdk
 import com.sphereon.crypto.kms.rest.server.service.KmsRestService
+import com.sphereon.crypto.kms.rest.server.service.resolveKeyReference
 import com.sphereon.crypto.kms.rest.server.service.ProviderKeyReferenceInspector
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
@@ -122,7 +123,7 @@ class GetKeyServiceCommandImpl(
 
         val reference =
             try {
-                kmsService.getKeyReference(input.aliasOrKid, keyInfo.providerId)
+                kmsService.resolveKeyReference(input.aliasOrKid, keyInfo)
             } catch (expected: Exception) {
                 return Err(
                     IdkError.UNKNOWN_ERROR(

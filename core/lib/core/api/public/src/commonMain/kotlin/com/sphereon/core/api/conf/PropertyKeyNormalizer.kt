@@ -145,7 +145,7 @@ class PropertyKeyNormalizerImpl(
      * @return the normalized string with applied transformations
      */
     override fun normalize(key: String): String {
-        if (key.isEmpty()) {
+        if (key.isEmpty() || delimiter == PROPERTY_KEY_DELIMITER && isCanonicalDottedKey(key)) {
             return key
         }
 
@@ -195,6 +195,22 @@ class PropertyKeyNormalizerImpl(
             i++
         }
         return sb.toString()
+    }
+
+    /** Property sources usually already hold canonical keys. Avoid rebuilding them on reads. */
+    private fun isCanonicalDottedKey(key: String): Boolean {
+        var previousWasDot = false
+        for (index in key.indices) {
+            val character = key[index]
+            if (character == '.') {
+                if (previousWasDot) return false
+                previousWasDot = true
+            } else {
+                if (character !in 'a'..'z' && character !in '0'..'9') return false
+                previousWasDot = false
+            }
+        }
+        return true
     }
 
     companion object {

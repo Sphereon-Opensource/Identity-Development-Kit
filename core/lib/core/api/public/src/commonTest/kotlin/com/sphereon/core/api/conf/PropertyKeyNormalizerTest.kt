@@ -57,6 +57,15 @@ class PropertyKeyNormalizerTest {
     }
 
     @Test
+    fun normalizeDottedKeysPreservesSegmentsAndStillCollapsesRepeatedDots() {
+        val normalizer = PropertyKeyNormalizerImpl()
+        assertEquals(".oidc.endpoints.v1.", normalizer.normalize(".oidc.endpoints.v1."))
+        assertEquals(".oidc.endpoints.v1.", normalizer.normalize("..oidc..endpoints.v1.."))
+        assertEquals("oidc.[Tenant-01].issuer", normalizer.normalize("oidc[Tenant-01].issuer"))
+        assertEquals("oidc.é", normalizer.normalize("oidc.É"))
+    }
+
+    @Test
     fun testSingleUppercaseCharacterNormalizesToLowercase() {
         val normalizer = PropertyKeyNormalizerImpl()
         val result = normalizer.normalize("A")

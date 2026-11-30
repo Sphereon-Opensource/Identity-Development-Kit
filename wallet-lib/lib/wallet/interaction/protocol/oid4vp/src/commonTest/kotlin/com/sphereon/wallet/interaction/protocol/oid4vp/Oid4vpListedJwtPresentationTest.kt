@@ -67,6 +67,15 @@ class Oid4vpListedJwtPresentationTest {
         assertTrue(f.holder.composed.last().sdJwtKeyBindingApplied)
     }
 
+    @Test fun preparationReadsTheOperationBindingOnceForTheWholeRequest() = runTest {
+        val f = Fixture(CredentialFormat.SD_JWT_VC)
+
+        assertIs<Oid4vpPresentationPreparation.ApprovalRequired>(f.executor().preparePresentation(f.context, f.state))
+
+        assertEquals(2, f.privateReads, "One request snapshot and one operation-binding read")
+        assertEquals("binding", f.sdPreparedBinding)
+    }
+
     @Test fun realSdJwtAndJwtSignExactlyTheApprovedHashesWithOriginalKeyBindingIat() = runTest {
         val f = Fixture(realSd = true)
         f.holder.resolved = f.holder.resolved.copy(dcqlQuery = com.sphereon.openid.oid4vp.dcql.DcqlQuery(credentials = listOf(
@@ -574,10 +583,14 @@ class Oid4vpListedJwtPresentationTest {
 
     private class Fixture(format: CredentialFormat = CredentialFormat.JWT_VC_JSON, val realSd: Boolean = false) {
         var now = 1234L
+        var privateReads = 0
         val values = mutableMapOf("entry_point.raw" to "request", Oid4vpWalletInteractionProtocolAdapter.SECURITY_OPERATION_BINDING_PRIVATE_KEY to "binding")
         val store = object : WalletInteractionPrivateSessionStore {
             override suspend fun put(sessionId: WalletInteractionSessionId, data: WalletInteractionPrivateSessionData) { values.clear(); values.putAll(data.values) }
-            override suspend fun get(sessionId: WalletInteractionSessionId, namespace: String) = WalletInteractionPrivateSessionData(namespace, values.toMap())
+            override suspend fun get(sessionId: WalletInteractionSessionId, namespace: String): WalletInteractionPrivateSessionData {
+                privateReads++
+                return WalletInteractionPrivateSessionData(namespace, values.toMap())
+            }
             override suspend fun remove(sessionId: WalletInteractionSessionId, namespace: String) { values.clear() }
             override suspend fun removeSession(sessionId: WalletInteractionSessionId) { values.clear() }
         }
@@ -601,11 +614,13 @@ class Oid4vpListedJwtPresentationTest {
         val signingSurface: Wsca = if (realSd) digestWsca else wsca
         val holder = Holder(this)
         var sdPreparedAt: Long? = null
+        var sdPreparedBinding: String? = null
         var sdAppliedAt: Long? = null
         val sd = object : Oid4vpSdJwtHolderBindingProvider {
             override suspend fun prepareHolderBinding(request: Oid4vpSdJwtHolderBindingRequest): IdkResult<List<WalletApprovalOperation>, IdkError> {
                 if (failurePhase == "prepare") injectedFailure?.let { throw it }
                 sdPreparedAt = request.issuedAtEpochSeconds
+                sdPreparedBinding = request.operationBinding
                 return Ok(if (request.selectedCredentials.any { it.credentialFormat.isSdJwt }) listOf(WalletApprovalOperation("sd-key", "sd-hash")) else emptyList())
             }
             override suspend fun applyHolderBinding(request: Oid4vpSdJwtHolderBindingRequest): IdkResult<List<SelectedCredential>, IdkError> {

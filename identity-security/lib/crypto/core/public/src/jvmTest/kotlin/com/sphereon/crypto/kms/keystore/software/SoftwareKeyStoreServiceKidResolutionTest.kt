@@ -33,6 +33,7 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -91,6 +92,20 @@ class SoftwareKeyStoreServiceKidResolutionTest {
             val refs = service.listKeys()
             val match = refs.find { it.alias == hmacAlias }
             assertNotNull(match, "listKeys() must enumerate the HMAC SecretKeyEntry stored under alias $hmacAlias; got aliases: ${refs.map { it.alias }}")
+        }
+
+    @Test
+    fun keyReferenceExistenceMatchesTheLiveInventory() =
+        runTest {
+            val service = newPkcs12Service()
+            service.storeKey(hmacResolvedKeyInfo(hmacAlias), "test-pkcs12", hmacAlias)
+            val listed = service.listKeys().single()
+            assertTrue(service.hasKeyReference(hmacAlias))
+            assertTrue(service.hasKeyReference(requireNotNull(listed.kid)))
+            assertFalse(service.hasKeyReference(hmacAlias.uppercase()))
+            assertFalse(service.hasKeyReference("missing"))
+            assertTrue(service.deleteKey(KeyInfo<Jwk>(alias = hmacAlias)))
+            assertFalse(service.hasKeyReference(hmacAlias))
         }
 
     @Test

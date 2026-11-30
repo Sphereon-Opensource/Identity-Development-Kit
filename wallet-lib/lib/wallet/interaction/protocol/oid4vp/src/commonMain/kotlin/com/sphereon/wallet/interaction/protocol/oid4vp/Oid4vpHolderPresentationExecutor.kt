@@ -216,7 +216,7 @@ class Oid4vpHolderPresentationExecutor(
                     .prepareHolderBinding(
                         Oid4vpSdJwtHolderBindingRequest(
                             walletUnitId = context.walletUnitId,
-                            operationBinding = operationBinding(context, state),
+                            operationBinding = binding,
                             request = resolved,
                             selectedCredentials = selectedCredentials,
                             issuedAtEpochSeconds = issuedAt,

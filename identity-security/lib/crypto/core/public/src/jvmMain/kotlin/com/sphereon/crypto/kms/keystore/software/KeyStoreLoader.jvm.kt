@@ -214,7 +214,10 @@ abstract class BaseKeyStoreLoader(
 ) : KeyStoreLoader {
     override suspend fun load(opts: KeyStoreLoaderOpts): KeyStore = loadSnapshot(opts).keyStore
 
-    internal suspend fun loadSnapshot(opts: KeyStoreLoaderOpts): KeyStoreLoaderFactory.Snapshot {
+    internal suspend fun loadSnapshot(
+        opts: KeyStoreLoaderOpts,
+        recordFileRevision: Boolean = true,
+    ): KeyStoreLoaderFactory.Snapshot {
         val ks = KeyStore.getInstance(type)
 
         val effectiveSource: KeyStoreLoaderOpts.Source =
@@ -238,7 +241,7 @@ abstract class BaseKeyStoreLoader(
         try {
             withContext(Dispatchers.IO) {
                 KeyStoreUtils.openChannel(effectiveSource).toInputStream().use {
-                    if (effectiveSource is KeyStoreLoaderOpts.Source.File) {
+                    if (effectiveSource is KeyStoreLoaderOpts.Source.File && recordFileRevision) {
                         val bytes = it.readBytes()
                         ks.load(bytes.inputStream(), opts.keyStorePassword?.toCharArray())
                         loadedFileRevision = KeyStoreLoaderFactory.contentRevision(bytes)
@@ -254,9 +257,13 @@ abstract class BaseKeyStoreLoader(
                 val bakFile = java.io.File(dir, "${mainFile.name}.bak")
                 if (bakFile.exists()) {
                     java.io.FileInputStream(bakFile).use { bakIn ->
-                        val bytes = bakIn.readBytes()
-                        ks.load(bytes.inputStream(), opts.keyStorePassword?.toCharArray())
-                        loadedFileRevision = KeyStoreLoaderFactory.contentRevision(bytes)
+                        if (recordFileRevision) {
+                            val bytes = bakIn.readBytes()
+                            ks.load(bytes.inputStream(), opts.keyStorePassword?.toCharArray())
+                            loadedFileRevision = KeyStoreLoaderFactory.contentRevision(bytes)
+                        } else {
+                            ks.load(bakIn, opts.keyStorePassword?.toCharArray())
+                        }
                     }
                     try {
                         java.nio.file.Files.copy(

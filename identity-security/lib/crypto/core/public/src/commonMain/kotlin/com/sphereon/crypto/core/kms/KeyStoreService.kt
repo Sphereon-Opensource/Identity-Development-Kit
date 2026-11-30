@@ -60,6 +60,10 @@ interface KeyStoreService {
      */
     suspend fun listKeys(): Array<ManagedKeyReference>
 
+    /** Checks the inventory for a readable alias or kid without returning key material. */
+    suspend fun hasKeyReference(reference: String): Boolean =
+        listKeys().any { it.alias == reference || it.kid == reference }
+
     /**
      * Lists metadata-only key references filtered by the given criteria.
      *

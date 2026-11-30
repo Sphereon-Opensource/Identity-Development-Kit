@@ -520,6 +520,14 @@ interface ManagedKeyInfoType<out KT : KeyType> : ResolvedKeyInfoType<KT> {
 }
 
 /**
+ * An in-process managed key result that includes the index row used to resolve it.
+ * The managed key serializer keeps its existing wire format.
+ */
+interface RegisteredManagedKeyInfo<out KT : KeyType> : ManagedKeyInfoType<KT> {
+    val registeredReference: ManagedKeyReference
+}
+
+/**
  * Sealed interface for metadata-only key references within the [KeyInfoType] hierarchy.
  *
  * A key reference carries identifying metadata (alias, kid, provider) and optional

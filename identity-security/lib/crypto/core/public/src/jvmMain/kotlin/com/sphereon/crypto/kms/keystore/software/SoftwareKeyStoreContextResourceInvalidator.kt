@@ -36,6 +36,7 @@ class SoftwareKeyStoreContextResourceInvalidator(
         tenantId: String,
         reason: String,
     ) {
+        ProcessOwnedFileKeyStores.invalidateTenant(tenantId)
         val loader = KeyStoreLoaderFactory.invalidateTenant(tenantId)
         val keyManagers = KeyManagerFactoryCache.invalidateTenant(tenantId)
         val resolvedKeys = SoftwareKeyStoreStateCache.invalidateTenant(tenantId)

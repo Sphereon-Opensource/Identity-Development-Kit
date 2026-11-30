@@ -26,6 +26,7 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.kms.KmsProviderOperation
 import com.sphereon.crypto.core.kms.KmsProviderRegistry
 import com.sphereon.crypto.core.kms.requireManagedSigningKeySelection
@@ -178,16 +179,21 @@ class VerifyRawSignatureCommandImpl(
         return try {
             val isValid =
                 if (keyInfo.hasResolvedPublicJwkVerificationMaterial()) {
-                    verifyResolvedPublicJwkSignature(
-                        keyInfo = keyInfo,
-                        headerAlg = null,
-                        input = appliedArgs.input,
-                        signature = appliedArgs.signature,
-                    )
+                    commandStage("kms.verify.resolved-public-key") {
+                        verifyResolvedPublicJwkSignature(
+                            keyInfo = keyInfo,
+                            headerAlg = null,
+                            input = appliedArgs.input,
+                            signature = appliedArgs.signature,
+                        )
+                    }
                 } else {
-                    providerRegistry
-                        .getProvider(keyInfo.providerId, keyInfo.signatureAlgorithm)
-                        .isValidRawSignature(keyInfo, appliedArgs.input, appliedArgs.signature)
+                    val provider = commandStage("kms.verify.provider-lookup") {
+                        providerRegistry.getProvider(keyInfo.providerId, keyInfo.signatureAlgorithm)
+                    }
+                    commandStage("kms.verify.provider-verification") {
+                        provider.isValidRawSignature(keyInfo, appliedArgs.input, appliedArgs.signature)
+                    }
                 }
             log.debug("Signature verification result: $isValid")
             VerifyRawSignatureResult(isValid).asOkResult()

@@ -25,6 +25,7 @@ import com.sphereon.core.api.conf.ConfigService
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.JwsUtils
 import com.sphereon.crypto.jose.jws.JwtService
@@ -102,7 +103,7 @@ class VerifyJwtCommandImpl(
             expectedAudience = applied.expectedAudience,
             jwksUri = applied.jwksUri,
             trustedIdentifier = applied.trustedIdentifier,
-            clockSkewSeconds = applied.clockSkewSeconds ?: configuredClockSkewSeconds,
+            clockSkewSeconds = applied.clockSkewSeconds ?: commandStage("jwt.verify.clock-skew") { configuredClockSkewSeconds },
             standardArtifactContext = null,
         ).map { it.toTokenPayload(applied.authorizationServer) }
             .mapError { IdkError.fromDTO(it) }
@@ -118,7 +119,7 @@ class VerifyJwtCommandImpl(
             expectedAudience = args.expectedAudience,
             jwksUri = args.jwksUri,
             trustedIdentifier = args.trustedIdentifier,
-            clockSkewSeconds = args.clockSkewSeconds ?: configuredClockSkewSeconds,
+            clockSkewSeconds = args.clockSkewSeconds ?: commandStage("jwt.verify.clock-skew") { configuredClockSkewSeconds },
             standardArtifactContext = context,
         ).map { it.claims }
             .mapError { IdkError.fromDTO(it) }
@@ -179,7 +180,7 @@ class VerifyJwtCommandImpl(
             }
 
         val verifyArgs = VerifyJwsArgs(jws = JwsCompact(jwt), identifier = identifier)
-        val verificationResult = jwtService.verifyJws(verifyArgs)
+        val verificationResult = commandStage("jwt.verify.jws") { jwtService.verifyJws(verifyArgs) }
 
         if (verificationResult.isErr) {
             val code = verificationResult.error.code.takeIf { it.matches(Regex("[A-Za-z0-9_.:-]{1,160}")) } ?: "unavailable"

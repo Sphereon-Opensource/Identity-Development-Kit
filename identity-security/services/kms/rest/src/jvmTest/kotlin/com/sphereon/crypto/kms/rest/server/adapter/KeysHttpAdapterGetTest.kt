@@ -14,6 +14,7 @@ import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.ManagedKeyInfo
 import com.sphereon.crypto.core.ManagedKeyInfoType
 import com.sphereon.crypto.core.ManagedKeyReference
+import com.sphereon.crypto.core.RegisteredManagedKeyInfo
 import com.sphereon.crypto.core.ResolvedKeyInfoType
 import com.sphereon.crypto.core.ResourceControlMode
 import com.sphereon.crypto.core.generic.KeyOperations
@@ -75,6 +76,26 @@ class KeysHttpAdapterGetTest {
             assertFalse(body.contains("reference database unavailable"))
         }
 
+    @Test
+    fun canonicalStoredAliasReusesItsResolvedReference() =
+        runTest {
+            val reference = reference()
+            val service = keyService(
+                metadataFailure = IllegalStateException("Lifecycle metadata was already resolved"),
+                carriedReference = reference,
+            )
+            val adapter = KeysHttpAdapter(service, unusedRegisterCommand(), unusedRegistrar(), unusedInstance(), unusedInstance(), unusedLazy(), unusedLazy())
+
+            val response = adapter.handleResolvedRequest(request(), route())
+
+            assertEquals(200, response.statusCode)
+            val body = response.body ?: error("GET key response body is missing")
+            val decoded = Json.decodeFromString<GetKeyResponse>(body).keyInfo
+            assertEquals("external", decoded.origin?.value)
+            assertEquals("externally_managed", decoded.controlMode?.value)
+            assertNull(decoded.key.d)
+        }
+
     private fun request() = GenericHttpRequest(method = "GET", path = "/keys/provider-alias")
 
     private fun route() =
@@ -88,10 +109,13 @@ class KeysHttpAdapterGetTest {
             tenantIdFromPath = null,
         )
 
-    private fun keyService(metadataFailure: Exception? = null): KmsRestService =
+    private fun keyService(
+        metadataFailure: Exception? = null,
+        carriedReference: ManagedKeyReference? = null,
+    ): KmsRestService =
         object : KmsRestService {
-            override suspend fun getKey(aliasOrKid: String, providerId: String?): ManagedKeyInfoType<*> =
-                ManagedKeyInfo.fromKeyInfo(
+            override suspend fun getKey(aliasOrKid: String, providerId: String?): ManagedKeyInfoType<*> {
+                val descriptor = ManagedKeyInfo.fromKeyInfo(
                     KeyInfo(
                         key =
                             Jwk(
@@ -111,16 +135,15 @@ class KeysHttpAdapterGetTest {
                         x5c = arrayOf("leaf", "issuer"),
                     ),
                 )
+                val reference = carriedReference ?: return descriptor
+                return object : RegisteredManagedKeyInfo<Jwk>, ManagedKeyInfoType<Jwk> by descriptor {
+                    override val registeredReference = reference
+                }
+            }
 
             override suspend fun getKeyReference(aliasOrKid: String, providerId: String?): ManagedKeyReference? {
                 metadataFailure?.let { throw it }
-                return ManagedKeyReference(
-                    alias = "provider-alias",
-                    kid = "provider-kid",
-                    providerId = "provider-1",
-                    origin = Origin.EXTERNAL,
-                    controlMode = ResourceControlMode.EXTERNALLY_MANAGED,
-                )
+                return reference()
             }
 
             override suspend fun listKeys(providerId: String?): Array<ManagedKeyReference> = unexpected("listKeys")
@@ -140,6 +163,14 @@ class KeysHttpAdapterGetTest {
 
             override suspend fun deleteKey(aliasOrKid: String, providerId: String?): Boolean = unexpected("deleteKey")
         }
+
+    private fun reference() = ManagedKeyReference(
+        alias = "provider-alias",
+        kid = "provider-kid",
+        providerId = "provider-1",
+        origin = Origin.EXTERNAL,
+        controlMode = ResourceControlMode.EXTERNALLY_MANAGED,
+    )
 
     private fun unusedRegisterCommand(): RegisterKeyReferenceServiceCommand =
         Proxy.newProxyInstance(

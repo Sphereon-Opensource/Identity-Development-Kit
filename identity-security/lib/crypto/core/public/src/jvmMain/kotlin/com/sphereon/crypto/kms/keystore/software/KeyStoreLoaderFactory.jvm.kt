@@ -164,6 +164,10 @@ object KeyStoreLoaderFactory {
         }
     }
 
+    internal suspend fun loadFileForProcessOwner(opts: KeyStoreLoaderOpts): KeyStore =
+        loaders[opts.type]?.loadSnapshot(opts, recordFileRevision = false)?.keyStore
+            ?: throw UnsupportedOperationException("Unsupported keystore type: ${opts.type}")
+
     private suspend fun loadUncached(opts: KeyStoreLoaderOpts): KeyStore =
         with(opts) {
             loaders[type]?.load(opts)
@@ -456,11 +460,11 @@ private const val RESOLVED_KEY_TTL_MILLIS = 15L * 60L * 1000L
  */
 internal class BoundedTtlStore<K : Any, V : Any>(
     maxEntries: Long,
-    private val ttlMillis: Long,
+    private val ttlMillis: Long?,
 ) {
     private class Entry<V>(
         val value: V,
-        val expiresAtMillis: Long,
+        val expiresAtMillis: Long?,
     )
 
     private val cache =
@@ -474,7 +478,7 @@ internal class BoundedTtlStore<K : Any, V : Any>(
     suspend fun get(key: K): V? =
         mutex.withLock {
             val entry = cache.getIfAvailable(key) ?: return null
-            if (System.currentTimeMillis() >= entry.expiresAtMillis) {
+            if (entry.expiresAtMillis?.let { System.currentTimeMillis() >= it } == true) {
                 cache.remove(key)
                 return null
             }
@@ -485,7 +489,7 @@ internal class BoundedTtlStore<K : Any, V : Any>(
         key: K,
         value: V,
     ) {
-        mutex.withLock { cache.put(key, Entry(value, System.currentTimeMillis() + ttlMillis)) }
+        mutex.withLock { cache.put(key, Entry(value, ttlMillis?.let { System.currentTimeMillis() + it })) }
     }
 
     suspend fun getOrPut(
@@ -494,10 +498,10 @@ internal class BoundedTtlStore<K : Any, V : Any>(
     ): V =
         mutex.withLock {
             val existing = cache.getIfAvailable(key)
-            if (existing != null && System.currentTimeMillis() < existing.expiresAtMillis) {
+            if (existing != null && existing.expiresAtMillis?.let { System.currentTimeMillis() >= it } != true) {
                 return existing.value
             }
-            create().also { cache.put(key, Entry(it, System.currentTimeMillis() + ttlMillis)) }
+            create().also { cache.put(key, Entry(it, ttlMillis?.let { System.currentTimeMillis() + it })) }
         }
 
     suspend fun removeIf(matches: (K) -> Boolean): Int =

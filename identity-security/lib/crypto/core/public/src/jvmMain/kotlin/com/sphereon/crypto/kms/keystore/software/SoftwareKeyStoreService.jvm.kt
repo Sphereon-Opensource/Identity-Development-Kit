@@ -91,10 +91,53 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.KeyManagerFactory
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
 import com.sphereon.crypto.core.kms.KeyStore as KeyStoreService
 
 private object SoftwareKeyStoreMutationLocks {
     val paths = ConcurrentHashMap<String, Mutex>()
+}
+
+internal object ProcessOwnedFileKeyStores {
+    data class Snapshot(val store: KeyStore, val resolved: SharedKeyStoreState = SharedKeyStoreState())
+    private val snapshots = BoundedTtlStore<KeyStoreCacheKey, Snapshot>(maxEntries = 256L, ttlMillis = null)
+    private val tenantInvalidation = Mutex()
+    private val tenantRevision = AtomicLong()
+
+    suspend fun read(opts: KeyStoreLoaderOpts): Snapshot {
+        val file = opts.source as KeyStoreLoaderOpts.Source.File
+        val key = keyStoreCacheKey(opts.type, file, opts.keyStorePassword)
+        snapshots.get(key)?.let { return it }
+        val lock = SoftwareKeyStoreMutationLocks.paths.computeIfAbsent(file.path) { Mutex() }
+        return lock.withLock {
+            snapshots.get(key)?.let { return@withLock it }
+            val revision = tenantRevision.get()
+            val opened = Snapshot(KeyStoreLoaderFactory.loadFileForProcessOwner(opts))
+            tenantInvalidation.withLock {
+                if (revision == tenantRevision.get()) snapshots.put(key, opened)
+            }
+            opened
+        }
+    }
+
+    suspend fun invalidateFile(path: String) =
+        snapshots.removeIf { (it.source as? KeyStoreLoaderOpts.Source.File)?.path == path }
+
+    suspend fun invalidateTenant(tenantId: String): Int = tenantInvalidation.withLock {
+        tenantRevision.incrementAndGet()
+        snapshots.removeIf { it.matchesTenantSegment(TenantKeyStorePathResolver.tenantPathSegment(tenantId)) }
+    }
+}
+
+private class ProcessOwnedFileMutation(
+    val owner: SoftwareKeyStoreService,
+    val source: KeyStoreLoaderOpts.Source.File,
+    val snapshot: ProcessOwnedFileKeyStores.Snapshot,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ProcessOwnedFileMutation>
+    var committed = false
 }
 
 /**
@@ -145,6 +188,22 @@ actual class SoftwareKeyStoreService actual constructor(
     // Performance: Reuse password protection object to avoid repeated allocation
     private val passwordProtection by lazy { KeyStore.PasswordProtection(password) }
 
+    private val processOwnedFile by lazy {
+        if (!this.config.processOwnedFile) {
+            null
+        } else {
+            val file = source as KeyStoreLoaderOpts.Source.File
+            val resolved = PathPlaceholderInterpreter.resolve(file.path) ?: java.io.File(file.path)
+            file.copy(path = resolved.canonicalPath)
+        }
+    }
+
+    private suspend fun processOwnedMutation(): ProcessOwnedFileMutation? =
+        currentCoroutineContext()[ProcessOwnedFileMutation]?.takeIf { it.owner === this }
+
+    private fun fileOptions(file: KeyStoreLoaderOpts.Source.File) =
+        KeyStoreLoaderOpts(type = config.keyStoreType, source = file, keyStorePassword = String(password))
+
     // Performance: Cache resolved key info to avoid expensive repeated conversions (DER->JWK, cert encoding).
     // The state is held app-level and sharded per keystore identity rather than on this instance,
     // because a provider lookup builds a new service every call and an instance-local cache could
@@ -152,9 +211,8 @@ actual class SoftwareKeyStoreService actual constructor(
     private suspend fun sharedState(): SharedKeyStoreState =
         SoftwareKeyStoreStateCache.stateFor(keyStoreCacheKey(config.keyStoreType, source, String(password)))
 
-    private suspend fun isCacheValid(): Boolean = sharedState().isValid
-
-    private suspend fun cachedResolvedKey(alias: String): ResolvedKeyInfoType<*>? = sharedState().resolved(alias) as? ResolvedKeyInfoType<*>
+    private suspend fun cachedResolvedKey(state: SharedKeyStoreState, alias: String): ResolvedKeyInfoType<*>? =
+        if (state.isValid) state.resolved(alias) as? ResolvedKeyInfoType<*> else null
 
     // Background scope for async I/O operations
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,6 +259,11 @@ actual class SoftwareKeyStoreService actual constructor(
 
     override suspend fun isRetainedKeyAlias(alias: String): Boolean {
         if (alias.isBlank() || (config as? Pkcs12KeyStoreConfig)?.retainAliases != true) return false
+        if (config.processOwnedFile) {
+            val snapshot = currentKeyStore()
+            val marker = retainedMarker(alias) ?: return false
+            return java.nio.file.Files.isRegularFile(marker) && snapshot.containsAlias(alias) && snapshot.isKeyEntry(alias)
+        }
         return withMutationLock {
             val marker = retainedMarker(alias) ?: return@withMutationLock false
             if (!java.nio.file.Files.isRegularFile(marker)) return@withMutationLock false
@@ -242,14 +305,16 @@ actual class SoftwareKeyStoreService actual constructor(
                         // acquire the lock above remains cancellable.
                         withContext(NonCancellable) {
                             val resolved = fileSource.copy(path = file.path)
-                            val snapshot = KeyStoreLoaderFactory.loadSnapshot(
-                                KeyStoreLoaderOpts(type = config.keyStoreType, source = resolved, keyStorePassword = String(password)),
-                                forceReload = true,
-                            )
-                            reloadedKeyStore = snapshot.keyStore
-                            loadedFileRevision = snapshot.fileRevision
-                            invalidateCache()
-                            block()
+                            if (config.processOwnedFile) {
+                                val scratch = ProcessOwnedFileKeyStores.Snapshot(KeyStoreLoaderFactory.loadFileForProcessOwner(fileOptions(resolved)))
+                                withContext(ProcessOwnedFileMutation(this@SoftwareKeyStoreService, resolved, scratch)) { block() }
+                            } else {
+                                val snapshot = KeyStoreLoaderFactory.loadSnapshot(fileOptions(resolved), forceReload = true)
+                                reloadedKeyStore = snapshot.keyStore
+                                loadedFileRevision = snapshot.fileRevision
+                                invalidateCache()
+                                block()
+                            }
                         }
                     } finally {
                         held?.release()
@@ -277,6 +342,9 @@ actual class SoftwareKeyStoreService actual constructor(
                     providerBytes != null -> KeyStoreLoaderOpts.Source.Bytes(providerBytes)
                     else -> error("Either a keystore 'path' or 'bytes' must be provided in the config")
                 }
+        }
+        require(!this.config.processOwnedFile || (this.config.persist && source is KeyStoreLoaderOpts.Source.File)) {
+            "A process-owned software keystore must be a persistent file"
         }
         if ((this.config as? Pkcs12KeyStoreConfig)?.retainAliases == true) {
             require(this.config.persist && !this.config.overwriteAlias && source is KeyStoreLoaderOpts.Source.File) {
@@ -335,10 +403,23 @@ actual class SoftwareKeyStoreService actual constructor(
      * Returns the keystore to read from: the disk-reloaded overlay when present, otherwise the
      * lazily-loaded one. Callers that may serve stale data should call [maybeReloadFromDisk] first.
      */
-    private suspend fun currentKeyStore(): KeyStore = reloadedKeyStore ?: keyStoreData.await().keyStore
+    private suspend fun processOwnedSnapshot(): ProcessOwnedFileKeyStores.Snapshot? =
+        processOwnedMutation()?.snapshot ?: processOwnedFile?.let { ProcessOwnedFileKeyStores.read(fileOptions(it)) }
+
+    private suspend fun currentKeyStore(): KeyStore =
+        processOwnedSnapshot()?.store ?: reloadedKeyStore ?: keyStoreData.await().keyStore
+
+    private suspend fun currentSnapshot(): ProcessOwnedFileKeyStores.Snapshot =
+        processOwnedSnapshot() ?: ProcessOwnedFileKeyStores.Snapshot(currentKeyStore(), sharedState())
+
+    private suspend fun readableKeyStore(): ProcessOwnedFileKeyStores.Snapshot {
+        maybeReloadFromDisk()
+        return currentSnapshot()
+    }
 
     /** Reloads changed encrypted file contents; memory sources retain their normal cache behavior. */
     private suspend fun maybeReloadFromDisk() {
+        if (config.processOwnedFile) return
         val startedInitialRead =
             !initialKeyStoreData.isInitialized() && synchronized(initialKeyStoreLock) {
                 if (initialKeyStoreData.isInitialized()) {
@@ -388,19 +469,29 @@ actual class SoftwareKeyStoreService actual constructor(
      * Internal version of listKeys that returns full ManagedKeyInfoType objects (with key material).
      * The public listing maps these entries to metadata-only references.
      */
-    private suspend fun listKeysInternal(): Array<ManagedKeyInfoType<*>> {
-        require(config.accessMode != KeyStoreAccessMode.WRITE.accessMode) { "Cannot list keys in WRITE mode" }
+    private suspend fun listKeysInternal(): Array<ManagedKeyInfoType<*>> =
+        listKeysInSnapshot(readableInventorySnapshot())
 
-        // Wait for any pending persistence to ensure consistency
-        awaitPendingPersistence()
-        // Pick up durable writes made by another instance to the same file.
-        maybeReloadFromDisk()
-
-        return listKeysInSnapshot(currentKeyStore())
+    override suspend fun hasKeyReference(reference: String): Boolean {
+        val snapshot = readableInventorySnapshot()
+        // PKCS12 can answer an alias lookup case-insensitively. Inventory uses the stored spelling.
+        if (snapshot.store.isKeyEntry(reference) && snapshot.store.aliases().asSequence().any { it == reference } &&
+            readSearchableEntry(snapshot, reference) != null
+        ) {
+            return true
+        }
+        return listKeysInSnapshot(snapshot).any { it.alias == reference || it.kid == reference }
     }
 
-    private suspend fun listKeysInSnapshot(ks: KeyStore): Array<ManagedKeyInfoType<*>> =
+    private suspend fun readableInventorySnapshot(): ProcessOwnedFileKeyStores.Snapshot {
+        require(config.accessMode != KeyStoreAccessMode.WRITE.accessMode) { "Cannot list keys in WRITE mode" }
+        awaitPendingPersistence()
+        return readableKeyStore()
+    }
+
+    private suspend fun listKeysInSnapshot(snapshot: ProcessOwnedFileKeyStores.Snapshot): Array<ManagedKeyInfoType<*>> =
         withContext(Dispatchers.Default) {
+            val ks = snapshot.store
             // Filter to key entries before opening any password-protected entry.
             val keyAliases = ks.aliases().toList().filter { ks.isKeyEntry(it) }
 
@@ -414,20 +505,20 @@ actual class SoftwareKeyStoreService actual constructor(
                 .flatMap { aliasChunk ->
                     aliasChunk
                         .map { alias ->
-                            async { readListedKeyInfo(ks, alias) }
+                            async { readListedKeyInfo(snapshot, alias) }
                         }.mapNotNull { it.await() }
                 }.toTypedArray()
         }
 
-    private suspend fun readListedKeyInfo(ks: KeyStore, alias: String): ManagedKeyInfoType<*>? =
-        readSearchableEntry(ks, alias)?.let { resolved ->
+    private suspend fun readListedKeyInfo(snapshot: ProcessOwnedFileKeyStores.Snapshot, alias: String): ManagedKeyInfoType<*>? =
+        readSearchableEntry(snapshot, alias)?.let { resolved ->
             ManagedKeyInfo(alias = alias, providerId = config.id, resolvedKeyInfo = resolved)
         }
 
-    private suspend fun readSearchableEntry(ks: KeyStore, alias: String): ResolvedKeyInfoType<*>? =
+    private suspend fun readSearchableEntry(snapshot: ProcessOwnedFileKeyStores.Snapshot, alias: String): ResolvedKeyInfoType<*>? =
         try {
-            when (val entry = ks.getEntry(alias, passwordProtection)) {
-                is KeyStore.PrivateKeyEntry -> getCachedOrResolveKeyInfo(alias, entry)
+            when (val entry = snapshot.store.getEntry(alias, passwordProtection)) {
+                is KeyStore.PrivateKeyEntry -> getCachedOrResolveKeyInfo(snapshot.resolved, alias, entry)
                 is KeyStore.SecretKeyEntry -> resolvedKeyInfoFromSecretEntry(alias, entry)
                 else -> null
             }
@@ -509,13 +600,10 @@ actual class SoftwareKeyStoreService actual constructor(
 
         // Wait for any pending persistence to ensure consistency
         awaitPendingPersistence()
-        // Pick up durable writes made by another instance to the same file, including an alias whose
-        // entry was overwritten on disk (e.g. the license recipient key after a bundle import).
-        maybeReloadFromDisk()
+        val snapshot = readableKeyStore()
+        val ks = snapshot.store
 
-        val ks = currentKeyStore()
-
-        val match = matchKey(keyInfo, ks)
+        val match = matchKey(keyInfo, snapshot)
         val managedKeyInfo = match.info
         val alias = managedKeyInfo.alias
         require(alias != null) { "Need to provide a alias" }
@@ -533,12 +621,7 @@ actual class SoftwareKeyStoreService actual constructor(
         val kid = managedKeyInfo.kid ?: managedKeyInfo.key?.kid
 
         // Performance: Try cache first before expensive keystore access
-        val cachedResolvedKeyInfo =
-            if (isCacheValid()) {
-                cachedResolvedKey(alias)
-            } else {
-                null
-            }
+        val cachedResolvedKeyInfo = cachedResolvedKey(snapshot.resolved, alias)
         val resolvedKeyInfo =
             if (match.resolved != null) {
                 match.resolved
@@ -548,7 +631,7 @@ actual class SoftwareKeyStoreService actual constructor(
                 // Performance: Reuse password protection object
                 val entry = ks.getEntry(alias, passwordProtection)
                 when (entry) {
-                    is KeyStore.PrivateKeyEntry -> getCachedOrResolveKeyInfo(alias, entry)
+                    is KeyStore.PrivateKeyEntry -> getCachedOrResolveKeyInfo(snapshot.resolved, alias, entry)
 
                     is KeyStore.SecretKeyEntry -> resolvedKeyInfoFromSecretEntry(alias, entry)
 
@@ -718,7 +801,7 @@ actual class SoftwareKeyStoreService actual constructor(
             awaitPendingPersistence()
             maybeReloadFromDisk()
         }
-        val matched = matchKey(keyInfo, currentKeyStore())
+        val matched = matchKey(keyInfo, currentSnapshot())
         val alias = matched.info.alias ?: throw PKIException("Could not resolve key alias for deletion")
         return deleteEntry(alias)
     }
@@ -1057,7 +1140,8 @@ actual class SoftwareKeyStoreService actual constructor(
         val resolved: ResolvedKeyInfoType<*>? = null,
     )
 
-    private suspend fun matchKey(keyInfo: KeyInfoType<*>, ks: KeyStore): KeyMatch {
+    private suspend fun matchKey(keyInfo: KeyInfoType<*>, snapshot: ProcessOwnedFileKeyStores.Snapshot): KeyMatch {
+        val ks = snapshot.store
         if (keyInfo.alias != null) {
             if (ks.containsAlias(keyInfo.alias) && ks.isKeyEntry(keyInfo.alias)) {
                 return KeyMatch(keyInfo)
@@ -1076,14 +1160,14 @@ actual class SoftwareKeyStoreService actual constructor(
             // The existing resolution order prefers a readable exact alias over any stored kid.
             // Open only that entry. A case-insensitive provider match or unreadable entry still
             // needs the metadata scan, which may select a different key by its stored kid.
-            val exact = withContext(Dispatchers.Default) { readSearchableEntry(ks, kid) }
+            val exact = withContext(Dispatchers.Default) { readSearchableEntry(snapshot, kid) }
             if (exact != null) {
                 return KeyMatch(KeyInfo<KeyType>(alias = kid, kid = exact.kid, providerId = config.id), exact)
             }
         }
 
         if (kid == null && keyInfo.key == null) return KeyMatch(keyInfo)
-        val allKeys = listKeysInSnapshot(ks)
+        val allKeys = listKeysInSnapshot(snapshot)
         if (kid != null) {
             val metadataMatch = allKeys.find { it.alias == kid } ?: allKeys.find { it.kid == kid }
             if (metadataMatch != null) {
@@ -1205,6 +1289,13 @@ actual class SoftwareKeyStoreService actual constructor(
      * when persistence is disabled (in-memory-only keystores).
      */
     private suspend fun persistDurably() {
+        processOwnedMutation()?.let { mutation ->
+            if (!mutation.committed) {
+                persistKeyStoreAsync(mutation.snapshot.store, mutation.source)
+                mutation.committed = true
+            }
+            return
+        }
         if (!config.persist) {
             return
         }
@@ -1268,13 +1359,16 @@ actual class SoftwareKeyStoreService actual constructor(
      *
      * This operation only occurs if the keystore source is of type [KeyStoreLoaderOpts.Source.File].
      */
-    private suspend fun persistKeyStoreAsync() {
+    private suspend fun persistKeyStoreAsync(
+        processOwnedStore: KeyStore? = null,
+        processOwnedSource: KeyStoreLoaderOpts.Source.File? = null,
+    ) {
         withContext(Dispatchers.IO) {
             // Flush the ACTIVE keystore: when a disk reload has overlaid a newer on-disk state
             // (another instance's durable write), subsequent writes by this instance landed on that
             // overlay via currentKeyStore(). Persisting keyStoreData's base would drop those writes.
-            val ks = currentKeyStore()
-            val resolvedSource = keyStoreData.await().resolvedSource
+            val ks = processOwnedStore ?: currentKeyStore()
+            val resolvedSource = processOwnedSource ?: keyStoreData.await().resolvedSource
             if (resolvedSource is KeyStoreLoaderOpts.Source.File) {
                 val targetFile = java.io.File(resolvedSource.path)
                 val dir = targetFile.parentFile ?: java.io.File(".")
@@ -1289,17 +1383,18 @@ actual class SoftwareKeyStoreService actual constructor(
                     try {
                         channel.force(true) // durability
                     } catch (failure: Exception) {
-                        if ((config as? Pkcs12KeyStoreConfig)?.retainAliases == true) throw failure
+                        if (processOwnedStore != null || (config as? Pkcs12KeyStoreConfig)?.retainAliases == true) throw failure
                     }
                 }
 
-                if ((config as? Pkcs12KeyStoreConfig)?.retainAliases == true) {
-                    // The retained profile cannot silently accept a failed or non-atomic write.
+                if (processOwnedStore != null || (config as? Pkcs12KeyStoreConfig)?.retainAliases == true) {
+                    // These profiles require a durable, atomic replacement.
                     java.nio.file.Files.move(
                         tmpFile.toPath(), targetFile.toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                     )
+                    ProcessOwnedFileKeyStores.invalidateFile(targetFile.canonicalPath)
                     return@withContext
                 }
 
@@ -1337,6 +1432,7 @@ actual class SoftwareKeyStoreService actual constructor(
                 if (targetFile.exists() && bakFile.exists()) {
                     bakFile.delete()
                 }
+                ProcessOwnedFileKeyStores.invalidateFile(targetFile.canonicalPath)
             }
         }
     }
@@ -1489,29 +1585,18 @@ actual class SoftwareKeyStoreService actual constructor(
      * @return The resolved key info, either from cache or freshly resolved
      */
     private suspend fun getCachedOrResolveKeyInfo(
+        state: SharedKeyStoreState,
         alias: String,
         entry: KeyStore.PrivateKeyEntry,
-    ): ResolvedKeyInfoType<*> {
-        // Check cache first (only if cache is valid)
-        if (isCacheValid()) {
-            val cached = cachedResolvedKey(alias)
-            if (cached != null) {
-                return cached
-            }
-        }
-
-        // Cache miss or invalid - resolve and cache
-        val resolved = resolvedKeyInfoFrom(alias, entry)
-        sharedState().putResolved(alias, resolved)
-        return resolved
-    }
+    ): ResolvedKeyInfoType<*> =
+        cachedResolvedKey(state, alias) ?: resolvedKeyInfoFrom(alias, entry).also { state.putResolved(alias, it) }
 
     /**
      * Performance helper: Invalidates the resolved key info cache.
      * Called on any write operation (store, delete) to ensure cache consistency.
      */
     private suspend fun invalidateCache() {
-        sharedState().invalidate()
+        (processOwnedMutation()?.snapshot?.resolved ?: sharedState()).invalidate()
     }
 
     /**

@@ -47,6 +47,10 @@ import kotlin.native.ObjCName
 interface SoftwareKeyStoreConfig : KeyStoreConfig {
     val accessMode: String
     val persist: Boolean
+
+    /** Constructor-only opt-in when one service process owns all durable changes to this file. */
+    val processOwnedFile: Boolean get() = false
+
     val path: String?
 
     /**
@@ -193,6 +197,8 @@ Pkcs12KeyStoreConfig
         /** Reserve each newly created alias permanently for a durable, retained-key profile. */
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         val retainAliases: Boolean = false,
+        @Transient
+        override val processOwnedFile: Boolean = false,
     ) : AbstractSoftwareKeyStoreConfig() {
         @OptIn(InternalSerializationApi::class)
         @EncodeDefault(EncodeDefault.Mode.ALWAYS)
@@ -257,6 +263,9 @@ Pkcs12KeyStoreConfig
             if (retainAliases != other.retainAliases) {
                 return false
             }
+            if (processOwnedFile != other.processOwnedFile) {
+                return false
+            }
             if (type != other.type) {
                 return false
             }
@@ -280,6 +289,7 @@ Pkcs12KeyStoreConfig
             result = 31 * result + type.hashCode()
             result = 31 * result + overwriteAlias.hashCode()
             result = 31 * result + retainAliases.hashCode()
+            result = 31 * result + processOwnedFile.hashCode()
             return result
         }
     }
@@ -445,6 +455,8 @@ JksKeyStoreConfig
         override val persist: Boolean = true,
         @SerialName("overwriteAlias")
         override val overwriteAlias: Boolean = false,
+        @Transient
+        override val processOwnedFile: Boolean = false,
     ) : AbstractSoftwareKeyStoreConfig() {
         @OptIn(InternalSerializationApi::class)
         @EncodeDefault(EncodeDefault.Mode.ALWAYS)
@@ -506,6 +518,9 @@ JksKeyStoreConfig
             if (overwriteAlias != other.overwriteAlias) {
                 return false
             }
+            if (processOwnedFile != other.processOwnedFile) {
+                return false
+            }
             if (type != other.type) {
                 return false
             }
@@ -528,6 +543,7 @@ JksKeyStoreConfig
             result = 31 * result + keyStoreType.hashCode()
             result = 31 * result + type.hashCode()
             result = 31 * result + overwriteAlias.hashCode()
+            result = 31 * result + processOwnedFile.hashCode()
             return result
         }
     }

@@ -1509,6 +1509,8 @@ class SoftwareKmsProviderImpl(
 
     override suspend fun listKeys(): Array<ManagedKeyReference> = keyStore.listKeys()
 
+    override suspend fun hasKeyReference(reference: String): Boolean = keyStore.hasKeyReference(reference)
+
     override suspend fun getKey(keyInfo: KeyInfoType<*>): ManagedKeyInfoType<*> {
         // The underlying KeyStoreService stamps the returned ManagedKeyInfo's
         // `providerId` with the *keystore's* id (`config.id` inside the KeyStore

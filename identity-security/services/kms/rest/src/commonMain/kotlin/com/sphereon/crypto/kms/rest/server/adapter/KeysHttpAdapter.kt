@@ -62,6 +62,7 @@ import com.sphereon.crypto.kms.rest.api.generated.models.ListKeysResponse
 import com.sphereon.crypto.kms.rest.api.mapper.toRest
 import com.sphereon.crypto.kms.rest.api.mapper.toSdk
 import com.sphereon.crypto.kms.rest.server.service.KmsRestService
+import com.sphereon.crypto.kms.rest.server.service.resolveKeyReference
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.ContributesIntoMap
@@ -207,7 +208,7 @@ class KeysHttpAdapter(
             }
         val reference =
             try {
-                kmsService.getKeyReference(aliasOrKid, keyInfo.providerId)
+                kmsService.resolveKeyReference(aliasOrKid, keyInfo)
             } catch (expected: Exception) {
                 // Persisted lifecycle metadata is authoritative for ownership and DELETE
                 // semantics. A store failure is an internal availability error, not a
