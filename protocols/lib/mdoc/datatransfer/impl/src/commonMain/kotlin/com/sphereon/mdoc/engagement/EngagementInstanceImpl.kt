@@ -270,7 +270,7 @@ class EngagementInstanceImpl(
                     }
 
                 if (event != null) {
-                    log.info("$logId: Dispatching ${event::class.simpleName} for transport state $transportState")
+                    log.info("$logId: Dispatching engagement event for transport state $transportState")
                     // Use dispatchAndWait for Connected event to ensure it's processed before
                     // subsequent events (like DocumentsSelectionProcessStart) are dispatched.
                     // This ensures the UI shows "Connecting" before "Review request".
@@ -279,7 +279,7 @@ class EngagementInstanceImpl(
                     } else {
                         dispatch(event)
                     }
-                    log.info("$logId: Dispatched ${event::class.simpleName}")
+                    log.info("$logId: Dispatched engagement event")
                 }
             }
         }

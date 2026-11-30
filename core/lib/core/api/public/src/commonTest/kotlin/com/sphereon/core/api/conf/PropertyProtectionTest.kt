@@ -415,6 +415,70 @@ class ProtectedMutableMapPropertySourceTest {
 
 class ProtectedPropertySourcesResolverTest {
     @Test
+    fun nonCanonicalListRootMetadataShadowsOnlyRootAndDescendants() {
+        val listSource =
+            object : MapPropertySource("higher", emptyMap(), order = 10), ListPropertySourceMetadata {
+                override fun getListPropertyRoots(): Set<String> = setOf("section.NestedList")
+            }
+        val fallback =
+            MapPropertySource(
+                "lower",
+                mapOf(
+                    "section.nested.list" to "scalar",
+                    "section.nested.list[0]" to "list value",
+                    "section.nested.listener" to "sibling",
+                ),
+                order = 100,
+            )
+        val resolver =
+            ProtectedPropertySourcesResolver(DefaultPropertySources().apply { add(listSource); add(fallback) }, ConfigLevel.APP)
+
+        assertNull(resolver.resolvePropertyWithScope("section.nested.list", null))
+        assertNull(resolver.resolvePropertyWithScope("section.nested.list[0]", null))
+        assertEquals("sibling", resolver.resolvePropertyWithScope("section.nested.listener", null)?.value)
+        assertEquals(
+            mapOf("section.nested.listener" to "sibling"),
+            resolver.getSubProperties(setOf("section"), stripPrefix = false),
+        )
+    }
+
+    @Test
+    fun protectedProjectionAndPointReadEachReuseOneSourceSnapshot() {
+        val app = ProtectedMutableMapPropertySource("app", ConfigLevel.APP).apply {
+            addProperty("app.label", "first")
+            addProperty("app.mode", "explicit")
+            addProperty("protected.app.password", "secret")
+        }
+        val mutableSources = DefaultPropertySources().apply { add(app) }
+        var traversals = 0
+        val sources = object : PropertySources by mutableSources {
+            override fun iterator(): MutableIterator<PropertySource<*>> {
+                traversals++
+                return mutableSources.iterator()
+            }
+        }
+        val resolver = ProtectedPropertySourcesResolver(sources, ConfigLevel.TENANT)
+
+        assertEquals(
+            mapOf("app.label" to "first", "app.mode" to "explicit"),
+            resolver.getSubProperties(setOf("app"), stripPrefix = false),
+        )
+        assertEquals(1, traversals)
+        assertEquals("first", resolver.resolvePropertyWithScope("app_label", null)?.value)
+        assertEquals(2, traversals)
+        assertNull(resolver.resolvePropertyWithScope("app.password", null))
+        assertEquals(3, traversals)
+
+        mutableSources.add(
+            ProtectedMutableMapPropertySource("tenant", ConfigLevel.TENANT).apply {
+                addProperty("app.label", "second")
+            },
+        )
+        assertEquals("second", resolver.resolvePropertyWithScope("app.label", null)?.value)
+        assertEquals(4, traversals)
+    }
+
+    @Test
     fun getProtectionReturnsNullForNonProtectedProperty() {
         val source = ProtectedMutableMapPropertySource("app", ConfigLevel.APP)
         source.addProperty("db.host", "localhost")

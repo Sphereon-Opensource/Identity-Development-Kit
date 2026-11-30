@@ -28,21 +28,17 @@ interface SecretRedactionPolicy {
     fun redact(value: String): String
 }
 
+private val DEFAULT_SENSITIVE_KEY_FRAGMENTS = listOf("password", "secret", "token", "key", "credential", "auth")
+private val DEFAULT_SENSITIVE_KEY_PATTERNS =
+    DEFAULT_SENSITIVE_KEY_FRAGMENTS.map { fragment -> Regex(".*$fragment.*", RegexOption.IGNORE_CASE) }
+
 /** Redacts explicit secrets and keys whose names have credential-like semantics. */
 @JsExportCompat
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("DefaultSecretRedactionPolicy", exact = true)
 class DefaultSecretRedactionPolicy(
     private val redactedPlaceholder: String = "***REDACTED***",
-    private val sensitiveKeyPatterns: List<Regex> =
-        listOf(
-            Regex(".*password.*", RegexOption.IGNORE_CASE),
-            Regex(".*secret.*", RegexOption.IGNORE_CASE),
-            Regex(".*token.*", RegexOption.IGNORE_CASE),
-            Regex(".*key.*", RegexOption.IGNORE_CASE),
-            Regex(".*credential.*", RegexOption.IGNORE_CASE),
-            Regex(".*auth.*", RegexOption.IGNORE_CASE),
-        ),
+    private val sensitiveKeyPatterns: List<Regex> = DEFAULT_SENSITIVE_KEY_PATTERNS,
 ) : SecretRedactionPolicy {
     override fun shouldRedact(
         key: String,
@@ -50,7 +46,16 @@ class DefaultSecretRedactionPolicy(
     ): Boolean =
         metadata.isSecret ||
             metadata.provenance.hasTaint(ResolutionTaint.SENSITIVE) ||
-            sensitiveKeyPatterns.any { it.matches(key) }
+            matchesSensitiveKey(key)
+
+    internal fun matchesSensitiveKey(key: String): Boolean {
+        // Literal matching has the same semantics as the default regexes for lowercase printable
+        // ASCII. Other keys and caller-supplied patterns retain their full regex semantics.
+        if (sensitiveKeyPatterns === DEFAULT_SENSITIVE_KEY_PATTERNS && key.all { it in ' '..'~' && it !in 'A'..'Z' }) {
+            return DEFAULT_SENSITIVE_KEY_FRAGMENTS.any { key.contains(it) }
+        }
+        return sensitiveKeyPatterns.any { it.matches(key) }
+    }
 
     override fun redact(value: String): String = redactedPlaceholder
 }
@@ -58,8 +63,10 @@ class DefaultSecretRedactionPolicy(
 internal fun SecretRedactionPolicy.isSensitiveKey(
     key: String,
     scope: ConfigLevel,
-): Boolean =
-    shouldRedact(
+): Boolean {
+    // The default policy checks the key alone when there is no pre-existing secret taint.
+    if (this is DefaultSecretRedactionPolicy) return matchesSensitiveKey(key)
+    return shouldRedact(
         key,
         ResolutionMetadata(
             source = "provenance-classification",
@@ -74,3 +81,4 @@ internal fun SecretRedactionPolicy.isSensitiveKey(
             provenance = ResolutionProvenance.known(scope),
         ),
     )
+}

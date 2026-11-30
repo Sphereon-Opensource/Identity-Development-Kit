@@ -454,6 +454,62 @@ class DefaultPropertySourcesCopyTest {
         assertEquals(4, source.enumerations)
     }
 
+    @Test
+    fun snapshotBackedSourcesAreValidatedByRevisionWithoutRefreshingDuringAssembly() {
+        for (wrapped in listOf(false, true)) {
+            val source = PublishedSnapshotSource()
+            val scoped = if (wrapped) ScopedPropertySourceWrapper(source, ConfigLevel.TENANT) else source
+            val parent = DefaultPropertySources(mutableListOf(scoped))
+            val child = DefaultPropertySources()
+            val initialScans = source.scans
+
+            assertTrue(child.copy(parent.copy()).contains(source.getName()))
+            assertEquals(initialScans, source.scans)
+            assertEquals(0, source.refreshes)
+
+            source.publish("safe")
+            assertTrue(child.copy(parent.copy()).contains(source.getName()))
+            assertEquals(initialScans + 1, source.scans)
+
+            source.publish("\${env:CONFIG_TEST_VARIABLE}")
+            assertFailsWith<IllegalArgumentException> { child.copy(parent.copy()) }
+            assertFailsWith<IllegalArgumentException> { child.copy(parent.copy()) }
+            assertEquals(initialScans + 3, source.scans)
+            assertEquals(0, source.refreshes)
+        }
+    }
+
+    private class PublishedSnapshotSource :
+        MutableMapPropertySource("published-snapshot"),
+        ScopedPropertySource<MutableMap<String, Any>>,
+        RefreshablePropertySource,
+        SnapshotBackedPropertySource {
+        override val configLevel = ConfigLevel.TENANT
+        override var contentRevision = 0L
+            private set
+        var scans = 0
+            private set
+        var refreshes = 0
+            private set
+        private var published: String? = null
+
+        fun publish(value: String) {
+            published = value
+            contentRevision++
+        }
+
+        override fun forEachPublishedValue(action: (Any?) -> Unit) {
+            scans++
+            published?.let(action)
+        }
+
+        override fun refreshIfNeeded() {
+            refreshes++
+        }
+
+        override fun getAllPropertyNames(): Set<String> = error("A snapshot join must use the published view")
+    }
+
     private class RefreshingSource :
         MutableMapPropertySource("tenant-refreshing"),
         ScopedPropertySource<MutableMap<String, Any>>,

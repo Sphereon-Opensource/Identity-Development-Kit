@@ -327,15 +327,17 @@ internal class TokenExchangeStepCommands(
         if (tokenIssuer == expectedIssuer) {
             // A token that claims this AS never escapes to the issuer trust. Otherwise an
             // unknown kid could turn a local issuer claim into a self-selected trust root.
-            val localSigningKey = kid?.let { signingKeyForIssuer(it, expectedIssuer) }
-                ?: return invalidRequest("$role token uses an unknown local signing key")
+            val localSigningKey = kid?.let {
+                commandStage("token-exchange.local-signing-key-record") { signingKeyForIssuer(it, expectedIssuer) }
+            } ?: return invalidRequest("$role token uses an unknown local signing key")
             if (localSigningKey.state == OAuth2SigningKeyState.DISABLED) {
                 return invalidRequest("$role token uses a disabled local signing key")
             }
             val resolver = signingKeyPublicJwkResolver
                 ?: return invalidRequest("$role token local signing key resolver is unavailable")
-            val publicJwk = resolver.resolve(localSigningKey)
-                ?: return invalidRequest("$role token local signing key could not be resolved")
+            val publicJwk = commandStage("token-exchange.local-signing-public-material") {
+                resolver.resolve(localSigningKey)
+            } ?: return invalidRequest("$role token local signing key could not be resolved")
             return Ok(
                 IssuerResolvedToken(
                     role = role,

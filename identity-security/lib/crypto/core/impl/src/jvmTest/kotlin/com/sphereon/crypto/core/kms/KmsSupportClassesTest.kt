@@ -30,6 +30,7 @@ import com.sphereon.crypto.core.JvmCryptoTestAppGraph
 import com.sphereon.crypto.core.createJvmCryptoTestAppGraph
 import com.sphereon.crypto.core.kms.KmsProviderConfig
 import com.sphereon.crypto.core.kms.KmsProviderFactory
+import com.sphereon.crypto.kms.KmsProviderRegistryImpl
 import com.sphereon.crypto.kms.provider.software.SoftwareKmsProviderConfig
 import io.mockk.every
 import io.mockk.mockk
@@ -44,7 +45,9 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 
 /**
  * Tests for KMS support classes: NoOpKeyStoreFactory, NoOpKmsProviderFactoryImpl,
@@ -54,6 +57,33 @@ class KmsSupportClassesTest {
     val app = createJvmCryptoTestAppGraph(this)
     val context = app.userContextManager.getAnonymous()
     val session = context.sessionContextManager.createOrGetFromId("kms-support-test", principalType = com.sphereon.di.context.PrincipalType.USER)
+
+    @Test
+    fun configuredProviderInventoryOpensOnlyTheSelectedProvider() = runTest {
+        val execution = session.asCoreApiServiceGraph().serviceExecution
+        val active = KmsProviderConfig(id = "active", kmsProviderType = "test")
+        val other = KmsProviderConfig(id = "other", kmsProviderType = "test")
+        val binder = mockk<KmsProviderConfigBinder>()
+        every { binder.getKmsProviderConfigs(any()) } returns emptyArray()
+        every { binder.getKmsProviderConfigs(execution.conf.principal) } returns arrayOf(other, active)
+        val factory = mockk<KmsProviderFactory>()
+        val selected = mockk<KmsProvider>()
+        every { selected.id } returns active.id
+        every { factory.kmsProviderType } returns active.kmsProviderType
+        every { factory.create(active, execution) } returns selected
+        val cache = (app as DefaultSyncConfigSnapshotCache.Graph).syncConfigSnapshotCache
+        val manager = KmsProviderManagerImpl(setOf(factory), binder, cache, mockk())
+        val registry = KmsProviderRegistryImpl(execution.conf.principal, manager, execution, cache)
+
+        assertEquals(listOf("active", "other"), registry.getProviderIds().toList())
+        assertEquals("active", registry.defaultProviderId())
+        verify(exactly = 0) { factory.create(any(), any()) }
+
+        assertSame(selected, registry.getProviderById("active"))
+        assertSame(selected, registry.getProviderById("active"))
+        verify(exactly = 1) { factory.create(active, execution) }
+        verify(exactly = 0) { factory.create(other, any()) }
+    }
 
     /**
      * Clears the sync config snapshot cache.

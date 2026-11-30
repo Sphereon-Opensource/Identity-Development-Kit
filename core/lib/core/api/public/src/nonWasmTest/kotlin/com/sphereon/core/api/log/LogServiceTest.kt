@@ -558,6 +558,7 @@ class AsyncLogServiceDefaultMethodsTest {
     fun debugMethodSendsDebugLevel() =
         runTest {
             val service = TestableAsyncLogService()
+            service.setConfig(LoggerConfig(minLevel = LogLevel.DEBUG))
             service.debug("debug message")
             assertEquals(LogLevel.DEBUG, service.lastMessage?.level)
             assertEquals("debug message", service.lastMessage?.message)
@@ -819,11 +820,13 @@ class LogServiceDefaultMethodsTest {
         }
 
     @Test
-    fun debugMethodSendsDebugLevel() {
-        val service = TestableLogService()
-        service.debug("debug message")
-        assertEquals(LogLevel.DEBUG, service.lastMessage?.level)
-    }
+    fun debugMethodSendsDebugLevel() =
+        runTest {
+            val service = TestableLogService()
+            service.setConfig(LoggerConfig(minLevel = LogLevel.DEBUG))
+            service.debug("debug message")
+            assertEquals(LogLevel.DEBUG, service.lastMessage?.level)
+        }
 
     @Test
     fun infoMethodSendsInfoLevel() {

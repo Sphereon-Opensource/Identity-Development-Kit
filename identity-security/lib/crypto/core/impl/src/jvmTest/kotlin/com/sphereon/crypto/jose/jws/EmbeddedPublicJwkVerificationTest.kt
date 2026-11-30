@@ -30,7 +30,8 @@ class EmbeddedPublicJwkVerificationTest {
     private val key = ECKeyGenerator(Curve.P_256).generate()
     private val identifiers = mockk<IdentifierService>()
     private val signatures = mockk<SignatureService>()
-    private val command = VerifyJwsCommandImpl(mockk<SessionExecution>(relaxed = true), identifiers, signatures)
+    private val signatureProvider = lazy { signatures }
+    private val command = VerifyJwsCommandImpl(mockk<SessionExecution>(relaxed = true), identifiers, signatureProvider)
 
     private fun signed(jwk: ECKey? = key.toPublicJWK(), kid: String? = null): String = JWSObject(
         JWSHeader.Builder(JWSAlgorithm.ES256).apply { jwk?.let { this.jwk(it) }; kid?.let { keyID(it) } }.build(),
@@ -38,6 +39,7 @@ class EmbeddedPublicJwkVerificationTest {
     ).also { it.sign(ECDSASigner(key)) }.serialize()
 
     private fun noKmsOrIdentifierResolution() {
+        assertFalse(signatureProvider.isInitialized(), "public verification must not initialize the KMS signature service")
         coVerify(exactly = 0) { signatures.isValidRawSignature(any(), any(), any()) }
         coVerify(exactly = 0) { identifiers.resolve(any()) }
     }

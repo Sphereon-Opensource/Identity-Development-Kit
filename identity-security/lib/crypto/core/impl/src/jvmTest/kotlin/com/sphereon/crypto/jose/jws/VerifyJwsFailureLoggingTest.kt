@@ -42,15 +42,15 @@ class VerifyJwsFailureLoggingTest {
     }
 
     @Test
-    fun invalidSerializationLogsExceptionTypeWithoutItsMessage() = runTest {
+    fun invalidSerializationLogsStableReasonWithoutExceptionOrToken() = runTest {
         val execution = mockk<SessionExecution>(relaxed = true)
         val messages = mutableListOf<String>()
         val sessionLog = execution.log
         every { sessionLog.warn(any<String>()) } answers { messages += firstArg<String>() }
-        val command = VerifyJwsCommandImpl(execution, mockk(), mockk())
+        val command = VerifyJwsCommandImpl(execution, mockk<IdentifierService>(), mockk<SignatureService>())
         val result = command.execute(VerifyJwsArgs(jws = JwsCompact("private-malformed-token")))
         assertTrue(result.isErr)
-        assertTrue(messages.single().startsWith("JWS_VERIFICATION_FAILED stage=serialization reason=jws_format_invalid causeType="))
+        assertEquals("JWS_VERIFICATION_FAILED stage=serialization reason=jws_format_invalid", messages.single())
         assertTrue("private-malformed-token" !in messages.toString())
     }
 }

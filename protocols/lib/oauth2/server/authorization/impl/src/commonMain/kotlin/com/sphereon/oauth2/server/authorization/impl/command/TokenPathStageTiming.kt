@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command
 
+import com.sphereon.core.api.log.LogLevel
 import com.sphereon.core.api.log.LogService
 import kotlin.time.TimeSource
 
@@ -27,20 +28,25 @@ import kotlin.time.TimeSource
  * signing key, and signs a JWT, and any one of those can be the cost. Distributed tracing is not
  * available at this layer, so attribution has to come from the command itself.
  *
- * Each recorder emits exactly one line per request naming every stage it measured, which keeps the
+ * When DEBUG is enabled, each recorder emits one line per request naming every measured stage. This keeps the
  * volume proportional to token requests rather than to internal steps. Stage names are fixed
  * literals and durations are integers, so nothing request-specific or credential-derived is logged.
  */
 internal class TokenPathStageTimings(
     private val operation: String,
+    enabled: Boolean,
 ) {
-    private val stages = mutableListOf<Pair<String, Long>>()
+    constructor(operation: String, log: LogService) :
+        this(operation, log.isEnabled(level = LogLevel.DEBUG, context = log.sessionContext))
+
+    private val stages = if (enabled) mutableListOf<Pair<String, Long>>() else null
 
     /** Runs [block], recording its wall-clock cost against [stage] whether it succeeds or fails. */
     suspend fun <T> record(
         stage: String,
         block: suspend () -> T,
     ): T {
+        val stages = stages ?: return block()
         val started = TimeSource.Monotonic.markNow()
         return try {
             block()
@@ -53,12 +59,13 @@ internal class TokenPathStageTimings(
         log: LogService,
         outcome: String,
     ) {
-        format(outcome)?.let { line -> log.info(line) }
+        if (stages.isNullOrEmpty()) return
+        log.debug { format(outcome).orEmpty() }
     }
 
     /** Null when nothing was measured, so a short-circuited request emits no line at all. */
     fun format(outcome: String): String? {
-        if (stages.isEmpty()) return null
+        if (stages.isNullOrEmpty()) return null
         val measured = stages.sumOf { (_, millis) -> millis }
         return "VDX_OAUTH2_TOKEN_PATH_TIMING operation=$operation outcome=$outcome measuredMs=$measured " +
             stages.joinToString(separator = " ") { (stage, millis) -> "$stage=$millis" }

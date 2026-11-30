@@ -31,7 +31,7 @@ import kotlin.test.assertTrue
 class TokenPathStageTimingTest {
     @Test
     fun everyStageThatRanIsReportedOnOneLineInExecutionOrder() = runTest {
-        val timings = TokenPathStageTimings(operation = "token-request")
+        val timings = TokenPathStageTimings(operation = "token-request", enabled = true)
 
         timings.record(TokenPathStage.PARSE_REQUEST) { "parsed" }
         timings.record(TokenPathStage.CLIENT_AUTHENTICATION) { "verified" }
@@ -51,7 +51,7 @@ class TokenPathStageTimingTest {
 
     @Test
     fun aStageThatThrowsIsStillAttributed() = runTest {
-        val timings = TokenPathStageTimings(operation = "access-token-mint")
+        val timings = TokenPathStageTimings(operation = "access-token-mint", enabled = true)
 
         timings.record(TokenPathStage.SIGNING_IDENTIFIER_RESOLUTION) { "resolved" }
         assertFailsWith<IllegalStateException> {
@@ -68,7 +68,17 @@ class TokenPathStageTimingTest {
 
     @Test
     fun aRequestThatMeasuredNothingEmitsNothing() {
-        assertNull(TokenPathStageTimings(operation = "token-request").format(outcome = "rejected"))
+        assertNull(TokenPathStageTimings(operation = "token-request", enabled = true).format(outcome = "rejected"))
+    }
+
+    @Test
+    fun disabledTimingRunsTheStageWithoutCollectingIt() = runTest {
+        val timings = TokenPathStageTimings(operation = "token-request", enabled = false)
+
+        val result = timings.record(TokenPathStage.PARSE_REQUEST) { "parsed" }
+
+        assertEquals("parsed", result)
+        assertNull(timings.format(outcome = "success"))
     }
 
     @Test

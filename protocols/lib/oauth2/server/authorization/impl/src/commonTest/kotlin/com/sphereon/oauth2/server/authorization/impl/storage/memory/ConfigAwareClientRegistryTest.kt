@@ -1364,12 +1364,32 @@ class ConfigAwareClientRegistryTest {
             assertTrue(failing.getClient(external).isErr)
         }
 
+    @Test
+    fun requestViewUsesTheSameServerForDurableLookupAndSecretVerification() =
+        runTest {
+            val store = InMemoryClientRegistrationStore()
+            var activeServerId = SERVER_ID
+            val registry = precedenceRegistry(
+                ClientRegistrySourcePrecedence.PERSISTENCE_PRIMARY,
+                store,
+                activeServerId = { activeServerId },
+            )
+            storeClient(store, clientName = "persisted", secret = "persisted-secret")
+            val view = registry.resolveClientRegistryRequestView().value
+
+            activeServerId = "different-server"
+            assertEquals("persisted", assertNotNull(view.getClient(SHARED_CLIENT_ID).value).clientName)
+            assertTrue(view.verifyClientCredentials(SHARED_CLIENT_ID, "persisted-secret").value)
+            assertEquals("configured", assertNotNull(registry.getClient(SHARED_CLIENT_ID).value).clientName)
+        }
+
     private fun precedenceRegistry(
         precedence: ClientRegistrySourcePrecedence,
         store: ClientRegistrationStore,
         extraProperties: Map<String, String> = emptyMap(),
         log: SessionLogService = NoOpSessionLogService,
         externalClientSources: Set<ExternalClientSource> = emptySet(),
+        activeServerId: () -> String = { SERVER_ID },
     ): ConfigAwareClientRegistry {
         val configService =
             TypeAwarePrincipalConfigService(
@@ -1398,7 +1418,7 @@ class ConfigAwareClientRegistryTest {
             configBinder = OAuth2ClientsConfigBinder(execution, secrets),
             asInstanceIdProvider =
                 object : OAuth2ServerInstanceIdProvider {
-                    override fun currentAsInstanceId(): String = SERVER_ID
+                    override fun currentAsInstanceId(): String = activeServerId()
                 },
             serversConfigProvider =
                 TestOAuth2ServersConfigProvider(

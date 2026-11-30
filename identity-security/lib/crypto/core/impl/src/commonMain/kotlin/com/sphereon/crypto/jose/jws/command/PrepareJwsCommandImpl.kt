@@ -22,6 +22,7 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.JwkType
 import com.sphereon.crypto.core.jose.JwtHeader
@@ -77,7 +78,7 @@ class PrepareJwsCommandImpl(
         val payload = appliedArgs.payload ?: return IdkResult.err(IdkError.fromString("Payload is required"))
 
         // Resolve the identifier
-        val identifierResult = identifierService.resolve(issuer)
+        val identifierResult = commandStage("jws-sign.resolve-identifier") { identifierService.resolve(issuer) }
         if (identifierResult.isErr) {
             log.error("JWS preparation failed command=$commandId stage=identifier-resolution idk_code=${identifierResult.error.code}")
             return IdkResult.err(IdkError.fromDTO(identifierResult.error))
@@ -87,7 +88,6 @@ class PrepareJwsCommandImpl(
 
         // Process payload
         val payloadBytes = JwsUtils.payloadToBytes(payload)
-        val base64UrlPayload = JwsUtils.encodeBytesToBase64Url(payloadBytes)
 
         // Update protected header with identifier information
         val protectedHeader = (appliedArgs.opts.protectedHeader ?: JsonObject(emptyMap())).toMutableMap()
@@ -103,7 +103,7 @@ class PrepareJwsCommandImpl(
         // Update payload if needed
         // clientId and clientIdScheme come from issuer.context
         val updatedPayload =
-            if (!appliedArgs.opts.noIssPayloadUpdate && payload !is ByteArray) {
+            if (!appliedArgs.opts.noIssPayloadUpdate && payload !is ByteArray && payload !is String) {
                 updatePayloadWithIssuer(
                     payload = payload,
                     issuer = resolvedIdentifier,
@@ -238,16 +238,11 @@ class PrepareJwsCommandImpl(
     }
 
     private fun updatePayloadWithIssuer(
-        payload: Any?,
+        payload: Any,
         issuer: ManagedIdentifierKeyResult,
         clientId: String?,
         clientIdScheme: String?,
     ): ByteArray {
-        if (payload == null || payload is ByteArray || payload is String) {
-            // Can't update non-JSON payloads
-            return JwsUtils.payloadToBytes(payload ?: JsonObject(emptyMap()))
-        }
-
         val payloadJson = (payload as? JsonObject)?.toMutableMap() ?: mutableMapOf()
 
         // Add issuer if present and not already set

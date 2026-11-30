@@ -426,6 +426,7 @@ class YamlPropertySourceTest {
             mapOf(
                 "settings.paths" to "lower-scalar",
                 "settings.paths.child" to "lower-map-child",
+                "settings.pathscope" to "same-prefix-sibling",
                 "settings.nested.other" to "unrelated-sibling",
             ),
             order = 100,
@@ -433,11 +434,13 @@ class YamlPropertySourceTest {
         val resolver = ProtectedPropertySourcesResolver(DefaultPropertySources().apply { add(source); add(lower) }, ConfigLevel.APP)
         assertNull(resolver.getProperty("settings.paths", String::class), "higher list must shadow a lower scalar at the same root")
         assertNull(resolver.getProperty("settings.paths.child", String::class), "higher list must shadow lower map descendants at its root")
+        assertEquals("same-prefix-sibling", resolver.getProperty("settings.pathscope", String::class))
         val bound = DefaultConfigBinder(resolver).getConfig("settings", ProfileListBindingFixture.serializer())
         assertEquals(listOf("last-file-first"), bound?.paths)
         val properties = resolver.getSubProperties(setOf("settings"), stripPrefix = true)
         assertFalse(properties.containsKey("paths"))
         assertFalse(properties.containsKey("paths.child"))
+        assertEquals("same-prefix-sibling", properties["pathscope"])
         assertEquals("unrelated-sibling", properties["nested.other"], "a sibling outside the list root remains visible")
         Files.deleteIfExists(directory.resolve("application.yml"))
         Files.deleteIfExists(directory.resolve("application-prod.yml"))

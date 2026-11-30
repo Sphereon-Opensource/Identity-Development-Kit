@@ -390,10 +390,6 @@ class MultiIdentifierResolutionMockedTest {
             val mockExecution = mockk<SessionExecution>(relaxed = true)
             every { mockExecution.sessionContext } returns mockSessionContext
 
-            val mockManagedMulti = mockk<MultiManagedIdentifierService>()
-            every { mockManagedMulti.supportedIdentifierMethods } returns listOf()
-            coEvery { mockManagedMulti.isSupportedOpts(any()) } returns false
-
             // Create mock result for external service
             val mockExternalResult = mockk<ExternalIdentifierResult>(relaxed = true)
 
@@ -406,8 +402,8 @@ class MultiIdentifierResolutionMockedTest {
             val service =
                 MultiIdentifierResolutionServiceImpl(
                     execution = mockExecution,
-                    managedMulti = mockManagedMulti,
-                    externalMulti = mockExternalMulti,
+                    managedResolution = lazy { error("Public resolution must not construct managed resolvers") },
+                    externalResolution = lazyOf(mockExternalMulti),
                 )
 
             val mockExternalOpts = mockk<ExternalIdentifierOptsOrResult>(relaxed = true)
@@ -433,15 +429,11 @@ class MultiIdentifierResolutionMockedTest {
             coEvery { mockManagedMulti.isSupportedIdentifier(any()) } returns true
             coEvery { mockManagedMulti.resolve(any()) } returns IdkResult.ok<ManagedIdentifierResult<KeyType>, IdkErrorType>(mockManagedResult)
 
-            val mockExternalMulti = mockk<MultiExternalIdentifierService>()
-            every { mockExternalMulti.supportedIdentifierMethods } returns listOf()
-            coEvery { mockExternalMulti.isSupportedOpts(any()) } returns false
-
             val service =
                 MultiIdentifierResolutionServiceImpl(
                     execution = mockExecution,
-                    managedMulti = mockManagedMulti,
-                    externalMulti = mockExternalMulti,
+                    managedResolution = lazyOf(mockManagedMulti),
+                    externalResolution = lazy { error("Managed resolution must not construct public resolvers") },
                 )
 
             val mockManagedOpts = mockk<ManagedIdentifierOptsOrResult>(relaxed = true)

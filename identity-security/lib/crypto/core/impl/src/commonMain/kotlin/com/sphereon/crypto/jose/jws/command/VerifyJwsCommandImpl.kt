@@ -26,6 +26,7 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
 import com.sphereon.crypto.core.KeyInfo
@@ -75,7 +76,7 @@ import dev.zacsweers.metro.ExposeImplBinding
 class VerifyJwsCommandImpl(
     execution: SessionExecution,
     private val identifierService: IdentifierService,
-    private val signatureService: SignatureService,
+    private val signatureService: Lazy<SignatureService>,
 ) : TypedServiceCommandAdapter<VerifyJwsArgs, JwsValidationResult, IdkError>(
         commandId = VerifyJwsCommand.COMMAND_ID,
         execution = execution,
@@ -83,6 +84,9 @@ class VerifyJwsCommandImpl(
         outputTypeToken = typeToken<JwsValidationResult>(),
     ),
     VerifyJwsCommand {
+    constructor(execution: SessionExecution, identifierService: IdentifierService, signatureService: SignatureService) :
+        this(execution, identifierService, lazyOf(signatureService))
+
     override val commandId: String get() = VerifyJwsCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -104,7 +108,7 @@ class VerifyJwsCommandImpl(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
-                log.warn("JWS_VERIFICATION_FAILED stage=serialization reason=jws_format_invalid causeType=${expected::class.simpleName}")
+                log.warn("JWS_VERIFICATION_FAILED stage=serialization reason=jws_format_invalid")
                 return IdkResult.err(IdkError.fromString("Invalid JWS format: ${expected.message}", exception = expected))
             }
 
@@ -193,16 +197,18 @@ class VerifyJwsCommandImpl(
                     anyCryptoAttempted = true
                     val isValid =
                         try {
-                            verifyResolvedPublicJwkSignature(
-                                keyInfo = keyInfo,
-                                headerAlg = algValue,
-                                input = signingInput,
-                                signature = signatureBytes,
-                            )
+                            commandStage("jws.verify.signature") {
+                                verifyResolvedPublicJwkSignature(
+                                    keyInfo = keyInfo,
+                                    headerAlg = algValue,
+                                    input = signingInput,
+                                    signature = signatureBytes,
+                                )
+                            }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (expected: Exception) {
-                            log.warn("JWS_VERIFICATION_FAILED stage=cryptographic-verification reason=provider_exception signatureIndex=$index causeType=${expected::class.simpleName}")
+                            log.warn("JWS_VERIFICATION_FAILED stage=cryptographic-verification reason=provider_exception signatureIndex=$index")
                             errorMessages.add("Signature $index: Verification failed - ${expected.message}")
                             false
                         }
@@ -245,7 +251,7 @@ class VerifyJwsCommandImpl(
 
                 // Resolve identifier from header or use provided identifier
                 stage = "identifier-resolution"
-                val identifierResult =
+                val identifierResult = commandStage("jws.verify.identifier") {
                     when (val supplied = appliedArgs.identifier) {
                         // These typed results already carry the caller's resolved external source.
                         // Keep that provenance through the same deactivation, public-material,
@@ -260,6 +266,7 @@ class VerifyJwsCommandImpl(
                         // All managed variants and other external forms retain native resolution.
                         else -> identifierService.resolve(supplied as IdentifierOptsOrResult)
                     }
+                }
 
                 if (identifierResult.isErr) {
                     log.warn("JWS_VERIFICATION_FAILED stage=identifier-resolution reason=identifier_resolution_failed signatureIndex=$index providerCode=${identifierResult.error.code}")
@@ -367,29 +374,31 @@ class VerifyJwsCommandImpl(
                 // does not choose a JOSE padding or digest. Public verification is local math and
                 // needs no KMS: only a managed key reference, which carries no caller-supplied public
                 // material, goes to the signature service.
-                log.debug("Verifying signature with keyInfo.signatureAlgorithm = ${keyInfo.signatureAlgorithm}")
+                log.trace { "Verifying signature with keyInfo.signatureAlgorithm = ${keyInfo.signatureAlgorithm}" }
                 stage = "cryptographic-verification"
                 anyCryptoAttempted = true
                 val isValid =
                     try {
-                        if (verifiesInProcess(identifierOptsOrResult, keyInfo)) {
-                            verifyResolvedPublicJwkSignature(
-                                keyInfo = keyInfo,
-                                headerAlg = algValue,
-                                input = signingInput,
-                                signature = signatureBytes,
-                            )
-                        } else {
-                            signatureService.isValidRawSignature(
-                                keyInfo = keyInfo,
-                                input = signingInput,
-                                signature = signatureBytes,
-                            )
+                        commandStage("jws.verify.signature") {
+                            if (verifiesInProcess(identifierOptsOrResult, keyInfo)) {
+                                verifyResolvedPublicJwkSignature(
+                                    keyInfo = keyInfo,
+                                    headerAlg = algValue,
+                                    input = signingInput,
+                                    signature = signatureBytes,
+                                )
+                            } else {
+                                signatureService.value.isValidRawSignature(
+                                    keyInfo = keyInfo,
+                                    input = signingInput,
+                                    signature = signatureBytes,
+                                )
+                            }
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (expected: Exception) {
-                        log.warn("JWS_VERIFICATION_FAILED stage=cryptographic-verification reason=provider_exception signatureIndex=$index causeType=${expected::class.simpleName}")
+                        log.warn("JWS_VERIFICATION_FAILED stage=cryptographic-verification reason=provider_exception signatureIndex=$index")
                         errorMessages.add("Signature $index: Verification failed - ${expected.message}")
                         false
                     }
@@ -397,7 +406,7 @@ class VerifyJwsCommandImpl(
                 if (!isValid) {
                     val publicJwk = keyInfo.key as? Jwk
                     val keyType = publicJwk?.kty?.value ?: "unavailable"
-                    val keyAlgorithm = keyInfo.signatureAlgorithm?.let { it::class.simpleName } ?: "unavailable"
+                    val keyAlgorithm = keyInfo.signatureAlgorithm?.jose?.value ?: "unavailable"
                     val publicThumbprint = publicJwk?.let { runCatching { generateJwkThumbprint(it) }.getOrNull() } ?: "unavailable"
                     log.warn(
                         "JWS_VERIFICATION_FAILED stage=cryptographic-verification reason=signature_invalid " +
@@ -419,7 +428,7 @@ class VerifyJwsCommandImpl(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
-                log.warn("JWS_VERIFICATION_FAILED stage=$stage reason=unexpected_exception signatureIndex=$index causeType=${expected::class.simpleName}")
+                log.warn("JWS_VERIFICATION_FAILED stage=$stage reason=unexpected_exception signatureIndex=$index")
                 errorMessages.add("Signature $index: Unexpected error - ${expected.message}")
             }
         }
@@ -430,7 +439,7 @@ class VerifyJwsCommandImpl(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
-                log.warn("JWS_VERIFICATION_FAILED stage=payload-decode reason=payload_decode_failed causeType=${expected::class.simpleName}")
+                log.warn("JWS_VERIFICATION_FAILED stage=payload-decode reason=payload_decode_failed")
                 JsonObject(emptyMap())
             }
 

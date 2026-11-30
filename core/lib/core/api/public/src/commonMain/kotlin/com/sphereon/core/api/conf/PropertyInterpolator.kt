@@ -35,7 +35,10 @@ private val ENVIRONMENT_PLACEHOLDER =
     Regex("""\$\{\s*env:([A-Za-z_][A-Za-z0-9_]*)""")
 
 internal fun forbiddenExternalReferenceError(value: String): IdkError? =
-    if (FORBIDDEN_EXTERNAL_PLACEHOLDER.containsMatchIn(value) || FORBIDDEN_EXTERNAL_URI.containsMatchIn(value)) {
+    if (
+        ("\${" in value && FORBIDDEN_EXTERNAL_PLACEHOLDER.containsMatchIn(value)) ||
+        ("://" in value && FORBIDDEN_EXTERNAL_URI.containsMatchIn(value))
+    ) {
         ConfigErrors.interpolationDenied("secret-provider references are forbidden")
     } else {
         null
@@ -49,10 +52,17 @@ internal fun forbiddenExternalReferenceError(value: String): IdkError? =
  * environment-resolution step.
  */
 internal fun declaredEnvironmentReferences(value: String): Set<String> =
-    ENVIRONMENT_PLACEHOLDER
-        .findAll(value)
-        .map { it.groupValues[1] }
-        .toSet()
+    if ("\${" !in value) {
+        emptySet()
+    } else {
+        ENVIRONMENT_PLACEHOLDER
+            .findAll(value)
+            .map { it.groupValues[1] }
+            .toSet()
+    }
+
+internal fun declaresEnvironmentReference(value: String, name: String): Boolean =
+    "\${" in value && ENVIRONMENT_PLACEHOLDER.findAll(value).any { it.groupValues[1] == name }
 
 /**
  * Enforces the recursive write-time configuration-reference policy.
@@ -82,7 +92,11 @@ fun validateEnvironmentReferencesForWrite(
                 if (forbiddenExternalReferenceError(nestedValue) != null) {
                     throw IllegalArgumentException("Configuration value is not permitted")
                 }
-                if (scope != ConfigLevel.APP && declaredEnvironmentReferences(nestedValue).isNotEmpty()) {
+                if (
+                    scope != ConfigLevel.APP &&
+                    "\${" in nestedValue &&
+                    ENVIRONMENT_PLACEHOLDER.containsMatchIn(nestedValue)
+                ) {
                     throw IllegalArgumentException("Environment references are not permitted in this configuration scope")
                 }
             }
@@ -114,44 +128,8 @@ fun validateConfigurationValueForRead(
     value: Any?,
     sourceScope: ConfigLevel,
 ) {
-    var visitedNodes = 0
-
-    fun validateNested(
-        nestedValue: Any?,
-        depth: Int,
-    ) {
-        visitedNodes += 1
-        if (depth > MAX_CONFIGURATION_VALUE_DEPTH || visitedNodes > MAX_CONFIGURATION_VALUE_NODES) {
-            throw IllegalStateException("Configuration value exceeds the permitted validation bounds")
-        }
-
-        when (nestedValue) {
-            is String -> {
-                if (forbiddenExternalReferenceError(nestedValue) != null) {
-                    throw IllegalStateException("Configuration value is not permitted")
-                }
-            }
-
-            is Map<*, *> -> {
-                nestedValue.forEach { (key, mapValue) ->
-                    validateNested(key, depth + 1)
-                    validateNested(mapValue, depth + 1)
-                }
-            }
-
-            is Iterable<*> -> {
-                nestedValue.forEach { validateNested(it, depth + 1) }
-            }
-
-            is Array<*> -> {
-                nestedValue.forEach { validateNested(it, depth + 1) }
-            }
-        }
-    }
-
     try {
         validateEnvironmentReferencesForWrite(value, sourceScope)
-        validateNested(value, 0)
     } catch (_: IllegalArgumentException) {
         throw IllegalStateException("Configuration value is not permitted")
     }
@@ -159,7 +137,14 @@ fun validateConfigurationValueForRead(
 
 internal fun validatePropertySourceEnvironmentReferencesForWrite(source: PropertySource<*>) {
     val scope = (source as? ScopedPropertySource<*>)?.configLevel ?: return
-    if (scope == ConfigLevel.APP || !source.isPlatformSupported) {
+    validatePropertySourceEnvironmentReferencesForWrite(source, scope)
+}
+
+internal fun validatePropertySourceEnvironmentReferencesForWrite(source: PropertySource<*>, scope: ConfigLevel) {
+    if (scope == ConfigLevel.APP || !source.isPlatformSupported) return
+    val snapshot = source.unwrappedPropertySource() as? SnapshotBackedPropertySource
+    if (snapshot != null) {
+        snapshot.forEachPublishedValue { validateEnvironmentReferencesForWrite(it, scope) }
         return
     }
     source.getAllPropertyNames().forEach { key ->

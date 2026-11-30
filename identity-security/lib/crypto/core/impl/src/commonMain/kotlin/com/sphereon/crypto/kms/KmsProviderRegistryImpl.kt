@@ -35,15 +35,16 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
 /**
  * Session-scoped implementation of [KmsProviderRegistry].
  *
- * This registry creates and manages KMS providers for a session. Providers are created
- * from tenant/principal configuration lazily on first access, enabling proper cache
- * warmup before KMS initialization.
+ * This registry reads effective configuration on the first lookup and when it changes.
+ * Each configured provider opens on first use within the session.
  *
  * The lazy initialization pattern is critical for:
  * 1. Allowing async cache warmup before sync property access
@@ -65,34 +66,27 @@ class KmsProviderRegistryImpl(
     private val execution: SessionExecution,
     private val snapshotCache: SyncConfigSnapshotCache,
 ) : KmsProviderRegistry {
-    // Lazy initialization: providers are created on first access
-    // This allows cache warmup to complete before property resolution
-    // Sort by ID to ensure deterministic iteration order for default selection
-    private val kmsProvidersById: MutableMap<String, KmsProvider> by lazy {
-        mutableMapOf<String, KmsProvider>().also { providers ->
-            refreshProvidersFromConfig(target = providers, force = true)
-        }
-    }
-
+    private val lock = SynchronizedObject()
+    private val kmsProvidersById = mutableMapOf<String, Lazy<KmsProvider>>()
     private var defaultProviderIdOverride: String? = null
     private var lastProviderConfigRevision: Long? = null
     private val configManagedProviderIds: MutableSet<String> = mutableSetOf()
 
-    override fun defaultProviderId(): String {
+    override fun defaultProviderId(): String = synchronized(lock) {
         refreshProvidersFromConfig()
         require(kmsProvidersById.isNotEmpty()) { "At least one KMS provider is required" }
-        return defaultProviderIdOverride ?: kmsProvidersById.values.first().id
+        defaultProviderIdOverride ?: kmsProvidersById.keys.first()
     }
 
-    override fun getProviderIds(): Array<String> {
+    override fun getProviderIds(): Array<String> = synchronized(lock) {
         refreshProvidersFromConfig()
-        return kmsProvidersById.keys.toTypedArray()
+        kmsProvidersById.keys.toTypedArray()
     }
 
-    override suspend fun getProviderById(id: String): KmsProvider {
-        kmsProvidersById[id]?.let { return it }
-        refreshProvidersFromConfig(force = true)
-        return kmsProvidersById[id]
+    override suspend fun getProviderById(id: String): KmsProvider = synchronized(lock) {
+        val refreshed = refreshProvidersFromConfig()
+        if (!refreshed && id !in kmsProvidersById) refreshProvidersFromConfig(force = true)
+        kmsProvidersById[id]?.value
             ?: throw PKIException("Invalid KMS id $id provider. Valid ids are: ${kmsProvidersById.keys.joinToString(",")}")
     }
 
@@ -115,30 +109,32 @@ class KmsProviderRegistryImpl(
         return getKmsBySignatureAlgorithm(alg)
     }
 
-    override suspend fun getKmsBySignatureAlgorithm(signatureAlgorithm: SignatureAlgorithm): KmsProvider {
-        kmsProvidersById.values.firstOrNull { it.getCapabilities().signatureAlgorithms.contains(signatureAlgorithm) }?.let { return it }
-        refreshProvidersFromConfig(force = true)
-        return kmsProvidersById.values.firstOrNull { it.getCapabilities().signatureAlgorithms.contains(signatureAlgorithm) }
-            ?: throw PKIException("No KMS found for signature algorithm $signatureAlgorithm")
+    override suspend fun getKmsBySignatureAlgorithm(signatureAlgorithm: SignatureAlgorithm): KmsProvider = synchronized(lock) {
+        val refreshed = refreshProvidersFromConfig()
+        fun selectProvider(): KmsProvider? = kmsProvidersById.values.asSequence().map { it.value }
+            .firstOrNull { signatureAlgorithm in it.getCapabilities().signatureAlgorithms }
+        selectProvider() ?: run {
+            if (refreshed) throw PKIException("No KMS found for signature algorithm $signatureAlgorithm")
+            refreshProvidersFromConfig(force = true)
+            selectProvider() ?: throw PKIException("No KMS found for signature algorithm $signatureAlgorithm")
+        }
     }
 
     override fun registerProvider(
         provider: KmsProvider,
         makeDefaultKms: Boolean?,
-    ) {
-        kmsProvidersById[provider.id] = provider
+    ): Unit = synchronized(lock) {
+        refreshProvidersFromConfig()
+        kmsProvidersById[provider.id] = lazyOf(provider)
         if (makeDefaultKms == true) {
             defaultProviderIdOverride = provider.id
         }
     }
 
-    private fun refreshProvidersFromConfig(
-        target: MutableMap<String, KmsProvider> = kmsProvidersById,
-        force: Boolean = false,
-    ) {
+    private fun refreshProvidersFromConfig(force: Boolean = false): Boolean {
         val revision = configRevision(contextConfig)
         if (!force && lastProviderConfigRevision == revision) {
-            return
+            return false
         }
         // Opening a fresh request registry does not change any configuration source.
         // Keep the shared snapshot cache warm across requests and tenants.
@@ -148,29 +144,27 @@ class KmsProviderRegistryImpl(
         // Provider selection is tenant-scoped. Include tenant providers in a
         // principal session registry so alias-only signing can find the tenant's
         // KMS key instead of falling back to a principal software provider.
-        val configProviders =
+        val configuredProviders =
             listOf(ConfigLevel.APP, ConfigLevel.TENANT, ConfigLevel.PRINCIPAL)
                 .map { level -> execution.conf.conf(level) }
                 .distinctBy { it }
-                .flatMap { config -> kmsProviderManager.createFromProperties(config, execution) }
+                .flatMap { config -> kmsProviderManager.configuredProviders(config).asList() }
                 .sortedBy { it.id }
-        val nextConfigManagedProviderIds = configProviders.mapTo(mutableSetOf()) { it.id }
+                .associate { config -> config.id to kmsProviderManager.configuredProvider(config, execution) }
 
-        (configManagedProviderIds - nextConfigManagedProviderIds).forEach { removedProviderId ->
-            target.remove(removedProviderId)?.close()
+        (configManagedProviderIds - configuredProviders.keys).forEach { removedProviderId ->
+            kmsProvidersById.remove(removedProviderId)?.takeIf { it.isInitialized() }?.value?.close()
             if (defaultProviderIdOverride == removedProviderId) {
                 defaultProviderIdOverride = null
             }
         }
-        configProviders.forEach { provider ->
-            val previous = target.put(provider.id, provider)
-            if (previous !== provider) {
-                previous?.close()
-            }
+        configuredProviders.forEach { (id, provider) ->
+            kmsProvidersById.put(id, provider)?.takeIf { it.isInitialized() }?.value?.close()
         }
         configManagedProviderIds.clear()
-        configManagedProviderIds.addAll(nextConfigManagedProviderIds)
+        configManagedProviderIds.addAll(configuredProviders.keys)
         lastProviderConfigRevision = revision
+        return true
     }
 
     private fun configRevision(config: ConfigEnvironment?): Long {

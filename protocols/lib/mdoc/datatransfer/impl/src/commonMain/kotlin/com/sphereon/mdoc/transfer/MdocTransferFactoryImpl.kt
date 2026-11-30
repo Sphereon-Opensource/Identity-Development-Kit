@@ -75,8 +75,6 @@ class MdocTransferFactoryImpl(
         // No conversion needed - pass it directly to the factory
         val transportConnectionMethod = connectionMethod
 
-        log.info("Using modular factory: ${factory::class.simpleName}")
-
         // Create transfer using new modular factory
         // Pass engagement data for transports that need it (e.g., REST API)
         val newTransfer =

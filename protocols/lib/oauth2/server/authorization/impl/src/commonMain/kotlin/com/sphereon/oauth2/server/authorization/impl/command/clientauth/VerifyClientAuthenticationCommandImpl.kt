@@ -108,7 +108,7 @@ class VerifyClientAuthenticationCommandImpl(
         args: VerifyClientAuthenticationArgs,
         applyDuring: (VerifyClientAuthenticationArgs) -> VerifyClientAuthenticationArgs,
     ): IdkResult<VerifiedClientAuthentication, IdkError> {
-        val timings = TokenPathStageTimings(operation = "client-authentication")
+        val timings = TokenPathStageTimings(operation = "client-authentication", log = log)
         var outcome = "failed"
         return try {
             verifyClientAuthentication(args, applyDuring, timings).also { result ->

@@ -85,7 +85,7 @@ class HandleTokenRequestCommandImpl(
         args: HandleTokenRequestArgs,
         applyDuring: (HandleTokenRequestArgs) -> HandleTokenRequestArgs,
     ): IdkResult<TokenResponse, IdkError> {
-        val timings = TokenPathStageTimings(operation = "token-request")
+        val timings = TokenPathStageTimings(operation = "token-request", log = log)
         var outcome = "failed"
         return try {
             executeTokenRequest(args, applyDuring, timings).also { result ->

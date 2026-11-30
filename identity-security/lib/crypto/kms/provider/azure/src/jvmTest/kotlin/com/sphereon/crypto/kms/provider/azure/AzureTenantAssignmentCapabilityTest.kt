@@ -7,6 +7,7 @@
 
 package com.sphereon.crypto.kms.provider.azure
 
+import com.azure.core.http.HttpPipeline
 import com.sphereon.crypto.core.kms.ProviderNativeObjectLookup
 import com.sphereon.crypto.core.kms.ProviderNativeObjectType
 import com.sphereon.crypto.core.x509.certificateFromPem
@@ -15,10 +16,48 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class AzureTenantAssignmentCapabilityTest {
+    @Test
+    fun tenantPipelinesUseTheWarmedTransportIndependently() =
+        runTest {
+            AzureKmsHttpTransport.onBeforeStart()
+            val first = azureConfig()
+            val second =
+                first.copy(
+                    id = "other-vault",
+                    keyvaultUrl = "https://other-vault.invalid",
+                    tenantId = "other-tenant",
+                    credentialOpts =
+                        first.credentialOpts.copy(
+                            secretCredentialOpts = SecretCredentialOpts("other-client", "other-secret", "fixture-material"),
+                        ),
+                )
+            val firstClient = first.buildKeyAsyncClient()
+            val secondClient = second.buildKeyAsyncClient()
+            val certificateClient = second.buildCertificateAsyncClient()
+            val firstPipeline = httpPipeline(firstClient)
+            val secondPipeline = httpPipeline(secondClient)
+            val certificatePipeline = httpPipeline(certificateClient)
+
+            assertEquals(first.keyvaultUrl, firstClient.vaultUrl)
+            assertEquals(second.keyvaultUrl, secondClient.vaultUrl)
+            assertNotSame(firstPipeline, secondPipeline)
+            assertNotSame(secondPipeline, certificatePipeline)
+
+            val sharedTransport = AzureKmsHttpTransport.client()
+            if (sharedTransport == null) {
+                assertNotSame(firstPipeline.httpClient, secondPipeline.httpClient)
+            } else {
+                assertSame(sharedTransport, firstPipeline.httpClient)
+                assertSame(sharedTransport, secondPipeline.httpClient)
+                assertSame(sharedTransport, certificatePipeline.httpClient)
+            }
+        }
+
     @Test
     fun standardKeyVaultKeyUsesExactNameAndVersionPropertiesForAssignment() =
         runTest {
@@ -203,6 +242,12 @@ class AzureTenantAssignmentCapabilityTest {
             keyTenantAssignmentReader = keyReader,
             certificateClientReader = certificateReader,
         )
+
+    private fun httpPipeline(client: Any): HttpPipeline =
+        client.javaClass.getDeclaredMethod("getHttpPipeline").let {
+            it.isAccessible = true
+            it.invoke(client) as HttpPipeline
+        }
 
     private fun managedHsmProvider(): AzureKeyVaultCryptoProvider =
         AzureKeyVaultCryptoProvider(

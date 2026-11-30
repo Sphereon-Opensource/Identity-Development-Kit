@@ -901,7 +901,7 @@ class MdocReaderEngagementManagerImpl(
     }
 
     override fun dispatch(event: com.sphereon.mdoc.transfer.MdocRetrievalEvent) {
-        log.debug("Dispatching reader event: ${event::class.simpleName} for engagement ${event.engagementId}")
+        log.trace { "Dispatching reader event for engagement ${event.engagementId}" }
         // Note: We don't use coroutines here to keep dispatch synchronous
         // Listeners can launch coroutines internally if needed
         kotlinx.coroutines.runBlocking {

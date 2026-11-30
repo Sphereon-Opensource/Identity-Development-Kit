@@ -83,7 +83,7 @@ class SessionContextManagerImpl(
             telemetry = runCatching {
                 sessionScopeTelemetry?.startResolution(source, secureDetailsPresent, makeActive)
             }.getOrNull(),
-            emitLog = { message -> log.info(message) },
+            emitLog = { message -> log.debug(message = message) },
             initialElapsedUs = initialElapsedUs,
         )
 
@@ -205,8 +205,6 @@ class SessionContextManagerImpl(
                 if (instance != null) {
                     val destructionStarted = kotlin.time.TimeSource.Monotonic.markNow()
                     val destructionTelemetry = runCatching { sessionScopeTelemetry?.startDestruction() }.getOrNull()
-                    val parentScope = runCatching { instance.scope.parent }.getOrNull()
-                    val parentChildrenBefore = parentScope?.let { parent -> runCatching { parent.children().size }.getOrNull() }
 
                     // Remove from map first
                     instances.value = currentInstances - sessionId
@@ -218,19 +216,20 @@ class SessionContextManagerImpl(
                     }
 
                     // Destroy scope last
-                    log.debug(
+                    var parentScope: Scope? = null
+                    log.trace {
+                        parentScope = runCatching { instance.scope.parent }.getOrNull()
                         "VDX_SESSION_SCOPE_DESTROY_START sessionId=${sessionId.sanitizeLogToken()} " +
                             "contextId=${userContextInstance.contextId.sanitizeLogToken()} " +
-                            "remainingSessions=${instances.value.size} parentChildrenBefore=${parentChildrenBefore ?: "unknown"}",
-                    )
+                            "remainingSessions=${instances.value.size} parentChildrenBefore=${parentScope.childScopeCount() ?: "unknown"}"
+                    }
                     runCatching { instance.scope.destroy() }
                         .onSuccess {
-                            val parentChildrenAfter = parentScope?.let { parent -> runCatching { parent.children().size }.getOrNull() }
-                            log.debug(
+                            log.trace {
                                 "VDX_SESSION_SCOPE_DESTROYED sessionId=${sessionId.sanitizeLogToken()} " +
                                     "contextId=${userContextInstance.contextId.sanitizeLogToken()} " +
-                                    "remainingSessions=${instances.value.size} parentChildrenAfter=${parentChildrenAfter ?: "unknown"}",
-                            )
+                                    "remainingSessions=${instances.value.size} parentChildrenAfter=${parentScope.childScopeCount() ?: "unknown"}"
+                            }
                         }.onFailure { error ->
                             completeDestructionTiming(destructionStarted, destructionTelemetry, success = false, failure = error)
                             log.warn(
@@ -247,10 +246,10 @@ class SessionContextManagerImpl(
                 }
             }
         if (!destroyed) {
-            log.debug(
+            log.trace {
                 "VDX_SESSION_SCOPE_DESTROY_SKIPPED sessionId=${sessionId.sanitizeLogToken()} " +
-                    "contextId=${userContextInstance.contextId.sanitizeLogToken()} reason=not-found",
-            )
+                    "contextId=${userContextInstance.contextId.sanitizeLogToken()} reason=not-found"
+            }
         }
     }
 
@@ -269,22 +268,21 @@ class SessionContextManagerImpl(
         instancesToDestroy.forEach { instance ->
             val destructionStarted = kotlin.time.TimeSource.Monotonic.markNow()
             val destructionTelemetry = runCatching { sessionScopeTelemetry?.startDestruction() }.getOrNull()
-            val parentScope = runCatching { instance.scope.parent }.getOrNull()
-            val parentChildrenBefore = parentScope?.let { parent -> runCatching { parent.children().size }.getOrNull() }
-            log.debug(
+            var parentScope: Scope? = null
+            log.trace {
+                parentScope = runCatching { instance.scope.parent }.getOrNull()
                 "VDX_SESSION_SCOPE_DESTROY_START sessionId=${instance.sessionId.sanitizeLogToken()} " +
                     "contextId=${userContextInstance.contextId.sanitizeLogToken()} remainingSessions=0 " +
-                    "parentChildrenBefore=${parentChildrenBefore ?: "unknown"} reason=destroy-all",
-            )
+                    "parentChildrenBefore=${parentScope.childScopeCount() ?: "unknown"} reason=destroy-all"
+            }
             // Same monitor as session creation: destroying removes the scope from the context's child set.
             runCatching { synchronized(this) { instance.scope.destroy() } }
                 .onSuccess {
-                    val parentChildrenAfter = parentScope?.let { parent -> runCatching { parent.children().size }.getOrNull() }
-                    log.debug(
+                    log.trace {
                         "VDX_SESSION_SCOPE_DESTROYED sessionId=${instance.sessionId.sanitizeLogToken()} " +
                             "contextId=${userContextInstance.contextId.sanitizeLogToken()} remainingSessions=0 " +
-                            "parentChildrenAfter=${parentChildrenAfter ?: "unknown"} reason=destroy-all",
-                    )
+                            "parentChildrenAfter=${parentScope.childScopeCount() ?: "unknown"} reason=destroy-all"
+                    }
                 }.onFailure { error ->
                     completeDestructionTiming(destructionStarted, destructionTelemetry, success = false, failure = error)
                     log.warn(
@@ -362,14 +360,13 @@ class SessionContextManagerImpl(
                         timing.measure(SessionScopeResolutionPhase.METRO_GRAPH_CREATION) {
                             sessionGraphFactory.createSessionGraph(ANONYMOUS_SESSION_ID, backgroundCorrelationId)
                         }
-                    val parentChildrenBefore = runCatching { backgroundScope.children().size }.getOrNull()
                     logSessionCreateStart(
                         sessionId = ANONYMOUS_SESSION_ID,
                         source = SessionScopeResolutionSource.BACKGROUND.value,
                         makeActive = false,
                         secureDetailsPresent = false,
                         retainedSessionsBefore = currentInstances.size,
-                        parentChildrenBefore = parentChildrenBefore,
+                        parentScope = backgroundScope,
                     )
 
                     val scope =
@@ -405,7 +402,7 @@ class SessionContextManagerImpl(
                         makeActive = false,
                         secureDetailsPresent = false,
                         retainedSessionsAfter = instances.value.size,
-                        parentChildrenAfter = runCatching { backgroundScope.children().size }.getOrNull(),
+                        parentScope = backgroundScope,
                     )
 
                     timing.complete(SessionScopeResolutionOutcome.CREATE)
@@ -493,14 +490,13 @@ class SessionContextManagerImpl(
                         timing.measure(SessionScopeResolutionPhase.METRO_GRAPH_CREATION) {
                             sessionGraphFactory.createSessionGraph(ANONYMOUS_SESSION_ID, anonymousCorrelationId)
                         }
-                    val parentChildrenBefore = runCatching { anonymousScope.children().size }.getOrNull()
                     logSessionCreateStart(
                         sessionId = ANONYMOUS_SESSION_ID,
                         source = SessionScopeResolutionSource.ANONYMOUS.value,
                         makeActive = makeActive,
                         secureDetailsPresent = false,
                         retainedSessionsBefore = currentInstances.size,
-                        parentChildrenBefore = parentChildrenBefore,
+                        parentScope = anonymousScope,
                     )
 
                     val scope =
@@ -539,7 +535,7 @@ class SessionContextManagerImpl(
                         makeActive = makeActive,
                         secureDetailsPresent = false,
                         retainedSessionsAfter = instances.value.size,
-                        parentChildrenAfter = runCatching { anonymousScope.children().size }.getOrNull(),
+                        parentScope = anonymousScope,
                     )
 
                     timing.complete(SessionScopeResolutionOutcome.CREATE)
@@ -664,7 +660,7 @@ class SessionContextManagerImpl(
                 makeActive = makeActive,
                 secureDetailsPresent = secureDetails != null,
                 retainedSessionsAfter = instances.value.size,
-                parentChildrenAfter = runCatching { built.contextScope.children().size }.getOrNull(),
+                parentScope = built.contextScope,
             )
 
             timing.complete(SessionScopeResolutionOutcome.CREATE)
@@ -698,14 +694,13 @@ class SessionContextManagerImpl(
                     else -> getContextScope()
                 }
             }
-        val parentChildrenBefore = runCatching { contextScope.children().size }.getOrNull()
         logSessionCreateStart(
             sessionId = sessionId,
             source = source.value,
             makeActive = makeActive,
             secureDetailsPresent = secureDetails != null,
             retainedSessionsBefore = instances.value.size,
-            parentChildrenBefore = parentChildrenBefore,
+            parentScope = contextScope,
         )
 
         // Create the session context. Callback construction was timed by the caller.
@@ -773,7 +768,7 @@ class SessionContextManagerImpl(
     ) {
         val totalUs = started.elapsedNow().inWholeMicroseconds.coerceAtLeast(0)
         runCatching { telemetry?.complete(success, totalUs, failure) }
-        log.info("VDX_SESSION_SCOPE_DESTROY_TIMING outcome=${if (success) "success" else "failure"} totalUs=$totalUs")
+        log.debug { "VDX_SESSION_SCOPE_DESTROY_TIMING outcome=${if (success) "success" else "failure"} totalUs=$totalUs" }
     }
 
     private fun logSessionCreateStart(
@@ -782,14 +777,14 @@ class SessionContextManagerImpl(
         makeActive: Boolean,
         secureDetailsPresent: Boolean,
         retainedSessionsBefore: Int,
-        parentChildrenBefore: Int?,
+        parentScope: Scope,
     ) {
-        log.debug(
+        log.trace {
             "VDX_SESSION_SCOPE_CREATE_START sessionId=${sessionId.sanitizeLogToken()} " +
                 "contextId=${userContextInstance.contextId.sanitizeLogToken()} source=${source.sanitizeLogToken()} " +
                 "makeActive=$makeActive secureDetails=$secureDetailsPresent retainedSessionsBefore=$retainedSessionsBefore " +
-                "parentChildrenBefore=${parentChildrenBefore ?: "unknown"}",
-        )
+                "parentChildrenBefore=${parentScope.childScopeCount() ?: "unknown"}"
+        }
     }
 
     private fun logSessionCreated(
@@ -798,14 +793,14 @@ class SessionContextManagerImpl(
         makeActive: Boolean,
         secureDetailsPresent: Boolean,
         retainedSessionsAfter: Int,
-        parentChildrenAfter: Int?,
+        parentScope: Scope,
     ) {
-        log.debug(
+        log.trace {
             "VDX_SESSION_SCOPE_CREATED sessionId=${sessionId.sanitizeLogToken()} " +
                 "contextId=${userContextInstance.contextId.sanitizeLogToken()} source=${source.sanitizeLogToken()} " +
                 "makeActive=$makeActive secureDetails=$secureDetailsPresent retainedSessionsAfter=$retainedSessionsAfter " +
-                "parentChildrenAfter=${parentChildrenAfter ?: "unknown"}",
-        )
+                "parentChildrenAfter=${parentScope.childScopeCount() ?: "unknown"}"
+        }
     }
 
     private fun logSessionReused(
@@ -814,12 +809,14 @@ class SessionContextManagerImpl(
         makeActive: Boolean,
         secureDetailsPresent: Boolean,
     ) {
-        log.trace(
+        log.trace {
             "VDX_SESSION_SCOPE_REUSED sessionId=${sessionId.sanitizeLogToken()} " +
                 "contextId=${userContextInstance.contextId.sanitizeLogToken()} source=${source.sanitizeLogToken()} " +
-                "makeActive=$makeActive secureDetails=$secureDetailsPresent retainedSessions=${instances.value.size}",
-        )
+                "makeActive=$makeActive secureDetails=$secureDetailsPresent retainedSessions=${instances.value.size}"
+        }
     }
+
+    private fun Scope?.childScopeCount(): Int? = this?.let { runCatching { it.children().size }.getOrNull() }
 
     // Get the context scope from the active user context
     private fun getContextScope(): Scope = userContextInstance.scope
@@ -868,7 +865,7 @@ private object DefaultSessionScopeMonotonicClock : SessionScopeMonotonicClock {
 internal class SessionScopeTimingAttempt(
     private val source: SessionScopeResolutionSource,
     private val telemetry: SessionScopeResolutionTelemetry?,
-    private val emitLog: (String) -> Unit,
+    private val emitLog: (() -> String) -> Unit,
     private val clock: SessionScopeMonotonicClock = DefaultSessionScopeMonotonicClock,
     private val initialElapsedUs: Long = 0L,
 ) {
@@ -907,7 +904,7 @@ internal class SessionScopeTimingAttempt(
         completed = true
         val totalUs = initialElapsedUs.coerceAtLeast(0) + (clock.nowUs() - startedUs).coerceAtLeast(0)
         runCatching {
-            emitLog(
+            emitLog {
                 "VDX_SESSION_SCOPE_TIMING " +
                     "outcome=${outcome.value} source=${source.value} totalUs=$totalUs " +
                     "contextScopeUs=${phase(SessionScopeResolutionPhase.CONTEXT_SCOPE_RESOLUTION)} " +
@@ -917,8 +914,8 @@ internal class SessionScopeTimingAttempt(
                     "instanceInitializationUs=${phase(SessionScopeResolutionPhase.SESSION_INSTANCE_INITIALIZATION)} " +
                     "scopedInstancesMaterializationUs=${phase(SessionScopeResolutionPhase.SCOPED_INSTANCE_MATERIALIZATION)} " +
                     "scopedInstancesRegistrationUs=${phase(SessionScopeResolutionPhase.SCOPED_INSTANCE_REGISTRATION)} " +
-                "materializedInstanceCount=$materializedInstanceCount",
-            )
+                    "materializedInstanceCount=$materializedInstanceCount"
+            }
         }
         runCatching { telemetry?.complete(outcome, totalUs, failure) }
     }

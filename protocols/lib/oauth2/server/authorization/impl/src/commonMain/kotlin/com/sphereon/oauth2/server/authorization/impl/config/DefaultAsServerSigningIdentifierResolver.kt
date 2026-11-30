@@ -63,7 +63,7 @@ class DefaultAsServerSigningIdentifierResolver(
         requirement: AsSigningRequirement,
         requestedAlgorithm: String?,
     ): AsSigningSelection {
-        val timings = TokenPathStageTimings(operation = "signing-identifier-resolution")
+        val timings = TokenPathStageTimings(operation = "signing-identifier-resolution", log = log)
         var outcome = "failed"
         return try {
             doResolve(captured, requirement, requestedAlgorithm, timings).also { selection ->

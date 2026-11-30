@@ -23,6 +23,7 @@ import com.sphereon.core.api.asOkResult
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.KeyType
@@ -72,21 +73,21 @@ class KeyInfoIdentifierResolutionServiceImpl(
         args: ManagedIdentifierOptsOrResult,
         applyDuring: (ManagedIdentifierOptsOrResult) -> ManagedIdentifierOptsOrResult,
     ): IdkResult<ManagedIdentifierKeyResult, IdkErrorType> {
-        log.debug("MANAGED_KEY_IDENTIFIER_RESOLUTION stage=begin")
+        log.trace { "MANAGED_KEY_IDENTIFIER_RESOLUTION stage=begin" }
         if (!supports(args)) {
-            log.warn("MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=argument-type")
+            log.warn { "MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=argument-type" }
             return IdkError
                 .COMMAND_ARG_NOT_SUPPORTED_ERROR(message = "Managed identifier opts for Key expected. Type ${args.method ?: args.identifier} not supported")
                 .asErrorResult()
         }
         val optsResult = asSupportedOpts(args)
         if (optsResult.isErr) {
-            log.warn("MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=options-normalization")
+            log.warn { "MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=options-normalization" }
             return optsResult.error.asErrorResult()
         }
 
         val opts = optsResult.value
-        log.debug("opts.identifier.signatureAlgorithm = ${opts.identifier.signatureAlgorithm}")
+        log.trace { "Managed key lookup signatureAlgorithm=${opts.identifier.signatureAlgorithm}" }
         // Resolution policy:
         //  - If the caller supplied a fully-formed key (e.g. via ManagedOptsJwk wrapping a
         //    ResolvedKeyInfo whose key is already populated), respect the supplied key. The
@@ -99,13 +100,13 @@ class KeyInfoIdentifierResolutionServiceImpl(
                 resolveFromSuppliedKey(opts.identifier)
             } else {
                 try {
-                    kms.getKey(opts.identifier)
+                    commandStage("identifier.managed-key.lookup") { kms.getKey(opts.identifier) }
                 } catch (expected: Exception) {
                     // Surface lookup failures as IdkResult.Err so JWE/JWS decrypt/verify callers
                     // see a typed error rather than a raw exception bubbling out of the resolver.
                     // Without this, a missing/unknown key throws PKIException and the higher-level
                     // IdkResult-based contract is bypassed.
-                    log.warn("MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=kms-lookup exception=${expected::class.simpleName}")
+                    log.warn { "MANAGED_KEY_IDENTIFIER_RESOLUTION_FAILED stage=kms-lookup" }
                     return IdkError
                         .NOT_FOUND_ERROR(
                             resource = "Key",
@@ -113,7 +114,7 @@ class KeyInfoIdentifierResolutionServiceImpl(
                         ).asErrorResult()
                 }
             }
-        log.debug("Retrieved key with signatureAlgorithm = ${managedKeyInfo.signatureAlgorithm}")
+        log.trace { "Managed key resolved signatureAlgorithm=${managedKeyInfo.signatureAlgorithm}" }
 
         val requestedKid = opts.identifier.kid?.takeIf { it.isNotBlank() }
         if (requestedKid != null && managedKeyInfo.kid != requestedKid) {
@@ -129,7 +130,7 @@ class KeyInfoIdentifierResolutionServiceImpl(
             context = args.context,
             identifier = managedKeyInfo.key,
         ).asOkResult()
-            .also { log.debug("MANAGED_KEY_IDENTIFIER_RESOLUTION stage=complete") }
+            .also { log.trace { "MANAGED_KEY_IDENTIFIER_RESOLUTION stage=complete" } }
     }
 
     private fun ManagedKeyInfoType<*>.withRequestedKid(kid: String): ManagedKeyInfoType<*> =

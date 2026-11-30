@@ -18,6 +18,7 @@ package com.sphereon.oauth2.server.authorization.impl.storage.memory
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.conf.configContentRevision
@@ -107,14 +108,14 @@ class ConfigAwareClientRegistry(
         // is a potential I/O step on the token path and not just a map lookup. It is measured
         // separately from the binds it guards.
         val keyResolution = TimeSource.Monotonic.markNow()
-        val key = resolutionKey()
+        val key = commandStage("client-registry.revision") { resolutionKey() }
         val keyResolutionMs = keyResolution.elapsedNow().inWholeMilliseconds
         return configuredClientSetMemoizer
             .getOrResolve(key, ::resolveConfiguredClientSet)
             .also {
-                execution.log.debug(
-                    "VDX_OAUTH2_CLIENT_REGISTRY_TIMING stage=config-revision-resolution elapsedMs=$keyResolutionMs",
-                )
+                execution.log.debug {
+                    "VDX_OAUTH2_CLIENT_REGISTRY_TIMING stage=config-revision-resolution elapsedMs=$keyResolutionMs"
+                }
             }
     }
 
@@ -146,19 +147,19 @@ class ConfigAwareClientRegistry(
 
     private suspend fun resolveConfiguredClientSet(): IdkResult<ConfiguredClientSet, AuthorizationServerError.StorageError> {
         val started = TimeSource.Monotonic.markNow()
-        val serversConfig = serversConfigProvider.getConfig()
+        val serversConfig = commandStage("client-registry.servers-config") { serversConfigProvider.getConfig() }
         val serversConfigMs = started.elapsedNow().inWholeMilliseconds
         val activeServerId = activeServerId(serversConfig)
         val globalBind = TimeSource.Monotonic.markNow()
-        val globalClients = configBinder.loadClientRegistrations(activeServerId = activeServerId)
+        val globalClients = commandStage("client-registry.global-client-bind") { configBinder.loadClientRegistrations(activeServerId = activeServerId) }
         val globalBindMs = globalBind.elapsedNow().inWholeMilliseconds
         if (globalClients.isErr) return Err(globalClients.error)
         val serverBind = TimeSource.Monotonic.markNow()
-        val serverClients = configBinder.loadClientRegistrations(activeServerId)
+        val serverClients = commandStage("client-registry.server-client-bind") { configBinder.loadClientRegistrations(activeServerId) }
         val serverBindMs = serverBind.elapsedNow().inWholeMilliseconds
         if (serverClients.isErr) return Err(serverClients.error)
         val opaqueBind = TimeSource.Monotonic.markNow()
-        val opaqueInternalClients = configBinder.loadOpaqueInternalClientRegistrations(activeServerId)
+        val opaqueInternalClients = commandStage("client-registry.opaque-client-bind") { configBinder.loadOpaqueInternalClientRegistrations(activeServerId) }
         val opaqueBindMs = opaqueBind.elapsedNow().inWholeMilliseconds
         if (opaqueInternalClients.isErr) return Err(opaqueInternalClients.error)
         val inheritGlobalClientAudiences =
@@ -188,7 +189,7 @@ class ConfigAwareClientRegistry(
         for ((clientId, registration) in serverClients.value) {
             merged[clientId] = registration
         }
-        val typedInternalClients = loadInternalClientRegistrations(serversConfig)
+        val typedInternalClients = commandStage("client-registry.typed-client-bind") { loadInternalClientRegistrations(serversConfig) }
         for ((clientId, registration) in typedInternalClients) {
             require(!merged.containsKey(clientId)) {
                 "Internal client id '$clientId' collides with an `oauth2.clients` registration"
@@ -205,14 +206,14 @@ class ConfigAwareClientRegistry(
         if (merged.keys.any(PreAuthorizedAnonymousAccess::isReservedClientId)) {
             return Err(reservedClientIdRefusal("configured-client-set"))
         }
-        execution.log.debug(
+        execution.log.debug {
             "VDX_OAUTH2_CLIENT_REGISTRY_TIMING stage=configured-client-set " +
                 "elapsedMs=${started.elapsedNow().inWholeMilliseconds} " +
                 "serversConfigMs=$serversConfigMs globalBindMs=$globalBindMs " +
                 "serverBindMs=$serverBindMs opaqueBindMs=$opaqueBindMs " +
                 "global=${globalClients.value.size} server=${serverClients.value.size} " +
-                "typedInternal=${typedInternalClients.size} opaqueInternal=${opaqueInternalClients.value.size}",
-        )
+                "typedInternal=${typedInternalClients.size} opaqueInternal=${opaqueInternalClients.value.size}"
+        }
         return Ok(
             ConfiguredClientSet(
                 registrations = merged,
@@ -336,10 +337,10 @@ class ConfigAwareClientRegistry(
         return Ok(found)
     }
 
-    private suspend fun dynamicClient(clientId: String): DurableClientLookup {
+    private suspend fun dynamicClient(clientId: String, activeServerId: String): DurableClientLookup {
         // A persisted row that claims the reserved anonymous pre-authorized client id (for example an import) never resolves.
         if (PreAuthorizedAnonymousAccess.isReservedClientId(clientId)) return DurableClientLookup.Absent
-        val stored = clientRegistrationStore.findByClientId(dynamicTenantId(), currentServerId(), clientId)
+        val stored = clientRegistrationStore.findByClientId(dynamicTenantId(), activeServerId, clientId)
         if (stored.isErr) {
             return DurableClientLookup.Failed(
                 AuthorizationServerError.StorageError("client-registration-lookup", "The client registration store could not be read"),
@@ -447,7 +448,7 @@ class ConfigAwareClientRegistry(
                 sourcePrecedence = configured.value.sourcePrecedence,
                 opaqueInternalClients = configured.value.opaqueInternalClients,
                 opaqueInternalClientSecretVerifier = opaqueInternalClientSecretVerifier,
-                dynamicLookup = ::dynamicClient,
+                dynamicLookup = { clientId -> dynamicClient(clientId, configured.value.activeServerId) },
                 externalLookup = ::externalClient,
                 dynamicSecretVerifier = { clientId, secret ->
                     val stored =

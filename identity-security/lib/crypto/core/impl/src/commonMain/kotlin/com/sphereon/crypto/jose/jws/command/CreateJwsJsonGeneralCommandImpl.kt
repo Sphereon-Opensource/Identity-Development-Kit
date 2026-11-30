@@ -24,6 +24,7 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.KeyType
@@ -78,7 +79,7 @@ class CreateJwsJsonGeneralCommandImpl(
         val appliedArgs = applyDuring(args)
 
         // Prepare the JWS object
-        val prepareResult = prepareJwsCommand.execute(appliedArgs)
+        val prepareResult = commandStage("jws-sign.prepare") { prepareJwsCommand.execute(appliedArgs) }
         if (prepareResult.isErr) {
             log.error("JWS signing failed command=$commandId stage=preparation idk_code=${prepareResult.error.code}")
             return IdkResult.err(prepareResult.error)
@@ -108,13 +109,15 @@ class CreateJwsJsonGeneralCommandImpl(
         // selecting an in-process software provider from SignatureService/KeyManagerService.
         val signatureResult =
             try {
-                createRawSignatureCommand.execute(
-                    CreateRawSignatureArgs(
-                        keyInfo = managedSelection ?: resolvedKey,
-                        input = prepared.signingInput,
-                        requireX5Chain = false,
-                    ),
-                )
+                commandStage("jws-sign.raw-signature") {
+                    createRawSignatureCommand.execute(
+                        CreateRawSignatureArgs(
+                            keyInfo = managedSelection ?: resolvedKey,
+                            input = prepared.signingInput,
+                            requireX5Chain = false,
+                        ),
+                    )
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (expected: Exception) {
@@ -138,12 +141,14 @@ class CreateJwsJsonGeneralCommandImpl(
             // and signing must never return a token signed by a different key.
             val matchesPreparedKey =
                 try {
-                    verifyManagedJwsSigningResult(
-                        keyInfo = resolvedKey,
-                        headerAlg = headerAlgorithm,
-                        input = prepared.signingInput,
-                        signature = signatureBytes,
-                    )
+                    commandStage("jws-sign.verify-key-consistency") {
+                        verifyManagedJwsSigningResult(
+                            keyInfo = resolvedKey,
+                            headerAlg = headerAlgorithm,
+                            input = prepared.signingInput,
+                            signature = signatureBytes,
+                        )
+                    }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (expected: Exception) {
@@ -197,8 +202,7 @@ internal fun managedSigningSelector(
     // signing provider validates an alias+kid compound selector before cryptographic work, so
     // retaining that kid both preserves the wire-visible identity and still fails closed on a
     // contradictory pair.
-    val canonicalJwkKid = toKeyInfoJwk(resolved).key?.kid?.takeIf { it.isNotBlank() }
-    val selectorKid = requested.kid ?: resolved.kid ?: canonicalJwkKid
+    val selectorKid = requested.kid ?: resolved.kid ?: toKeyInfoJwk(resolved).key?.kid?.takeIf { it.isNotBlank() }
     require(!resolved.alias.isNullOrBlank() || selectorKid != null) { "Resolved managed key has no usable selector" }
     return KeyInfo<KeyType>(
         kid = selectorKid,

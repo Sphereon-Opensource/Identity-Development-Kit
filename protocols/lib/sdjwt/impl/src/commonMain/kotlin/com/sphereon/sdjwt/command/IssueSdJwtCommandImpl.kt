@@ -86,10 +86,9 @@ class IssueSdJwtCommandImpl(
             log.debug("Created unsigned SD-JWT with ${unsigned.disclosures.size} disclosures")
 
             // Step 2: Sign the JWT payload
-            log.debug("Signing JWT payload (type: ${unsigned.jwtPayload::class.simpleName})")
-
             // Check if this is an SD-JWT-VC (has vct claim)
             val isVc = unsigned.jwtPayload["vct"] != null
+            log.debug { "Signing SD-JWT payload (verifiableCredential=$isVc)" }
 
             // Set typ header if this is an SD-JWT-VC
             val jwsOpts =

@@ -152,7 +152,7 @@ class TokenExchangeJourneyCommandImpl(
     ): IdkResult<TokenResponse, IdkError> = pipeline.execute(applyDuring(args)).mapError { IdkError.fromDTO(it) }
 
     private suspend fun authenticate(args: HandleTokenRequestArgs): IdkResult<ClientAuthenticatedExchange, AuthorizationServerError> {
-        val timings = TokenPathStageTimings(operation = "token-exchange")
+        val timings = TokenPathStageTimings(operation = "token-exchange", log = log)
         var outcome = "failed"
         return try {
             authenticateOnce(args, timings).also { result -> outcome = if (result.isOk) "authenticated" else "rejected" }

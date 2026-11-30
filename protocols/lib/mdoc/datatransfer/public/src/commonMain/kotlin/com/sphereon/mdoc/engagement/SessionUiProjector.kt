@@ -117,9 +117,9 @@ class SessionUiProjector(
 
                     // Log terminal events for debugging
                     if (isTerminalEvent) {
-                        log.info("Terminal event: ${event::class.simpleName} [engagementId=${event.engagementId}, state=${event.state}, willPass=$isActive]")
+                        log.info("Terminal engagement event [engagementId=${event.engagementId}, state=${event.state}, willPass=$isActive]")
                     } else if (!isActive) {
-                        log.debug("Filtering out: ${event::class.simpleName} [engagementId=${event.engagementId}, activeEng=${activeEng?.id}]")
+                        log.trace { "Filtering engagement event [engagementId=${event.engagementId}, activeEng=${activeEng?.id}]" }
                     }
                     isActive
                 }.mapNotNull { engagementEvent ->
@@ -179,9 +179,9 @@ class SessionUiProjector(
                             }
                         }
                     if (sessionEvent != null) {
-                        log.debug("Engagement event mapped: ${engagementEvent::class.simpleName} -> ${sessionEvent::class.simpleName} [engagementId=${engagementEvent.engagementId}]")
+                        log.trace { "Engagement event mapped [engagementId=${engagementEvent.engagementId}, state=${engagementEvent.state}]" }
                     } else {
-                        log.debug("Engagement event ignored: ${engagementEvent::class.simpleName} [engagementId=${engagementEvent.engagementId}]")
+                        log.trace { "Engagement event ignored [engagementId=${engagementEvent.engagementId}, state=${engagementEvent.state}]" }
                     }
                     sessionEvent
                 },
@@ -286,9 +286,9 @@ class SessionUiProjector(
                             }
                         }
                     if (sessionEvent != null) {
-                        log.debug("** Retrieval event mapped: ${retrievalEvent::class.simpleName} -> ${sessionEvent::class.simpleName} [engagementId=${retrievalEvent.engagementId}]")
+                        log.trace { "Retrieval event mapped [engagementId=${retrievalEvent.engagementId}]" }
                     } else {
-                        log.debug("** Retrieval event ignored: ${retrievalEvent::class.simpleName} [engagementId=${retrievalEvent.engagementId}]")
+                        log.trace { "Retrieval event ignored [engagementId=${retrievalEvent.engagementId}]" }
                     }
                     sessionEvent
                 },
@@ -336,7 +336,9 @@ class SessionUiProjector(
 
         return sessionEvents()
             .runningFold(initial) { accumulator, event ->
-                log.debug("Processing SessionEvent: ${event::class.simpleName} [currentPhase=${accumulator.ui.phase}, transferStarted=${accumulator.transferStarted}]")
+                log.trace {
+                    "Processing session event [currentPhase=${accumulator.ui.phase}, transferStarted=${accumulator.transferStarted}]"
+                }
 
                 val suspended = activeEngagement.value?.isActive?.value == false
                 var transferStarted = accumulator.transferStarted

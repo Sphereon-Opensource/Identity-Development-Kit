@@ -339,7 +339,6 @@ class RestApiTransport(
                         log.debug("SessionTranscript created successfully")
                         log.debug("SessionTranscript.deviceEngagement: ${sessionTranscript.deviceEngagement != null}")
                         log.debug("SessionTranscript.eReaderKey: ${sessionTranscript.eReaderKey != null}")
-                        log.debug("SessionTranscript.handover type: ${sessionTranscript.handover::class.simpleName}")
 
                         val sessionTranscriptBytes =
                             sessionTranscriptCborCodec

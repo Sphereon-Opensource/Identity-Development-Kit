@@ -18,6 +18,7 @@ package com.sphereon.crypto.jose.jws
 
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.jose.jws.command.CreateJwsArgs
 import com.sphereon.crypto.jose.jws.command.CreateJwsCompactCommand
 import com.sphereon.crypto.jose.jws.command.CreateJwsJsonArgs
@@ -84,11 +85,17 @@ class JwtServiceImpl(
     // Delegate service methods to commands
     override suspend fun prepareJws(args: CreateJwsJsonArgs): IdkResult<PreparedJwsObject, IdkError> = prepareJwsCommand.value.execute(args)
 
-    override suspend fun createJwsCompact(args: CreateJwsArgs): IdkResult<JwtCompactResult, IdkError> = createJwsCompactCommand.value.execute(args)
+    override suspend fun createJwsCompact(args: CreateJwsArgs): IdkResult<JwtCompactResult, IdkError> {
+        val command = commandStage("jws.sign.command-resolution") { createJwsCompactCommand.value }
+        return command.execute(args)
+    }
 
     override suspend fun createJwsJsonFlattened(args: CreateJwsJsonArgs): IdkResult<JwsJsonFlattened, IdkError> = createJwsJsonFlattenedCommand.value.execute(args)
 
     override suspend fun createJwsJsonGeneral(args: CreateJwsJsonArgs): IdkResult<JwsJsonGeneral, IdkError> = createJwsJsonGeneralCommand.value.execute(args)
 
-    override suspend fun verifyJws(args: VerifyJwsArgs): IdkResult<JwsValidationResult, IdkError> = verifyJwsCommand.value.execute(args)
+    override suspend fun verifyJws(args: VerifyJwsArgs): IdkResult<JwsValidationResult, IdkError> {
+        val command = commandStage("jws.verify.command-resolution") { verifyJwsCommand.value }
+        return command.execute(args)
+    }
 }

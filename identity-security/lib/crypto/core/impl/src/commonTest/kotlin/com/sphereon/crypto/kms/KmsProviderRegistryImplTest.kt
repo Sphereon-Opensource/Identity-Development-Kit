@@ -24,12 +24,14 @@ import com.sphereon.core.api.conf.MutableMapPropertySource
 import com.sphereon.core.api.conf.SnapshotKey
 import com.sphereon.core.api.conf.RefreshablePropertySource
 import com.sphereon.core.api.session.asCoreApiServiceGraph
+import com.sphereon.crypto.core.PKIException
 import com.sphereon.crypto.core.kms.KmsProviderRegistryGraph
 import com.sphereon.crypto.core.testutil.createCryptoTestAppGraph
 import com.sphereon.di.context.PrincipalType
 import dev.whyoleg.cryptography.CryptographyProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -131,7 +133,7 @@ class KmsProviderRegistryImplTest {
         }
 
     @Test
-    fun removesConfigManagedProviderDisabledByRefreshableConfigSource() {
+    fun removesConfigManagedProviderDisabledByRefreshableConfigSource() = runTest {
         val app = createCryptoTestAppGraph(this@KmsProviderRegistryImplTest)
         val context = app.userContextManager.getAnonymous()
         val session = context.sessionContextManager.createOrGetFromId("kms-registry-disable-refreshable-source-test", principalType = com.sphereon.di.context.PrincipalType.USER)
@@ -145,8 +147,10 @@ class KmsProviderRegistryImplTest {
         val registry = (session.graph as KmsProviderRegistryGraph).kmsProviderRegistry
 
         assertTrue(registry.getProviderIds().contains("software"))
+        assertEquals("software", registry.getProviderById("software").id)
 
         source.disableProviderOnNextRefresh("software")
+        assertFailsWith<PKIException> { registry.getProviderById("software") }
 
         assertFalse(
             registry.getProviderIds().contains("software"),

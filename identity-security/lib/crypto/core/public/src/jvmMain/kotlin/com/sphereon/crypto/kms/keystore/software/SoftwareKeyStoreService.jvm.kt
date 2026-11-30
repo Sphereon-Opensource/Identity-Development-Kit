@@ -290,7 +290,8 @@ actual class SoftwareKeyStoreService actual constructor(
         val resolvedSource: KeyStoreLoaderOpts.Source,
     )
 
-    private val keyStoreData: Deferred<LoadedKeyStoreData> by lazy {
+    private val initialKeyStoreLock = Any()
+    private val initialKeyStoreData = lazy<Deferred<LoadedKeyStoreData>>(initialKeyStoreLock) {
         backgroundScope.async {
             val loadedSnapshot =
                 withContext(Dispatchers.IO) {
@@ -321,6 +322,8 @@ actual class SoftwareKeyStoreService actual constructor(
         }
     }
 
+    private val keyStoreData: Deferred<LoadedKeyStoreData> by initialKeyStoreData
+
     val platformKeyStore by lazy { runBlocking { keyStoreData.await().keyStore } }
     val platformKeyManagerFactory by lazy {
         KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
@@ -336,7 +339,19 @@ actual class SoftwareKeyStoreService actual constructor(
 
     /** Reloads changed encrypted file contents; memory sources retain their normal cache behavior. */
     private suspend fun maybeReloadFromDisk() {
+        val startedInitialRead =
+            !initialKeyStoreData.isInitialized() && synchronized(initialKeyStoreLock) {
+                if (initialKeyStoreData.isInitialized()) {
+                    false
+                } else {
+                    initialKeyStoreData.value
+                    true
+                }
+            }
         val resolvedSource = keyStoreData.await().resolvedSource as? KeyStoreLoaderOpts.Source.File ?: return
+        // The initial snapshot has just compared the file contents with the shared cache or
+        // loaded the current bytes. A new provider wrapper does not need to hash them again.
+        if (startedInitialRead) return
         val diskRevision = KeyStoreLoaderFactory.fileRevision(resolvedSource)
         if (diskRevision == loadedFileRevision) return
         reloadMutex.withLock {
@@ -371,7 +386,7 @@ actual class SoftwareKeyStoreService actual constructor(
 
     /**
      * Internal version of listKeys that returns full ManagedKeyInfoType objects (with key material).
-     * Used by matchKey() which needs access to the actual key data for comparison.
+     * The public listing maps these entries to metadata-only references.
      */
     private suspend fun listKeysInternal(): Array<ManagedKeyInfoType<*>> {
         require(config.accessMode != KeyStoreAccessMode.WRITE.accessMode) { "Cannot list keys in WRITE mode" }
@@ -381,10 +396,12 @@ actual class SoftwareKeyStoreService actual constructor(
         // Pick up durable writes made by another instance to the same file.
         maybeReloadFromDisk()
 
-        val ks = currentKeyStore()
+        return listKeysInSnapshot(currentKeyStore())
+    }
 
-        return withContext(Dispatchers.Default) {
-            // Performance: First filter to only key entries before expensive operations
+    private suspend fun listKeysInSnapshot(ks: KeyStore): Array<ManagedKeyInfoType<*>> =
+        withContext(Dispatchers.Default) {
+            // Filter to key entries before opening any password-protected entry.
             val keyAliases = ks.aliases().toList().filter { ks.isKeyEntry(it) }
 
             // Performance: Process entries in parallel using async
@@ -397,48 +414,27 @@ actual class SoftwareKeyStoreService actual constructor(
                 .flatMap { aliasChunk ->
                     aliasChunk
                         .map { alias ->
-                            async {
-                                try {
-                                    // Performance: Reuse password protection object
-                                    val entry = ks.getEntry(alias, passwordProtection)
-                                    when (entry) {
-                                        is KeyStore.PrivateKeyEntry -> {
-                                            ManagedKeyInfo(
-                                                alias = alias,
-                                                providerId = config.id,
-                                                ManagedKeyInfo(
-                                                    alias,
-                                                    providerId = config.id,
-                                                    resolvedKeyInfo = getCachedOrResolveKeyInfo(alias, entry),
-                                                ),
-                                            )
-                                        }
-
-                                        is KeyStore.SecretKeyEntry -> {
-                                            ManagedKeyInfo(
-                                                alias = alias,
-                                                providerId = config.id,
-                                                ManagedKeyInfo(
-                                                    alias,
-                                                    providerId = config.id,
-                                                    resolvedKeyInfo = resolvedKeyInfoFromSecretEntry(alias, entry),
-                                                ),
-                                            )
-                                        }
-
-                                        else -> {
-                                            null
-                                        }
-                                    }
-                                } catch (_: Exception) {
-                                    // Log error but don't fail the entire listing
-                                    null
-                                }
-                            }
+                            async { readListedKeyInfo(ks, alias) }
                         }.mapNotNull { it.await() }
                 }.toTypedArray()
         }
-    }
+
+    private suspend fun readListedKeyInfo(ks: KeyStore, alias: String): ManagedKeyInfoType<*>? =
+        readSearchableEntry(ks, alias)?.let { resolved ->
+            ManagedKeyInfo(alias = alias, providerId = config.id, resolvedKeyInfo = resolved)
+        }
+
+    private suspend fun readSearchableEntry(ks: KeyStore, alias: String): ResolvedKeyInfoType<*>? =
+        try {
+            when (val entry = ks.getEntry(alias, passwordProtection)) {
+                is KeyStore.PrivateKeyEntry -> getCachedOrResolveKeyInfo(alias, entry)
+                is KeyStore.SecretKeyEntry -> resolvedKeyInfoFromSecretEntry(alias, entry)
+                else -> null
+            }
+        } catch (_: Exception) {
+            // A corrupt or incompatible entry is excluded from the metadata search.
+            null
+        }
 
     /**
      * Resolves an asymmetric key's public material directly from its certificate chain.
@@ -519,7 +515,8 @@ actual class SoftwareKeyStoreService actual constructor(
 
         val ks = currentKeyStore()
 
-        val managedKeyInfo = matchKey(keyInfo)
+        val match = matchKey(keyInfo, ks)
+        val managedKeyInfo = match.info
         val alias = managedKeyInfo.alias
         require(alias != null) { "Need to provide a alias" }
 
@@ -543,7 +540,9 @@ actual class SoftwareKeyStoreService actual constructor(
                 null
             }
         val resolvedKeyInfo =
-            if (cachedResolvedKeyInfo != null) {
+            if (match.resolved != null) {
+                match.resolved
+            } else if (cachedResolvedKeyInfo != null) {
                 cachedResolvedKeyInfo
             } else {
                 // Performance: Reuse password protection object
@@ -714,8 +713,13 @@ actual class SoftwareKeyStoreService actual constructor(
         // intentionally cannot be resolved as public key material. Deletion needs only the
         // authenticated metadata address, not a DER/JWK reconstruction, so resolve the alias
         // directly and remove the physical key entry.
-        val matched = matchKey(keyInfo)
-        val alias = matched.alias ?: throw PKIException("Could not resolve key alias for deletion")
+        if (keyInfo.alias == null) {
+            require(config.accessMode != KeyStoreAccessMode.WRITE.accessMode) { "Cannot list keys in WRITE mode" }
+            awaitPendingPersistence()
+            maybeReloadFromDisk()
+        }
+        val matched = matchKey(keyInfo, currentKeyStore())
+        val alias = matched.info.alias ?: throw PKIException("Could not resolve key alias for deletion")
         return deleteEntry(alias)
     }
 
@@ -1048,13 +1052,15 @@ actual class SoftwareKeyStoreService actual constructor(
 
     actual override fun exposesPrivateKeysForSigning(): Boolean = true
 
-    private suspend fun matchKey(keyInfo: KeyInfoType<*>): KeyInfoType<*> {
+    private class KeyMatch(
+        val info: KeyInfoType<*>,
+        val resolved: ResolvedKeyInfoType<*>? = null,
+    )
+
+    private suspend fun matchKey(keyInfo: KeyInfoType<*>, ks: KeyStore): KeyMatch {
         if (keyInfo.alias != null) {
-            // Read the active keystore (callers reload before matching), so an alias whose entry was
-            // durably overwritten on disk by another instance resolves to the reloaded entry.
-            val ks = currentKeyStore()
             if (ks.containsAlias(keyInfo.alias) && ks.isKeyEntry(keyInfo.alias)) {
-                return keyInfo
+                return KeyMatch(keyInfo)
             }
 
             // An explicitly supplied alias is authoritative. Do not let a caller-controlled kid
@@ -1065,35 +1071,33 @@ actual class SoftwareKeyStoreService actual constructor(
             )
         }
 
-        // Step 1: metadata matching via listKeys() (no key material needed)
-        val refs = listKeys()
-        val metadataMatch =
-            if (keyInfo.kid != null) {
-                refs.find { it.alias == keyInfo.kid } ?: refs.find { it.kid == keyInfo.kid }
-            } else {
-                null
-            }
-        if (metadataMatch != null) {
-            return KeyInfo<KeyType>(alias = metadataMatch.alias, kid = metadataMatch.kid, providerId = metadataMatch.providerId)
-        }
-
-        // Step 2: direct alias-shaped lookup — treat the kid value as an alias. Callers
-        // regularly carry the provisioning alias in `kid` (e.g. GenerateMacArgs.keyId is
-        // looked up as KeyInfo(kid = keyId)). The keystore supports direct alias gets, so
-        // resolve against it without depending on the listKeys() metadata scan, which
-        // skips entries it cannot decode and compares aliases with exact string equality
-        // (PKCS12 alias lookups themselves are case-insensitive).
         val kid = keyInfo.kid
-        if (kid != null) {
-            val ks = currentKeyStore()
-            if (ks.containsAlias(kid) && ks.isKeyEntry(kid)) {
-                return KeyInfo<KeyType>(alias = kid, kid = kid, providerId = config.id)
+        if (kid != null && ks.isKeyEntry(kid) && ks.aliases().asSequence().any { it == kid }) {
+            // The existing resolution order prefers a readable exact alias over any stored kid.
+            // Open only that entry. A case-insensitive provider match or unreadable entry still
+            // needs the metadata scan, which may select a different key by its stored kid.
+            val exact = withContext(Dispatchers.Default) { readSearchableEntry(ks, kid) }
+            if (exact != null) {
+                return KeyMatch(KeyInfo<KeyType>(alias = kid, kid = exact.kid, providerId = config.id), exact)
             }
         }
 
-        // Step 3: key-material comparison fallback (only when caller provided key material)
+        if (kid == null && keyInfo.key == null) return KeyMatch(keyInfo)
+        val allKeys = listKeysInSnapshot(ks)
+        if (kid != null) {
+            val metadataMatch = allKeys.find { it.alias == kid } ?: allKeys.find { it.kid == kid }
+            if (metadataMatch != null) {
+                return KeyMatch(
+                    KeyInfo<KeyType>(alias = metadataMatch.alias, kid = metadataMatch.kid, providerId = metadataMatch.providerId),
+                )
+            }
+            // The platform keystore may resolve the original spelling to an alias itself.
+            if (ks.containsAlias(kid) && ks.isKeyEntry(kid)) {
+                return KeyMatch(KeyInfo<KeyType>(alias = kid, kid = kid, providerId = config.id))
+            }
+        }
+
         if (keyInfo.key != null) {
-            val allKeys = listKeysInternal()
             val materialMatch =
                 allKeys.find {
                     when (keyInfo.key?.getKeyType()) {
@@ -1131,11 +1135,11 @@ actual class SoftwareKeyStoreService actual constructor(
                     }
                 }
             if (materialMatch != null) {
-                return materialMatch
+                return KeyMatch(materialMatch)
             }
         }
 
-        return keyInfo
+        return KeyMatch(keyInfo)
     }
 
     /**

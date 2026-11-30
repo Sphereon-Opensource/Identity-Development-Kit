@@ -240,8 +240,8 @@ class BlePeripheralServiceImpl(
             // which happens inside addService(). We must be listening before that happens.
             log.info("*** STARTING BLE EVENT COLLECTION ***")
             log.info("  - peripheralEventCollection for connection/subscriptions/START")
-            log.info("  - incomingDataChannel (${incomingDataChannelImpl::class.simpleName}) for Client2Server writes")
-            log.info("  - outgoingDataChannel (${outgoingDataChannelImpl::class.simpleName}) for Server2Client notifications")
+            log.info("  - incomingDataChannel for Client2Server writes")
+            log.info("  - outgoingDataChannel for Server2Client notifications")
             startPeripheralEventCollection()
             (incomingDataChannelImpl as? BleIncomingDataChannelImpl)?.startEventCollection(blePlatformPeripheral.bleEvents, eventScope)
             (outgoingDataChannelImpl as? BleOutgoingDataChannelImpl)?.startEventCollection(blePlatformPeripheral.bleEvents, eventScope)

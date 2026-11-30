@@ -47,9 +47,10 @@ class MultiExternalIdentifierResolutionServiceImpl(
         applyDuring: (ExternalIdentifierOptsOrResult) -> ExternalIdentifierOptsOrResult,
     ): IdkResult<ExternalIdentifierResult, IdkErrorType> {
         external.firstOrNull { it.isSupportedOpts(args) }?.let {
-            log.debug(
-                "Using external identifier resolution service: ${it::class.simpleName} for identifier method: ${args.method?.methodName ?: "not specified"}",
-            )
+            log.trace {
+                val resolverId = (it as? ExternalIdentifierServiceAdapter<*>)?.id ?: "custom"
+                "Resolving external identifier with resolver=$resolverId method=${args.method?.methodName ?: "unspecified"}"
+            }
             val result = it.resolve(args)
             if (result.isErr) {
                 val code = result.error.code.takeIf { value -> value.matches(Regex("[A-Za-z0-9_.:-]{1,160}")) } ?: "unavailable"
@@ -58,20 +59,15 @@ class MultiExternalIdentifierResolutionServiceImpl(
             return result
         }
 
-        // Log detailed information about why no resolver was found
-        val identifierType = args.identifier::class.simpleName ?: "Unknown"
         val identifierMethod = args.method?.methodName ?: "not specified"
-        val argsType = args::class.simpleName ?: "Unknown"
-        val availableResolvers = external.map { it::class.simpleName }.joinToString(", ")
-        val supportedMethods = external.flatMap { it.supportedIdentifierMethods }.map { it.methodName }.joinToString(", ")
+        val supportedMethods = supportedIdentifierMethods.joinToString(", ") { it.methodName }
 
         log.warn("EXTERNAL_IDENTIFIER_RESOLUTION_REFUSED stage=resolver-selection reason=unsupported_identifier")
 
         return IdkError
             .COMMAND_ARG_NOT_SUPPORTED_ERROR(
                 message =
-                    "External identifier opts or result not supported: $argsType (method: $identifierMethod, identifier type: $identifierType). " +
-                        "Available resolvers: [$availableResolvers], supported methods: [$supportedMethods]",
+                    "External identifier not supported (method: $identifierMethod). Supported methods: [$supportedMethods]",
             ).asErrorResult()
     }
 

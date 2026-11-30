@@ -85,29 +85,43 @@ class KmsProviderManagerImpl(
     override fun createFromProviderConfig(
         config: KmsProviderConfigBase,
         execution: SessionExecution,
-    ): KmsProvider =
-        factories.find { it.kmsProviderType == config.kmsProviderType }?.create(config, execution)
-            ?: throw IllegalArgumentException(
-                "No KMSFactory found for type ${config.kmsProviderType}. Available factories: ${
-                    factories.joinToString(
-                        ",",
-                    )
-                }",
-            )
+    ): KmsProvider = factoryFor(config).create(config, execution)
 
     override fun createFromProperties(
         configService: ConfigService,
         execution: SessionExecution,
-    ): Set<KmsProvider> {
+    ): Set<KmsProvider> =
+        configuredProviders(configService).map { createFromProviderConfig(it, execution) }.toSet()
+
+    internal fun configuredProviders(configService: ConfigService): Array<KmsProviderConfigBase> {
         if (!ConfigBootstrapGuard.isContextRegistrationInProgress()) {
             refreshPropertySources(configService)
         }
         // Bound provider configurations can contain credentials. Bind them on demand
         // without consulting a generic snapshot cache.
         return binder.getKmsProviderConfigs(configService)
-            .map { createFromProviderConfig(it, execution) }
-            .toSet()
     }
+
+    internal fun configuredProvider(
+        config: KmsProviderConfigBase,
+        execution: SessionExecution,
+    ): Lazy<KmsProvider> {
+        val factory = factoryFor(config)
+        return lazy {
+            val provider = factory.create(config, execution)
+            if (provider.id != config.id) {
+                provider.close()
+                throw IllegalArgumentException("KMS factory returned a different provider ID than configured")
+            }
+            provider
+        }
+    }
+
+    private fun factoryFor(config: KmsProviderConfigBase): KmsProviderFactory =
+        factories.find { it.kmsProviderType == config.kmsProviderType }
+            ?: throw IllegalArgumentException(
+                "No KMSFactory found for type ${config.kmsProviderType}. Available factories: ${factories.joinToString(",")}",
+            )
 
     private fun refreshPropertySources(config: ConfigEnvironment?) {
         if (config == null) return

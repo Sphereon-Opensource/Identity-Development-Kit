@@ -166,7 +166,7 @@ class SoftwareKmsProviderImpl(
     override val enabled = config.enabled
     private var privateKeyStore: KeyStoreService? =
         this.config.keyStore?.withProviderScopedFileId(config.id)?.let {
-            log.debug("KeyStore config type: ${it::class.simpleName}, keyStoreType: ${it.keyStoreType}, keyStoreManager: ${keyStoreManager != null}")
+            log.debug("Configuring ${it.keyStoreType} keystore, keyStoreManager: ${keyStoreManager != null}")
             keyStoreManager?.createFromKeyStoreConfig(config = it, execution = execution) ?: run {
                 require(it is MemoryKeyStoreConfigType) {
                     "A key store manager is required when key store configuration is supplied and not of type MemoryKeyStoreConfig. Config: $config"

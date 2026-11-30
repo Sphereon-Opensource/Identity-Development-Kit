@@ -134,10 +134,7 @@ class CachingPropertySourcesPropertyResolver(
         if (prefixes == null) {
             return canonicalDelegate.resolveCanonicalPropertiesInternal()
         }
-        val resolved = resolvePrefix(prefixes)
-        return resolved.values.mapNotNull { (key, value) ->
-            resolved.metadata[key]?.let { metadata -> key to ResolvedValue(value, metadata) }
-        }.toMap()
+        return resolvePrefix(prefixes)
     }
 
     @Volatile
@@ -186,20 +183,15 @@ class CachingPropertySourcesPropertyResolver(
         prefixes: Set<String>,
         stripPrefix: Boolean,
     ): Map<String, Any> {
-        val resolved = resolvePrefix(prefixes)
+        val values = resolvePrefix(prefixes).mapValues { (_, item) -> item.value }
         return if (stripPrefix) {
-            stripPrefixes(resolved.values, prefixes.map(keyNormalizer::normalize).toSet())
+            stripPrefixes(values, prefixes.map(keyNormalizer::normalize).toSet())
         } else {
-            resolved.values
+            values
         }
     }
 
-    private data class ResolvedPrefix(
-        val values: Map<String, Any>,
-        val metadata: Map<String, ResolutionMetadata>,
-    )
-
-    private fun resolvePrefix(prefixes: Set<String>): ResolvedPrefix {
+    private fun resolvePrefix(prefixes: Set<String>): Map<String, ResolvedValue<Any>> {
         val normalizedPrefixes = prefixes.map { keyNormalizer.normalize(it) }.toSet()
         val cachePrefix = normalizedPrefixes.sorted().joinToString("|")
         val interpolationPolicyIdentity = interpolationPolicyProvider.cacheIdentity
@@ -234,62 +226,54 @@ class CachingPropertySourcesPropertyResolver(
             !cached.isExpired() &&
             cached.isSafeForNormalizedPrefixes(normalizedPrefixes)
         ) {
-            val cachedResult =
-                cached.values.mapValues { (_, cachedValue) ->
-                    cachedValue.value
-                        ?: return@mapValues MissingCachedValue
-                }
-            if (cachedResult.values.none { it === MissingCachedValue }) {
-                @Suppress("UNCHECKED_CAST")
-                val typeSafeResult = cachedResult as Map<String, Any>
-                return ResolvedPrefix(
-                    values = typeSafeResult,
-                    metadata = cached.values.mapValues { (_, cachedValue) -> cachedValue.metadata },
-                )
+            val cachedResult = LinkedHashMap<String, ResolvedValue<Any>>(cached.values.size)
+            for ((key, entry) in cached.values) {
+                val value = entry.value ?: break
+                cachedResult[key] = ResolvedValue(value, entry.metadata)
+            }
+            if (cachedResult.size == cached.values.size) {
+                return cachedResult
             }
         }
 
-        // Cache miss: the canonical hook performs winner enumeration and one typed value read
-        // per key, carrying the same read's metadata through interpolation and caching.
+        // Resolve every winner even for a projection that cannot be persisted.
         val canonicalResult = canonicalDelegate.resolveCanonicalPropertiesInternal(normalizedPrefixes)
-        val ttl = ttlConfig.forScope(level)
-        val now = Clock.System.now()
-        val atomicEntries =
-            canonicalResult.mapValues { (_, resolved) ->
-                CachedConfigValue(
-                    value = resolved.value,
-                    metadata = resolved.metadata.copy(resolvedAt = now, ttl = ttl),
-                    cachedAt = now,
-                    expiresAt = now + ttl,
-                    preserveType = true,
-                )
-            }
+        if (
+            interpolationPolicyIdentity == null ||
+            canonicalResult.isEmpty() ||
+            canonicalResult.values.any { (_, metadata) -> !metadata.provenance.isCacheSafe(isSecret = metadata.isSecret) }
+        ) {
+            return canonicalResult
+        }
 
         val endingSourceRevision = propertySources.revision
         val endingContentRevision = propertySources.refreshableContentRevision(refresh = true)
-        val revisionsStable =
-            endingSourceRevision == cacheKey.sourceRevision &&
-                endingContentRevision == cacheKey.contentRevision
-        if (
-            revisionsStable &&
-            interpolationPolicyIdentity != null &&
-            atomicEntries.isNotEmpty()
-        ) {
-            val snapshot =
-                ConfigSnapshot(
-                    values = atomicEntries,
-                    createdAt = now,
-                    expiresAt = now + ttl,
-                )
-            if (snapshot.isSafeForNormalizedPrefixes(normalizedPrefixes)) {
-                snapshotCache.putSnapshot(cacheKey, snapshot)
-            }
+        if (endingSourceRevision != cacheKey.sourceRevision || endingContentRevision != cacheKey.contentRevision) {
+            return canonicalResult
         }
 
-        return ResolvedPrefix(
-            values = canonicalResult.mapValues { (_, resolved) -> resolved.value },
-            metadata = canonicalResult.mapValues { (_, resolved) -> resolved.metadata },
-        )
+        val ttl = ttlConfig.forScope(level)
+        val now = Clock.System.now()
+        val expiresAt = now + ttl
+        val snapshot =
+            ConfigSnapshot(
+                values =
+                    canonicalResult.mapValues { (_, resolved) ->
+                        CachedConfigValue(
+                            value = resolved.value,
+                            metadata = resolved.metadata.copy(resolvedAt = now, ttl = ttl),
+                            cachedAt = now,
+                            expiresAt = expiresAt,
+                            preserveType = true,
+                        )
+                    },
+                createdAt = now,
+                expiresAt = expiresAt,
+            )
+        if (snapshot.isSafeForNormalizedPrefixes(normalizedPrefixes)) {
+            snapshotCache.putSnapshot(cacheKey, snapshot)
+        }
+        return canonicalResult
     }
 
     override fun getSubPropertiesAsString(
@@ -299,12 +283,12 @@ class CachingPropertySourcesPropertyResolver(
     ): Map<String, String> {
         val resolved = resolvePrefix(prefixes)
         val rendered =
-            resolved.values.mapValues { (canonicalKey, value) ->
-                val metadata = resolved.metadata[canonicalKey]
+            resolved.mapValues { (canonicalKey, item) ->
+                val value = item.value
+                val metadata = item.metadata
                 if (!redact) {
                     value.toString()
                 } else if (
-                    metadata == null ||
                     metadata.provenance.sourceScope == null ||
                     metadata.provenance.hasTaint(ResolutionTaint.UNKNOWN) ||
                     metadata.provenance.hasTaint(ResolutionTaint.SENSITIVE) ||
@@ -333,10 +317,6 @@ class CachingPropertySourcesPropertyResolver(
                 ?.let { normalizedKey.removePrefix("$it.").removePrefix(".") }
                 ?: key
             }
-
-    private companion object {
-        private val MissingCachedValue = Any()
-    }
 
     /**
      * Invalidate cached entries by prefix or clear all cached entries.

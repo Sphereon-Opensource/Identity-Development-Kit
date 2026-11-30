@@ -302,7 +302,7 @@ class CreateIdTokenCommandImpl(
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (expected: Exception) {
-            log.error("OAuth2 token issuance failed command=$commandId stage=id-token-mint error_type=${expected::class.simpleName}")
+            log.error { "OAuth2 token issuance failed command=$commandId stage=id-token-mint reason=unexpected-failure" }
             Err(
                 AuthorizationServerError.ServerError(
                     details = "ID token creation failed: ${expected.message}",

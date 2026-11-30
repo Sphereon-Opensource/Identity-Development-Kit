@@ -337,8 +337,8 @@ class JwksUrlExternalIdentifierResolutionServiceImpl private constructor(
                 ResolvedKeyInfo.fromKey(it) as ResolvedKeyInfoType<JwkType>
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (expected: Exception) {
-                log.debug("JWKS key skipped stage=key-admission exception_type=${expected::class.simpleName}")
+            } catch (_: Exception) {
+                log.trace { "JWKS key skipped stage=key-admission" }
                 null
             }
         }.toTypedArray(),

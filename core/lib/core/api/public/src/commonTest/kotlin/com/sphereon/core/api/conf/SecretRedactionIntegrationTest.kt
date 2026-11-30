@@ -353,12 +353,47 @@ class SecretRedactionIntegrationTest {
 
         val allProps = resolver.getAllPropertiesAsString()
 
-        // The DefaultSecretRedactionPolicy uses case-insensitive regex matching
+        // Default rules classify credential-like names regardless of case.
         // Keys are normalized to lowercase by the property resolver
         assertEquals("***REDACTED***", allProps["db.password"])
         assertEquals("***REDACTED***", allProps["api.secret"])
         assertEquals("***REDACTED***", allProps["auth.token"])
         assertEquals("***REDACTED***", allProps["encryption.key"])
+    }
+
+    @Test
+    fun defaultClassificationPreservesRegexAndCustomPatternSemantics() {
+        val legacy =
+            DefaultSecretRedactionPolicy(
+                sensitiveKeyPatterns =
+                    listOf("password", "secret", "token", "key", "credential", "auth")
+                        .map { Regex(".*$it.*", RegexOption.IGNORE_CASE) },
+            )
+        val current = DefaultSecretRedactionPolicy()
+        val keys =
+            listOf(
+                "oauth2.servers.example",
+                "not-sensitive.setting",
+                "api.secret",
+                "A.PASSWORD",
+                "opaque-CREDENTIAL",
+                "with\nsecret",
+                "secret\u2028after",
+                "un\u00e9.credential",
+                "encryption.key[1]",
+                "",
+            )
+        for (key in keys) {
+            assertEquals(
+                legacy.isSensitiveKey(key, ConfigLevel.PRINCIPAL),
+                current.isSensitiveKey(key, ConfigLevel.PRINCIPAL),
+                "Classification differed for key $key",
+            )
+        }
+
+        val custom = DefaultSecretRedactionPolicy(sensitiveKeyPatterns = listOf(Regex("team[0-9]+")))
+        assertTrue(custom.isSensitiveKey("team13", ConfigLevel.PRINCIPAL))
+        assertFalse(custom.isSensitiveKey("api.secret", ConfigLevel.PRINCIPAL))
     }
 
     @Test

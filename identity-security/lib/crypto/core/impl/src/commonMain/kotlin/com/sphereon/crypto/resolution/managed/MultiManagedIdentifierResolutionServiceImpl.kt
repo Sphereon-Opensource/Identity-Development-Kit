@@ -58,12 +58,6 @@ class MultiManagedIdentifierResolutionServiceImpl(
     }
 
     override suspend fun resolve(opts: ManagedIdentifierOptsOrResult): IdkResult<ManagedIdentifierResult<KeyType>, IdkErrorType> {
-        // Capture static method names before suspension loses the caller. Never include an
-        // exception message, arguments, key references, filesystem paths or raw stack traces.
-        val callerPath = Regex("com\\.sphereon\\.[A-Za-z0-9_.$]+")
-            .findAll(Throwable().stackTraceToString()).map { it.value }
-            .filterNot { it.contains("MultiManagedIdentifierResolutionServiceImpl") }
-            .distinct().take(4).joinToString(">").take(512).ifEmpty { "unavailable" }
         val result = execute(opts)
         if (result.isErr) {
             val kind = when (opts) {
@@ -72,7 +66,9 @@ class MultiManagedIdentifierResolutionServiceImpl(
                 else -> "other"
             }
             val code = result.error.code.takeIf { it.matches(Regex("[A-Za-z0-9_.:-]{1,160}")) } ?: "unavailable"
-            Log.app().withTag("ManagedKeyResolution").warn("Managed key resolution refused stage=command input_kind=$kind code=$code caller_path=$callerPath")
+            Log.app().withTag("ManagedKeyResolution").warn {
+                "Managed key resolution refused stage=command input_kind=$kind code=$code"
+            }
         }
         return result
     }

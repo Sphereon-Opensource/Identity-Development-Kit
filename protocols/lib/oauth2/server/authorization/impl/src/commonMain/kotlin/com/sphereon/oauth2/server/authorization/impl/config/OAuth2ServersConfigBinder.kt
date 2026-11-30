@@ -198,9 +198,9 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
         servers: Int,
     ) {
         try {
-            execution.log.debug(
-                "$SERVERS_CONFIG_TIMING_TOKEN revisionRefreshMs=$revisionRefreshMs bindMs=$bindMs servers=$servers",
-            )
+            execution.log.debug {
+                "$SERVERS_CONFIG_TIMING_TOKEN revisionRefreshMs=$revisionRefreshMs bindMs=$bindMs servers=$servers"
+            }
         } catch (_: Exception) {
             // Timing is best effort.
         }
@@ -322,6 +322,9 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
             val id = if (keyNormalizer.normalize(pathId) == keyNormalizer.normalize(keyId)) pathId else keyId
             keyNormalizer.normalize(keyId) to id
         }.toMap()
+        val issuerPrefixes = issuerIds.entries
+            .sortedByDescending { it.key.length }
+            .map { (key, issuer) -> "$key." to issuer }
         return stripped.keys
             .asSequence()
             .filterNot { it == DEFAULT_SERVER_KEY || it == NORMALIZED_DEFAULT_SERVER_KEY }
@@ -330,9 +333,8 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
                     defaultServer
                 } else {
                     val normalizedKey = keyNormalizer.normalize(key)
-                    issuerIds.keys.sortedByDescending(String::length)
-                        .firstOrNull { normalizedKey.startsWith("$it.") }
-                        ?.let(issuerIds::get)
+                    issuerPrefixes.firstOrNull { (prefix, _) -> normalizedKey.startsWith(prefix) }
+                        ?.second
                         ?: key.substringBefore('.')
                 }
             }.filter { it.isNotEmpty() }
@@ -411,18 +413,14 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
     ) {
         private val keyNormalizer = PropertyKeyNormalizerImpl.Default
         private val fromScan = scanned.isNotEmpty()
+        private val normalizedKeys = scanned.keys.associateWith(keyNormalizer::normalize)
         private val byNormalizedKey: Map<String, Any> =
-            if (!fromScan) {
-                emptyMap()
-            } else {
-                val normalized = LinkedHashMap<String, Any>()
-                for ((key, value) in scanned) {
-                    val normalizedKey = keyNormalizer.normalize(key)
-                    if (!normalized.containsKey(normalizedKey)) {
-                        normalized[normalizedKey] = value
+            buildMap {
+                for ((key, normalizedKey) in normalizedKeys) {
+                    if (!containsKey(normalizedKey)) {
+                        put(normalizedKey, scanned.getValue(key))
                     }
                 }
-                normalized
             }
 
         fun getPropertyAsString(
@@ -453,14 +451,16 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
             if (!fromScan || !stripPrefix || prefixes.size != 1) return service.getSubProperties(prefixes, stripPrefix)
             val relativePrefix = relativeKey(prefixes.single()) ?: return service.getSubProperties(prefixes, stripPrefix)
             val normalizedPrefix = keyNormalizer.normalize(relativePrefix)
+            val relativeTree = "$relativePrefix."
+            val normalizedTree = "$normalizedPrefix."
             val result = LinkedHashMap<String, Any>()
-            for ((key, value) in scanned) {
+            for ((key, normalizedKey) in normalizedKeys) {
                 val remainder =
-                    remainderUnder(key, relativePrefix)
-                        ?: remainderUnder(keyNormalizer.normalize(key), normalizedPrefix)
+                    remainderUnder(key, relativePrefix, relativeTree)
+                        ?: remainderUnder(normalizedKey, normalizedPrefix, normalizedTree)
                         ?: continue
                 if (!result.containsKey(remainder)) {
-                    result[remainder] = value
+                    result[remainder] = scanned.getValue(key)
                 }
             }
             return result
@@ -475,9 +475,10 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
         private fun remainderUnder(
             key: String,
             prefix: String,
+            subtreePrefix: String,
         ): String? =
             when {
-                key.startsWith("$prefix.") -> key.substring(prefix.length + 1)
+                key.startsWith(subtreePrefix) -> key.substring(subtreePrefix.length)
                 key == prefix -> ""
                 else -> null
             }

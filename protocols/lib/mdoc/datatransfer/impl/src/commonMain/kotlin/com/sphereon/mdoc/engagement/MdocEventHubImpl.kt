@@ -113,7 +113,7 @@ class MdocEventHubImpl(
         // Start collecting engagementEvents and transferEvents flows using launchIn and suspend onEach
         engagementEvents
             .onEach { event ->
-                log.debug("Aggregating engagement event to hub: ${event::class.simpleName} [engagementId=${event.engagementId}, state=${event.state}]")
+                log.trace { "Aggregating engagement event [engagementId=${event.engagementId}, state=${event.state}]" }
                 _allEvents.emit(event)
                 addToBuffer(event)
                 updateEngagementTracking(event)
@@ -122,7 +122,7 @@ class MdocEventHubImpl(
 
         transferEvents
             .onEach { event ->
-                log.debug("Aggregating retrieval event to hub: ${event::class.simpleName} [engagementId=${event.engagementId}, state=${event.state}]")
+                log.trace { "Aggregating retrieval event [engagementId=${event.engagementId}, state=${event.state}]" }
                 _allEvents.emit(event)
                 addToBuffer(event)
                 updateTransferTracking(event)

@@ -18,7 +18,7 @@ package com.sphereon.conf.yaml
 
 import com.sphereon.core.api.conf.ConfigLevel
 import com.sphereon.core.api.conf.DefaultProtectionKeyParser
-import com.sphereon.core.api.conf.ListPropertySourceMetadata
+import com.sphereon.core.api.conf.CanonicalListPropertySourceMetadata
 import com.sphereon.core.api.conf.ProtectedMutableMapPropertySource
 import com.sphereon.core.api.conf.PropertyKeyNormalizerImpl
 import com.sphereon.core.api.conf.ProtectionKeyParser
@@ -69,7 +69,7 @@ open class YamlPropertySourceImpl(
         keyParser = keyParser,
     ),
     YamlPropertySource,
-    ListPropertySourceMetadata {
+    CanonicalListPropertySourceMetadata {
     private var listPropertyRoots: Set<String> = emptySet()
 
     init {

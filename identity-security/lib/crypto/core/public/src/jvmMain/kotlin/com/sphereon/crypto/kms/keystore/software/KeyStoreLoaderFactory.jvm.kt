@@ -17,6 +17,7 @@
 
 package com.sphereon.crypto.kms.keystore.software
 
+import com.sphereon.core.api.encodeToHex
 import com.sphereon.crypto.core.kms.KeyStoreLoaderOpts
 import com.sphereon.crypto.core.kms.model.PredefinedKeyStoreTypes
 import com.mayakapps.kache.InMemoryKache
@@ -97,12 +98,12 @@ object KeyStoreLoaderFactory {
                     digest.update(buffer, 0, count)
                 }
             }
-            digest.digest().joinToString("") { "%02x".format(it) }
+            digest.digest().encodeToHex()
         }
     }
 
     internal fun contentRevision(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(bytes).encodeToHex()
 
     private suspend fun loadUncachedSnapshot(opts: KeyStoreLoaderOpts): Snapshot =
         loaders[opts.type]?.loadSnapshot(opts)

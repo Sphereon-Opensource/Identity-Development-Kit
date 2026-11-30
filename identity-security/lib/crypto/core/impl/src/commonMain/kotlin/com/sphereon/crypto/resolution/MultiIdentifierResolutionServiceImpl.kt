@@ -42,8 +42,8 @@ import software.amazon.app.platform.scope.Scoped
 @ContributesBinding(SessionScope::class, binding = binding<IdentifierService>())
 class MultiIdentifierResolutionServiceImpl(
     execution: SessionExecution,
-    val managedMulti: MultiManagedIdentifierService,
-    val externalMulti: MultiExternalIdentifierService,
+    private val managedResolution: Lazy<MultiManagedIdentifierService>,
+    private val externalResolution: Lazy<MultiExternalIdentifierService>,
 ) : ExecutionScopedCommandAdapter<IdentifierOptsOrResult, IdentifierOptsOrResult, IdkErrorType>(
         id = COMMAND_ID,
         execution = execution,
@@ -51,6 +51,16 @@ class MultiIdentifierResolutionServiceImpl(
     Command<IdentifierOptsOrResult, IdentifierOptsOrResult, IdkErrorType>,
     MultiIdentifierResolutionService,
     Scoped {
+    constructor(
+        execution: SessionExecution,
+        managedMulti: MultiManagedIdentifierService,
+        externalMulti: MultiExternalIdentifierService,
+    ) : this(execution, lazyOf(managedMulti), lazyOf(externalMulti))
+
+    // Public verification should never construct the managed KMS resolver set.
+    val managedMulti: MultiManagedIdentifierService get() = managedResolution.value
+    val externalMulti: MultiExternalIdentifierService get() = externalResolution.value
+
     override val supportedIdentifierMethods: List<IIdentifierMethod>
         get() = (managedMulti.supportedIdentifierMethods + externalMulti.supportedIdentifierMethods).toSet().toList()
 
@@ -64,7 +74,7 @@ class MultiIdentifierResolutionServiceImpl(
             is ExternalIdentifierOptsOrResult -> "external"
             else -> "unsupported"
         }
-        log.debug("Identifier resolution stage=dispatch resolution_kind=$resolutionKind")
+        log.trace { "Identifier resolution stage=dispatch resolution_kind=$resolutionKind" }
         // Note: supports() validation is already performed by parent CommandAdapter.execute()
 
         val result = when (args) {

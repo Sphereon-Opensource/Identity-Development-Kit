@@ -86,6 +86,9 @@ interface ListPropertySourceMetadata {
     fun getListPropertyRoots(): Set<String>
 }
 
+/** List roots already normalized with [PropertyKeyNormalizerImpl.Default] at source construction. */
+interface CanonicalListPropertySourceMetadata : ListPropertySourceMetadata
+
 /**
  * Property source that is explicitly scoped to a configuration level.
  *
@@ -97,6 +100,15 @@ interface ListPropertySourceMetadata {
 @ObjCName("ScopedPropertySource", exact = true)
 interface ScopedPropertySource<T> : PropertySource<T> {
     val configLevel: ConfigLevel
+}
+
+/**
+ * A source backed by atomically published snapshots. Implementations validate every value
+ * against its scope before publishing a new snapshot, including snapshots restored from cache.
+ */
+interface SnapshotBackedPropertySource {
+    /** Visits the currently published values without consulting or refreshing backing storage. */
+    fun forEachPublishedValue(action: (Any?) -> Unit)
 }
 
 /**
@@ -713,6 +725,7 @@ open class DefaultPropertySources private constructor(
 
     private class SourceEntry(val source: PropertySource<*>) {
         private val revisioned = source.revisionedPropertySource()
+        private val snapshotBacked = source.unwrappedPropertySource() is SnapshotBackedPropertySource
         private val validatedRevision = kotlinx.atomicfu.atomic<Long?>(null)
 
         fun validate() {
@@ -722,7 +735,9 @@ open class DefaultPropertySources private constructor(
                 return
             }
 
-            revisioned.refreshIfNeeded()
+            // Sources that validate before publishing may start with no snapshot. Copying a
+            // source list must not start a backing fetch or change that snapshot's visibility.
+            if (!snapshotBacked) revisioned.refreshIfNeeded()
             val revision = revisioned.contentRevision
             if (validatedRevision.value == revision) return
 

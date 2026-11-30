@@ -441,16 +441,15 @@ class Oid4VpTransport(
                 }
 
                 val authorizationResponse = buildPresentationAuthorizationResponse(deviceResponse, resolvedRequest)
-                val submissionResult =
-                    oid4vpHolder
-                        .submitAuthorizationResponse(
-                            resolvedRequest,
-                            authorizationResponse,
-                            ResponseMode.DIRECT_POST_JWT,
-                            iso18013JarmOptions(resolvedRequest),
-                        ).getOrElse { throw it.toException() }
+                oid4vpHolder
+                    .submitAuthorizationResponse(
+                        resolvedRequest,
+                        authorizationResponse,
+                        ResponseMode.DIRECT_POST_JWT,
+                        iso18013JarmOptions(resolvedRequest),
+                    ).getOrElse { throw it.toException() }
 
-                log.info("Authorization Response submitted: ${submissionResult::class.simpleName}")
+                log.info("Authorization Response submitted")
             } catch (e: CancellationException) {
                 log.debug("Message send was cancelled")
                 throw e

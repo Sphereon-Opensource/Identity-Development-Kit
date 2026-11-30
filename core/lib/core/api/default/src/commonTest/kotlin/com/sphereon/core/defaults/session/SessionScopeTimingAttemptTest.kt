@@ -98,7 +98,7 @@ class SessionScopeTimingAttemptTest {
             SessionScopeTimingAttempt(
                 source = SessionScopeResolutionSource.ID_SECURE_IDENTITY,
                 telemetry = telemetry,
-                emitLog = { completionLine = it },
+                emitLog = { completionLine = it() },
                 clock = IncrementingClock(),
             )
         val failure = IllegalStateException("graph failed")
@@ -126,7 +126,7 @@ class SessionScopeTimingAttemptTest {
             SessionScopeTimingAttempt(
                 source = SessionScopeResolutionSource.ID_SECURE_IDENTITY,
                 telemetry = telemetry,
-                emitLog = { completionLine = it },
+                emitLog = { completionLine = it() },
                 clock = IncrementingClock(),
             )
         var registered = false
@@ -178,7 +178,7 @@ class SessionScopeTimingAttemptTest {
             SessionScopeTimingAttempt(
                 source = SessionScopeResolutionSource.CALLBACKS,
                 telemetry = null,
-                emitLog = { line = it },
+                emitLog = { line = it() },
                 clock = IncrementingClock(),
             )
         timing.setMaterializedInstanceCount(4)
@@ -207,7 +207,7 @@ class SessionScopeTimingAttemptTest {
             SessionScopeTimingAttempt(
                 source = SessionScopeResolutionSource.CALLBACKS,
                 telemetry = telemetry,
-                emitLog = lines::add,
+                emitLog = { lines.add(it()) },
                 clock = IncrementingClock(),
             )
 

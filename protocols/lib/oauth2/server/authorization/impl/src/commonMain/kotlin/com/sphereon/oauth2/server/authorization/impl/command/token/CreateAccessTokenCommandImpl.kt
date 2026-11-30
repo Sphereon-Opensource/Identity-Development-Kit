@@ -192,7 +192,7 @@ class CreateAccessTokenCommandImpl(
                 applied.additionalClaims
             }
 
-        val timings = TokenPathStageTimings(operation = "access-token-mint")
+        val timings = TokenPathStageTimings(operation = "access-token-mint", log = log)
         val previousServerId = asInstanceIdProvider.currentAsInstanceId()
         captured.serverKey?.let(asInstanceIdProvider::setCurrentAsInstanceId)
         val result = try {
@@ -495,7 +495,7 @@ class CreateAccessTokenCommandImpl(
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (expected: Exception) {
-            log.error("OAuth2 token issuance failed command=$commandId stage=access-token-mint error_type=${expected::class.simpleName}")
+            log.error { "OAuth2 token issuance failed command=$commandId stage=access-token-mint reason=unexpected-failure" }
             Err(
                 AuthorizationServerError.ServerError(
                     details = "Access token creation failed: ${expected.message}",

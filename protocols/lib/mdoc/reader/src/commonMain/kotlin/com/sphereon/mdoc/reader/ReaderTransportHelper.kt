@@ -94,7 +94,7 @@ class ReaderTransportHelper(
         // The factory is responsible for handling role-specific adjustments.
         // For example, BleTransportFactory will reverse the BLE roles when it sees
         // MdocRole.MDOC_READER, making the reader act as central if holder is peripheral.
-        log.info("Creating transport with connection method: ${connectionMethod::class.simpleName}")
+        log.info { "Creating mdoc reader transport type=${connectionMethod.transportType}" }
 
         val transport =
             factory.createTransfer(
@@ -104,7 +104,7 @@ class ReaderTransportHelper(
                 engagementData = null, // Reader doesn't have engagement data in forward engagement
             )
 
-        log.info("Transport created: ${transport::class.simpleName}")
+        log.info("Mdoc reader transport created")
         return transport.asOkResult()
     }
 

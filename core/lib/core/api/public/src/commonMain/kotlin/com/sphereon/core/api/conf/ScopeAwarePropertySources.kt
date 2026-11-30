@@ -33,14 +33,7 @@ class ScopedPropertySourceWrapper<T>(
     ProtectedPropertySource<T>,
     RefreshablePropertySource {
     init {
-        if (configLevel != ConfigLevel.APP && delegateSource.isPlatformSupported) {
-            delegateSource.getAllPropertyNames().forEach { key ->
-                val value =
-                    runCatching { delegateSource.getProperty(key, Any::class) }.getOrNull()
-                        ?: runCatching { delegateSource.getPropertyAsString(key) }.getOrNull()
-                validateEnvironmentReferencesForWrite(value, configLevel)
-            }
-        }
+        validatePropertySourceEnvironmentReferencesForWrite(delegateSource, configLevel)
     }
 
     override val isPlatformSupported: Boolean get() = delegateSource.isPlatformSupported
@@ -151,8 +144,10 @@ internal fun PropertySource<*>.effectiveSourceScope(fallback: ConfigLevel): Conf
  *
  * If no ScopedPropertySource entries exist, fall back to iteration order.
  */
-internal fun orderedSourcesByScope(propertySources: PropertySources): List<PropertySource<*>> {
-    val list = propertySources.toList()
+internal fun orderedSourcesByScope(propertySources: PropertySources): List<PropertySource<*>> =
+    orderedSourcesByScope(propertySources.toList())
+
+internal fun orderedSourcesByScope(list: List<PropertySource<*>>): List<PropertySource<*>> {
     if (list.none { it is ScopedPropertySource<*> }) {
         return list
     }
