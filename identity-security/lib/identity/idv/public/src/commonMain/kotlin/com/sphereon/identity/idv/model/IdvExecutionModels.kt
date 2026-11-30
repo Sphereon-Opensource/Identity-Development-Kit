@@ -26,6 +26,7 @@ import com.sphereon.data.store.party.model.PartyType
 import com.sphereon.identity.matching.model.IdentityMatch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Instant
 
 @JsExportCompat
@@ -79,12 +80,18 @@ data class GraphEvaluationError(
     val failedChildren: List<IdvNodeId> = emptyList(),
 ) : IdvError
 
+/**
+ * A run ended below a required level. [required]/[achieved] are identity levels (null when none is
+ * required, or none was proven); [requiredAal]/[achievedAal] are sign-in strengths.
+ */
 @Serializable
 data class AssuranceError(
     override val message: String,
     override val nodeId: IdvNodeId? = null,
-    val required: EidasAssuranceLevel,
-    val achieved: EidasAssuranceLevel,
+    val required: EidasAssuranceLevel? = null,
+    val achieved: EidasAssuranceLevel? = null,
+    val requiredAal: AuthAssuranceLevel? = null,
+    val achievedAal: AuthAssuranceLevel? = null,
 ) : IdvError
 
 @Serializable
@@ -152,7 +159,9 @@ data class IdvTargetPolicy(
 @JsExportCompat
 @Serializable
 data class IdvExecutionPolicy(
-    val minimumAssurance: EidasAssuranceLevel,
+    /** Identity level a completed run must reach; null when the use case proves no identity. */
+    val minimumAssurance: EidasAssuranceLevel?,
+    /** Sign-in strength a completed run must reach; null for no floor. */
     val minimumAal: AuthAssuranceLevel?,
     val sessionTtlSeconds: Int = 3600,
     val allowPartialCompletion: Boolean = false,
@@ -271,14 +280,31 @@ data class IdvExecution(
     val expiresAt: Instant,
     val workflowId: String? = null,
     val correlationId: String? = null,
+    /**
+     * The method definitions the run uses, as they were when it started, in the form the method
+     * definition store wrote them. Null when the store keeps no snapshots.
+     */
+    val methodSnapshot: JsonObject? = null,
+    /** Identity level the completed steps reached; set when the run completes, null when none proved identity. */
+    val achievedAssurance: EidasAssuranceLevel? = null,
+    /** Sign-in strength the completed steps reached; set when the run completes. */
+    val achievedAal: AuthAssuranceLevel? = null,
+    /** Whether the achieved levels meet the use case minimums; set when the run completes. */
+    val meetsUseCaseRequirements: Boolean? = null,
 )
 
+/**
+ * An action the person has to take for [nodeId]. [skipNodeId] names the node a skip request should
+ * name when the person may skip this step: the node itself when it is optional, or the nearest
+ * optional group around it; null when the step cannot be skipped.
+ */
 @JsExportCompat
 @Serializable
 data class NodePendingAction(
     val nodeId: IdvNodeId,
     val methodId: IdvMethodId,
     val action: IdvPendingAction,
+    val skipNodeId: IdvNodeId? = null,
 )
 
 @JsExportCompat
@@ -335,7 +361,8 @@ data class VerifiedAttributesMetadata(
 data class IdvExecutionResult(
     val executionId: IdvExecutionId,
     val status: IdvExecutionStatus,
-    val overallAssurance: EidasAssuranceLevel,
+    /** Identity level the run reached; null when no completed step proved identity. */
+    val overallAssurance: EidasAssuranceLevel?,
     val overallAal: AuthAssuranceLevel,
     @JsExportIgnoreCompat
     val combinedAmr: Set<AuthMethodReference>,

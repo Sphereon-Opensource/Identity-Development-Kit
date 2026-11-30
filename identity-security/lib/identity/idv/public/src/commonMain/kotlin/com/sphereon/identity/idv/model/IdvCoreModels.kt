@@ -18,6 +18,7 @@ package com.sphereon.identity.idv.model
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.data.store.party.model.PartyType
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @JsExportCompat
@@ -171,6 +172,23 @@ typealias EidasAssuranceLevel = com.sphereon.core.api.service.EidasAssuranceLeve
  * Canonical definition in core/api/public. This typealias preserves existing import paths.
  */
 typealias AuthAssuranceLevel = com.sphereon.core.api.service.AuthAssuranceLevel
+
+/**
+ * Kind of authentication factor a completed verification step proves. Two different kinds proven in
+ * one run raise the sign-in strength to at least AAL2.
+ */
+@JsExportCompat
+@Serializable
+enum class IdvFactorKind {
+    @SerialName("knowledge")
+    KNOWLEDGE,
+
+    @SerialName("possession")
+    POSSESSION,
+
+    @SerialName("inherence")
+    INHERENCE,
+}
 
 @JsExportCompat
 @Serializable

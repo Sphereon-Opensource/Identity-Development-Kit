@@ -99,6 +99,10 @@ kotlin {
         }
         val jvmTest by getting {
             dependsOn(nonWasmTest)
+            dependencies {
+                // Independent decoder that reads the codes QrCode draws back.
+                implementation("com.google.zxing:core:3.5.3")
+            }
         }
         findByName("jsMain")?.dependencies {
             implementation(npm("@js-joda/timezone", "2.22.0"))

@@ -17,6 +17,7 @@
 package com.sphereon.oauth2.server.authorization.provider
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.oauth2.common.config.LoginMethod
@@ -35,6 +36,15 @@ interface LoginPageRenderer {
      * (login hint, error message) before interpolating into HTML.
      */
     suspend fun render(ctx: LoginPageContext): IdkResult<LoginPageResponse, IdkError>
+
+    /**
+     * Render the second sign-in factor page for [ctx]: a code field, and for an authenticator being set
+     * up its QR code and secret. The form posts to `/login` with the hidden `session_id`, `return_url`,
+     * `tab_id`, `session_code` and `second_factor_challenge` fields and the `otp_code` the person types.
+     * The default is a plain unstyled page; themed renderers draw it in their own look.
+     */
+    suspend fun renderSecondFactor(ctx: SecondFactorPageContext): IdkResult<LoginPageResponse, IdkError> =
+        Ok(LoginPageResponse(html = PlainSecondFactorPage.render(ctx)))
 
     /**
      * Static assets the renderer references from its HTML (CSS, SVGs, fonts). The HTTP layer

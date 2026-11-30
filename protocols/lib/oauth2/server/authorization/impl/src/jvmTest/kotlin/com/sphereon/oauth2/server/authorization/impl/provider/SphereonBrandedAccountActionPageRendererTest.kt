@@ -121,4 +121,18 @@ class SphereonBrandedAccountActionPageRendererTest {
         assertFalse(markup.contains("?token="))
         assertFalse(markup.contains("&token="))
     }
+
+    @Test
+    fun verificationRunsBeforeTheCredentialWhenTheResolveAnswerAsksForIt() = runTest {
+        val markup = html()
+        assertTrue(lineWith(markup, """id="state-verification"""").contains(" hidden"))
+        assertTrue(markup.contains("window.AccountActionVerification = "))
+        // The shared step script is loaded before the page script that calls it.
+        assertTrue(markup.indexOf("window.AccountActionVerification = ") < markup.indexOf("resolved.verificationRequired"))
+        assertTrue(markup.contains("verify.run("))
+        assertTrue(markup.contains("body.verificationId = verificationId"))
+        // A mailed verification link opens the page without an action token and is confirmed on its own.
+        assertTrue(markup.contains("verify.confirmLink("))
+        assertTrue(markup.contains(".verify-qr"))
+    }
 }

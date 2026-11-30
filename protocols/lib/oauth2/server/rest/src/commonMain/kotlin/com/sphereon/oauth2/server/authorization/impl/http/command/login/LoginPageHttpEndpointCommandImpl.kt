@@ -47,7 +47,18 @@ import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeProvider
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeSnapshot
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
+import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
+import com.sphereon.oauth2.server.authorization.impl.http.loginSessionCookieValue
+import com.sphereon.oauth2.server.authorization.provider.AuthenticatedUser
+import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
+import com.sphereon.oauth2.server.authorization.provider.LoginSecondFactor
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorChallenge
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorDecision
+import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlin.time.Clock
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.Provider
@@ -78,6 +89,8 @@ class LoginPageHttpEndpointCommandImpl(
     private val csrfTokenizer: LoginCsrfTokenizer,
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
     private val userAuthProvider: UserAuthenticationProvider,
+    private val loginSessionStore: OidcLoginSessionStore,
+    private val loginSecondFactor: LoginSecondFactor,
     // Theming is strictly optional: assemblies without a [LoginPageThemeProvider] (platform
     // theme adapter) render the neutral default page.
     private val themeProvider: Provider<LoginPageThemeProvider>? = null,
@@ -92,6 +105,9 @@ class LoginPageHttpEndpointCommandImpl(
             prettyPrint = false
             ignoreUnknownKeys = true
         }
+
+    private val secondFactorPage =
+        SecondFactorPageResponder(execution, loginPageRenderer, asInstanceIdProvider, configProvider, csrfTokenizer, themeProvider)
 
     /**
      * Whether the provider accepts a password at all. A deployment may turn passwords off (per tenant,
@@ -148,6 +164,10 @@ class LoginPageHttpEndpointCommandImpl(
             return Ok(oauth2ErrorResponse(400, "invalid_request", "Unknown or expired authorization transaction", json))
         } catch (e: Exception) {
             return Ok(oauth2ErrorResponse(503, "temporarily_unavailable", "Login challenge could not be created", json))
+        }
+        val stepUp = stepUpChallenge(request, pending.value!!, sessionId, forceReauth = params["force_reauth"].toBoolean())
+        if (stepUp != null) {
+            return Ok(secondFactorPage.respond(request, trustedBase, sessionId, returnUrl, stepUp, csrf = csrf))
         }
         val federationOptions = routeDecision.eligibleBindings.map {
             FederationLoginOption(id = it.bindingId, displayName = it.displayName)
@@ -214,6 +234,51 @@ class LoginPageHttpEndpointCommandImpl(
                         response.imageOrigins.mapNotNull(::httpOriginOrNull),
             ),
         )
+    }
+
+    /**
+     * Step-up with a second factor: when the authorization asks for `acr_values` and the browser has a
+     * live sign-in session, the [LoginSecondFactor] may offer a code instead of a new sign-in. Null keeps
+     * the ordinary sign-in page, also when the person asked to sign in again (`force_reauth`).
+     */
+    private suspend fun stepUpChallenge(
+        request: GenericHttpRequest,
+        pending: AuthorizationSession,
+        sessionId: String,
+        forceReauth: Boolean,
+    ): SecondFactorChallenge? {
+        if (forceReauth) return null
+        val acrValues = pending.acrValues.orEmpty().filter(String::isNotBlank)
+        if (acrValues.isEmpty()) return null
+        val loginSessionId = request.loginSessionCookieValue() ?: return null
+        return try {
+            val session = loginSessionStore.findById(loginSessionId).getOrNull() ?: return null
+            val now = Clock.System.now()
+            if (session.absoluteExpiresAt <= now || session.idleExpiresAt <= now) return null
+            val roles =
+                (session.claims["roles"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }
+                    .orEmpty()
+            val user =
+                AuthenticatedUser(
+                    userId = session.sub,
+                    authenticatedAt = session.authTime,
+                    authenticationMethod = session.authMethod,
+                    acr = session.acr,
+                    amr = session.amr,
+                    roles = roles,
+                )
+            val decision =
+                loginSecondFactor
+                    .forStepUp(user, AuthenticationContext(sessionId = sessionId, applicationId = pending.applicationId, acrValues = acrValues))
+                    .getOrNull()
+            (decision as? SecondFactorDecision.Challenge)?.challenge
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            execution.log.warn("Step-up with a second factor is not available: ${e::class.simpleName}")
+            null
+        }
     }
 
     @Suppress("TooGenericExceptionCaught")

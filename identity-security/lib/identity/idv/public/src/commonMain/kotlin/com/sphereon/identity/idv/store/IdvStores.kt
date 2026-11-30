@@ -26,6 +26,7 @@ import com.sphereon.identity.idv.model.IdvMethodDefinition
 import com.sphereon.identity.idv.model.IdvMethodId
 import com.sphereon.identity.idv.model.IdvUseCaseDefinition
 import com.sphereon.identity.idv.model.IdvUseCaseId
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Instant
 
 @JsExportCompat
@@ -48,6 +49,23 @@ interface IdvMethodDefinitionStore {
         id: IdvMethodId,
         tenantId: String? = null,
     ): Boolean
+
+    /**
+     * The definitions with [ids] as they are now, in a form [fromSnapshot] reads back, so a run keeps
+     * using them when they are edited later. Null when this store keeps no snapshots; definitions
+     * that cannot change (code-defined ones) may be left out.
+     */
+    suspend fun snapshot(
+        ids: Set<IdvMethodId>,
+        tenantId: String? = null,
+    ): JsonObject? = null
+
+    /** The definition of [id] from a [snapshot]; null when the snapshot does not hold it. */
+    suspend fun fromSnapshot(
+        snapshot: JsonObject,
+        id: IdvMethodId,
+        tenantId: String? = null,
+    ): IdvMethodDefinition? = null
 }
 
 @JsExportCompat

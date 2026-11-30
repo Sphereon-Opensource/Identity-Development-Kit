@@ -16,6 +16,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.oauth2.server.authorization.provider.AccountActionPageContext
 import com.sphereon.oauth2.server.authorization.provider.AccountActionPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.AccountActionPageResponse
+import com.sphereon.oauth2.server.authorization.provider.AccountActionVerificationPage
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -46,7 +47,8 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
               <meta name="viewport" content="width=device-width, initial-scale=1">
               <meta name="robots" content="noindex, nofollow">
               <title>Set up your sign-in</title>
-              <style$nonceAttr>$PAGE_CSS</style>
+              <style$nonceAttr>$PAGE_CSS
+            ${AccountActionVerificationPage.CSS}</style>
             </head>
             <body>
               <main class="page">
@@ -56,6 +58,8 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                 <section id="state-checking" aria-live="polite">
                   <p>Checking your link.</p>
                 </section>
+
+                ${AccountActionVerificationPage.SECTION_HTML}
 
                 <section id="state-choice" hidden>
                   ${passkeyChoiceBlock(ctx.showWebAuthn)}
@@ -93,6 +97,7 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                   organizationName: "${escapeJs(ctx.organizationName.orEmpty())}"
                 };
               </script>
+              <script$nonceAttr>${AccountActionVerificationPage.SCRIPT}</script>
               <script$nonceAttr>$PAGE_SCRIPT</script>
             </body>
             </html>
@@ -204,12 +209,21 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
               var doneDetail = document.getElementById("done-detail");
               var states = {
                 checking: document.getElementById("state-checking"),
+                verification: document.getElementById("state-verification"),
                 choice: document.getElementById("state-choice"),
                 password: document.getElementById("state-password"),
                 failed: document.getElementById("state-failed"),
                 done: document.getElementById("state-done")
               };
               var resolved = null;
+              // Identity verification before the credential: a redirect step comes back without the
+              // fragment, so the token kept for that round trip continues the activation; a mailed
+              // verification link carries only its own token.
+              var verify = window.AccountActionVerification || null;
+              var returning = verify ? verify.pending() : null;
+              var mailedLink = verify && !token && !returning ? verify.linkToken() : null;
+              if (!token && returning) token = returning.token;
+              var verificationId = null;
 
               function show(name) {
                 for (var key in states) {
@@ -253,15 +267,33 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                     if (!result.ok || !result.body || !result.body.action) throw new Error("invalid-action");
                     resolved = result.body.action;
                     applyCopy();
-                    if (resolved.requiresPassword || !webAuthnEnabled) {
-                      show("password");
-                    } else {
-                      show("choice");
+                    if (resolved.verificationRequired && !verificationId) {
+                      if (!verify) throw new Error("verification-unavailable");
+                      show("verification");
+                      var from = returning;
+                      returning = null;
+                      return verify.run({
+                        token: token,
+                        container: document.getElementById("verification-body"),
+                        returning: from
+                      }).then(function (id) {
+                        verificationId = id;
+                        showCredentialChoice();
+                      });
                     }
+                    showCredentialChoice();
                   })
                   .catch(function () {
                     show("failed");
                   });
+              }
+
+              function showCredentialChoice() {
+                if (resolved.requiresPassword || !webAuthnEnabled) {
+                  show("password");
+                } else {
+                  show("choice");
+                }
               }
 
               function post(path, body) {
@@ -347,6 +379,7 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
               }
 
               function complete(body, successText) {
+                if (verificationId) body.verificationId = verificationId;
                 setStatus("Saving.");
                 return post("/api/account-actions/v1/complete", body).then(function (result) {
                   if (!result.ok) throw new Error("refused");
@@ -431,7 +464,14 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
               var retry = document.getElementById("retry-activation");
               if (retry) retry.addEventListener("click", resolveAction);
 
-              resolveAction();
+              if (mailedLink) {
+                if (titleEl) titleEl.hidden = true;
+                if (introEl) introEl.hidden = true;
+                show("verification");
+                verify.confirmLink(document.getElementById("verification-body"), mailedLink);
+              } else {
+                resolveAction();
+              }
             })();
             """.trimIndent()
     }

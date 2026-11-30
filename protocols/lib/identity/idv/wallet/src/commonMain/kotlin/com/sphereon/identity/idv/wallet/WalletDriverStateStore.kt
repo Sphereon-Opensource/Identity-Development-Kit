@@ -16,63 +16,82 @@
 
 package com.sphereon.identity.idv.wallet
 
-import com.sphereon.oauth2.common.model.AuthorizationRequest
-import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
+/**
+ * The presentation request a wallet step asked the verifier for: the verifier's correlation id of the
+ * session, the request URI the wallet opens, and when the request expires.
+ */
+@Serializable
 data class WalletDriverState(
+    val tenantId: String,
     val executionId: String,
     val nodeId: String,
     val methodId: String,
-    val callbackRef: String,
-    val state: String?,
-    val nonce: String,
-    val request: AuthorizationRequest,
-    val dcqlQuery: DcqlQuery,
+    val verifierId: String,
+    val correlationId: String,
+    val requestUri: String,
     val issuedAt: Instant,
+    val expiresAt: Instant,
 )
 
+/** Pending wallet presentation requests of a tenant, one per execution step. */
 interface WalletDriverStateStore {
+    /** Stores [state], replacing an earlier request of the same step. */
     suspend fun put(state: WalletDriverState)
 
     suspend fun get(
+        tenantId: String,
         executionId: String,
         nodeId: String,
     ): WalletDriverState?
 
+    /** Removes and returns the request of the step; a second call returns null, so a result is used once. */
     suspend fun remove(
+        tenantId: String,
         executionId: String,
         nodeId: String,
     ): WalletDriverState?
 }
 
+/**
+ * Process-local [WalletDriverStateStore] for single-process use and tests. Deployments with more than
+ * one replica, or that must survive a restart, replace it with a persistent store.
+ */
 @Inject
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class, binding = binding<WalletDriverStateStore>())
 class InMemoryWalletDriverStateStore : WalletDriverStateStore {
+    private val mutex = Mutex()
     private val states = mutableMapOf<String, WalletDriverState>()
 
     override suspend fun put(state: WalletDriverState) {
-        states[key(state.executionId, state.nodeId)] = state
+        mutex.withLock { states[key(state.tenantId, state.executionId, state.nodeId)] = state }
     }
 
     override suspend fun get(
+        tenantId: String,
         executionId: String,
         nodeId: String,
-    ): WalletDriverState? = states[key(executionId, nodeId)]
+    ): WalletDriverState? = mutex.withLock { states[key(tenantId, executionId, nodeId)] }
 
     override suspend fun remove(
+        tenantId: String,
         executionId: String,
         nodeId: String,
-    ): WalletDriverState? = states.remove(key(executionId, nodeId))
+    ): WalletDriverState? = mutex.withLock { states.remove(key(tenantId, executionId, nodeId)) }
 
     private fun key(
+        tenantId: String,
         executionId: String,
         nodeId: String,
-    ): String = "$executionId:$nodeId"
+    ): String = "$tenantId\u0000$executionId\u0000$nodeId"
 }

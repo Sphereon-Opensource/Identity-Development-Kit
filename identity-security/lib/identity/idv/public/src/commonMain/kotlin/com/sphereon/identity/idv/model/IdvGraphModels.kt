@@ -24,10 +24,20 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.Instant
 
+/**
+ * A node of a verification graph.
+ *
+ * - [optional]: the person may skip the node once it is reached. A skipped node counts as done for
+ *   its parent and adds nothing to the levels of the run.
+ * - [skipIfAttributePresent]: the node is skipped, the same way, when it is reached while the run
+ *   already holds this attribute.
+ */
 @JsExportCompat
 @Serializable
 sealed interface IdvNode {
     val nodeId: IdvNodeId
+    val optional: Boolean
+    val skipIfAttributePresent: AttributePath?
 }
 
 @Serializable
@@ -36,14 +46,17 @@ data class MethodNode(
     val methodId: IdvMethodId,
     val inputBindings: List<AttributeBinding> = emptyList(),
     val configOverrides: JsonObject? = null,
-    val skipIfAttributePresent: AttributePath? = null,
+    override val skipIfAttributePresent: AttributePath? = null,
     val displayOverride: IdvDisplay? = null,
+    override val optional: Boolean = false,
 ) : IdvNode
 
 @Serializable
 data class SequenceNode(
     override val nodeId: IdvNodeId,
     val children: List<IdvNode>,
+    override val optional: Boolean = false,
+    override val skipIfAttributePresent: AttributePath? = null,
 ) : IdvNode
 
 @Serializable
@@ -52,6 +65,8 @@ data class ParallelNode(
     val children: List<IdvNode>,
     val joinPolicy: JoinPolicy = JoinPolicy.All,
     val failurePolicy: FailurePolicy = FailurePolicy.FailFast,
+    override val optional: Boolean = false,
+    override val skipIfAttributePresent: AttributePath? = null,
 ) : IdvNode
 
 @Serializable
@@ -59,6 +74,8 @@ data class ChoiceNode(
     override val nodeId: IdvNodeId,
     val children: List<IdvNode>,
     val selectionPolicy: SelectionPolicy = SelectionPolicy.UserSelect,
+    override val optional: Boolean = false,
+    override val skipIfAttributePresent: AttributePath? = null,
 ) : IdvNode
 
 @Serializable
@@ -67,6 +84,8 @@ data class ThresholdNode(
     val children: List<IdvNode>,
     val minimumSuccesses: Int,
     val failurePolicy: FailurePolicy = FailurePolicy.WaitForAll,
+    override val optional: Boolean = false,
+    override val skipIfAttributePresent: AttributePath? = null,
 ) : IdvNode
 
 @JsExportCompat

@@ -38,6 +38,7 @@ import com.sphereon.oauth2.server.authorization.command.jar.VerifyRequestObjectC
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.model.ConsentDecision
 import com.sphereon.oauth2.server.authorization.model.Prompt
+import com.sphereon.core.api.service.AuthAssuranceLevel
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationHint
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod
@@ -581,6 +582,17 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
             }
         }
 
+        // Step-up: the session is weaker than every assurance level the request names. The login page
+        // offers a second factor for the existing session, or a new sign-in. Unknown ACR values keep
+        // the session; the code issuance check decides on them.
+        if (!sessionMeetsRequestedAal(activeSession.acr, parsed.acrValues.orEmpty())) {
+            return if (Prompt.NONE in parsed.prompt) {
+                SessionEvaluation.FailLoginRequired("prompt=none and the active session does not meet acr_values")
+            } else {
+                SessionEvaluation.RedirectToLogin(forceReauth = false)
+            }
+        }
+
         return SessionEvaluation.IssueCode(activeSession)
     }
 
@@ -798,6 +810,20 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                 }
             }
         return "$basePath/login?$params"
+    }
+
+    /**
+     * Whether a session signed in at [sessionAcr] meets at least one of the NIST assurance levels in
+     * [requested]. True when [requested] names no NIST level, since only those can be compared here.
+     */
+    private fun sessionMeetsRequestedAal(
+        sessionAcr: String?,
+        requested: List<String>,
+    ): Boolean {
+        val levels = requested.mapNotNull { acr -> AuthAssuranceLevel.entries.firstOrNull { it.acr == acr } }
+        if (levels.isEmpty()) return true
+        val current = AuthAssuranceLevel.entries.firstOrNull { it.acr == sessionAcr } ?: AuthAssuranceLevel.AAL1
+        return levels.any { current.ordinal >= it.ordinal }
     }
 
     /**

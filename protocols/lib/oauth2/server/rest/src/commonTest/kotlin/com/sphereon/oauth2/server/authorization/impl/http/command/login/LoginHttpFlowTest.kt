@@ -63,6 +63,12 @@ import com.sphereon.oauth2.server.authorization.routing.AuthenticationRouteDecis
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
 import com.sphereon.oauth2.server.authorization.impl.storage.NoOpLoginSessionListener
+import com.sphereon.oauth2.server.authorization.impl.provider.NoLoginSecondFactor
+import com.sphereon.oauth2.server.authorization.provider.LoginSecondFactor
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorChallenge
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorDecision
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorKind
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorOutcome
 import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
 import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
 import dev.zacsweers.metro.Provider
@@ -121,6 +127,8 @@ class LoginHttpFlowTest {
             csrfTokenizer = tokenizer,
             pendingAuthorizationSessionStore = pendingStore,
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+            loginSessionStore = InMemoryLoginSessionStore(),
+            loginSecondFactor = NoLoginSecondFactor(),
         )
 
     // Command wired with a config provider whose default server carries a fixed `issuer`, so the
@@ -148,6 +156,8 @@ class LoginHttpFlowTest {
             csrfTokenizer = csrfTokenizer,
             pendingAuthorizationSessionStore = pagePendingStore(),
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+            loginSessionStore = InMemoryLoginSessionStore(),
+            loginSecondFactor = NoLoginSecondFactor(),
         )
 
     private fun pagePendingStore(): PendingAuthorizationSessionStore =
@@ -176,6 +186,7 @@ class LoginHttpFlowTest {
         applicationId: String? = "app-1",
         baseUrlResolver: OAuth2ServerBaseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
         loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
+        loginSecondFactor: LoginSecondFactor = NoLoginSecondFactor(),
     ): Pair<LoginSubmitHttpEndpointCommandImpl, InMemoryLoginSessionStore> {
         val pendingStore = InMemoryPendingAuthorizationSessionStore()
         if (seedPendingSession) {
@@ -195,6 +206,9 @@ class LoginHttpFlowTest {
                 csrfTokenizer = csrfTokenizer,
                 baseUrlResolver = baseUrlResolver,
                 loginSessionListener = loginSessionListener,
+                loginSecondFactor = loginSecondFactor,
+                loginPageRenderer = StubLoginPageRenderer(staticAssets = staticAssets),
+                asInstanceIdProvider = StubAsInstanceIdProvider(),
             )
         return command to store
     }
@@ -1345,6 +1359,8 @@ class LoginHttpFlowTest {
                     csrfTokenizer = csrfTokenizer,
                     pendingAuthorizationSessionStore = pagePendingStore(),
                     userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+            loginSessionStore = InMemoryLoginSessionStore(),
+            loginSecondFactor = NoLoginSecondFactor(),
                     themeProvider = Provider { themeProvider },
                 )
             val response = command.execute(loginPageRequest("sess-1"))
@@ -1391,6 +1407,8 @@ class LoginHttpFlowTest {
             csrfTokenizer = csrfTokenizer,
             pendingAuthorizationSessionStore = pagePendingStore(),
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+            loginSessionStore = InMemoryLoginSessionStore(),
+            loginSecondFactor = NoLoginSecondFactor(),
             themeProvider = Provider { themeProvider },
         )
 
@@ -1456,6 +1474,125 @@ class LoginHttpFlowTest {
             asInstanceId: String,
         ): LoginPageThemeSnapshot = throw IllegalStateException("theme store unavailable")
     }
+
+    // ── Second sign-in factor ─────────────────────────────────────────────
+
+    /** Asks every password sign-in for a code and answers [verify] with [outcome]. */
+    private class ScriptedSecondFactor(
+        var outcome: (AuthenticatedUser) -> SecondFactorOutcome,
+    ) : LoginSecondFactor {
+        var firstFactorUser: AuthenticatedUser? = null
+        var verified: Triple<String, String, String>? = null
+        val challenge = SecondFactorChallenge(challengeId = "challenge-1", kind = SecondFactorKind.CODE, digits = 6)
+
+        override suspend fun afterFirstFactor(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+        ): IdkResult<SecondFactorDecision, IdkError> {
+            firstFactorUser = user
+            return Ok(if (user.authenticationMethod == AuthenticationMethod.PASSWORD) SecondFactorDecision.Challenge(challenge) else SecondFactorDecision.NotRequired)
+        }
+
+        override suspend fun forStepUp(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+        ): IdkResult<SecondFactorDecision, IdkError> = Ok(SecondFactorDecision.Challenge(challenge.copy(stepUp = true)))
+
+        override suspend fun verify(
+            challengeId: String,
+            sessionId: String,
+            code: String,
+        ): IdkResult<SecondFactorOutcome, IdkError> {
+            verified = Triple(challengeId, sessionId, code)
+            return Ok(outcome(requireNotNull(firstFactorUser)))
+        }
+    }
+
+    private suspend fun codeFormAndCookie(sessionId: String, code: String): Pair<String, String> {
+        val token = csrfTokenizer.mint(sessionId)
+        val returnUrl = "https://as/authorize/callback?session_id=$sessionId"
+        val body =
+            "session_id=$sessionId&tab_id=${token.tabId}&session_code=${token.sessionCode}" +
+                "&second_factor_challenge=challenge-1&otp_code=$code" +
+                "&return_url=${com.sphereon.core.api.http.query.percentEncodeQueryComponent(returnUrl)}"
+        return body to "oidc_login_csrf=${token.tabId}"
+    }
+
+    @Test
+    fun passwordSignInWithASecondFactorShowsTheCodePageAndMintsNoSession() =
+        runTest {
+            val secondFactor = ScriptedSecondFactor { SecondFactorOutcome.Failed("unused") }
+            val (command, store) = newSubmitCommand(loginSecondFactor = secondFactor)
+            val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val response = command.execute(submitRequest(body, cookie)).value
+            assertEquals(200, response.statusCode)
+            assertTrue(response.body.contains("name=\"second_factor_challenge\" value=\"challenge-1\""), response.body)
+            assertTrue(response.body.contains("name=\"otp_code\""))
+            assertTrue(response.headers["Set-Cookie"].orEmpty().startsWith("oidc_login_csrf="), "the code form gets a fresh CSRF tuple")
+            assertNull(store.loaded("login-sid-1"), "no login session before the code")
+            assertEquals(AuthenticationMethod.PASSWORD, secondFactor.firstFactorUser?.authenticationMethod)
+        }
+
+    @Test
+    fun aCorrectCodeCompletesTheSignInAtAal2WithPasswordAndOtp() =
+        runTest {
+            val secondFactor =
+                ScriptedSecondFactor { user ->
+                    SecondFactorOutcome.Accepted(user.copy(acr = AuthAssuranceLevel.AAL2.acr, amr = listOf(Amr.PWD, Amr.OTP, Amr.MFA)))
+                }
+            val (command, store) = newSubmitCommand(loginSecondFactor = secondFactor)
+            val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            assertEquals(200, command.execute(submitRequest(body, cookie)).value.statusCode)
+            val (codeBody, codeCookie) = codeFormAndCookie("sess-1", "123456")
+            val response = command.execute(submitRequest(codeBody, codeCookie)).value
+            assertEquals(302, response.statusCode)
+            assertEquals(Triple("challenge-1", "sess-1", "123456"), secondFactor.verified)
+            val stored = assertNotNull(store.loaded("login-sid-1"))
+            assertEquals("alice", stored.sub)
+            assertEquals(AuthAssuranceLevel.AAL2.acr, stored.acr)
+            assertEquals(listOf(Amr.PWD, Amr.OTP, Amr.MFA), stored.amr)
+        }
+
+    @Test
+    fun aWrongCodeShowsTheCodePageAgainWithTheAttemptsLeft() =
+        runTest {
+            val secondFactor = ScriptedSecondFactor { SecondFactorOutcome.Failed("unused") }
+            secondFactor.outcome = { SecondFactorOutcome.Rejected(secondFactor.challenge, attemptsRemaining = 2) }
+            val (command, store) = newSubmitCommand(loginSecondFactor = secondFactor)
+            val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            command.execute(submitRequest(body, cookie))
+            val (codeBody, codeCookie) = codeFormAndCookie("sess-1", "000000")
+            val response = command.execute(submitRequest(codeBody, codeCookie)).value
+            assertEquals(200, response.statusCode)
+            assertTrue(response.body.contains("Attempts left: 2"), response.body)
+            assertNull(store.loaded("login-sid-1"))
+        }
+
+    @Test
+    fun aFailedChallengeReturnsToTheSignInPage() =
+        runTest {
+            val secondFactor = ScriptedSecondFactor { SecondFactorOutcome.Failed("locked") }
+            val (command, store) = newSubmitCommand(loginSecondFactor = secondFactor)
+            val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            command.execute(submitRequest(body, cookie))
+            val (codeBody, codeCookie) = codeFormAndCookie("sess-1", "123456")
+            val response = command.execute(submitRequest(codeBody, codeCookie)).value
+            assertEquals(302, response.statusCode)
+            assertTrue(response.headers["Location"].orEmpty().contains("error=invalid_credentials"))
+            assertNull(store.loaded("login-sid-1"))
+        }
+
+    @Test
+    fun aCodeFormWithoutAValidCsrfTupleIsRefused() =
+        runTest {
+            val secondFactor = ScriptedSecondFactor { user -> SecondFactorOutcome.Accepted(user) }
+            val (command, store) = newSubmitCommand(loginSecondFactor = secondFactor)
+            val body = "session_id=sess-1&tab_id=forged&session_code=forged&second_factor_challenge=challenge-1&otp_code=123456&return_url=x"
+            val response = command.execute(submitRequest(body, "oidc_login_csrf=forged")).value
+            assertEquals(400, response.statusCode)
+            assertNull(secondFactor.verified)
+            assertNull(store.loaded("login-sid-1"))
+        }
 
     private class StubLoginPageRenderer(
         private val staticAssets: List<LoginPageAsset>,

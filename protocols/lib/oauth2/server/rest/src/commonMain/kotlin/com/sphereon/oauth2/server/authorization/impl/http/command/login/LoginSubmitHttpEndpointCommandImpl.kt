@@ -55,6 +55,16 @@ import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
 import com.sphereon.oauth2.server.authorization.provider.LoginCsrfTokenizer
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
 import com.sphereon.oauth2.server.authorization.provider.UserCredentials
+import com.sphereon.oauth2.server.authorization.provider.AuthenticatedUser
+import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
+import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeProvider
+import com.sphereon.oauth2.server.authorization.provider.LoginSecondFactor
+import com.sphereon.oauth2.server.authorization.provider.PlainSecondFactorPage
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorDecision
+import com.sphereon.oauth2.server.authorization.provider.SecondFactorOutcome
+import com.sphereon.oauth2.server.authorization.impl.http.loginSessionCookieValue
+import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
+import dev.zacsweers.metro.Provider
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSession
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
@@ -85,6 +95,12 @@ import kotlin.time.Duration.Companion.seconds
  * `/authorize/callback?session_id=<original-pending-session>`). On invalid credentials it
  * 302-redirects back to `/login?session_id=...&return_url=...&error=invalid_credentials` so the
  * renderer can display the error without a stack frame leak.
+ *
+ * A [LoginSecondFactor] may stop a sign-in after its first factor: the response is then the second
+ * factor page (drawn by the same [LoginPageRenderer]) with a fresh CSRF tuple, and the login session
+ * is minted only when a later `POST /login` with `second_factor_challenge` and `otp_code` is accepted.
+ * A wrong code shows the page again; an unknown, expired or locked challenge sends the person back to
+ * the sign-in page.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -106,6 +122,11 @@ class LoginSubmitHttpEndpointCommandImpl(
     private val csrfTokenizer: LoginCsrfTokenizer,
     private val baseUrlResolver: OAuth2ServerBaseUrlResolver,
     private val loginSessionListener: LoginSessionListener,
+    private val loginSecondFactor: LoginSecondFactor,
+    loginPageRenderer: LoginPageRenderer,
+    asInstanceIdProvider: OAuth2ServerInstanceIdProvider,
+    // Same optional theming as the sign-in page: without a provider the page renders neutral.
+    themeProvider: Provider<LoginPageThemeProvider>? = null,
 ) : HttpEndpointCommandAdapter(
         id = LoginSubmitHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -117,6 +138,9 @@ class LoginSubmitHttpEndpointCommandImpl(
             prettyPrint = false
             ignoreUnknownKeys = true
         }
+
+    private val secondFactorPage =
+        SecondFactorPageResponder(execution, loginPageRenderer, asInstanceIdProvider, configProvider, csrfTokenizer, themeProvider)
 
     override suspend fun doExecute(
         args: GenericHttpRequest,
@@ -169,6 +193,11 @@ class LoginSubmitHttpEndpointCommandImpl(
                 errorCode = "invalid_request",
             )
             return Ok(oauth2ErrorResponse(400, "invalid_request", "CSRF verification failed", json))
+        }
+
+        val challengeId = form[PlainSecondFactorPage.FIELD_CHALLENGE]?.firstOrNull()?.takeIf(String::isNotBlank)
+        if (challengeId != null) {
+            return Ok(completeSecondFactor(request, form, sessionId, returnUrl, challengeId))
         }
 
         val credentials = credentialsFromForm(form, username, password, sessionId)
@@ -249,6 +278,39 @@ class LoginSubmitHttpEndpointCommandImpl(
                     )
                     return Ok(redirectBackToLoginWithError(request, sessionId, returnUrl))
                 }
+        val decision =
+            loginSecondFactor
+                .afterFirstFactor(
+                    authenticatedUser,
+                    AuthenticationContext(sessionId = sessionId, applicationId = applicationId, acrValues = pendingSession.acrValues.orEmpty()),
+                ).getOrElse { error ->
+                    auditEmitter.emit(
+                        type = OAuth2AuditEventType.LOGIN_ERROR,
+                        tenantId = execution.tenantId,
+                        subject = authenticatedUser.userId,
+                        metadata = mapOf("error_subcode" to "second_factor_unavailable"),
+                        errorCode = "temporarily_unavailable",
+                        errorMessage = error.message.defaultMessage,
+                    )
+                    return Ok(oauth2ErrorResponse(503, "temporarily_unavailable", "Sign-in could not be completed", json))
+                }
+        if (decision is SecondFactorDecision.Challenge) {
+            val trustedBase = baseUrlResolver.resolveBaseUrl(request, configProvider).trimEnd('/')
+            return Ok(secondFactorPage.respond(request, trustedBase, sessionId, returnUrl, decision.challenge))
+        }
+        return Ok(completeSignIn(request, returnUrl, authenticatedUser, applicationId))
+    }
+
+    /**
+     * Mints the login session for [authenticatedUser], reports it, sets the session and device cookies
+     * and redirects to [returnUrl].
+     */
+    private suspend fun completeSignIn(
+        request: GenericHttpRequest,
+        returnUrl: String,
+        authenticatedUser: AuthenticatedUser,
+        applicationId: String?,
+    ): GenericHttpResponse {
         val sub = authenticatedUser.userId
 
         val now = clock.nowAtMicroseconds()
@@ -294,7 +356,7 @@ class LoginSubmitHttpEndpointCommandImpl(
                 errorCode = "server_error",
                 errorMessage = stored.error.message.defaultMessage,
             )
-            return Ok(oauth2ErrorResponse(500, "server_error", stored.error.message.defaultMessage, json))
+            return oauth2ErrorResponse(500, "server_error", stored.error.message.defaultMessage, json)
         }
         // Successful login: subject is known, login-session id is the cookie-bound identifier
         // used downstream for OIDC `sid` claim emission.
@@ -336,18 +398,101 @@ class LoginSubmitHttpEndpointCommandImpl(
                 add(loginSessionCookieHeader(loginSessionId, secure))
                 if (presentedDeviceId == null) add(deviceIdCookieHeader(deviceId, secure))
             }
-        return Ok(
-            GenericHttpResponse(
-                statusCode = 302,
-                headers =
-                    mapOf(
-                        "Location" to returnUrl,
-                        "Cache-Control" to "no-store",
-                    ),
-                body = "",
-                multiValueHeaders = mapOf("Set-Cookie" to cookies),
-            ).withSecurityHeaders(ResponseCategory.REST),
-        )
+        return GenericHttpResponse(
+            statusCode = 302,
+            headers =
+                mapOf(
+                    "Location" to returnUrl,
+                    "Cache-Control" to "no-store",
+                ),
+            body = "",
+            multiValueHeaders = mapOf("Set-Cookie" to cookies),
+        ).withSecurityHeaders(ResponseCategory.REST)
+    }
+
+    /**
+     * Second half of a sign-in that a [LoginSecondFactor] stopped: checks the code of [challengeId] for
+     * the pending authorization [sessionId]. Accepted completes the sign-in with the raised assurance;
+     * a wrong code shows the page again; anything else returns to the sign-in page.
+     */
+    private suspend fun completeSecondFactor(
+        request: GenericHttpRequest,
+        form: Map<String, List<String>>,
+        sessionId: String,
+        returnUrl: String,
+        challengeId: String,
+    ): GenericHttpResponse {
+        val pendingSession =
+            pendingAuthorizationSessionStore.findById(sessionId).getOrNull()
+                ?: return oauth2ErrorResponse(400, "invalid_request", "Unknown or expired login session", json)
+        val code = form[PlainSecondFactorPage.FIELD_CODE]?.firstOrNull().orEmpty()
+        val outcome =
+            loginSecondFactor.verify(challengeId, sessionId, code).getOrElse { error ->
+                auditEmitter.emit(
+                    type = OAuth2AuditEventType.LOGIN_ERROR,
+                    tenantId = execution.tenantId,
+                    metadata = mapOf("error_subcode" to "second_factor_unavailable"),
+                    errorCode = "temporarily_unavailable",
+                    errorMessage = error.message.defaultMessage,
+                )
+                return oauth2ErrorResponse(503, "temporarily_unavailable", "Sign-in could not be completed", json)
+            }
+        return when (outcome) {
+            is SecondFactorOutcome.Accepted -> {
+                val previous = request.loginSessionCookieValue()
+                val response = completeSignIn(request, returnUrl, outcome.user, pendingSession.applicationId)
+                // A step-up replaces the weaker session of the same person.
+                if (previous != null && response.statusCode == 302) endReplacedSession(previous, outcome.user.userId)
+                response
+            }
+
+            is SecondFactorOutcome.Rejected -> {
+                auditEmitter.emit(
+                    type = OAuth2AuditEventType.LOGIN_ERROR,
+                    tenantId = execution.tenantId,
+                    metadata = mapOf("error_subcode" to "second_factor_rejected"),
+                    errorCode = "invalid_credentials",
+                )
+                val trustedBase = baseUrlResolver.resolveBaseUrl(request, configProvider).trimEnd('/')
+                secondFactorPage.respond(
+                    request,
+                    trustedBase,
+                    sessionId,
+                    returnUrl,
+                    outcome.challenge,
+                    errorMessage = "invalid_code",
+                    attemptsRemaining = outcome.attemptsRemaining,
+                )
+            }
+
+            is SecondFactorOutcome.Failed -> {
+                auditEmitter.emit(
+                    type = OAuth2AuditEventType.LOGIN_ERROR,
+                    tenantId = execution.tenantId,
+                    metadata = mapOf("error_subcode" to "second_factor_failed"),
+                    errorCode = "invalid_credentials",
+                    errorMessage = outcome.reason,
+                )
+                redirectBackToLoginWithError(request, sessionId, returnUrl)
+            }
+        }
+    }
+
+    /** Ends the login session [sessionId] when it belongs to [sub]; a failure only logs. */
+    private suspend fun endReplacedSession(
+        sessionId: String,
+        sub: String,
+    ) {
+        try {
+            val existing = loginSessionStore.findById(sessionId).getOrNull() ?: return
+            if (existing.sub != sub) return
+            loginSessionStore.revoke(sessionId)
+            loginSessionListener.onLoginSessionEnded(sessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            execution.log.warn("Replaced login session could not be ended: ${failure::class.simpleName}")
+        }
     }
 
     private suspend fun mintDeviceId(): String {

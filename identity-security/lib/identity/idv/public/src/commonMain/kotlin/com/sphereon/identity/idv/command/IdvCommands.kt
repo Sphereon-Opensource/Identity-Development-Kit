@@ -135,6 +135,11 @@ data class DispatchIdvNodeArgs(
     val expectedVersion: Long? = null,
 )
 
+/**
+ * Input for a node. With [skip] true the [input] is ignored and the person skips [nodeId], which must
+ * be an optional node (a method step or a group) the run has reached; see
+ * [com.sphereon.identity.idv.model.NodePendingAction.skipNodeId].
+ */
 @JsExportCompat
 @Serializable
 data class SubmitIdvNodeArgs(
@@ -142,8 +147,9 @@ data class SubmitIdvNodeArgs(
     val tenantId: String,
     val nodeId: IdvNodeId,
     @JsExportIgnoreCompat
-    val input: Map<InputFieldId, JsonElement>,
+    val input: Map<InputFieldId, JsonElement> = emptyMap(),
     val expectedVersion: Long? = null,
+    val skip: Boolean = false,
 )
 
 @JsExportCompat

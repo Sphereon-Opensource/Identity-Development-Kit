@@ -52,6 +52,18 @@ interface IdvMethodDefinition {
     val compliance: IdvComplianceProfile
 }
 
+/**
+ * What a method can prove.
+ *
+ * - [maxAssurance]: the identity level a completed step reports at most. Ignored when
+ *   [provesIdentity] is false.
+ * - [maxAal]: the sign-in strength a completed step reports at most.
+ * - [provesIdentity]: false for methods that only prove control of an authenticator (an
+ *   authenticator app); their steps add nothing to the identity level of a run.
+ * - [factors]: the authentication factor kinds a completed step proves.
+ * - [selfAsserted]: true when the attributes a step produces are the person's own statements (a
+ *   form). The engine records them as unverified.
+ */
 @JsExportCompat
 @Serializable
 data class IdvAssuranceProfile(
@@ -59,6 +71,10 @@ data class IdvAssuranceProfile(
     val maxAal: AuthAssuranceLevel,
     @JsExportIgnoreCompat
     val amrCapabilities: Set<AuthMethodReference>,
+    val provesIdentity: Boolean = true,
+    @JsExportIgnoreCompat
+    val factors: Set<IdvFactorKind> = emptySet(),
+    val selfAsserted: Boolean = false,
 )
 
 @JsExportCompat
@@ -98,6 +114,13 @@ data class TerritoryRestriction(
     val additionalRequirements: Set<String> = emptySet(),
 )
 
+/**
+ * Sign-in at an OpenID Connect provider with the authorization code flow and PKCE.
+ *
+ * [discoveryUrl] is the provider's OpenID configuration document, or its issuer identifier.
+ * [clientId] is the client identifier registered at the provider; [clientSecretId] is the opaque
+ * identifier of the client secret in the tenant's secret store, resolved when the code is exchanged.
+ */
 @Serializable
 data class OidcMethodDefinition(
     override val id: IdvMethodId,
@@ -110,7 +133,7 @@ data class OidcMethodDefinition(
     val output: IdvOutputProfile,
     override val compliance: IdvComplianceProfile = IdvComplianceProfile(),
     val discoveryUrl: String,
-    val clientIdRef: ConfigReference,
+    val clientId: String,
     val clientSecretId: String,
     val scopes: Set<String> = setOf("openid"),
     val attributeMappings: List<AttributeMapping>,
@@ -124,6 +147,15 @@ data class OidcMethodDefinition(
     val opaqueProviderSettings: JsonObject? = null,
 ) : IdvMethodDefinition
 
+/**
+ * A credential presentation over OpenID for Verifiable Presentations against a saved DCQL query.
+ *
+ * The verifier instance [verifierInstanceId] creates the request, derives its own client identifier,
+ * validates the response and decides issuer trust through its trust domains; the method carries no
+ * issuer list of its own. [credentialType] names the credential the query asks for (its `vct` or
+ * doctype), [dcqlQuery] is the query JSON as it was when the run started, and [dcqlQueryId] the saved
+ * query it came from, when there is one.
+ */
 @Serializable
 data class WalletMethodDefinition(
     override val id: IdvMethodId,
@@ -137,10 +169,9 @@ data class WalletMethodDefinition(
     override val compliance: IdvComplianceProfile = IdvComplianceProfile(),
     val credentialType: String,
     val dcqlQuery: String,
-    val trustedIssuers: Set<String>,
+    val dcqlQueryId: String? = null,
     /** Verifier instance that owns every OID4VP session created by this method. */
     val verifierInstanceId: String,
-    val verifierClientId: String,
     val presentationDefinition: String? = null,
     val attributeMappings: List<AttributeMapping>,
     val requiredAttributes: Set<AttributePath> = emptySet(),
