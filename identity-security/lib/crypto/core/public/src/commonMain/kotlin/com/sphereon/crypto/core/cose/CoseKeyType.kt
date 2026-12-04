@@ -205,6 +205,12 @@ sealed interface CoseKeyJsonDTOType : KeyDTOType {
      */
     val qInv: String?
 
+    /** Public key bytes (base64url) for `kty = AKP` keys (RFC 9964, label -1). */
+    val pub: String?
+
+    /** Private key / seed bytes (base64url) for `kty = AKP` keys (RFC 9964, label -2). */
+    val priv: String?
+
     /**
      * An optional JSON object that provides additional details for this instance.
      * The contents of this JSON object are context-specific and may vary depending
@@ -244,6 +250,9 @@ CoseKeyJson
         override val dP: String? = null,
         override val dQ: String? = null,
         override val qInv: String? = null,
+        // AKP parameters (RFC 9964)
+        override val pub: String? = null,
+        override val priv: String? = null,
         @Transient
         override val additional: Any? = null,
     ) : JsonView(),
@@ -320,7 +329,7 @@ CoseKeyJson
 
         override fun getDAsString() = d
 
-        override fun toPublicKey() = copy(d = null, p = null, q = null, dP = null, dQ = null, qInv = null)
+        override fun toPublicKey() = copy(d = null, p = null, q = null, dP = null, dQ = null, qInv = null, priv = null)
 
         /**
          * Converts the current object into a PEM-encoded public key string.
@@ -386,6 +395,8 @@ CoseKeyJson
                 .withDP(dP)
                 .withDQ(dQ)
                 .withQInv(qInv)
+                .withPub(pub)
+                .withPriv(priv)
                 .build() // todo: additional
 
         /**
@@ -468,6 +479,13 @@ CoseKeyJson
             if (qInv != other.qInv) {
                 return false
             }
+            // AKP parameters (RFC 9964)
+            if (pub != other.pub) {
+                return false
+            }
+            if (priv != other.priv) {
+                return false
+            }
             if (additional != other.additional) {
                 return false
             }
@@ -499,6 +517,9 @@ CoseKeyJson
             result = 31 * result + (dP?.hashCode() ?: 0)
             result = 31 * result + (dQ?.hashCode() ?: 0)
             result = 31 * result + (qInv?.hashCode() ?: 0)
+            // AKP parameters (RFC 9964)
+            result = 31 * result + (pub?.hashCode() ?: 0)
+            result = 31 * result + (priv?.hashCode() ?: 0)
             result = 31 * result + (additional?.hashCode() ?: 0)
             return result
         }
@@ -509,7 +530,7 @@ CoseKeyJson
          * @return A string representation of the CoseKeyJson object including its properties.
          */
         override fun toString(): String =
-            "CoseKeyJsonImpl(kty=$kty, kid=$kid, alg=$alg, key_ops=${key_ops?.contentToString()}, baseIV=$baseIV, crv=$crv, x=$x, y=$y, d=${d.maskKeyMaterial()}, x5chain=${x5chain?.contentToString()}, n=$n, rsaE=$rsaE, p=${p.maskKeyMaterial()}, q=${q.maskKeyMaterial()}, dP=${dP.maskKeyMaterial()}, dQ=${dQ.maskKeyMaterial()}, qInv=${qInv.maskKeyMaterial()}, additional=${additional?.let { "[REDACTED]" }})"
+            "CoseKeyJsonImpl(kty=$kty, kid=$kid, alg=$alg, key_ops=${key_ops?.contentToString()}, baseIV=$baseIV, crv=$crv, x=$x, y=$y, d=${d.maskKeyMaterial()}, x5chain=${x5chain?.contentToString()}, n=$n, rsaE=$rsaE, p=${p.maskKeyMaterial()}, q=${q.maskKeyMaterial()}, dP=${dP.maskKeyMaterial()}, dQ=${dQ.maskKeyMaterial()}, qInv=${qInv.maskKeyMaterial()}, pub=$pub, priv=${priv.maskKeyMaterial()}, additional=${additional?.let { "[REDACTED]" }})"
 
         /**
          * The Static object provides utility methods for transforming data.
@@ -544,6 +565,8 @@ CoseKeyJson
                         dP = dP,
                         dQ = dQ,
                         qInv = qInv,
+                        pub = pub,
+                        priv = priv,
                         additional = additional,
                     )
                 }
@@ -698,6 +721,10 @@ CoseKeyJson
             var dQ: String? = null
             var qInv: String? = null
 
+            // AKP parameters (RFC 9964)
+            var pub: String? = null
+            var priv: String? = null
+
             /**
              * Sets the key type (kty) for the COSE key and returns the builder instance.
              *
@@ -805,6 +832,12 @@ CoseKeyJson
             /** Sets the RSA first CRT coefficient (qInv) for the key. */
             fun withQInv(qInv: String?) = apply { this.qInv = qInv }
 
+            /** Sets the AKP public key bytes (base64url, RFC 9964). */
+            fun withPub(pub: String?) = apply { this.pub = pub }
+
+            /** Sets the AKP private key / seed bytes (base64url, RFC 9964). */
+            fun withPriv(priv: String?) = apply { this.priv = priv }
+
             // Note: withAdditional is not yet implemented due to CborMap serialization complexity
             // fun withAdditional(additional: MutableMap<Long, *>?) = apply { additional?.let { this.additional = CborMap(it) }}
 
@@ -835,6 +868,9 @@ CoseKeyJson
                     dP = dP,
                     dQ = dQ,
                     qInv = qInv,
+                    // AKP parameters
+                    pub = pub,
+                    priv = priv,
                     additional = additional?.ifEmpty { null },
                 )
             }
@@ -990,6 +1026,12 @@ sealed interface CoseKeyDTOType : KeyDTOType {
      */
     val rsaQInv: CborByteString?
 
+    /** AKP public key parameter (RFC 9964, label -1). */
+    val pub: CborByteString?
+
+    /** AKP private key / seed parameter (RFC 9964, label -2). */
+    val priv: CborByteString?
+
     /**
      * A map that holds additional information where the keys are of type `NumberLabel`
      * and the values are `CborItem` objects of any type. This map can be nullable.
@@ -1046,6 +1088,9 @@ CoseKey
         override val rsaDP: CborByteString? = null,
         override val rsaDQ: CborByteString? = null,
         override val rsaQInv: CborByteString? = null,
+        // AKP parameters (RFC 9964)
+        override val pub: CborByteString? = null,
+        override val priv: CborByteString? = null,
         override val additional: CborMap<NumberLabel, CborItem<*>>? = null,
         val original: ByteArray? = null,
     ) : CoseKeyType {
@@ -1099,6 +1144,11 @@ CoseKey
                     .withDP(rsaDP?.value?.encodeTo(Encoding.BASE64URL))
                     .withDQ(rsaDQ?.value?.encodeTo(Encoding.BASE64URL))
                     .withQInv(rsaQInv?.value?.encodeTo(Encoding.BASE64URL))
+            } else if (keyType == CoseKeyTypeEnum.AKP) {
+                // RFC 9964 Algorithm Key Pair
+                builder
+                    .withPub(pub?.value?.encodeTo(Encoding.BASE64URL))
+                    .withPriv(priv?.value?.encodeTo(Encoding.BASE64URL))
             } else {
                 // EC/OKP key - use EC-specific parameters
                 builder
@@ -1174,7 +1224,7 @@ CoseKey
 
         override fun getDAsString() = d?.value?.encodeTo(Encoding.BASE64URL)
 
-        override fun toPublicKey() = copy(d = null, rsaP = null, rsaQ = null, rsaDP = null, rsaDQ = null, rsaQInv = null)
+        override fun toPublicKey() = copy(d = null, rsaP = null, rsaQ = null, rsaDP = null, rsaDQ = null, rsaQInv = null, priv = null)
 
         /**
          * Converts the current object into a PEM-encoded public key string.
@@ -1277,6 +1327,13 @@ CoseKey
             if (rsaQInv != other.rsaQInv) {
                 return false
             }
+            // AKP parameters (RFC 9964)
+            if (pub != other.pub) {
+                return false
+            }
+            if (priv != other.priv) {
+                return false
+            }
             if (additional != other.additional) {
                 return false
             }
@@ -1308,6 +1365,9 @@ CoseKey
             result = 31 * result + (rsaDP?.hashCode() ?: 0)
             result = 31 * result + (rsaDQ?.hashCode() ?: 0)
             result = 31 * result + (rsaQInv?.hashCode() ?: 0)
+            // AKP parameters (RFC 9964)
+            result = 31 * result + (pub?.hashCode() ?: 0)
+            result = 31 * result + (priv?.hashCode() ?: 0)
             result = 31 * result + (additional?.hashCode() ?: 0)
             return result
         }
@@ -1429,6 +1489,10 @@ CoseKey
             var rsaDP: CborByteString? = null
             var rsaDQ: CborByteString? = null
             var rsaQInv: CborByteString? = null
+
+            // AKP parameters (RFC 9964)
+            var pub: CborByteString? = null
+            var priv: CborByteString? = null
 
             /**
              * Sets the boolean flag for this builder.
@@ -1583,6 +1647,14 @@ CoseKey
             @JsName("withQInv")
             fun withQInv(qInv: String?) = apply { qInv?.let { this.rsaQInv = it.toCborByteString(Encoding.BASE64URL) } }
 
+            /** Sets the AKP public key bytes (RFC 9964, label -1). */
+            @JsName("withPub")
+            fun withPub(pub: String?) = apply { pub?.let { this.pub = it.toCborByteString(Encoding.BASE64URL) } }
+
+            /** Sets the AKP private key / seed bytes (RFC 9964, label -2). */
+            @JsName("withPriv")
+            fun withPriv(priv: String?) = apply { priv?.let { this.priv = it.toCborByteString(Encoding.BASE64URL) } }
+
             // Note: withAdditional is not yet implemented due to CborMap serialization complexity
             // fun withAdditional(additional: MutableMap<Long, *>?) = apply { additional?.let { this.additional = CborMap(it) }}
 
@@ -1614,6 +1686,9 @@ CoseKey
                     rsaDP = rsaDP,
                     rsaDQ = rsaDQ,
                     rsaQInv = rsaQInv,
+                    // AKP parameters
+                    pub = pub,
+                    priv = priv,
                     additional =
                         if (additional === null || additional?.value.isNullOrEmpty()) {
                             null
@@ -1868,6 +1943,16 @@ CoseKey
             @JvmStatic
             val T_I = NumberLabel(-12)
 
+            /** AKP public key parameter label (-1, RFC 9964). */
+            @JsStatic
+            @JvmStatic
+            val PUB = NumberLabel(-1)
+
+            /** AKP private key / seed parameter label (-2, RFC 9964). */
+            @JsStatic
+            @JvmStatic
+            val PRIV = NumberLabel(-2)
+
             /**
              * A set of labels that may be used for cryptographic key attributes.
              *
@@ -1950,6 +2035,9 @@ CoseKey
                         rsaDP = rsaDP,
                         rsaDQ = rsaDQ,
                         rsaQInv = rsaQInv,
+                        // AKP parameters
+                        pub = pub,
+                        priv = priv,
                         additional = additional,
                     )
                 }

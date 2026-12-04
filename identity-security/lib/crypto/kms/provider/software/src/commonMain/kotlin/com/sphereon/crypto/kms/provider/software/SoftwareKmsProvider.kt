@@ -77,6 +77,8 @@ import com.sphereon.crypto.core.kms.CertificateOptions
 import com.sphereon.crypto.core.kms.ConcatKdf
 import com.sphereon.crypto.core.kms.ContentEncryptionAlgorithm
 import com.sphereon.crypto.core.kms.EncryptionResult
+import com.sphereon.crypto.core.kms.KemAlgorithm
+import com.sphereon.crypto.core.kms.KemEncapsulationResult
 import com.sphereon.crypto.core.kms.HasKeyStoreService
 import com.sphereon.crypto.core.kms.KeyAgreementAlgorithm
 import com.sphereon.crypto.core.kms.KeyStorageType
@@ -245,7 +247,7 @@ class SoftwareKmsProviderImpl(
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA256_MGF1,
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA384_MGF1,
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA512_MGF1,
-                            ),
+                            ) + supportedPqcSignatureAlgorithms(),
                     ),
                     OperationCapability(
                         operation = KmsProviderOperation.SIGN_DIGEST,
@@ -273,7 +275,7 @@ class SoftwareKmsProviderImpl(
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA256_MGF1,
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA384_MGF1,
                                 SignatureAlgorithm.RSA_SSA_PSS_SHA512_MGF1,
-                            ),
+                            ) + supportedPqcSignatureAlgorithms(),
                     ),
                     OperationCapability(
                         operation = KmsProviderOperation.VERIFY_DIGEST,
@@ -413,9 +415,27 @@ class SoftwareKmsProviderImpl(
                                 SignatureAlgorithm.HMAC_SHA512,
                             ),
                     ),
+                    OperationCapability(
+                        operation = KmsProviderOperation.KEM_ENCAPSULATE,
+                        supported = supportedPqcKemAlgorithms().isNotEmpty(),
+                        kemAlgorithms = supportedPqcKemAlgorithms(),
+                        notes = "FIPS 203 ML-KEM and PQ/T hybrid KEM encapsulation",
+                    ),
+                    OperationCapability(
+                        operation = KmsProviderOperation.KEM_DECAPSULATE,
+                        supported = supportedPqcKemAlgorithms().isNotEmpty(),
+                        kemAlgorithms = supportedPqcKemAlgorithms(),
+                        notes = "FIPS 203 ML-KEM and PQ/T hybrid KEM decapsulation",
+                    ),
                 ),
             // Key type support
-            supportedKeyTypes = arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA, KeyTypeMapping.Symmetric, KeyTypeMapping.OKP),
+            supportedKeyTypes =
+                arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA, KeyTypeMapping.Symmetric, KeyTypeMapping.OKP) +
+                    if (supportedPqcSignatureAlgorithms().isNotEmpty() || supportedPqcKemAlgorithms().isNotEmpty()) {
+                        arrayOf(KeyTypeMapping.AKP)
+                    } else {
+                        emptyArray()
+                    },
             supportedCurves =
                 arrayOf(
                     Curve.P_256,
@@ -428,7 +448,9 @@ class SoftwareKmsProviderImpl(
                 ),
             // Algorithm support - using generic crypto types
             supportedCryptoAlgorithms =
-                arrayOf(CryptoAlg.ECDSA, CryptoAlg.RSA, CryptoAlg.HMAC, CryptoAlg.ED25519, CryptoAlg.ED448),
+                arrayOf(CryptoAlg.ECDSA, CryptoAlg.RSA, CryptoAlg.HMAC, CryptoAlg.ED25519, CryptoAlg.ED448) +
+                    (if (supportedPqcSignatureAlgorithms().isNotEmpty()) arrayOf(CryptoAlg.ML_DSA, CryptoAlg.SLH_DSA) else emptyArray()) +
+                    (if (supportedPqcKemAlgorithms().isNotEmpty()) arrayOf(CryptoAlg.ML_KEM) else emptyArray()),
             supportedDigestAlgorithms = arrayOf(DigestAlg.SHA256, DigestAlg.SHA384, DigestAlg.SHA512),
             signatureAlgorithms =
                 arrayOf(
@@ -447,7 +469,7 @@ class SoftwareKmsProviderImpl(
                     SignatureAlgorithm.HMAC_SHA512,
                     SignatureAlgorithm.ED25519,
                     SignatureAlgorithm.ED448,
-                ),
+                ) + supportedPqcSignatureAlgorithms(),
             contentEncryptionAlgorithms =
                 arrayOf(
                     ContentEncryptionAlgorithm.A128GCM,
@@ -461,6 +483,7 @@ class SoftwareKmsProviderImpl(
             // Public key resolution
             supportsPublicKeyResolution = true,
             resolutionMethods = emptyArray(), // TODO: Need to determine available IIdentifierMethod instances
+            supportedKemAlgorithms = supportedPqcKemAlgorithms(),
         )
 
     /**
@@ -501,7 +524,25 @@ class SoftwareKmsProviderImpl(
         keyOperations: Array<out KeyOperations>?,
         alg: SignatureAlgorithm?,
         certificateOptions: CertificateOptions?,
+    ): ManagedKeyPair =
+        generateKeyAsync(
+            alias = alias,
+            use = use,
+            keyOperations = keyOperations,
+            alg = alg,
+            certificateOptions = certificateOptions,
+            keyVisibility = KeyVisibility.PUBLIC,
+        )
+
+    override suspend fun generateKeyAsync(
+        alias: String?,
+        use: JwkUse?,
+        keyOperations: Array<out KeyOperations>?,
+        alg: SignatureAlgorithm?,
+        certificateOptions: CertificateOptions?,
+        keyVisibility: KeyVisibility,
     ): ManagedKeyPair {
+        val exposePrivate = config.exposePrivateKeysDuringGeneration || keyVisibility == KeyVisibility.PRIVATE
         val keyUse = use ?: JwkUse.sig
         // For `use=enc` with no signature algorithm specified, mint a 256-bit
         // symmetric AES key. This is the natural shape for AES-KW key wrapping
@@ -511,7 +552,7 @@ class SoftwareKmsProviderImpl(
         // upgraded to ECDSA_SHA256 (which then fails with
         // "Wrapping key must have raw bytes for AES-KW" downstream).
         if (keyUse == JwkUse.enc && alg == null) {
-            return generateSymmetricEncKey(alias, keyOperations)
+            return generateSymmetricEncKey(alias, keyOperations, exposePrivate)
         }
         val algMapping = alg ?: SignatureAlgorithm.ECDSA_SHA256
         val curve = algMapping.curve
@@ -520,6 +561,7 @@ class SoftwareKmsProviderImpl(
                 CryptoAlg.RSA -> KeyTypeMapping.RSA
                 CryptoAlg.HMAC -> KeyTypeMapping.Symmetric
                 CryptoAlg.ED25519, CryptoAlg.ED448 -> KeyTypeMapping.OKP
+                CryptoAlg.ML_DSA, CryptoAlg.SLH_DSA, CryptoAlg.ML_KEM -> KeyTypeMapping.AKP
                 else -> KeyTypeMapping.EC
             }
 
@@ -572,7 +614,7 @@ class SoftwareKmsProviderImpl(
                     alias = alias ?: kid,
                     jose =
                         JoseKeyPair(
-                            if (config.exposePrivateKeysDuringGeneration) {
+                            if (exposePrivate) {
                                 privateJwk
                             } else {
                                 null
@@ -581,7 +623,7 @@ class SoftwareKmsProviderImpl(
                         ),
                     cose =
                         CoseKeyPair(
-                            if (config.exposePrivateKeysDuringGeneration) {
+                            if (exposePrivate) {
                                 CoseJoseKeyMappingService.toCoseKey(privateJwk)
                             } else {
                                 null
@@ -654,6 +696,19 @@ class SoftwareKmsProviderImpl(
                 okpRawToJwk(rawPublic = rawPublic, rawPrivate = rawPrivate, curve = curve)
                     .copy(use = keyUse.value, key_ops = null, alg = algMapping.jose)
             publicJwk = privateJwk.copy(d = null)
+        } else if (keyType === KeyTypeMapping.AKP) {
+            val rawPair = generatePqcSignatureKeyPair(algMapping)
+            privateJwk =
+                Jwk(
+                    kty = JwaKeyType.AKP,
+                    alg = algMapping.jose,
+                    use = keyUse.value,
+                    key_ops = null,
+                    pub = rawPair.publicKeyBytes.encodeToBase64Url(),
+                    priv = rawPair.privateKeyBytes.encodeToBase64Url(),
+                    generateKid = false,
+                )
+            publicJwk = privateJwk.toPublicKey()
         } else {
             val (size, digest) =
                 when (algMapping) {
@@ -763,7 +818,7 @@ class SoftwareKmsProviderImpl(
                 alias = alias ?: kid,
                 jose =
                     JoseKeyPair(
-                        if (config.exposePrivateKeysDuringGeneration) {
+                        if (exposePrivate) {
                             returnedPrivateJwk
                         } else {
                             null
@@ -772,13 +827,14 @@ class SoftwareKmsProviderImpl(
                     ),
                 cose =
                     CoseKeyPair(
-                        if (config.exposePrivateKeysDuringGeneration) {
+                        if (exposePrivate) {
                             privateCoseKey.copy(kid = kid.toCborByteString(Encoding.UTF8))
                         } else {
                             null
                         },
                         publicCoseKey.copy(kid = kid.toCborByteString(Encoding.UTF8)),
                     ),
+                signatureAlgorithm = algMapping,
             )
 
         if (config.persistKeysDuringGeneration) {
@@ -892,6 +948,20 @@ class SoftwareKmsProviderImpl(
                 )
             }
 
+            KeyTypeMapping.AKP -> {
+                val jwkInfo = toKeyInfoJwk(if (resolvedKeyInfo.key != null) resolvedKeyInfo else keyInfo)
+                val key =
+                    jwkInfo.key
+                        ?: throw IllegalArgumentException("AKP key info is missing the JWK key material")
+                DerKmpKeyInfoContext(
+                    key = key,
+                    publicKeyBytes = key.pub?.decodeFrom(Encoding.BASE64URL) ?: ByteArray(0),
+                    privateKeyBytes = key.priv?.decodeFrom(Encoding.BASE64URL),
+                    curveImpl = null,
+                    algImpl = SHA256,
+                )
+            }
+
             else -> {
                 throw IllegalArgumentException("Key type ${resolvedKeyInfo.keyType} not supported")
             }
@@ -983,6 +1053,12 @@ class SoftwareKmsProviderImpl(
                 return privateKey.signatureGenerator().generateSignature(input)
             }
 
+            key.kty == JwaKeyType.AKP && key.priv != null -> {
+                val privBytes = requireNotNull(key.priv).decodeFrom(Encoding.BASE64URL)
+                val pubBytes = key.pub?.decodeFrom(Encoding.BASE64URL)
+                return signPqcRaw(requestedAlgorithm, privBytes, pubBytes, input)
+            }
+
             key.kty == JwaKeyType.RSA && key.n != null && key.d != null -> {
                 val signatureAlgorithm = requestedAlgorithm
                 log.debug("[SIGNING] RSA: keyInfo.signatureAlgorithm=${keyInfo.signatureAlgorithm}, key.getSignatureAlgorithm()=${key.getSignatureAlgorithm()}, resolved=$signatureAlgorithm")
@@ -1042,6 +1118,10 @@ class SoftwareKmsProviderImpl(
                 }
                 val publicKey = key.toEdDsaPublicKey(provider = cryptoProvider, curve = sphCurve)
                 publicKey.signatureVerifier().tryVerifySignature(input, signature)
+            }
+
+            key.kty == JwaKeyType.AKP && key.pub != null -> {
+                verifyPqcRaw(signatureAlgorithm, requireNotNull(key.pub).decodeFrom(Encoding.BASE64URL), input, signature)
             }
 
             key.x != null && curveImpl != null -> {
@@ -1391,6 +1471,7 @@ class SoftwareKmsProviderImpl(
     private suspend fun generateSymmetricEncKey(
         alias: String?,
         keyOperations: Array<out KeyOperations>?,
+        exposePrivate: Boolean = config.exposePrivateKeysDuringGeneration,
     ): ManagedKeyPair {
         // 256 bits = 32 bytes. Matches NativeEncryption.AES_256_KEY_SIZE
         // (private const, inlined here to avoid widening its visibility).
@@ -1433,12 +1514,12 @@ class SoftwareKmsProviderImpl(
                 alias = alias ?: kid,
                 jose =
                     JoseKeyPair(
-                        if (config.exposePrivateKeysDuringGeneration) privateJwk else null,
+                        if (exposePrivate) privateJwk else null,
                         publicJwk,
                     ),
                 cose =
                     CoseKeyPair(
-                        if (config.exposePrivateKeysDuringGeneration) {
+                        if (exposePrivate) {
                             CoseJoseKeyMappingService.toCoseKey(privateJwk)
                         } else {
                             null
@@ -1538,12 +1619,222 @@ class SoftwareKmsProviderImpl(
         )
     }
 
+    override suspend fun generateKemKey(
+        algorithm: KemAlgorithm,
+        alias: String?,
+        keyVisibility: KeyVisibility,
+    ): ManagedKeyPair {
+        val rawPair = generatePqcKemKeyPair(algorithm)
+        val rawPrivateJwk =
+            Jwk(
+                kty = JwaKeyType.AKP,
+                alg = null,
+                use = JwkUse.enc.value,
+                key_ops = null,
+                pub = rawPair.publicKeyBytes.encodeToBase64Url(),
+                priv = rawPair.privateKeyBytes.encodeToBase64Url(),
+                generateKid = false,
+            )
+        val rawPublicJwk = rawPrivateJwk.toPublicKey()
+        val kid = generateJwkThumbprint(rawPublicJwk)
+        val privateJwk = rawPrivateJwk.copy(kid = kid)
+        val publicJwk = rawPublicJwk.copy(kid = kid)
+        val effectiveAlias = alias ?: kid
+        val privateCoseKey = CoseJoseKeyMappingService.toCoseKey(privateJwk).copy(kid = kid.toCborByteString(Encoding.UTF8))
+        val publicCoseKey = CoseJoseKeyMappingService.toCoseKey(publicJwk).copy(kid = kid.toCborByteString(Encoding.UTF8))
+
+        val exposePrivate = config.exposePrivateKeysDuringGeneration || keyVisibility == KeyVisibility.PRIVATE
+        val managedKeyPair =
+            ManagedKeyPair(
+                providerId = id,
+                kid = kid,
+                alias = effectiveAlias,
+                jose =
+                    JoseKeyPair(
+                        if (exposePrivate) privateJwk else null,
+                        publicJwk,
+                    ),
+                cose =
+                    CoseKeyPair(
+                        if (exposePrivate) privateCoseKey else null,
+                        publicCoseKey,
+                    ),
+            )
+
+        if (config.persistKeysDuringGeneration) {
+            keyStore.storeKey(
+                ResolvedKeyInfo(
+                    key = privateJwk,
+                    kid = kid,
+                    alias = effectiveAlias,
+                    providerId = id,
+                    keyVisibility = KeyVisibility.PRIVATE,
+                    keyType = KeyTypeMapping.AKP,
+                ),
+                alias = effectiveAlias,
+                providerId = id,
+                certChain = null,
+            )
+        }
+        return managedKeyPair
+    }
+
+    override suspend fun encapsulate(
+        publicKeyInfo: KeyInfoType<*>,
+        algorithm: KemAlgorithm,
+    ): KemEncapsulationResult {
+        val resolvedJwk = resolveKemJwk(publicKeyInfo, requirePrivate = false)
+        validateKemJwkForAlgorithm(resolvedJwk, algorithm)
+        val pubBytes =
+            resolvedJwk.pub?.decodeFrom(Encoding.BASE64URL)
+                ?: throw IllegalArgumentException("ML-KEM public key is missing 'pub' material")
+        require(pubBytes.size == algorithm.publicKeyBytes) {
+            "KEM public key length ${pubBytes.size} does not match ${algorithm.identifier} (${algorithm.publicKeyBytes} bytes)"
+        }
+        return encapsulatePqcKem(algorithm, pubBytes)
+    }
+
+    override suspend fun decapsulate(
+        privateKeyInfo: KeyInfoType<*>,
+        ciphertext: ByteArray,
+        algorithm: KemAlgorithm,
+    ): ByteArray {
+        val resolvedJwk = resolveKemJwk(privateKeyInfo, requirePrivate = true)
+        validateKemJwkForAlgorithm(resolvedJwk, algorithm)
+        val privBytes =
+            resolvedJwk.priv?.decodeFrom(Encoding.BASE64URL)
+                ?: throw IllegalArgumentException("ML-KEM private key is missing 'priv' material")
+        val pubBytes = resolvedJwk.pub?.decodeFrom(Encoding.BASE64URL)
+        if (pubBytes != null) {
+            require(pubBytes.size == algorithm.publicKeyBytes) {
+                "Stored KEM public key length ${pubBytes.size} does not match ${algorithm.identifier} (${algorithm.publicKeyBytes} bytes)"
+            }
+            // Verify private key material derives the exact stored public key (blocks cross-KEM / signing-key confusion)
+            val normalized = normalizePqcKemImportedPrivateKey(algorithm, privBytes, pubBytes)
+            require(normalized.publicKeyBytes.contentEquals(pubBytes)) {
+                "Private key does not match stored ${algorithm.identifier} public key"
+            }
+        }
+        return decapsulatePqcKem(algorithm, privBytes, ciphertext)
+    }
+
+    private fun validateKemJwkForAlgorithm(
+        jwk: Jwk,
+        algorithm: KemAlgorithm,
+    ) {
+        require(jwk.kty == JwaKeyType.AKP) {
+            "KEM operation requires kty=AKP key, got ${jwk.kty}"
+        }
+        val use = jwk.use
+        require(use == null || use == JwkUse.enc.value) {
+            "KEM operation requires key use 'enc' (or unspecified), got '$use'"
+        }
+        val alg = jwk.alg
+        if (alg != null) {
+            require(alg.value.equals(algorithm.identifier, ignoreCase = true)) {
+                "Key algorithm '${alg.value}' is not compatible with requested KEM '${algorithm.identifier}'"
+            }
+        }
+        val keyOps = jwk.key_ops
+        if (keyOps != null && keyOps.isNotEmpty()) {
+            val hasSigningOnly =
+                keyOps.all {
+                    it == com.sphereon.crypto.core.jose.JoseKeyOperations.SIGN ||
+                        it == com.sphereon.crypto.core.jose.JoseKeyOperations.VERIFY
+                }
+            require(!hasSigningOnly) {
+                "Signing-only AKP key (key_ops=${keyOps.joinToString()}) cannot be used for KEM ${algorithm.identifier}"
+            }
+        }
+    }
+
+    private suspend fun resolveKemJwk(
+        keyInfo: KeyInfoType<*>,
+        requirePrivate: Boolean,
+    ): Jwk {
+        // Inline material is authoritative: never silently redirect an inline public-only or
+        // malformed key to a keystore private key by alias/kid.
+        if (keyInfo.key != null) {
+            val inline = CoseJoseKeyMappingService.toJoseJwk(keyInfo.key!!)
+            if (requirePrivate) {
+                require(inline.priv != null) {
+                    "Inline KEM key does not contain private key material ('priv'); omit inline key to use a managed keystore key"
+                }
+            }
+            return inline
+        }
+        val stored =
+            keyStore.getKey(
+                KeyInfo<Jwk>(
+                    alias = keyInfo.alias,
+                    kid = keyInfo.kid,
+                    providerId = keyInfo.providerId ?: id,
+                    keyVisibility = if (requirePrivate) KeyVisibility.PRIVATE else KeyVisibility.PUBLIC,
+                    keyType = KeyTypeMapping.AKP,
+                ),
+            ) ?: throw IllegalArgumentException("ML-KEM key not found in keystore (alias=${keyInfo.alias}, kid=${keyInfo.kid})")
+        return CoseJoseKeyMappingService.toJoseJwk(stored.key)
+    }
+
     override suspend fun storeKey(
         keyInfo: ResolvedKeyInfoType<*>,
         providerId: String,
         alias: String,
         certChain: Array<Certificate>?,
-    ): ManagedKeyInfoType<*> = keyStore.storeKey(keyInfo, providerId, alias, certChain)
+    ): ManagedKeyInfoType<*> {
+        val jwk = runCatching { CoseJoseKeyMappingService.toJoseJwk(keyInfo.key) }.getOrNull()
+        val normalizedKeyInfo: ResolvedKeyInfoType<*> =
+            if (jwk != null && jwk.kty == JwaKeyType.AKP && jwk.priv != null) {
+                val sigAlg = keyInfo.signatureAlgorithm ?: jwk.getSignatureAlgorithm()
+                val pubBytes = jwk.pub?.decodeFrom(Encoding.BASE64URL)
+                val privBytes = requireNotNull(jwk.priv).decodeFrom(Encoding.BASE64URL)
+                val kemAlg =
+                    if (sigAlg == null && jwk.use != JwkUse.sig.value) {
+                        pubBytes?.let { bytes -> KemAlgorithm.fromPublicKeyBytes(bytes.size) }
+                            ?: KemAlgorithm.entries.firstOrNull { !it.isHybrid && it.expandedPrivateKeyBytes == privBytes.size }
+                    } else {
+                        null
+                    }
+                val isCompositeSigningKey =
+                    sigAlg == null &&
+                        kemAlg == null &&
+                        pubBytes != null &&
+                        privBytes.size >= 64 &&
+                        com.sphereon.crypto.core.kms.CompositeSignatureAlgorithm.entries.any {
+                            it.totalPublicKeyBytes == pubBytes.size
+                        }
+                if (isCompositeSigningKey) {
+                    keyInfo
+                } else {
+                    val normalized =
+                        when {
+                            sigAlg != null -> normalizePqcImportedPrivateKey(sigAlg, privBytes, pubBytes)
+                            kemAlg != null -> normalizePqcKemImportedPrivateKey(kemAlg, privBytes, pubBytes)
+                            else -> throw IllegalArgumentException("Imported AKP key requires signatureAlgorithm, registered alg, or recognizable ML-KEM key size")
+                        }
+                    val normalizedJwk =
+                        jwk.copy(
+                            pub = normalized.publicKeyBytes.encodeToBase64Url(),
+                            priv = normalized.privateKeyBytes.encodeToBase64Url(),
+                        )
+                    ResolvedKeyInfo(
+                        key = normalizedJwk,
+                        kid = keyInfo.kid ?: normalizedJwk.kid ?: generateJwkThumbprint(normalizedJwk.toPublicKey()),
+                        opts = keyInfo.opts,
+                        signatureAlgorithm = sigAlg,
+                        keyVisibility = KeyVisibility.PRIVATE,
+                        providerId = providerId,
+                        alias = alias,
+                        keyEncoding = keyInfo.keyEncoding,
+                        x5c = keyInfo.x5c,
+                        keyType = KeyTypeMapping.AKP,
+                    )
+                }
+            } else {
+                keyInfo
+            }
+        return keyStore.storeKey(normalizedKeyInfo, providerId, alias, certChain)
+    }
 
     override suspend fun deleteKey(keyInfo: KeyInfoType<*>): Boolean = keyStore.deleteKey(keyInfo)
 

@@ -150,7 +150,7 @@ class MdocSignServiceImpl(
         // to the alias would be authoritative at the provider, so a managed key signs through a
         // keyless alias selector, as device signing does.
         val signingKeyInfo: KeyInfoType<*> =
-            if (issuerKeyInfo.key?.d == null && !issuerKeyInfo.alias.isNullOrBlank()) {
+            if (!hasInlinePrivateMaterial(issuerKeyInfo.key) && !issuerKeyInfo.alias.isNullOrBlank()) {
                 KeyInfo<CoseKeyType>(
                     kid = issuerKeyInfo.kid,
                     key = null,
@@ -526,7 +526,7 @@ class MdocSignServiceImpl(
         }.getOrNull()
 
     private fun isPublicOnlyDeviceKey(key: CoseKey): Boolean =
-        key.d == null && key.rsaP == null && key.rsaQ == null && key.rsaDP == null && key.rsaDQ == null && key.rsaQInv == null && key.additional == null
+        key.d == null && key.priv == null && key.rsaP == null && key.rsaQ == null && key.rsaDP == null && key.rsaDQ == null && key.rsaQInv == null && key.additional == null
 
     private fun nullableBytes(value: ByteArray?): ByteArray = value ?: byteArrayOf()
 
@@ -693,7 +693,7 @@ class MdocSignServiceImpl(
         keyInfo: KeyInfoType<*>?,
         mso: MobileSecurityObject,
     ): KeyInfoType<CoseKeyType> {
-        val managed = keyInfo != null && keyInfo.key?.d == null && (keyInfo.alias != null || keyInfo.key == null)
+        val managed = keyInfo != null && !hasInlinePrivateMaterial(keyInfo.key) && (keyInfo.alias != null || keyInfo.key == null)
         if (!managed || mso.deviceKeyInfo.deviceKey.kid != null) {
             return getDeviceSigningKeyInfo(keyInfo, mso)
         }
@@ -777,6 +777,10 @@ class MdocSignServiceImpl(
     }
 
     companion object Utils {
+        private fun hasInlinePrivateMaterial(key: com.sphereon.crypto.core.KeyType?): Boolean =
+            key != null &&
+                (key.d != null || (key as? CoseKeyType)?.priv != null || (key as? com.sphereon.crypto.core.jose.JwkType)?.priv != null)
+
         @JsStatic
         fun getSuppliedOrMSODerivedCborKeyInfo(
             keyInfo: KeyInfoType<*>? = null,
@@ -850,7 +854,7 @@ class MdocSignServiceImpl(
 
             val managedSigning =
                 keyInfo != null &&
-                    keyInfo.key?.d == null &&
+                    !hasInlinePrivateMaterial(keyInfo.key) &&
                     (keyInfo.alias != null || keyInfo.key == null)
             if (!managedSigning) {
                 return resolved
@@ -892,6 +896,7 @@ class MdocSignServiceImpl(
                         supplied.y == authenticated.y
                 CoseKeyTypeEnum.OKP -> supplied.crv == authenticated.crv && supplied.x == authenticated.x
                 CoseKeyTypeEnum.RSA -> supplied.n == authenticated.n && supplied.rsaE == authenticated.rsaE
+                CoseKeyTypeEnum.AKP -> supplied.pub == authenticated.pub && supplied.alg == authenticated.alg
                 CoseKeyTypeEnum.Symmetric,
                 CoseKeyTypeEnum.Reserved,
                 -> false

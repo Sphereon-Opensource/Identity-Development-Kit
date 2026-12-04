@@ -51,6 +51,8 @@ enum class CoseKeyTypeEnum(
     EC2(value = 2, explanation = "Elliptic Curve Keys w/ x- and y-coordinate pair"),
     RSA(value = 3, explanation = "RSA"),
     Symmetric(value = 4, explanation = "Symmetric Keys"),
+    /** Algorithm Key Pair (RFC 9964, IANA COSE Key Type 7). */
+    AKP(value = 7, explanation = "Algorithm Key Pair"),
     Reserved(value = 0, explanation = "Reserved"),
     ;
 

@@ -57,6 +57,7 @@ kotlin {
                 // Public API
                 api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-core-public:$version" else project(":lib-crypto-core-public"))
                 api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-key-persistence-api:$version" else project(":lib-crypto-key-persistence-api"))
+                api(if (rootProject.findProperty("idk.consumeIdentitySecurityAsArtifacts") == "true") "com.sphereon.idk:lib-crypto-certificate-persistence-api:$version" else project(":lib-crypto-certificate-persistence-api"))
 
                 implementation(sphereonlib.org.jetbrains.kotlinx.atomicfu)
 
@@ -106,6 +107,8 @@ kotlin {
             dependsOn(nonWasmMain)
             dependencies {
                 implementation(sphereonlib.dev.whyoleg.cryptography.provider.jdk)
+                // BouncyCastle 1.85+: FIPS-final ML-DSA (RFC 9881) & SLH-DSA (RFC 9909) X.509 cert/CRL/path validation.
+                implementation(sphereonlib.org.bouncycastle.bcprov.jdk18on)
             }
         }
         val jvmTest by getting {

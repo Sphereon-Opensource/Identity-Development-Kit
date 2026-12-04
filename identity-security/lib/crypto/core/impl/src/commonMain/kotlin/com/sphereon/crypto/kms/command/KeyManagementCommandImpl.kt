@@ -30,6 +30,12 @@ import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.crypto.core.ManagedKeyReference
 import com.sphereon.crypto.core.ManagedKeyReferenceFilter
+import com.sphereon.crypto.core.agility.AlgorithmPolicyEvaluationRequest
+import com.sphereon.crypto.core.agility.AlgorithmPolicyService
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.CryptoAssetInspector
+import com.sphereon.crypto.core.agility.PermissiveAlgorithmPolicyService
+import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.kms.KmsProviderRegistry
 import com.sphereon.crypto.core.kms.ManagedKeyStoreService
 import com.sphereon.crypto.core.kms.command.DeleteKeyArgs
@@ -68,6 +74,7 @@ class GenerateKeyCommandImpl(
     execution: SessionExecution,
     private val providerRegistry: KmsProviderRegistry,
     private val keyReferenceStore: KeyReferenceStore,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<GenerateKeyArgs, GenerateKeyResult, IdkError>(
         commandId = GenerateKeyCommand.COMMAND_ID,
         execution = execution,
@@ -75,6 +82,12 @@ class GenerateKeyCommandImpl(
         outputTypeToken = typeToken<GenerateKeyResult>(),
     ),
     GenerateKeyCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+        keyReferenceStore: KeyReferenceStore,
+    ) : this(execution, providerRegistry, keyReferenceStore, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = GenerateKeyCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -85,14 +98,63 @@ class GenerateKeyCommandImpl(
 
         log.debug("Generating key with provider: ${appliedArgs.providerId ?: "default"}, alias: ${appliedArgs.alias ?: "none"}")
 
+        run {
+            val effectiveAlgId =
+                appliedArgs.alg?.let { it.descriptor?.id ?: it.serialName }
+                    ?: if (appliedArgs.use == com.sphereon.crypto.core.jose.JwkUse.enc) {
+                        "A256GCM"
+                    } else {
+                        SignatureAlgorithm.ECDSA_SHA256.descriptor?.id ?: SignatureAlgorithm.ECDSA_SHA256.serialName
+                    }
+            val effectiveKeyBits =
+                appliedArgs.alg?.descriptor?.keySizeBits
+                    ?: if (appliedArgs.use == com.sphereon.crypto.core.jose.JwkUse.enc) {
+                        256
+                    } else {
+                        SignatureAlgorithm.ECDSA_SHA256.descriptor?.keySizeBits
+                    }
+            val tenantId = execution.sessionContext.context.tenant.tenantId
+            val primaryPurpose = appliedArgs.binding?.purpose ?: AlgorithmPurposes.KEY_GENERATION
+            val secondaryPurpose = if (primaryPurpose != AlgorithmPurposes.KEY_GENERATION) AlgorithmPurposes.KEY_GENERATION else null
+            val policyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = tenantId,
+                        purpose = primaryPurpose,
+                        secondaryPurpose = secondaryPurpose,
+                        algorithmId = effectiveAlgId,
+                        keySizeBits = effectiveKeyBits,
+                        operation = GenerateKeyCommand.COMMAND_ID,
+                        providerId = appliedArgs.providerId,
+                        keyAlias = appliedArgs.alias,
+                    ),
+                )
+            if (policyCheck.isErr) {
+                return policyCheck.error.asErrorResult()
+            }
+        }
+
         return try {
             val provider = providerRegistry.getProvider(appliedArgs.providerId, appliedArgs.alg)
+            val requestedVisibility = appliedArgs.keyVisibility ?: com.sphereon.crypto.core.KeyVisibility.PUBLIC
+            if (requestedVisibility == com.sphereon.crypto.core.KeyVisibility.PRIVATE &&
+                provider.kmsProviderType != com.sphereon.crypto.core.kms.PredefinedKmsProviderTypes.SOFTWARE.kmsProviderType
+            ) {
+                return IdkError
+                    .UNSUPPORTED_OPERATION_ERROR(
+                        operation = "GENERATE_KEY",
+                        reason =
+                            "Private key exposure during key generation (keyVisibility=PRIVATE) is only supported by software KMS providers, not '${provider.id}' (${provider.kmsProviderType})",
+                    ).asErrorResult()
+            }
             val keyPair =
                 provider.generateKeyAsync(
-                    appliedArgs.alias,
-                    appliedArgs.use,
-                    appliedArgs.keyOperations,
-                    appliedArgs.alg,
+                    alias = appliedArgs.alias,
+                    use = appliedArgs.use,
+                    keyOperations = appliedArgs.keyOperations,
+                    alg = appliedArgs.alg,
+                    certificateOptions = null,
+                    keyVisibility = requestedVisibility,
                 )
             log.debug("Key generated successfully: ${keyPair.kid ?: keyPair.alias ?: "unknown"}")
             // A provider that wrote the authoritative index row itself is not indexed again here.
@@ -284,6 +346,7 @@ class GetKeyCommandImpl(
 class StoreKeyCommandImpl(
     execution: SessionExecution,
     private val keyStore: ManagedKeyStoreService,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<StoreKeyArgs, StoreKeyResult, IdkError>(
         commandId = StoreKeyCommand.COMMAND_ID,
         execution = execution,
@@ -291,6 +354,11 @@ class StoreKeyCommandImpl(
         outputTypeToken = typeToken<StoreKeyResult>(),
     ),
     StoreKeyCommand {
+    constructor(
+        execution: SessionExecution,
+        keyStore: ManagedKeyStoreService,
+    ) : this(execution, keyStore, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = StoreKeyCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -307,6 +375,26 @@ class StoreKeyCommandImpl(
         }
         if (appliedArgs.alias.isBlank()) {
             return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "alias is required").asErrorResult()
+        }
+
+        val inspected = CryptoAssetInspector.inspectKeyInfo(keyInfo)
+        if (inspected.algorithmId != null) {
+            val tenantId = execution.sessionContext.context.tenant.tenantId
+            val policyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = tenantId,
+                        purpose = AlgorithmPurposes.KEY_IMPORT,
+                        algorithmId = inspected.algorithmId,
+                        keySizeBits = inspected.keySizeBits,
+                        operation = StoreKeyCommand.COMMAND_ID,
+                        providerId = appliedArgs.providerId,
+                        keyAlias = appliedArgs.alias,
+                    ),
+                )
+            if (policyCheck.isErr) {
+                return policyCheck.error.asErrorResult()
+            }
         }
 
         log.debug("Storing key with alias: ${appliedArgs.alias} in provider: ${appliedArgs.providerId}")

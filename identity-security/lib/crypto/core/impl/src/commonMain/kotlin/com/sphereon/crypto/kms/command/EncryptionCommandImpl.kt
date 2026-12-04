@@ -19,16 +19,36 @@
 
 package com.sphereon.crypto.kms.command
 
+import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.asErrorResult
 import com.sphereon.core.api.asOkResult
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.decodeFrom
 import kotlinx.coroutines.CancellationException
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
+import com.sphereon.crypto.core.CoseJoseKeyMappingService
+import com.sphereon.crypto.core.KeyInfo
+import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.jose.JwaCurve
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.JwkUse
+import com.sphereon.crypto.core.generic.KeyOperations
+import com.sphereon.crypto.key.persistence.KeyReferenceRecord
+import com.sphereon.crypto.key.persistence.KeyReferenceStore
+import com.sphereon.crypto.key.persistence.NoOpKeyReferenceStore
+import com.sphereon.crypto.core.kms.HpkeAead
+import com.sphereon.crypto.core.kms.HpkeKem
 import com.sphereon.crypto.core.kms.KmsProviderOperation
 import com.sphereon.crypto.core.kms.KmsProviderRegistry
+import com.sphereon.crypto.core.agility.AlgorithmPolicyEvaluationRequest
+import com.sphereon.crypto.core.agility.AlgorithmPolicyService
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.CryptoAssetInspector
+import com.sphereon.crypto.core.agility.PermissiveAlgorithmPolicyService
 import com.sphereon.crypto.core.kms.command.DecryptArgs
 import com.sphereon.crypto.core.kms.command.DecryptCommand
 import com.sphereon.crypto.core.kms.command.DecryptResult
@@ -42,6 +62,22 @@ import com.sphereon.crypto.core.kms.command.EcdhDeriveResult
 import com.sphereon.crypto.core.kms.command.EncryptArgs
 import com.sphereon.crypto.core.kms.command.EncryptCommand
 import com.sphereon.crypto.core.kms.command.EncryptResult
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyArgs
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyCommand
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyResult
+import com.sphereon.crypto.core.kms.HpkeSealResult
+import com.sphereon.crypto.core.kms.command.HpkeOpenArgs
+import com.sphereon.crypto.core.kms.command.HpkeOpenCommand
+import com.sphereon.crypto.core.kms.command.HpkeOpenResult
+import com.sphereon.crypto.core.kms.command.HpkeSealArgs
+import com.sphereon.crypto.core.kms.command.HpkeSealCommand
+import com.sphereon.crypto.kms.HpkeModeBase
+import com.sphereon.crypto.core.kms.command.KemDecapsulateArgs
+import com.sphereon.crypto.core.kms.command.KemDecapsulateCommand
+import com.sphereon.crypto.core.kms.command.KemDecapsulateResult
+import com.sphereon.crypto.core.kms.command.KemEncapsulateArgs
+import com.sphereon.crypto.core.kms.command.KemEncapsulateCommand
+import com.sphereon.crypto.core.kms.command.KemEncapsulateResult
 import com.sphereon.crypto.core.kms.command.PerformKeyAgreementArgs
 import com.sphereon.crypto.core.kms.command.PerformKeyAgreementCommand
 import com.sphereon.crypto.core.kms.command.PerformKeyAgreementResult
@@ -53,8 +89,10 @@ import com.sphereon.crypto.core.kms.command.WrapKeyCommand
 import com.sphereon.crypto.core.kms.command.WrapKeyResult
 import com.sphereon.di.session.SessionContext
 import com.sphereon.di.session.SessionScope
+import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import dev.zacsweers.metro.binding
 
 import dev.zacsweers.metro.ExposeImplBinding
 /**
@@ -67,6 +105,7 @@ import dev.zacsweers.metro.ExposeImplBinding
 class EncryptCommandImpl(
     execution: SessionExecution,
     private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<EncryptArgs, EncryptResult, IdkError>(
         commandId = EncryptCommand.COMMAND_ID,
         execution = execution,
@@ -74,6 +113,11 @@ class EncryptCommandImpl(
         outputTypeToken = typeToken<EncryptResult>(),
     ),
     EncryptCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = EncryptCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -86,6 +130,22 @@ class EncryptCommandImpl(
                 ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "keyInfo is required").asErrorResult()
 
         log.debug("Encrypting data with algorithm: ${appliedArgs.algorithm}")
+
+        val policyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = execution.sessionContext.context.tenant.tenantId,
+                    purpose = AlgorithmPurposes.ENCRYPT,
+                    algorithmId = appliedArgs.algorithm.descriptor?.id ?: appliedArgs.algorithm.identifier,
+                    keySizeBits = appliedArgs.algorithm.descriptor?.keySizeBits ?: appliedArgs.algorithm.keySize,
+                    operation = EncryptCommand.COMMAND_ID,
+                    providerId = keyInfo.providerId,
+                    keyAlias = keyInfo.alias ?: keyInfo.kid,
+                ),
+            )
+        if (policyCheck.isErr) {
+            return policyCheck.error.asErrorResult()
+        }
 
         return try {
             val provider = providerRegistry.getProvider(keyInfo.providerId, keyInfo.signatureAlgorithm)
@@ -175,6 +235,7 @@ class DecryptCommandImpl(
 class WrapKeyCommandImpl(
     execution: SessionExecution,
     private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<WrapKeyArgs, WrapKeyResult, IdkError>(
         commandId = WrapKeyCommand.COMMAND_ID,
         execution = execution,
@@ -182,6 +243,11 @@ class WrapKeyCommandImpl(
         outputTypeToken = typeToken<WrapKeyResult>(),
     ),
     WrapKeyCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = WrapKeyCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -194,6 +260,23 @@ class WrapKeyCommandImpl(
                 ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "wrappingKeyInfo is required").asErrorResult()
 
         log.debug("Wrapping key with algorithm: ${appliedArgs.algorithm}")
+
+        val inspected = CryptoAssetInspector.inspectKeyInfo(wrappingKeyInfo)
+        val policyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = execution.sessionContext.context.tenant.tenantId,
+                    purpose = AlgorithmPurposes.ENCRYPT,
+                    algorithmId = appliedArgs.algorithm.descriptor?.id ?: appliedArgs.algorithm.identifier,
+                    keySizeBits = inspected.keySizeBits ?: appliedArgs.algorithm.descriptor?.keySizeBits,
+                    operation = WrapKeyCommand.COMMAND_ID,
+                    providerId = wrappingKeyInfo.providerId,
+                    keyAlias = wrappingKeyInfo.alias ?: wrappingKeyInfo.kid,
+                ),
+            )
+        if (policyCheck.isErr) {
+            return policyCheck.error.asErrorResult()
+        }
 
         return try {
             val provider = providerRegistry.getProvider(wrappingKeyInfo.providerId, wrappingKeyInfo.signatureAlgorithm)
@@ -274,6 +357,7 @@ class UnwrapKeyCommandImpl(
 class PerformKeyAgreementCommandImpl(
     execution: SessionExecution,
     private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<PerformKeyAgreementArgs, PerformKeyAgreementResult, IdkError>(
         commandId = PerformKeyAgreementCommand.COMMAND_ID,
         execution = execution,
@@ -281,6 +365,11 @@ class PerformKeyAgreementCommandImpl(
         outputTypeToken = typeToken<PerformKeyAgreementResult>(),
     ),
     PerformKeyAgreementCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = PerformKeyAgreementCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -296,6 +385,23 @@ class PerformKeyAgreementCommandImpl(
                 ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "publicKeyInfo is required").asErrorResult()
 
         log.debug("Performing key agreement with algorithm: ${appliedArgs.algorithm}")
+
+        val inspected = CryptoAssetInspector.inspectKeyInfo(privateKeyInfo)
+        val policyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = execution.sessionContext.context.tenant.tenantId,
+                    purpose = AlgorithmPurposes.KEY_AGREEMENT,
+                    algorithmId = appliedArgs.algorithm.descriptor?.id ?: appliedArgs.algorithm.identifier,
+                    keySizeBits = inspected.keySizeBits ?: appliedArgs.algorithm.descriptor?.keySizeBits,
+                    operation = PerformKeyAgreementCommand.COMMAND_ID,
+                    providerId = privateKeyInfo.providerId,
+                    keyAlias = privateKeyInfo.alias ?: privateKeyInfo.kid,
+                ),
+            )
+        if (policyCheck.isErr) {
+            return policyCheck.error.asErrorResult()
+        }
 
         return try {
             val provider = providerRegistry.getProvider(privateKeyInfo.providerId, privateKeyInfo.signatureAlgorithm)
@@ -330,6 +436,7 @@ class PerformKeyAgreementCommandImpl(
 class EcdhDeriveCommandImpl(
     execution: SessionExecution,
     private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<EcdhDeriveArgs, EcdhDeriveResult, IdkError>(
         commandId = EcdhDeriveCommand.COMMAND_ID,
         execution = execution,
@@ -337,6 +444,11 @@ class EcdhDeriveCommandImpl(
         outputTypeToken = typeToken<EcdhDeriveResult>(),
     ),
     EcdhDeriveCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
     override val commandId: String get() = EcdhDeriveCommand.COMMAND_ID
 
     override suspend fun doExecute(
@@ -350,6 +462,23 @@ class EcdhDeriveCommandImpl(
         val publicKeyInfo =
             appliedArgs.publicKeyInfo
                 ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "publicKeyInfo is required").asErrorResult()
+
+        val inspected = CryptoAssetInspector.inspectKeyInfo(privateKeyInfo)
+        val policyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = execution.sessionContext.context.tenant.tenantId,
+                    purpose = AlgorithmPurposes.KEY_AGREEMENT,
+                    algorithmId = appliedArgs.algorithm.descriptor?.id ?: appliedArgs.algorithm.identifier,
+                    keySizeBits = inspected.keySizeBits ?: appliedArgs.algorithm.descriptor?.keySizeBits,
+                    operation = EcdhDeriveCommand.COMMAND_ID,
+                    providerId = privateKeyInfo.providerId,
+                    keyAlias = privateKeyInfo.alias ?: privateKeyInfo.kid,
+                ),
+            )
+        if (policyCheck.isErr) {
+            return policyCheck.error.asErrorResult()
+        }
 
         if (appliedArgs.mode == EcdhDeriveMode.CONCAT_KDF) {
             if (appliedArgs.keyDataLen == null) {
@@ -455,3 +584,617 @@ class EcPointMultiplyCommandImpl(
             args.privateKeyInfo != null &&
             args.publicKeyInfo != null
 }
+
+/**
+ * Generates an ML-KEM key pair with algorithm-policy enforcement.
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+class GenerateKemKeyCommandImpl(
+    execution: SessionExecution,
+    private val providerRegistry: KmsProviderRegistry,
+    private val keyReferenceStore: KeyReferenceStore,
+    private val algorithmPolicyService: AlgorithmPolicyService,
+) : TypedServiceCommandAdapter<GenerateKemKeyArgs, GenerateKemKeyResult, IdkError>(
+        commandId = GenerateKemKeyCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<GenerateKemKeyArgs>(),
+        outputTypeToken = typeToken<GenerateKemKeyResult>(),
+    ),
+    GenerateKemKeyCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+        algorithmPolicyService: AlgorithmPolicyService,
+    ) : this(execution, providerRegistry, NoOpKeyReferenceStore(), algorithmPolicyService)
+
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, NoOpKeyReferenceStore(), PermissiveAlgorithmPolicyService())
+
+    override val commandId: String get() = GenerateKemKeyCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: GenerateKemKeyArgs,
+        applyDuring: (GenerateKemKeyArgs) -> GenerateKemKeyArgs,
+    ): IdkResult<GenerateKemKeyResult, IdkError> {
+        val appliedArgs = applyDuring(args)
+        val tenantId = execution.sessionContext.context.tenant.tenantId
+        val requestedPurpose = appliedArgs.purpose ?: AlgorithmPurposes.KEY_GENERATION
+        // Always enforce both KEY_GENERATION and KEM purposes so caller-supplied purpose cannot bypass policy
+        for (mandatoryPurpose in listOf(AlgorithmPurposes.KEY_GENERATION, AlgorithmPurposes.KEM)) {
+            val policyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = tenantId,
+                        purpose = requestedPurpose,
+                        secondaryPurpose = if (requestedPurpose != mandatoryPurpose) mandatoryPurpose else null,
+                        algorithmId = appliedArgs.algorithm.identifier,
+                        keySizeBits = appliedArgs.algorithm.descriptor?.keySizeBits,
+                        operation = GenerateKemKeyCommand.COMMAND_ID,
+                        providerId = appliedArgs.providerId,
+                        keyAlias = appliedArgs.alias,
+                    ),
+                )
+            if (policyCheck.isErr) {
+                return policyCheck.error.asErrorResult()
+            }
+        }
+
+        return try {
+            val provider = providerRegistry.getProvider(appliedArgs.providerId, null)
+            if (appliedArgs.keyVisibility == KeyVisibility.PRIVATE &&
+                provider.kmsProviderType != com.sphereon.crypto.core.kms.PredefinedKmsProviderTypes.SOFTWARE.kmsProviderType
+            ) {
+                return IdkError
+                    .UNSUPPORTED_OPERATION_ERROR(
+                        operation = "GENERATE_KEM_KEY",
+                        reason =
+                            "Private key exposure during KEM key generation (keyVisibility=PRIVATE) is only supported by software KMS providers, not '${provider.id}' (${provider.kmsProviderType})",
+                    ).asErrorResult()
+            }
+            if (appliedArgs.algorithm !in provider.getCapabilities().supportedKemAlgorithms) {
+                return IdkError
+                    .UNSUPPORTED_OPERATION_ERROR(
+                        operation = KmsProviderOperation.KEM_ENCAPSULATE.name,
+                        reason = "Provider ${provider.id} does not support ${appliedArgs.algorithm.identifier}",
+                    ).asErrorResult()
+            }
+            val managedKeyPair =
+                provider.generateKemKey(
+                    algorithm = appliedArgs.algorithm,
+                    alias = appliedArgs.alias,
+                    keyVisibility = appliedArgs.keyVisibility,
+                )
+            if (!provider.maintainsKeyReferenceIndex && keyReferenceStore.isAvailable) {
+                runCatching {
+                    val record =
+                        KeyReferenceRecord.fromManagedKey(
+                            managedKeyPair.joseToManagedKeyInfo(),
+                            tenantId = tenantId,
+                        )
+                    keyReferenceStore.upsert(record)
+                }
+            }
+            GenerateKemKeyResult(managedKeyPair = managedKeyPair).asOkResult()
+        } catch (expected: Exception) {
+            if (expected is CancellationException) throw expected
+            IdkError.fromString(message = "KEM key generation failed", code = "CRYPTO_ERROR", exception = expected).asErrorResult()
+        }
+    }
+
+    override suspend fun supports(args: Any): Boolean = args is GenerateKemKeyArgs
+}
+
+/**
+ * Encapsulates a shared secret to a recipient ML-KEM public key with algorithm-policy enforcement.
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+class KemEncapsulateCommandImpl(
+    execution: SessionExecution,
+    private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
+) : TypedServiceCommandAdapter<KemEncapsulateArgs, KemEncapsulateResult, IdkError>(
+        commandId = KemEncapsulateCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<KemEncapsulateArgs>(),
+        outputTypeToken = typeToken<KemEncapsulateResult>(),
+    ),
+    KemEncapsulateCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
+    override val commandId: String get() = KemEncapsulateCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: KemEncapsulateArgs,
+        applyDuring: (KemEncapsulateArgs) -> KemEncapsulateArgs,
+    ): IdkResult<KemEncapsulateResult, IdkError> {
+        val appliedArgs = applyDuring(args)
+        val publicKeyInfo =
+            appliedArgs.publicKeyInfo
+                ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "publicKeyInfo is required").asErrorResult()
+
+        val requestedPurpose = appliedArgs.purpose ?: AlgorithmPurposes.KEY_AGREEMENT
+        for (mandatoryPurpose in listOf(AlgorithmPurposes.KEY_AGREEMENT, AlgorithmPurposes.KEM)) {
+            val policyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = execution.sessionContext.context.tenant.tenantId,
+                        purpose = requestedPurpose,
+                        secondaryPurpose = if (requestedPurpose != mandatoryPurpose) mandatoryPurpose else null,
+                        algorithmId = appliedArgs.algorithm.identifier,
+                        keySizeBits = appliedArgs.algorithm.descriptor?.keySizeBits,
+                        operation = KemEncapsulateCommand.COMMAND_ID,
+                        providerId = appliedArgs.providerId ?: publicKeyInfo.providerId,
+                        keyAlias = publicKeyInfo.alias ?: publicKeyInfo.kid,
+                    ),
+                )
+            if (policyCheck.isErr) {
+                return policyCheck.error.asErrorResult()
+            }
+        }
+
+        return try {
+            val provider = providerRegistry.getProvider(appliedArgs.providerId ?: publicKeyInfo.providerId, null)
+            if (!provider.getCapabilities().supportsOperation(KmsProviderOperation.KEM_ENCAPSULATE) ||
+                appliedArgs.algorithm !in provider.getCapabilities().supportedKemAlgorithms
+            ) {
+                return IdkError
+                    .UNSUPPORTED_OPERATION_ERROR(
+                        operation = KmsProviderOperation.KEM_ENCAPSULATE.name,
+                        reason = "Provider ${provider.id} does not support ${appliedArgs.algorithm.identifier} encapsulation",
+                    ).asErrorResult()
+            }
+            val result = provider.encapsulate(publicKeyInfo = publicKeyInfo, algorithm = appliedArgs.algorithm)
+            KemEncapsulateResult(ciphertext = result.ciphertext, sharedSecret = result.sharedSecret).asOkResult()
+        } catch (expected: Exception) {
+            if (expected is CancellationException) throw expected
+            IdkError.fromString(message = "KEM encapsulation failed", code = "CRYPTO_ERROR", exception = expected).asErrorResult()
+        }
+    }
+
+    override suspend fun supports(args: Any): Boolean = args is KemEncapsulateArgs && args.publicKeyInfo != null
+}
+
+/**
+ * Decapsulates an ML-KEM ciphertext using the recipient's private key with algorithm-policy enforcement.
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+class KemDecapsulateCommandImpl(
+    execution: SessionExecution,
+    private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
+) : TypedServiceCommandAdapter<KemDecapsulateArgs, KemDecapsulateResult, IdkError>(
+        commandId = KemDecapsulateCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<KemDecapsulateArgs>(),
+        outputTypeToken = typeToken<KemDecapsulateResult>(),
+    ),
+    KemDecapsulateCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
+    override val commandId: String get() = KemDecapsulateCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: KemDecapsulateArgs,
+        applyDuring: (KemDecapsulateArgs) -> KemDecapsulateArgs,
+    ): IdkResult<KemDecapsulateResult, IdkError> {
+        val appliedArgs = applyDuring(args)
+        val privateKeyInfo =
+            appliedArgs.privateKeyInfo
+                ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "privateKeyInfo is required").asErrorResult()
+
+        val requestedPurpose = appliedArgs.purpose ?: AlgorithmPurposes.KEY_AGREEMENT
+        for (mandatoryPurpose in listOf(AlgorithmPurposes.KEY_AGREEMENT, AlgorithmPurposes.KEM)) {
+            val policyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = execution.sessionContext.context.tenant.tenantId,
+                        purpose = requestedPurpose,
+                        secondaryPurpose = if (requestedPurpose != mandatoryPurpose) mandatoryPurpose else null,
+                        algorithmId = appliedArgs.algorithm.identifier,
+                        keySizeBits = appliedArgs.algorithm.descriptor?.keySizeBits,
+                        operation = KemDecapsulateCommand.COMMAND_ID,
+                        providerId = appliedArgs.providerId ?: privateKeyInfo.providerId,
+                        keyAlias = privateKeyInfo.alias ?: privateKeyInfo.kid,
+                    ),
+                )
+            if (policyCheck.isErr) {
+                return policyCheck.error.asErrorResult()
+            }
+        }
+
+        return try {
+            val provider = providerRegistry.getProvider(appliedArgs.providerId ?: privateKeyInfo.providerId, null)
+            if (!provider.getCapabilities().supportsOperation(KmsProviderOperation.KEM_DECAPSULATE) ||
+                appliedArgs.algorithm !in provider.getCapabilities().supportedKemAlgorithms
+            ) {
+                return IdkError
+                    .UNSUPPORTED_OPERATION_ERROR(
+                        operation = KmsProviderOperation.KEM_DECAPSULATE.name,
+                        reason = "Provider ${provider.id} does not support ${appliedArgs.algorithm.identifier} decapsulation",
+                    ).asErrorResult()
+            }
+            val sharedSecret =
+                provider.decapsulate(
+                    privateKeyInfo = privateKeyInfo,
+                    ciphertext = appliedArgs.ciphertext,
+                    algorithm = appliedArgs.algorithm,
+                )
+            KemDecapsulateResult(sharedSecret = sharedSecret).asOkResult()
+        } catch (expected: Exception) {
+            if (expected is CancellationException) throw expected
+            IdkError.fromString(message = "KEM decapsulation failed", code = "CRYPTO_ERROR", exception = expected).asErrorResult()
+        }
+    }
+
+    override suspend fun supports(args: Any): Boolean = args is KemDecapsulateArgs && args.privateKeyInfo != null
+}
+
+/**
+ * Single-shot RFC 9180 §6.1 HPKE Mode Base encryption (`SealBase`) backed by KMS KEM encapsulation
+ * with algorithm-policy enforcement for both KEM and AEAD components.
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+class HpkeSealCommandImpl(
+    execution: SessionExecution,
+    private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
+) : TypedServiceCommandAdapter<HpkeSealArgs, HpkeSealResult, IdkError>(
+        commandId = HpkeSealCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<HpkeSealArgs>(),
+        outputTypeToken = typeToken<HpkeSealResult>(),
+    ),
+    HpkeSealCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
+    override val commandId: String get() = HpkeSealCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: HpkeSealArgs,
+        applyDuring: (HpkeSealArgs) -> HpkeSealArgs,
+    ): IdkResult<HpkeSealResult, IdkError> {
+        val appliedArgs = applyDuring(args)
+        val recipientKeyInfo =
+            appliedArgs.recipientKeyInfo
+                ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "recipientKeyInfo is required").asErrorResult()
+        if (appliedArgs.suite.aead == HpkeAead.EXPORT_ONLY) {
+            return IdkError
+                .ILLEGAL_ARGUMENT_ERROR(message = "HpkeSealCommand cannot use HpkeAead.EXPORT_ONLY (0xFFFF)")
+                .asErrorResult()
+        }
+        val tenantId = execution.sessionContext.context.tenant.tenantId
+        val providerId = appliedArgs.providerId ?: recipientKeyInfo.providerId
+        val keyAlias = recipientKeyInfo.alias ?: recipientKeyInfo.kid
+
+        val requestedPurpose = appliedArgs.purpose ?: AlgorithmPurposes.KEY_AGREEMENT
+        for (mandatoryPurpose in listOf(AlgorithmPurposes.KEY_AGREEMENT, AlgorithmPurposes.KEM)) {
+            val kemPolicy =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = tenantId,
+                        purpose = requestedPurpose,
+                        secondaryPurpose = if (requestedPurpose != mandatoryPurpose) mandatoryPurpose else null,
+                        algorithmId = appliedArgs.suite.hpkeKem.catalogAlgorithmId,
+                        keySizeBits = appliedArgs.suite.hpkeKem.descriptor?.keySizeBits,
+                        operation = HpkeSealCommand.COMMAND_ID,
+                        providerId = providerId,
+                        keyAlias = keyAlias,
+                    ),
+                )
+            if (kemPolicy.isErr) {
+                return kemPolicy.error.asErrorResult()
+            }
+        }
+
+        val aeadCatalogId = requireNotNull(appliedArgs.suite.aead.catalogAlgorithmId)
+        val aeadPolicy =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = tenantId,
+                    purpose = AlgorithmPurposes.ENCRYPT,
+                    algorithmId = appliedArgs.suite.aead.descriptor?.id ?: aeadCatalogId,
+                    keySizeBits = appliedArgs.suite.aead.nk * 8,
+                    operation = HpkeSealCommand.COMMAND_ID,
+                    providerId = providerId,
+                    keyAlias = keyAlias,
+                ),
+            )
+        if (aeadPolicy.isErr) {
+            return aeadPolicy.error.asErrorResult()
+        }
+
+        return try {
+            val kemAlg = appliedArgs.suite.kemAlgorithm
+            val sealed =
+                if (kemAlg != null) {
+                    val provider = providerRegistry.getProvider(providerId, null)
+                    if (!provider.getCapabilities().supportsOperation(KmsProviderOperation.KEM_ENCAPSULATE) ||
+                        kemAlg !in provider.getCapabilities().supportedKemAlgorithms
+                    ) {
+                        return IdkError
+                            .UNSUPPORTED_OPERATION_ERROR(
+                                operation = KmsProviderOperation.KEM_ENCAPSULATE.name,
+                                reason = "Provider ${provider.id} does not support ${kemAlg.identifier} HPKE sealing",
+                            ).asErrorResult()
+                    }
+                    HpkeModeBase.sealBase(
+                        provider = provider,
+                        recipientKeyInfo = recipientKeyInfo,
+                        suite = appliedArgs.suite,
+                        info = appliedArgs.info,
+                        aad = appliedArgs.aad,
+                        plaintext = appliedArgs.plaintext,
+                    )
+                } else {
+                    val jwk = resolveDhKemJwk(providerRegistry, providerId, recipientKeyInfo, requirePrivate = false)
+                    val recipientPublicBytes = extractDhKemPublicKeyBytes(appliedArgs.suite.hpkeKem, jwk)
+                    HpkeModeBase.sealDhKem(
+                        suite = appliedArgs.suite,
+                        recipientPublicKeyBytes = recipientPublicBytes,
+                        info = appliedArgs.info,
+                        aad = appliedArgs.aad,
+                        plaintext = appliedArgs.plaintext,
+                    )
+                }
+            sealed.asOkResult()
+        } catch (expected: Exception) {
+            if (expected is CancellationException) throw expected
+            IdkError.fromString(message = "HPKE seal failed", code = "CRYPTO_ERROR", exception = expected).asErrorResult()
+        }
+    }
+
+    override suspend fun supports(args: Any): Boolean = args is HpkeSealArgs && args.recipientKeyInfo != null
+}
+
+/**
+ * Single-shot RFC 9180 §6.1 HPKE Mode Base decryption (`OpenBase`) backed by KMS KEM decapsulation
+ * (for PQC/Hybrid KEMs) or DHKEM private key resolution (for classical DHKEMs), with policy enforcement.
+ */
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+class HpkeOpenCommandImpl(
+    execution: SessionExecution,
+    private val providerRegistry: KmsProviderRegistry,
+    private val algorithmPolicyService: AlgorithmPolicyService,
+) : TypedServiceCommandAdapter<HpkeOpenArgs, HpkeOpenResult, IdkError>(
+        commandId = HpkeOpenCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<HpkeOpenArgs>(),
+        outputTypeToken = typeToken<HpkeOpenResult>(),
+    ),
+    HpkeOpenCommand {
+    constructor(
+        execution: SessionExecution,
+        providerRegistry: KmsProviderRegistry,
+    ) : this(execution, providerRegistry, PermissiveAlgorithmPolicyService())
+
+    override val commandId: String get() = HpkeOpenCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: HpkeOpenArgs,
+        applyDuring: (HpkeOpenArgs) -> HpkeOpenArgs,
+    ): IdkResult<HpkeOpenResult, IdkError> {
+        val appliedArgs = applyDuring(args)
+        val recipientKeyInfo =
+            appliedArgs.recipientKeyInfo
+                ?: return IdkError.ILLEGAL_ARGUMENT_ERROR(message = "recipientKeyInfo is required").asErrorResult()
+        if (appliedArgs.suite.aead == HpkeAead.EXPORT_ONLY) {
+            return IdkError
+                .ILLEGAL_ARGUMENT_ERROR(message = "HpkeOpenCommand cannot use HpkeAead.EXPORT_ONLY (0xFFFF)")
+                .asErrorResult()
+        }
+        val tenantId = execution.sessionContext.context.tenant.tenantId
+        val providerId = appliedArgs.providerId ?: recipientKeyInfo.providerId
+        val keyAlias = recipientKeyInfo.alias ?: recipientKeyInfo.kid
+
+        for (mandatoryPurpose in listOf(AlgorithmPurposes.KEY_AGREEMENT, AlgorithmPurposes.KEM)) {
+            val kemPolicy =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = tenantId,
+                        purpose = mandatoryPurpose,
+                        algorithmId = appliedArgs.suite.hpkeKem.catalogAlgorithmId,
+                        keySizeBits = appliedArgs.suite.hpkeKem.descriptor?.keySizeBits,
+                        operation = HpkeOpenCommand.COMMAND_ID,
+                        providerId = providerId,
+                        keyAlias = keyAlias,
+                    ),
+                )
+            if (kemPolicy.isErr) {
+                return kemPolicy.error.asErrorResult()
+            }
+        }
+        val aeadCatalogId = requireNotNull(appliedArgs.suite.aead.catalogAlgorithmId)
+        val aeadPolicy =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = tenantId,
+                    purpose = AlgorithmPurposes.ENCRYPT,
+                    algorithmId = appliedArgs.suite.aead.descriptor?.id ?: aeadCatalogId,
+                    keySizeBits = appliedArgs.suite.aead.nk * 8,
+                    operation = HpkeOpenCommand.COMMAND_ID,
+                    providerId = providerId,
+                    keyAlias = keyAlias,
+                ),
+            )
+        if (aeadPolicy.isErr) {
+            return aeadPolicy.error.asErrorResult()
+        }
+
+        return try {
+            val kemAlg = appliedArgs.suite.kemAlgorithm
+            val plaintext =
+                if (kemAlg != null) {
+                    val provider = providerRegistry.getProvider(providerId, null)
+                    if (!provider.getCapabilities().supportsOperation(KmsProviderOperation.KEM_DECAPSULATE) ||
+                        kemAlg !in provider.getCapabilities().supportedKemAlgorithms
+                    ) {
+                        return IdkError
+                            .UNSUPPORTED_OPERATION_ERROR(
+                                operation = KmsProviderOperation.KEM_DECAPSULATE.name,
+                                reason = "Provider ${provider.id} does not support ${kemAlg.identifier} HPKE opening",
+                            ).asErrorResult()
+                    }
+                    HpkeModeBase.openBase(
+                        provider = provider,
+                        recipientKeyInfo = recipientKeyInfo,
+                        encapsulatedKey = appliedArgs.encapsulatedKey,
+                        suite = appliedArgs.suite,
+                        info = appliedArgs.info,
+                        aad = appliedArgs.aad,
+                        ciphertext = appliedArgs.ciphertext,
+                    )
+                } else {
+                    val jwk = resolveDhKemJwk(providerRegistry, providerId, recipientKeyInfo, requirePrivate = true)
+                    val recipientPrivateBytes = extractDhKemPrivateKeyBytes(appliedArgs.suite.hpkeKem, jwk)
+                    HpkeModeBase.openDhKem(
+                        suite = appliedArgs.suite,
+                        recipientPrivateKeyBytes = recipientPrivateBytes,
+                        encapsulatedKey = appliedArgs.encapsulatedKey,
+                        info = appliedArgs.info,
+                        aad = appliedArgs.aad,
+                        ciphertext = appliedArgs.ciphertext,
+                    )
+                }
+            HpkeOpenResult(plaintext = plaintext).asOkResult()
+        } catch (expected: Exception) {
+            if (expected is CancellationException) throw expected
+            IdkError.fromString(message = "HPKE open failed", code = "CRYPTO_ERROR", exception = expected).asErrorResult()
+        }
+    }
+
+    override suspend fun supports(args: Any): Boolean = args is HpkeOpenArgs && args.recipientKeyInfo != null
+}
+
+private suspend fun resolveDhKemJwk(
+    providerRegistry: KmsProviderRegistry,
+    providerId: String?,
+    keyInfo: com.sphereon.crypto.core.KeyInfoType<*>,
+    requirePrivate: Boolean,
+): Jwk {
+    // Inline key material is authoritative; never silently fall back to keystore private key if inline material is incomplete.
+    if (keyInfo.key != null) {
+        val inline = CoseJoseKeyMappingService.toJoseJwk(keyInfo.key!!)
+        if (requirePrivate) {
+            require(inline.d != null) {
+                "Inline DHKEM key does not contain private key material ('d'); omit inline key to use a managed keystore key"
+            }
+        }
+        return inline
+    }
+    val provider = providerRegistry.getProvider(providerId, null)
+    val lookupKeyInfo =
+        KeyInfo<Jwk>(
+            alias = keyInfo.alias,
+            kid = keyInfo.kid,
+            providerId = keyInfo.providerId ?: provider.id,
+            keyVisibility = if (requirePrivate) KeyVisibility.PRIVATE else KeyVisibility.PUBLIC,
+        )
+    val managed = provider.getKey(lookupKeyInfo)
+    return CoseJoseKeyMappingService.toJoseJwk(managed.key)
+}
+
+private fun validateDhKemJwkKeyTypeAndUsage(
+    kem: HpkeKem,
+    jwk: Jwk,
+) {
+    require(jwk.use == null || jwk.use == JwkUse.enc.value) {
+        "DHKEM key must have use 'enc' (or unspecified), got '${jwk.use}'"
+    }
+    val keyOps = jwk.key_ops
+    if (keyOps != null && keyOps.isNotEmpty()) {
+        val signingOnly =
+            keyOps.all {
+                it == com.sphereon.crypto.core.jose.JoseKeyOperations.SIGN ||
+                    it == com.sphereon.crypto.core.jose.JoseKeyOperations.VERIFY
+            }
+        require(!signingOnly) { "Signing-only key cannot be used for ${kem.identifier}" }
+    }
+    when (kem) {
+        HpkeKem.DHKEM_X25519_HKDF_SHA256 ->
+            require(jwk.kty == JwaKeyType.OKP && jwk.crv == JwaCurve.X25519) { "Expected OKP X25519 JWK" }
+        HpkeKem.DHKEM_X448_HKDF_SHA512 ->
+            require(jwk.kty == JwaKeyType.OKP && jwk.crv == JwaCurve.X448) { "Expected OKP X448 JWK" }
+        HpkeKem.DHKEM_P256_HKDF_SHA256 ->
+            require(jwk.kty == JwaKeyType.EC && jwk.crv == JwaCurve.P_256) { "Expected EC P-256 JWK" }
+        HpkeKem.DHKEM_P384_HKDF_SHA384 ->
+            require(jwk.kty == JwaKeyType.EC && jwk.crv == JwaCurve.P_384) { "Expected EC P-384 JWK" }
+        HpkeKem.DHKEM_P521_HKDF_SHA512 ->
+            require(jwk.kty == JwaKeyType.EC && jwk.crv == JwaCurve.P_521) { "Expected EC P-521 JWK" }
+        else -> throw IllegalArgumentException("${kem.identifier} is not a DHKEM")
+    }
+}
+
+private fun extractDhKemPublicKeyBytes(
+    kem: HpkeKem,
+    jwk: Jwk,
+): ByteArray {
+    validateDhKemJwkKeyTypeAndUsage(kem, jwk)
+    return when (kem) {
+        HpkeKem.DHKEM_X25519_HKDF_SHA256,
+        HpkeKem.DHKEM_X448_HKDF_SHA512,
+        -> {
+            val raw = requireNotNull(jwk.x) { "${kem.identifier} JWK is missing 'x'" }.decodeFrom(Encoding.BASE64URL)
+            require(raw.size == kem.nPk) { "Expected ${kem.nPk}-byte ${kem.identifier} public key, got ${raw.size}" }
+            raw
+        }
+        HpkeKem.DHKEM_P256_HKDF_SHA256,
+        HpkeKem.DHKEM_P384_HKDF_SHA384,
+        HpkeKem.DHKEM_P521_HKDF_SHA512,
+        -> {
+            val x = leftPadFixed(requireNotNull(jwk.x) { "EC JWK missing 'x'" }.decodeFrom(Encoding.BASE64URL), kem.nSk)
+            val y = leftPadFixed(requireNotNull(jwk.y) { "EC JWK missing 'y'" }.decodeFrom(Encoding.BASE64URL), kem.nSk)
+            byteArrayOf(0x04) + x + y
+        }
+        else -> throw IllegalArgumentException("${kem.identifier} is not a DHKEM")
+    }
+}
+
+private fun extractDhKemPrivateKeyBytes(
+    kem: HpkeKem,
+    jwk: Jwk,
+): ByteArray {
+    validateDhKemJwkKeyTypeAndUsage(kem, jwk)
+    val rawD = requireNotNull(jwk.d) { "DHKEM private JWK is missing 'd'" }.decodeFrom(Encoding.BASE64URL)
+    return if (kem == HpkeKem.DHKEM_X25519_HKDF_SHA256 || kem == HpkeKem.DHKEM_X448_HKDF_SHA512) {
+        require(rawD.size == kem.nSk) { "Expected ${kem.nSk}-byte ${kem.identifier} private key, got ${rawD.size}" }
+        rawD
+    } else {
+        require(rawD.size in 1..kem.nSk) { "Invalid ${kem.identifier} EC private scalar length ${rawD.size}" }
+        leftPadFixed(rawD, kem.nSk)
+    }
+}
+
+private fun leftPadFixed(
+    bytes: ByteArray,
+    size: Int,
+): ByteArray =
+    when {
+        bytes.size == size -> bytes
+        bytes.size < size -> ByteArray(size - bytes.size) + bytes
+        else -> {
+            val extra = bytes.size - size
+            require((0 until extra).all { bytes[it] == 0.toByte() }) { "Coordinate/scalar exceeds $size bytes" }
+            bytes.copyOfRange(extra, bytes.size)
+        }
+    }

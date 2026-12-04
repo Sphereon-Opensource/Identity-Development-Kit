@@ -117,6 +117,9 @@ sealed class KeyTypeMapping(
      */
     object Symmetric : KeyTypeMapping("Symmetric", CoseKeyTypeEnum.Symmetric, JwaKeyType.oct)
 
+    /** Algorithm Key Pair (RFC 9964), mapping COSE kty=7 (`AKP`) to JOSE `kty="AKP"`. */
+    object AKP : KeyTypeMapping("AKP", CoseKeyTypeEnum.AKP, JwaKeyType.AKP)
+
     /**
      * Represents a key type for the 'jose' variable, used in the context of
      * JSON Object Signing and Encryption (JOSE).
@@ -148,7 +151,7 @@ sealed class KeyTypeMapping(
          */
         @JsStatic
         val asList: List<KeyTypeMapping>
-            get() = listOf(OKP, EC, RSA, Symmetric)
+            get() = listOf(OKP, EC, RSA, Symmetric, AKP)
 
         private val keyTypesByName by lazy { asList.associateBy { it.serialName } }
 
@@ -665,6 +668,46 @@ sealed class SignatureAlgorithm(
         digestAlgorithm = DigestAlg.SHA512,
     )
 
+    // Post-Quantum Signature Algorithms — ML-DSA (FIPS 204, RFC 9881, RFC 9964)
+    object ML_DSA_44 : SignatureAlgorithm(
+        "ML_DSA_44",
+        coseAlgorithm = CoseAlgorithm.ML_DSA_44,
+        joseAlgorithm = JwaAlgorithm.ML_DSA_44,
+        cryptoAlgorithm = CryptoAlg.ML_DSA,
+        curve = null,
+    )
+
+    object ML_DSA_65 : SignatureAlgorithm(
+        "ML_DSA_65",
+        coseAlgorithm = CoseAlgorithm.ML_DSA_65,
+        joseAlgorithm = JwaAlgorithm.ML_DSA_65,
+        cryptoAlgorithm = CryptoAlg.ML_DSA,
+        curve = null,
+    )
+
+    object ML_DSA_87 : SignatureAlgorithm(
+        "ML_DSA_87",
+        coseAlgorithm = CoseAlgorithm.ML_DSA_87,
+        joseAlgorithm = JwaAlgorithm.ML_DSA_87,
+        cryptoAlgorithm = CryptoAlg.ML_DSA,
+        curve = null,
+    )
+
+    // Post-Quantum Signature Algorithms — SLH-DSA pure mode (FIPS 205, RFC 9909).
+    // JOSE/COSE identifiers remain null until draft-ietf-cose-sphincs-plus reaches IANA registration.
+    object SLH_DSA_SHA2_128S : SignatureAlgorithm("SLH_DSA_SHA2_128S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHA2_128F : SignatureAlgorithm("SLH_DSA_SHA2_128F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHA2_192S : SignatureAlgorithm("SLH_DSA_SHA2_192S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHA2_192F : SignatureAlgorithm("SLH_DSA_SHA2_192F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHA2_256S : SignatureAlgorithm("SLH_DSA_SHA2_256S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHA2_256F : SignatureAlgorithm("SLH_DSA_SHA2_256F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_128S : SignatureAlgorithm("SLH_DSA_SHAKE_128S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_128F : SignatureAlgorithm("SLH_DSA_SHAKE_128F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_192S : SignatureAlgorithm("SLH_DSA_SHAKE_192S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_192F : SignatureAlgorithm("SLH_DSA_SHAKE_192F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_256S : SignatureAlgorithm("SLH_DSA_SHAKE_256S", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+    object SLH_DSA_SHAKE_256F : SignatureAlgorithm("SLH_DSA_SHAKE_256F", cryptoAlgorithm = CryptoAlg.SLH_DSA, curve = null)
+
     /*
         RSA_SHA3_256(CryptoAlg.RSA, DigestAlg.SHA3_256),
         RSA_SHA3_512(CryptoAlg.RSA, DigestAlg.SHA3_512),
@@ -694,6 +737,10 @@ sealed class SignatureAlgorithm(
      * in constrained environments.
      */
     val cose = coseAlgorithm
+
+    /** Descriptor in [com.sphereon.crypto.core.agility.AlgorithmCatalog] for this signature algorithm. */
+    val descriptor: com.sphereon.crypto.core.agility.AlgorithmDescriptor?
+        get() = com.sphereon.crypto.core.agility.AlgorithmCatalog.forSignatureAlgorithm(this)
 
     /**
      * The Static object provides utility functions for converting between JOSE and COSE algorithms.
@@ -726,6 +773,9 @@ sealed class SignatureAlgorithm(
                     RSA_SSA_PSS_SHA256_MGF1,
                     RSA_SSA_PSS_SHA384_MGF1,
                     RSA_SSA_PSS_SHA512_MGF1,
+                    ML_DSA_44,
+                    ML_DSA_65,
+                    ML_DSA_87,
                 )
 
         // Safe (non-throwing) variants - return IdkResult
@@ -1211,7 +1261,25 @@ sealed class SignatureAlgorithm(
          * algorithms, which carry no JOSE/COSE mapping but are reported as provider capabilities.
          */
         internal val serialized: List<SignatureAlgorithm>
-            get() = asList + listOf(RSA_RAW, RSA_SSA_PSS_RAW_MGF1, ECKA_DH_SHA256)
+            get() =
+                asList +
+                    listOf(
+                        RSA_RAW,
+                        RSA_SSA_PSS_RAW_MGF1,
+                        ECKA_DH_SHA256,
+                        SLH_DSA_SHA2_128S,
+                        SLH_DSA_SHA2_128F,
+                        SLH_DSA_SHA2_192S,
+                        SLH_DSA_SHA2_192F,
+                        SLH_DSA_SHA2_256S,
+                        SLH_DSA_SHA2_256F,
+                        SLH_DSA_SHAKE_128S,
+                        SLH_DSA_SHAKE_128F,
+                        SLH_DSA_SHAKE_192S,
+                        SLH_DSA_SHAKE_192F,
+                        SLH_DSA_SHAKE_256S,
+                        SLH_DSA_SHAKE_256F,
+                    )
     }
 }
 

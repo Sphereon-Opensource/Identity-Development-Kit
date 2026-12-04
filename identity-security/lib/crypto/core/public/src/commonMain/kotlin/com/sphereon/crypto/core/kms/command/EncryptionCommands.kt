@@ -755,6 +755,276 @@ interface EcPointMultiplyCommand : ServiceCommand<EcPointMultiplyArgs, EcPointMu
     }
 }
 
+// ============================================================================
+// Post-Quantum KEM Commands (FIPS 203 ML-KEM)
+// ============================================================================
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("GenerateKemKeyArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class GenerateKemKeyArgs
+    @JvmOverloads
+    constructor(
+        val algorithm: com.sphereon.crypto.core.kms.KemAlgorithm,
+        val providerId: String? = null,
+        val alias: String? = null,
+        val keyVisibility: com.sphereon.crypto.core.KeyVisibility = com.sphereon.crypto.core.KeyVisibility.PUBLIC,
+        val purpose: String? = null,
+    )
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("GenerateKemKeyResult", exact = true)
+@JsExportCompat
+data class GenerateKemKeyResult(
+    val managedKeyPair: com.sphereon.crypto.core.generic.ManagedKeyPair,
+)
+
+@JsExportCompat
+interface GenerateKemKeyCommand : ServiceCommand<GenerateKemKeyArgs, GenerateKemKeyResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.kem.generate"
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("KemEncapsulateArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class KemEncapsulateArgs
+    @JvmOverloads
+    constructor(
+        @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+        val publicKeyInfo: KeyInfoType<*>? = null,
+        val algorithm: com.sphereon.crypto.core.kms.KemAlgorithm,
+        val providerId: String? = null,
+        val purpose: String? = null,
+    )
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("KemEncapsulateResult", exact = true)
+@JsExportCompat
+@Serializable
+data class KemEncapsulateResult(
+    val ciphertext: ByteArray,
+    val sharedSecret: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        other as KemEncapsulateResult
+        return ciphertext.contentEquals(other.ciphertext) && sharedSecret.contentEquals(other.sharedSecret)
+    }
+
+    override fun hashCode(): Int = 31 * ciphertext.contentHashCode() + sharedSecret.contentHashCode()
+
+    override fun toString(): String =
+        "KemEncapsulateResult(ciphertextBytes=${ciphertext.size}, sharedSecret=[REDACTED, ${sharedSecret.size} bytes])"
+}
+
+@JsExportCompat
+interface KemEncapsulateCommand : ServiceCommand<KemEncapsulateArgs, KemEncapsulateResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.kem.encapsulate"
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("KemDecapsulateArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class KemDecapsulateArgs
+    @JvmOverloads
+    constructor(
+        @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+        val privateKeyInfo: KeyInfoType<*>? = null,
+        val ciphertext: ByteArray,
+        val algorithm: com.sphereon.crypto.core.kms.KemAlgorithm,
+        val providerId: String? = null,
+        val purpose: String? = null,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other == null || this::class != other::class) return false
+            other as KemDecapsulateArgs
+            return privateKeyInfo == other.privateKeyInfo &&
+                ciphertext.contentEquals(other.ciphertext) &&
+                algorithm == other.algorithm &&
+                providerId == other.providerId &&
+                purpose == other.purpose
+        }
+
+        override fun hashCode(): Int {
+            var result = privateKeyInfo?.hashCode() ?: 0
+            result = 31 * result + ciphertext.contentHashCode()
+            result = 31 * result + algorithm.hashCode()
+            result = 31 * result + (providerId?.hashCode() ?: 0)
+            result = 31 * result + (purpose?.hashCode() ?: 0)
+            return result
+        }
+    }
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("KemDecapsulateResult", exact = true)
+@JsExportCompat
+@Serializable
+data class KemDecapsulateResult(
+    val sharedSecret: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        other as KemDecapsulateResult
+        return sharedSecret.contentEquals(other.sharedSecret)
+    }
+
+    override fun hashCode(): Int = sharedSecret.contentHashCode()
+
+    override fun toString(): String = "KemDecapsulateResult(sharedSecret=[REDACTED, ${sharedSecret.size} bytes])"
+}
+
+@JsExportCompat
+interface KemDecapsulateCommand : ServiceCommand<KemDecapsulateArgs, KemDecapsulateResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.kem.decapsulate"
+    }
+}
+
+// ============================================================================
+// RFC 9180 HPKE Mode Base Commands
+// ============================================================================
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("HpkeSealArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class HpkeSealArgs
+    @JvmOverloads
+    constructor(
+        @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+        val recipientKeyInfo: KeyInfoType<*>? = null,
+        val plaintext: ByteArray,
+        val suite: com.sphereon.crypto.core.kms.HpkeCipherSuite,
+        val info: ByteArray = ByteArray(0),
+        val aad: ByteArray = ByteArray(0),
+        val providerId: String? = null,
+        val purpose: String? = null,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other == null || this::class != other::class) return false
+            other as HpkeSealArgs
+            return recipientKeyInfo == other.recipientKeyInfo &&
+                plaintext.contentEquals(other.plaintext) &&
+                suite == other.suite &&
+                info.contentEquals(other.info) &&
+                aad.contentEquals(other.aad) &&
+                providerId == other.providerId &&
+                purpose == other.purpose
+        }
+
+        override fun hashCode(): Int {
+            var result = recipientKeyInfo?.hashCode() ?: 0
+            result = 31 * result + plaintext.contentHashCode()
+            result = 31 * result + suite.hashCode()
+            result = 31 * result + info.contentHashCode()
+            result = 31 * result + aad.contentHashCode()
+            result = 31 * result + (providerId?.hashCode() ?: 0)
+            result = 31 * result + (purpose?.hashCode() ?: 0)
+            return result
+        }
+
+        override fun toString(): String =
+            "HpkeSealArgs(suite=$suite, plaintext=[REDACTED, ${plaintext.size} bytes], providerId=$providerId, purpose=$purpose)"
+    }
+
+@JsExportCompat
+interface HpkeSealCommand : ServiceCommand<HpkeSealArgs, com.sphereon.crypto.core.kms.HpkeSealResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.hpke.seal"
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("HpkeOpenArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class HpkeOpenArgs
+    @JvmOverloads
+    constructor(
+        @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+        val recipientKeyInfo: KeyInfoType<*>? = null,
+        val encapsulatedKey: ByteArray,
+        val ciphertext: ByteArray,
+        val suite: com.sphereon.crypto.core.kms.HpkeCipherSuite,
+        val info: ByteArray = ByteArray(0),
+        val aad: ByteArray = ByteArray(0),
+        val providerId: String? = null,
+        val purpose: String? = null,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other == null || this::class != other::class) return false
+            other as HpkeOpenArgs
+            return recipientKeyInfo == other.recipientKeyInfo &&
+                encapsulatedKey.contentEquals(other.encapsulatedKey) &&
+                ciphertext.contentEquals(other.ciphertext) &&
+                suite == other.suite &&
+                info.contentEquals(other.info) &&
+                aad.contentEquals(other.aad) &&
+                providerId == other.providerId &&
+                purpose == other.purpose
+        }
+
+        override fun hashCode(): Int {
+            var result = recipientKeyInfo?.hashCode() ?: 0
+            result = 31 * result + encapsulatedKey.contentHashCode()
+            result = 31 * result + ciphertext.contentHashCode()
+            result = 31 * result + suite.hashCode()
+            result = 31 * result + info.contentHashCode()
+            result = 31 * result + aad.contentHashCode()
+            result = 31 * result + (providerId?.hashCode() ?: 0)
+            result = 31 * result + (purpose?.hashCode() ?: 0)
+            return result
+        }
+    }
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("HpkeOpenResult", exact = true)
+@JsExportCompat
+@Serializable
+data class HpkeOpenResult(
+    val plaintext: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        other as HpkeOpenResult
+        return plaintext.contentEquals(other.plaintext)
+    }
+
+    override fun hashCode(): Int = plaintext.contentHashCode()
+
+    override fun toString(): String = "HpkeOpenResult(plaintext=[REDACTED, ${plaintext.size} bytes])"
+}
+
+@JsExportCompat
+interface HpkeOpenCommand : ServiceCommand<HpkeOpenArgs, HpkeOpenResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.hpke.open"
+    }
+}
+
 private fun nullableByteArrayContentEquals(
     left: ByteArray?,
     right: ByteArray?,

@@ -18,6 +18,8 @@
 package com.sphereon.crypto.core.cose
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.crypto.core.agility.AlgorithmCatalog
+import com.sphereon.crypto.core.agility.AlgorithmDescriptor
 import com.sphereon.crypto.core.generic.DigestAlg
 import com.sphereon.crypto.core.jose.AlgorithmType
 import kotlinx.serialization.KSerializer
@@ -675,12 +677,56 @@ enum class CoseAlgorithm(
         "HMAC w/ SHA-512",
         AlgorithmType.ENCRYPTION,
     ),
+
+    /** ML-DSA-44 (FIPS 204, IANA registered COSE algorithm -48 by RFC 9964). */
+    ML_DSA_44(
+        "ML-DSA-44",
+        -48,
+        CoseKeyTypeEnum.AKP,
+        digestAlg = null,
+        tagLength = null,
+        curve = null,
+        "ML-DSA-44 post-quantum digital signature (RFC 9964)",
+        AlgorithmType.SIGNATURE,
+    ),
+
+    /** ML-DSA-65 (FIPS 204, IANA registered COSE algorithm -49 by RFC 9964). */
+    ML_DSA_65(
+        "ML-DSA-65",
+        -49,
+        CoseKeyTypeEnum.AKP,
+        digestAlg = null,
+        tagLength = null,
+        curve = null,
+        "ML-DSA-65 post-quantum digital signature (RFC 9964)",
+        AlgorithmType.SIGNATURE,
+    ),
+
+    /** ML-DSA-87 (FIPS 204, IANA registered COSE algorithm -50 by RFC 9964). */
+    ML_DSA_87(
+        "ML-DSA-87",
+        -50,
+        CoseKeyTypeEnum.AKP,
+        digestAlg = null,
+        tagLength = null,
+        curve = null,
+        "ML-DSA-87 post-quantum digital signature (RFC 9964)",
+        AlgorithmType.SIGNATURE,
+    ),
     ;
 
     /**
      * Utility methods for handling COSE algorithms.
      */
     override fun toString(): String = "CoseAlgorithm(id='$id', value=$value, keyType=$keyType, hash=$digestAlg, tagLength=$tagLength, curve=$curve, description='$explanation', type=$type)"
+
+    /** Primary descriptor in [AlgorithmCatalog] for this COSE algorithm identifier. */
+    val descriptor: AlgorithmDescriptor?
+        get() = AlgorithmCatalog.forCoseAlgorithm(this)
+
+    /** All descriptors in [AlgorithmCatalog] matching this COSE algorithm integer value. */
+    val descriptors: List<AlgorithmDescriptor>
+        get() = AlgorithmCatalog.byCoseIdentifier(value)
 
     companion object {
         /**

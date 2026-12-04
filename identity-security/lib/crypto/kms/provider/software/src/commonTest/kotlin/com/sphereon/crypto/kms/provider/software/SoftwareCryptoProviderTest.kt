@@ -653,8 +653,11 @@ class SoftwareCryptoProviderTest {
     @Test
     fun testSupportedKeyTypes() {
         val keyTypes = softwareKMSProvider.supportedKeyTypes()
+        val expected =
+            arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA, KeyTypeMapping.Symmetric, KeyTypeMapping.OKP) +
+                if (supportedPqcSignatureAlgorithms().isNotEmpty()) arrayOf(KeyTypeMapping.AKP) else emptyArray()
         assertContentEquals(
-            arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA, KeyTypeMapping.Symmetric, KeyTypeMapping.OKP),
+            expected,
             keyTypes,
         )
     }
@@ -662,7 +665,7 @@ class SoftwareCryptoProviderTest {
     @Test
     fun testSupportedAlg() {
         val algorithms = softwareKMSProvider.supportedSignatureAlgorithms()
-        assertContentEquals(
+        val expected =
             arrayOf(
                 SignatureAlgorithm.ECDSA_SHA256,
                 SignatureAlgorithm.ECDSA_SHA384,
@@ -679,7 +682,9 @@ class SoftwareCryptoProviderTest {
                 SignatureAlgorithm.HMAC_SHA512,
                 SignatureAlgorithm.ED25519,
                 SignatureAlgorithm.ED448,
-            ),
+            ) + supportedPqcSignatureAlgorithms()
+        assertContentEquals(
+            expected,
             algorithms,
         )
     }

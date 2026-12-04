@@ -321,7 +321,23 @@ open class KeyManagerServiceImpl
             }
             // Fallback to direct provider call
             val kmsProvider = getProvider(providerId, alg)
-            val keyPair = kmsProvider.generateKeyAsync(alias, use, keyOperations, alg)
+            val requestedVisibility = keyVisibility ?: KeyVisibility.PUBLIC
+            if (requestedVisibility == KeyVisibility.PRIVATE &&
+                kmsProvider.kmsProviderType != com.sphereon.crypto.core.kms.PredefinedKmsProviderTypes.SOFTWARE.kmsProviderType
+            ) {
+                throw UnsupportedOperationException(
+                    "Private key exposure during key generation (keyVisibility=PRIVATE) is only supported by software KMS providers, not '${kmsProvider.id}' (${kmsProvider.kmsProviderType})",
+                )
+            }
+            val keyPair =
+                kmsProvider.generateKeyAsync(
+                    alias = alias,
+                    use = use,
+                    keyOperations = keyOperations,
+                    alg = alg,
+                    certificateOptions = null,
+                    keyVisibility = requestedVisibility,
+                )
             return keyPair
         }
 

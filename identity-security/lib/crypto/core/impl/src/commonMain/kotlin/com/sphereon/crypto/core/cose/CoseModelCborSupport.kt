@@ -27,8 +27,20 @@ import com.sphereon.cbor.CborMap
 import com.sphereon.cbor.CborNull
 import com.sphereon.cbor.CborString
 import com.sphereon.cbor.CborUInt
+import com.sphereon.cbor.CborNInt
 import com.sphereon.cbor.NumberLabel
 import com.sphereon.cbor.toNumberLabel
+
+private fun encodeCoseAlgItem(alg: CborUInt): CborItem<*> =
+    if (alg.value < 0L) CborNInt(-alg.value) else alg
+
+private fun decodeCoseAlgItem(m: CborMap<NumberLabel, CborItem<*>>): CborUInt? =
+    when (val item = m.value[CoseKey.ALG]) {
+        null -> null
+        is CborUInt -> item
+        is CborNInt -> CborUInt(-item.value)
+        else -> throw IllegalArgumentException("Expected CBOR integer for COSE_Key alg (label 3), got ${item::class.simpleName}")
+    }
 
 internal fun encodeCoseKey(value: CoseKey): ByteArray = value.original ?: Cbor.encode(encodeCoseKeyStructure(value))
 
@@ -37,7 +49,7 @@ internal fun encodeCoseKeyStructure(value: CoseKey): CborMap<NumberLabel, CborIt
     value.additional?.value?.let { entries.putAll(it) }
     entries[CoseKey.KTY] = value.kty
     value.kid?.let { entries[CoseKey.KID] = it }
-    value.alg?.let { entries[CoseKey.ALG] = it }
+    value.alg?.let { entries[CoseKey.ALG] = encodeCoseAlgItem(it) }
     value.key_ops?.let { entries[CoseKey.KEY_OPS] = it }
     value.baseIV?.let { entries[CoseKey.BASE_IV] = it }
     value.x5chain?.let { entries[CoseKey.X5_CHAIN] = it }
@@ -52,6 +64,11 @@ internal fun encodeCoseKeyStructure(value: CoseKey): CborMap<NumberLabel, CborIt
             value.rsaDP?.let { entries[CoseKey.DP] = it }
             value.rsaDQ?.let { entries[CoseKey.DQ] = it }
             value.rsaQInv?.let { entries[CoseKey.QINV] = it }
+        }
+
+        CoseKeyTypeEnum.AKP -> {
+            value.pub?.let { entries[CoseKey.PUB] = it }
+            value.priv?.let { entries[CoseKey.PRIV] = it }
         }
 
         else -> {
@@ -80,7 +97,7 @@ internal fun decodeCoseKey(m: CborMap<NumberLabel, CborItem<*>>): CoseKey {
             generateKid = false,
             kty = kty,
             kid = CoseKey.KID.optional(m),
-            alg = CoseKey.ALG.optional(m),
+            alg = decodeCoseAlgItem(m),
             key_ops = CoseKey.KEY_OPS.optional(m),
             baseIV = CoseKey.BASE_IV.optional(m),
             x5chain = CoseKey.X5_CHAIN.optional(m),
@@ -99,12 +116,30 @@ internal fun decodeCoseKey(m: CborMap<NumberLabel, CborItem<*>>): CoseKey {
                     CborMap(additional)
                 },
         )
+    } else if (keyType == CoseKeyTypeEnum.AKP) {
+        CoseKey(
+            generateKid = false,
+            kty = kty,
+            kid = CoseKey.KID.optional(m),
+            alg = decodeCoseAlgItem(m),
+            key_ops = CoseKey.KEY_OPS.optional(m),
+            baseIV = CoseKey.BASE_IV.optional(m),
+            x5chain = CoseKey.X5_CHAIN.optional(m),
+            pub = CoseKey.PUB.optional(m),
+            priv = CoseKey.PRIV.optional(m),
+            additional =
+                if (additional.isEmpty()) {
+                    null
+                } else {
+                    CborMap(additional)
+                },
+        )
     } else {
         CoseKey(
             generateKid = false,
             kty = kty,
             kid = CoseKey.KID.optional(m),
-            alg = CoseKey.ALG.optional(m),
+            alg = decodeCoseAlgItem(m),
             key_ops = CoseKey.KEY_OPS.optional(m),
             baseIV = CoseKey.BASE_IV.optional(m),
             crv = CoseKey.CRV.optional(m),

@@ -67,6 +67,10 @@ enum class KeyAgreementAlgorithm(
 
     override fun toString() = identifier
 
+    /** Descriptor in [com.sphereon.crypto.core.agility.AlgorithmCatalog] for this key agreement algorithm. */
+    val descriptor: com.sphereon.crypto.core.agility.AlgorithmDescriptor?
+        get() = com.sphereon.crypto.core.agility.AlgorithmCatalog.forKeyAgreementAlgorithm(this)
+
     companion object {
         /**
          * Find a KeyAgreementAlgorithm by its RFC 7518 identifier.

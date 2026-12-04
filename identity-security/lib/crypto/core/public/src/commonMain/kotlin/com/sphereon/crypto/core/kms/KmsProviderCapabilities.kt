@@ -80,6 +80,10 @@ enum class KmsProviderOperation {
     GET_CERTIFICATE,
     /** Inspect and register an existing provider key without importing or generating key material. */
     REGISTER_KEY_REFERENCE,
+    /** Encapsulate a shared secret to a recipient KEM public key (e.g. ML-KEM, FIPS 203). */
+    KEM_ENCAPSULATE,
+    /** Decapsulate a shared secret using a KEM private key (e.g. ML-KEM, FIPS 203). */
+    KEM_DECAPSULATE,
 }
 
 /**
@@ -124,6 +128,7 @@ OperationCapability
         val keyWrapAlgorithms: Array<KeyWrapAlgorithm> = emptyArray(),
         val keyAgreementAlgorithms: Array<KeyAgreementAlgorithm> = emptyArray(),
         val notes: String? = null,
+        val kemAlgorithms: Array<KemAlgorithm> = emptyArray(),
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) {
@@ -156,6 +161,9 @@ OperationCapability
             if (notes != other.notes) {
                 return false
             }
+            if (!kemAlgorithms.contentEquals(other.kemAlgorithms)) {
+                return false
+            }
 
             return true
         }
@@ -168,6 +176,7 @@ OperationCapability
             result = 31 * result + keyWrapAlgorithms.contentHashCode()
             result = 31 * result + keyAgreementAlgorithms.contentHashCode()
             result = 31 * result + (notes?.hashCode() ?: 0)
+            result = 31 * result + kemAlgorithms.contentHashCode()
             return result
         }
     }
@@ -224,6 +233,7 @@ KmsProviderCapabilities
         // Public key resolution - using IIdentifierMethod interface
         val supportsPublicKeyResolution: Boolean,
         val resolutionMethods: Array<IIdentifierMethod>,
+        val supportedKemAlgorithms: Array<KemAlgorithm> = emptyArray(),
     ) {
         /**
          * Checks if the provider supports a specific operation.
@@ -372,6 +382,9 @@ KmsProviderCapabilities
             if (!resolutionMethods.contentEquals(other.resolutionMethods)) {
                 return false
             }
+            if (!supportedKemAlgorithms.contentEquals(other.supportedKemAlgorithms)) {
+                return false
+            }
 
             return true
         }
@@ -395,6 +408,7 @@ KmsProviderCapabilities
             result = 31 * result + supportsHardwareBacking.hashCode()
             result = 31 * result + supportsPublicKeyResolution.hashCode()
             result = 31 * result + resolutionMethods.contentHashCode()
+            result = 31 * result + supportedKemAlgorithms.contentHashCode()
             return result
         }
     }
@@ -429,6 +443,10 @@ enum class ContentEncryptionAlgorithm(
     ;
 
     override fun toString() = identifier
+
+    /** Descriptor in [com.sphereon.crypto.core.agility.AlgorithmCatalog] for this content encryption algorithm. */
+    val descriptor: com.sphereon.crypto.core.agility.AlgorithmDescriptor?
+        get() = com.sphereon.crypto.core.agility.AlgorithmCatalog.forContentEncryptionAlgorithm(this)
 
     companion object {
         @JsStatic

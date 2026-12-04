@@ -7,9 +7,13 @@
 
 package com.sphereon.crypto.jose.jws.command
 
+import com.sphereon.core.api.Encoding
+import com.sphereon.core.api.decodeFrom
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.KeyType
+import com.sphereon.crypto.pqc.PureKotlinMlDsa
+import com.sphereon.crypto.pqc.PureKotlinSlhDsa
 import com.sphereon.crypto.core.generic.Curve
 import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
@@ -40,6 +44,7 @@ fun KeyInfoType<*>.hasResolvedPublicJwkVerificationMaterial(): Boolean {
         JwaKeyType.OKP -> key.x != null
         JwaKeyType.EC -> key.x != null && key.y != null
         JwaKeyType.RSA -> key.n != null && key.e != null
+        JwaKeyType.AKP -> key.pub != null && key.alg != null
         else -> false
     }
 }
@@ -138,6 +143,21 @@ private suspend fun verifyResolvedJwkSignatureMathematically(
                 key.toRsaPkcs1PublicKey(provider = cryptoProvider, digest = digest)
                     .signatureVerifier()
                     .tryVerifySignature(input, signature)
+            }
+        }
+
+        key.kty == JwaKeyType.AKP && key.pub != null -> {
+            val algorithm =
+                effectiveKeyInfo.signatureAlgorithm
+                    ?: key.getSignatureAlgorithm()
+                    ?: throw IllegalArgumentException("AKP verification key is missing a supported signature algorithm")
+            val pubBytes = key.pub!!.decodeFrom(Encoding.BASE64URL)
+            when {
+                PureKotlinMlDsa.paramsOrNull(algorithm) != null ->
+                    PureKotlinMlDsa.verify(algorithm, pubBytes, input, signature)
+                PureKotlinSlhDsa.paramsOrNull(algorithm) != null ->
+                    PureKotlinSlhDsa.verify(algorithm, pubBytes, input, signature)
+                else -> throw IllegalArgumentException("Unsupported AKP verification algorithm: $algorithm")
             }
         }
 

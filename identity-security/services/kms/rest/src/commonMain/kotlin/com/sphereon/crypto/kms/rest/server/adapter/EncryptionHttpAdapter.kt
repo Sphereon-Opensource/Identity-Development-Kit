@@ -16,6 +16,11 @@ import com.sphereon.core.api.http.describe.MediaType
 import com.sphereon.core.api.http.describe.httpRoutes
 import com.sphereon.core.api.http.response.errorResponse
 import com.sphereon.core.api.http.response.jsonResponse
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyCommand
+import com.sphereon.crypto.core.kms.command.HpkeOpenCommand
+import com.sphereon.crypto.core.kms.command.HpkeSealCommand
+import com.sphereon.crypto.core.kms.command.KemDecapsulateCommand
+import com.sphereon.crypto.core.kms.command.KemEncapsulateCommand
 import com.sphereon.crypto.kms.rest.api.generated.models.DecryptRequest
 import com.sphereon.crypto.kms.rest.api.generated.models.EncryptRequest
 import com.sphereon.crypto.kms.rest.api.generated.models.KeyAgreementRequest
@@ -86,6 +91,41 @@ class EncryptionHttpAdapter(
                 produces(MediaType.ApplicationJson)
                 handle { req -> handleKeyAgreement(req) }
             }
+            post("/kem/generate") {
+                operationId("generateKemKey")
+                handlerCommandId(GenerateKemKeyCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleGenerateKemKey(req) }
+            }
+            post("/kem/encapsulate") {
+                operationId("kemEncapsulate")
+                handlerCommandId(KemEncapsulateCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleKemEncapsulate(req) }
+            }
+            post("/kem/decapsulate") {
+                operationId("kemDecapsulate")
+                handlerCommandId(KemDecapsulateCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleKemDecapsulate(req) }
+            }
+            post("/hpke/seal") {
+                operationId("hpkeSeal")
+                handlerCommandId(HpkeSealCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleHpkeSeal(req) }
+            }
+            post("/hpke/open") {
+                operationId("hpkeOpen")
+                handlerCommandId(HpkeOpenCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleHpkeOpen(req) }
+            }
         }
 
     @ContributesTo(SessionScope::class)
@@ -110,11 +150,30 @@ class EncryptionHttpAdapter(
     private suspend fun handleKeyAgreement(request: GenericHttpRequest): GenericHttpResponse =
         handleBody<KeyAgreementRequest, com.sphereon.crypto.kms.rest.api.generated.models.KeyAgreementResponse>(request) { encryptionService.performKeyAgreement(it) }
 
+    private suspend fun handleGenerateKemKey(request: GenericHttpRequest): GenericHttpResponse =
+        handleBody<GenerateKemKeyRestRequest, GenerateKemKeyRestResponse>(request, statusCode = 201) { encryptionService.generateKemKey(it) }
+
+    private suspend fun handleKemEncapsulate(request: GenericHttpRequest): GenericHttpResponse =
+        handleBody<KemEncapsulateRestRequest, KemEncapsulateRestResponse>(request) { encryptionService.kemEncapsulate(it) }
+
+    private suspend fun handleKemDecapsulate(request: GenericHttpRequest): GenericHttpResponse =
+        handleBody<KemDecapsulateRestRequest, KemDecapsulateRestResponse>(request) { encryptionService.kemDecapsulate(it) }
+
+    private suspend fun handleHpkeSeal(request: GenericHttpRequest): GenericHttpResponse =
+        handleBody<HpkeSealRestRequest, HpkeSealRestResponse>(request) { encryptionService.hpkeSeal(it) }
+
+    private suspend fun handleHpkeOpen(request: GenericHttpRequest): GenericHttpResponse =
+        handleBody<HpkeOpenRestRequest, HpkeOpenRestResponse>(request) { encryptionService.hpkeOpen(it) }
+
     private suspend inline fun <reified T, reified O> handleBody(
         request: GenericHttpRequest,
+        statusCode: Int = 200,
         crossinline handler: suspend (T) -> O,
     ): GenericHttpResponse {
         val body = request.body ?: return errorResponse(400, "Missing request body")
+        if (body.length > 1_048_576) {
+            return errorResponse(413, "Request body exceeds maximum allowed size of 1048576 bytes")
+        }
         val input =
             try {
                 json.decodeFromString<T>(body)
@@ -122,7 +181,9 @@ class EncryptionHttpAdapter(
                 return errorResponse(400, "Invalid request body: ${expected.message}")
             }
         return try {
-            jsonResponse(200, json.encodeToString(handler(input)))
+            jsonResponse(statusCode, json.encodeToString(handler(input)))
+        } catch (expected: KmsRestErrorException) {
+            errorResponse(expected.statusCode, expected.message)
         } catch (expected: Exception) {
             errorResponse(expected)
         }

@@ -50,6 +50,8 @@ tags:
     description: Manage service and party assignments for KMS key aliases.
   - name: Rotations
     description: Preview, run, schedule, and inspect KMS key rotations.
+  - name: Inventory
+    description: Inspect per-tenant cryptographic keys and certificates with policy status and quantum-readiness verdicts.
 security:
   - bearer: [ ]
 paths:
@@ -627,6 +629,125 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /encryption/kem/generate:
+    post:
+      tags: [ Encryption ]
+      summary: Generate a post-quantum or PQ/T hybrid KEM key pair
+      description: >
+        Generates a FIPS 203 ML-KEM (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`) or
+        PQ/T hybrid KEM (`MLKEM768-P256`, `MLKEM1024-P384`, `MLKEM768-X25519`) key pair
+        subject to the tenant's cryptographic algorithm policy.
+      operationId: generateKemKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateKemKeyRequest'
+      responses:
+        '201':
+          description: KEM key generated successfully.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateKemKeyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /encryption/kem/encapsulate:
+    post:
+      tags: [ Encryption ]
+      summary: Encapsulate a shared secret using a KEM public key
+      operationId: kemEncapsulate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KemEncapsulateRequest'
+      responses:
+        '200':
+          description: Encapsulated ciphertext and derived 32-byte shared secret.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KemEncapsulateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /encryption/kem/decapsulate:
+    post:
+      tags: [ Encryption ]
+      summary: Decapsulate a shared secret using a managed KEM private key
+      operationId: kemDecapsulate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KemDecapsulateRequest'
+      responses:
+        '200':
+          description: Decapsulated 32-byte shared secret.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KemDecapsulateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /encryption/hpke/seal:
+    post:
+      tags: [ Encryption ]
+      summary: Single-shot RFC 9180 HPKE Base-mode encryption (PQ, hybrid, or classical DHKEM)
+      operationId: hpkeSeal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HpkeSealRequest'
+      responses:
+        '200':
+          description: Encapsulated key and AEAD ciphertext.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HpkeSealResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /encryption/hpke/open:
+    post:
+      tags: [ Encryption ]
+      summary: Single-shot RFC 9180 HPKE Base-mode decryption using a managed recipient key
+      operationId: hpkeOpen
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HpkeOpenRequest'
+      responses:
+        '200':
+          description: Decrypted plaintext.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HpkeOpenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /certificates/csr:
     post:
       tags: [ Certificates ]
@@ -1173,6 +1294,86 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /signatures/composite/generate:
+    post:
+      tags: [ Signatures ]
+      summary: Generate a KMS-managed PQ/Traditional composite signature key pair
+      description: >
+        Generates a `draft-ietf-jose-pq-composite-sigs-07` key pair (`ML-DSA-44-ES256`,
+        `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, or `ML-DSA-44-Ed25519`),
+        persists the private key inside the selected KMS provider, and returns only the
+        managed key reference (`alias`, `kid`, `providerId`) and public key bytes.
+      operationId: generateCompositeKeyPair
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompositeGenerateKeyPairRequest'
+      responses:
+        '201':
+          description: Managed composite key pair generated successfully (private key is never returned).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompositeGenerateKeyPairResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden by authorization or tenant cryptographic algorithm policy.
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /signatures/composite/sign:
+    post:
+      tags: [ Signatures ]
+      summary: Create a PQ/Traditional composite signature using a managed KMS key
+      operationId: createCompositeSignature
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompositeSignRequest'
+      responses:
+        '201':
+          description: Composite signature created successfully.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompositeSignResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden by authorization or tenant cryptographic algorithm policy.
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /signatures/composite/verify:
+    post:
+      tags: [ Signatures ]
+      summary: Verify a PQ/Traditional composite signature
+      operationId: verifyCompositeSignature
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompositeVerifyRequest'
+      responses:
+        '200':
+          description: Composite signature verification result (true only if both ML-DSA and classical components verify).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompositeVerifyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden by authorization or tenant cryptographic verification policy.
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /resolvers:
     get:
       tags: [ Resolvers ]
@@ -1611,6 +1812,52 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /inventory:
+    get:
+      tags: [ Inventory ]
+      summary: List tenant cryptographic inventory
+      description: >
+        Lists every key reference and every certificate (issued, registered, and trusted)
+        for the calling tenant, enriched with algorithm metadata, parameter set, provider,
+        purpose, effective algorithm policy status, and a versioned quantum-readiness verdict.
+      operationId: getCryptoInventory
+      parameters:
+        - name: providerId
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Optional provider ID filter.
+        - name: assetKind
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/CryptoInventoryAssetKind'
+          description: Optional asset kind filter.
+        - name: quantumReadiness
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/QuantumReadinessVerdict'
+          description: Optional quantum-readiness verdict filter.
+        - name: policyStatus
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/AlgorithmPolicyStatus'
+          description: Optional policy status filter.
+      responses:
+        '200':
+          description: Tenant cryptographic inventory report.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CryptoInventoryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -4115,3 +4362,47 @@ components:
       $ref: './kms-components.yml#/components/schemas/KeyResolver'
     IdentifierMethod:
       $ref: './kms-components.yml#/components/schemas/IdentifierMethod'
+    CryptoInventoryAssetKind:
+      $ref: './kms-components.yml#/components/schemas/CryptoInventoryAssetKind'
+    QuantumReadinessVerdict:
+      $ref: './kms-components.yml#/components/schemas/QuantumReadinessVerdict'
+    AlgorithmPolicyStatus:
+      $ref: './kms-components.yml#/components/schemas/AlgorithmPolicyStatus'
+    CryptoInventoryItem:
+      $ref: './kms-components.yml#/components/schemas/CryptoInventoryItem'
+    CryptoInventorySummary:
+      $ref: './kms-components.yml#/components/schemas/CryptoInventorySummary'
+    CryptoInventoryResponse:
+      $ref: './kms-components.yml#/components/schemas/CryptoInventoryResponse'
+    GenerateKemKeyRequest:
+      $ref: './kms-components.yml#/components/schemas/GenerateKemKeyRequest'
+    GenerateKemKeyResponse:
+      $ref: './kms-components.yml#/components/schemas/GenerateKemKeyResponse'
+    KemEncapsulateRequest:
+      $ref: './kms-components.yml#/components/schemas/KemEncapsulateRequest'
+    KemEncapsulateResponse:
+      $ref: './kms-components.yml#/components/schemas/KemEncapsulateResponse'
+    KemDecapsulateRequest:
+      $ref: './kms-components.yml#/components/schemas/KemDecapsulateRequest'
+    KemDecapsulateResponse:
+      $ref: './kms-components.yml#/components/schemas/KemDecapsulateResponse'
+    HpkeSealRequest:
+      $ref: './kms-components.yml#/components/schemas/HpkeSealRequest'
+    HpkeSealResponse:
+      $ref: './kms-components.yml#/components/schemas/HpkeSealResponse'
+    HpkeOpenRequest:
+      $ref: './kms-components.yml#/components/schemas/HpkeOpenRequest'
+    HpkeOpenResponse:
+      $ref: './kms-components.yml#/components/schemas/HpkeOpenResponse'
+    CompositeGenerateKeyPairRequest:
+      $ref: './kms-components.yml#/components/schemas/CompositeGenerateKeyPairRequest'
+    CompositeGenerateKeyPairResponse:
+      $ref: './kms-components.yml#/components/schemas/CompositeGenerateKeyPairResponse'
+    CompositeSignRequest:
+      $ref: './kms-components.yml#/components/schemas/CompositeSignRequest'
+    CompositeSignResponse:
+      $ref: './kms-components.yml#/components/schemas/CompositeSignResponse'
+    CompositeVerifyRequest:
+      $ref: './kms-components.yml#/components/schemas/CompositeVerifyRequest'
+    CompositeVerifyResponse:
+      $ref: './kms-components.yml#/components/schemas/CompositeVerifyResponse'

@@ -194,9 +194,6 @@ dependencyResolutionManagement {
         create("libs") {
             from(files(idkRoot.resolve("gradle/libs.versions.toml")))
         }
-        create("awssdk") {
-            from("aws.sdk.kotlin:version-catalog:1.6.107" as String)
-        }
     }
 }
 

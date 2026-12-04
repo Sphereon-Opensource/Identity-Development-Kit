@@ -19,6 +19,8 @@ package com.sphereon.crypto.core.kms
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.KeyInfoType
+import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.generic.ManagedKeyPair
 
 /**
  * Service interface for cryptographic encryption operations.
@@ -158,6 +160,64 @@ interface EncryptionService {
         algorithm: KeyAgreementAlgorithm,
         keyDataLen: Int? = null,
     ): ByteArray
+
+    // ========================================================================
+    // Post-Quantum Key Encapsulation Mechanism (KEM) Operations (FIPS 203)
+    // ========================================================================
+
+    /**
+     * Generates a KEM key pair (e.g. ML-KEM-512/768/1024).
+     * Providers that do not support KEM operations report capability absent and throw
+     * [UnsupportedOperationException].
+     */
+    suspend fun generateKemKey(
+        algorithm: KemAlgorithm,
+        alias: String? = null,
+        keyVisibility: KeyVisibility = KeyVisibility.PUBLIC,
+    ): ManagedKeyPair =
+        throw UnsupportedOperationException("KEM key generation ($algorithm) is not supported by this provider")
+
+    /**
+     * Encapsulates a fresh 32-byte shared secret to a recipient KEM public key.
+     */
+    suspend fun encapsulate(
+        publicKeyInfo: KeyInfoType<*>,
+        algorithm: KemAlgorithm,
+    ): KemEncapsulationResult =
+        throw UnsupportedOperationException("KEM encapsulation ($algorithm) is not supported by this provider")
+
+    /**
+     * Decapsulates a KEM ciphertext using the recipient's private key to recover the 32-byte shared secret.
+     */
+    suspend fun decapsulate(
+        privateKeyInfo: KeyInfoType<*>,
+        ciphertext: ByteArray,
+        algorithm: KemAlgorithm,
+    ): ByteArray =
+        throw UnsupportedOperationException("KEM decapsulation ($algorithm) is not supported by this provider")
+}
+
+/**
+ * Output of a KEM encapsulation operation (FIPS 203 ML-KEM).
+ *
+ * [sharedSecret] is redacted in [toString] so secret bytes never leak into logs.
+ */
+@JsExportCompat
+data class KemEncapsulationResult(
+    val ciphertext: ByteArray,
+    val sharedSecret: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other == null || this::class != other::class) return false
+        other as KemEncapsulationResult
+        return ciphertext.contentEquals(other.ciphertext) && sharedSecret.contentEquals(other.sharedSecret)
+    }
+
+    override fun hashCode(): Int = 31 * ciphertext.contentHashCode() + sharedSecret.contentHashCode()
+
+    override fun toString(): String =
+        "KemEncapsulationResult(ciphertextBytes=${ciphertext.size}, sharedSecret=[REDACTED, ${sharedSecret.size} bytes])"
 }
 
 /**

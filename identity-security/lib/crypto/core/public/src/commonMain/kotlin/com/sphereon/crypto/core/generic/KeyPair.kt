@@ -63,6 +63,7 @@ ManagedKeyPair
         val cose: CoseKeyPair,
         val jose: JoseKeyPair,
         val privateKey: PlatformKey? = null,
+        val signatureAlgorithm: SignatureAlgorithm? = null,
     ) {
         fun cborToManagedKeyInfo(visibility: KeyVisibility = KeyVisibility.PUBLIC) = toManagedKeyInfo<CoseKeyType>(visibility, KeyEncoding.COSE)
 
@@ -96,7 +97,7 @@ ManagedKeyPair
                     keyType = key.getKeyType(),
                     x5c = key.getX509CertificateChain(),
                     kid = kid ?: key.getKeyId(false),
-                    signatureAlgorithm = key.getSignatureAlgorithm(),
+                    signatureAlgorithm = signatureAlgorithm ?: key.getSignatureAlgorithm(),
                 )
             return ManagedKeyInfo(
                 providerId = providerId,

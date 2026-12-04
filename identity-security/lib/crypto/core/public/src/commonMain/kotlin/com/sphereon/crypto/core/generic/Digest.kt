@@ -169,6 +169,10 @@ enum class DigestAlg(
     SHA3_512("SHA3-512", "SHA3-512", "2.16.840.1.101.3.4.2.10", "http://www.w3.org/2007/05/xmldsig-more#sha3-512", "S3-512", null, 64),
     ;
 
+    /** Descriptor in [com.sphereon.crypto.core.agility.AlgorithmCatalog], or null for [NONE]. */
+    val descriptor: com.sphereon.crypto.core.agility.AlgorithmDescriptor?
+        get() = com.sphereon.crypto.core.agility.AlgorithmCatalog.forDigestAlgorithm(this)
+
     /**
      * Converts the current DigestAlg instance to its corresponding CryptographyAlgorithmId.
      *

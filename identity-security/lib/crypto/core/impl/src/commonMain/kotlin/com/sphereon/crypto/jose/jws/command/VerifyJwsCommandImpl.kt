@@ -28,6 +28,10 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.core.api.session.commandStage
 import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.agility.AlgorithmPolicyEvaluationRequest
+import com.sphereon.crypto.core.agility.AlgorithmPolicyService
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.PermissiveAlgorithmPolicyService
 import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyInfoType
@@ -77,6 +81,7 @@ class VerifyJwsCommandImpl(
     execution: SessionExecution,
     private val identifierService: IdentifierService,
     private val signatureService: Lazy<SignatureService>,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : TypedServiceCommandAdapter<VerifyJwsArgs, JwsValidationResult, IdkError>(
         commandId = VerifyJwsCommand.COMMAND_ID,
         execution = execution,
@@ -85,7 +90,13 @@ class VerifyJwsCommandImpl(
     ),
     VerifyJwsCommand {
     constructor(execution: SessionExecution, identifierService: IdentifierService, signatureService: SignatureService) :
-        this(execution, identifierService, lazyOf(signatureService))
+        this(execution, identifierService, lazyOf(signatureService), PermissiveAlgorithmPolicyService())
+
+    constructor(
+        execution: SessionExecution,
+        identifierService: IdentifierService,
+        signatureService: Lazy<SignatureService>,
+    ) : this(execution, identifierService, signatureService, PermissiveAlgorithmPolicyService())
 
     override val commandId: String get() = VerifyJwsCommand.COMMAND_ID
 
@@ -138,6 +149,22 @@ class VerifyJwsCommandImpl(
                     // No crypto attempt — pre-crypto rejection counts as trust-not-established.
                     anyResolutionFailed = true
                     continue
+                }
+
+                // Enforce tenant verification accept policy before verifying the signature.
+                if (!algValue.isNullOrBlank()) {
+                    val verifyPolicyCheck =
+                        algorithmPolicyService.enforce(
+                            AlgorithmPolicyEvaluationRequest(
+                                tenantId = execution.sessionContext.context.tenant.tenantId,
+                                purpose = AlgorithmPurposes.VERIFY,
+                                algorithmId = algValue,
+                                operation = VerifyJwsCommand.COMMAND_ID,
+                            ),
+                        )
+                    if (verifyPolicyCheck.isErr) {
+                        return IdkResult.err(verifyPolicyCheck.error)
+                    }
                 }
 
                 // Branch: when the caller pinned a trusted JWKS, signature verification MUST use
@@ -587,8 +614,8 @@ class VerifyJwsCommandImpl(
     }
 
     private companion object {
-        /** JWK members that carry private or symmetric key material (RFC 7517, RFC 7518 section 6). */
-        val PRIVATE_JWK_MEMBERS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "k")
+        /** JWK members that carry private or symmetric key material (RFC 7517, RFC 7518 section 6, RFC 9964 AKP). */
+        val PRIVATE_JWK_MEMBERS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv")
     }
 }
 

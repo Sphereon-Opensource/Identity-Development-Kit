@@ -61,6 +61,10 @@ enum class KeyWrapAlgorithm(
 
     override fun toString() = identifier
 
+    /** Descriptor in [com.sphereon.crypto.core.agility.AlgorithmCatalog] for this key wrap algorithm. */
+    val descriptor: com.sphereon.crypto.core.agility.AlgorithmDescriptor?
+        get() = com.sphereon.crypto.core.agility.AlgorithmCatalog.forKeyWrapAlgorithm(this)
+
     companion object {
         /**
          * Find a KeyWrapAlgorithm by its RFC 7518 identifier.

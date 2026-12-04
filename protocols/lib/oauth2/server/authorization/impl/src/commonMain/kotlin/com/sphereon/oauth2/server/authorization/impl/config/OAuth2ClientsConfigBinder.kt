@@ -606,6 +606,27 @@ class OAuth2ClientsConfigBinder(
                 )
             }
 
+            JwaKeyType.AKP -> {
+                val resolvedAlg =
+                    alg
+                        ?: throw IllegalArgumentException(
+                            "Missing required property '$keyPath.alg' for AKP JWK",
+                        )
+                val pub =
+                    readString(properties, "pub")
+                        ?: throw IllegalArgumentException(
+                            "Missing required property '$keyPath.pub' for AKP JWK",
+                        )
+                Jwk(
+                    kty = JwaKeyType.AKP,
+                    alg = resolvedAlg,
+                    use = use,
+                    kid = kid,
+                    key_ops = keyOps,
+                    pub = pub,
+                )
+            }
+
             JwaKeyType.oct -> {
                 throw IllegalArgumentException(
                     "Symmetric JWK (kty=oct) is not supported in inline client JWKS for '$keyPath'",

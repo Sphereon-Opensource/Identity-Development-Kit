@@ -45,6 +45,7 @@ fun KeyInfoType<*>.keyCompatibilityFailure(
             CryptoAlg.ECDSA -> KeyTypeMapping.EC
             CryptoAlg.ED25519, CryptoAlg.ED448 -> KeyTypeMapping.OKP
             CryptoAlg.HMAC -> KeyTypeMapping.Symmetric
+            CryptoAlg.ML_DSA, CryptoAlg.SLH_DSA -> KeyTypeMapping.AKP
             else -> null
         }
     if (resolvedKey == null) {
@@ -74,6 +75,9 @@ fun KeyInfoType<*>.keyCompatibilityFailure(
             val jwkUse = resolvedKey.use
             val jwkKeyOperations = resolvedKey.key_ops
             val jwkCurve = resolvedKey.crv
+            if (actualKeyType == KeyTypeMapping.AKP && jwkAlgorithm == null && requestedAlgorithm.jose != null) {
+                return "AKP JWK requires explicit 'alg' parameter matching '${requestedAlgorithm.jose}'"
+            }
             if (jwkAlgorithm != null) {
                 val declaredAlgorithm = SignatureAlgorithm.tryFromJoseForKey(jwkAlgorithm, this).getOrNull()
                     ?: return "JWK alg '$jwkAlgorithm' is not a supported signing algorithm"

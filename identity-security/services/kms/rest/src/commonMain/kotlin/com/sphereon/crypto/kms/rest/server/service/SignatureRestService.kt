@@ -18,6 +18,12 @@
 package com.sphereon.crypto.kms.rest.server.service
 
 import com.sphereon.crypto.core.KeyInfoType
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeGenerateKeyPairRestRequest
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeGenerateKeyPairRestResponse
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeSignRestRequest
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeSignRestResponse
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeVerifyRestRequest
+import com.sphereon.crypto.kms.rest.server.adapter.CompositeVerifyRestResponse
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -34,4 +40,10 @@ interface SignatureRestService {
         input: ByteArray,
         signature: ByteArray,
     ): Boolean
+
+    suspend fun generateCompositeKeyPair(request: CompositeGenerateKeyPairRestRequest): CompositeGenerateKeyPairRestResponse
+
+    suspend fun createCompositeSignature(request: CompositeSignRestRequest): CompositeSignRestResponse
+
+    suspend fun verifyCompositeSignature(request: CompositeVerifyRestRequest): CompositeVerifyRestResponse
 }

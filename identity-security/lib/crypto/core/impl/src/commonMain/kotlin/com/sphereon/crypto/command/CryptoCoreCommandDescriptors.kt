@@ -18,16 +18,26 @@ package com.sphereon.crypto.command
 
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
+import com.sphereon.crypto.core.agility.GetCryptoInventoryCommand
+import com.sphereon.crypto.core.agility.GetCryptoInventoryCommandImpl
+import com.sphereon.crypto.core.kms.command.CreateCompositeSignatureCommand
 import com.sphereon.crypto.core.kms.command.CreateKeyCertificateSigningRequestCommand
 import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
+import com.sphereon.crypto.core.kms.command.GenerateCompositeKeyCommand
+import com.sphereon.crypto.core.kms.command.VerifyCompositeSignatureCommand
 import com.sphereon.crypto.core.kms.command.DecryptCommand
 import com.sphereon.crypto.core.kms.command.DeleteKeyCommand
 import com.sphereon.crypto.core.kms.command.EcPointMultiplyCommand
 import com.sphereon.crypto.core.kms.command.EcdhDeriveCommand
 import com.sphereon.crypto.core.kms.command.EncryptCommand
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyCommand
 import com.sphereon.crypto.core.kms.command.GenerateKeyCommand
 import com.sphereon.crypto.core.kms.command.GenerateMacCommand
 import com.sphereon.crypto.core.kms.command.GetKeyCommand
+import com.sphereon.crypto.core.kms.command.HpkeOpenCommand
+import com.sphereon.crypto.core.kms.command.HpkeSealCommand
+import com.sphereon.crypto.core.kms.command.KemDecapsulateCommand
+import com.sphereon.crypto.core.kms.command.KemEncapsulateCommand
 import com.sphereon.crypto.core.kms.command.ListKeysCommand
 import com.sphereon.crypto.core.kms.command.PerformKeyAgreementCommand
 import com.sphereon.crypto.core.kms.command.ResolvePublicKeyCommand
@@ -58,16 +68,24 @@ import com.sphereon.crypto.jose.jws.command.PrepareJwsCommand
 import com.sphereon.crypto.jose.jws.command.PrepareJwsCommandImpl
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommandImpl
+import com.sphereon.crypto.kms.command.CreateCompositeSignatureCommandImpl
 import com.sphereon.crypto.kms.command.CreateKeyCertificateSigningRequestCommandImpl
 import com.sphereon.crypto.kms.command.CreateRawSignatureCommandImpl
+import com.sphereon.crypto.kms.command.GenerateCompositeKeyCommandImpl
+import com.sphereon.crypto.kms.command.VerifyCompositeSignatureCommandImpl
 import com.sphereon.crypto.kms.command.DecryptCommandImpl
 import com.sphereon.crypto.kms.command.DeleteKeyCommandImpl
 import com.sphereon.crypto.kms.command.EcPointMultiplyCommandImpl
 import com.sphereon.crypto.kms.command.EcdhDeriveCommandImpl
 import com.sphereon.crypto.kms.command.EncryptCommandImpl
+import com.sphereon.crypto.kms.command.GenerateKemKeyCommandImpl
 import com.sphereon.crypto.kms.command.GenerateKeyCommandImpl
 import com.sphereon.crypto.kms.command.GenerateMacCommandImpl
 import com.sphereon.crypto.kms.command.GetKeyCommandImpl
+import com.sphereon.crypto.kms.command.HpkeOpenCommandImpl
+import com.sphereon.crypto.kms.command.HpkeSealCommandImpl
+import com.sphereon.crypto.kms.command.KemDecapsulateCommandImpl
+import com.sphereon.crypto.kms.command.KemEncapsulateCommandImpl
 import com.sphereon.crypto.kms.command.ListKeysCommandImpl
 import com.sphereon.crypto.kms.command.PerformKeyAgreementCommandImpl
 import com.sphereon.crypto.kms.command.ResolvePublicKeyCommandImpl
@@ -107,12 +125,28 @@ interface CryptoCoreCommandDescriptors {
     @StringKey(VerifyDigestCommand.COMMAND_ID)
     fun verifyDigest(impl: VerifyDigestCommandImpl): ServiceCommand<*, *, *> = impl
 
+    @Provides @IntoMap
+    @StringKey(GenerateCompositeKeyCommand.COMMAND_ID)
+    fun generateCompositeKey(impl: GenerateCompositeKeyCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(CreateCompositeSignatureCommand.COMMAND_ID)
+    fun createCompositeSignature(impl: CreateCompositeSignatureCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(VerifyCompositeSignatureCommand.COMMAND_ID)
+    fun verifyCompositeSignature(impl: VerifyCompositeSignatureCommandImpl): ServiceCommand<*, *, *> = impl
+
     // Key resolution commands
     @Provides @IntoMap
     @StringKey(ResolvePublicKeyCommand.COMMAND_ID)
     fun resolvePublicKey(impl: ResolvePublicKeyCommandImpl): ServiceCommand<*, *, *> = impl
 
     // Key management commands
+    @Provides @IntoMap
+    @StringKey(GetCryptoInventoryCommand.COMMAND_ID)
+    fun getCryptoInventory(impl: GetCryptoInventoryCommandImpl): ServiceCommand<*, *, *> = impl
+
     @Provides @IntoMap
     @StringKey(GenerateKeyCommand.COMMAND_ID)
     fun generateKey(impl: GenerateKeyCommandImpl): ServiceCommand<*, *, *> = impl
@@ -161,6 +195,27 @@ interface CryptoCoreCommandDescriptors {
     @Provides @IntoMap
     @StringKey(EcPointMultiplyCommand.COMMAND_ID)
     fun ecPointMultiply(impl: EcPointMultiplyCommandImpl): ServiceCommand<*, *, *> = impl
+
+    // KEM and RFC 9180 HPKE Mode Base commands
+    @Provides @IntoMap
+    @StringKey(GenerateKemKeyCommand.COMMAND_ID)
+    fun generateKemKey(impl: GenerateKemKeyCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(KemEncapsulateCommand.COMMAND_ID)
+    fun kemEncapsulate(impl: KemEncapsulateCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(KemDecapsulateCommand.COMMAND_ID)
+    fun kemDecapsulate(impl: KemDecapsulateCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(HpkeSealCommand.COMMAND_ID)
+    fun hpkeSeal(impl: HpkeSealCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides @IntoMap
+    @StringKey(HpkeOpenCommand.COMMAND_ID)
+    fun hpkeOpen(impl: HpkeOpenCommandImpl): ServiceCommand<*, *, *> = impl
 
     // JWE commands
     @Provides @IntoMap

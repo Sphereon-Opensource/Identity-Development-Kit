@@ -41,8 +41,8 @@ kotlin {
                 implementation(sphereonlib.dev.whyoleg.cryptography.provider.optimal)
                 implementation(sphereonlib.org.jetbrains.kotlinx.io.core)
                 implementation(sphereonlib.co.touchlab.kermit)
-                implementation(project.dependencies.platform(awssdk.bom))
-                implementation(awssdk.services.kms)
+                implementation(project.dependencies.platform(sphereonlib.aws.sdk.kotlin.bom))
+                implementation(sphereonlib.aws.sdk.kotlin.kms)
             }
         }
         val commonTest by getting {
@@ -55,6 +55,8 @@ kotlin {
         val jvmMain by getting {
             dependencies {
                 // implementation(sphereonlib.org.slf4j.simple) clashes with Springboot Logback
+                implementation(sphereonlib.org.bouncycastle.bcprov.jdk18on)
+                implementation(sphereonlib.at.asitplus.awesn1.crypto)
             }
         }
         val jvmTest by getting {

@@ -242,6 +242,10 @@ interface IssuedCertificateStore {
 
     suspend fun list(authority: CertificateAuthorityKey): IdkResult<List<IssuedCertificateRecord>, IdkError>
 
+    /** Returns every certificate issued by any CA owned by [tenantId], newest first. */
+    suspend fun listByTenant(tenantId: String): IdkResult<List<IssuedCertificateRecord>, IdkError> =
+        com.sphereon.core.api.Ok(emptyList())
+
     /**
      * Marks a certificate revoked. Fails with NOT_FOUND_ERROR for an unknown serial and with
      * [IssuedCertificateStoreErrorCodes.ALREADY_REVOKED] unless the current revocation is a

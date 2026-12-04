@@ -16,27 +16,25 @@
 
 package com.sphereon.crypto.core.hpke
 
+import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.decodeFrom
-import com.sphereon.core.api.Encoding
-import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.cose.CoseKey
-import com.sphereon.crypto.core.generic.Curve
-import com.sphereon.crypto.core.generic.DigestAlg
-import com.sphereon.crypto.core.generic.computeHmac
 import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwaKeyType
-import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.JwkType
+import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.jose.cborToJwk
-import com.sphereon.crypto.core.kms.EcdhUtils
+import com.sphereon.crypto.core.kms.HpkeAead
+import com.sphereon.crypto.core.kms.HpkeCipherSuite
+import com.sphereon.crypto.core.kms.HpkeKem
+import com.sphereon.crypto.core.kms.HpkeMode
+import com.sphereon.crypto.kms.HpkeModeBase
+import com.sphereon.crypto.pqc.PureKotlinMlKem
 import com.sphereon.di.session.SessionScope
-import dev.whyoleg.cryptography.BinarySize.Companion.bits
-import dev.whyoleg.cryptography.CryptographyProvider
-import dev.whyoleg.cryptography.DelicateCryptographyApi
-import dev.whyoleg.cryptography.algorithms.AES
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -44,20 +42,26 @@ import dev.zacsweers.metro.binding
 import kotlinx.coroutines.CancellationException
 
 /**
- * RFC 9180 Base-mode HPKE implementation for the suite exposed by the crypto-core API.
+ * RFC 9180 & `draft-ietf-hpke-pq-05` Base-mode HPKE implementation exposed by the crypto-core API.
  *
- * Protocols choose the transcript-bound [info] and authenticated [associatedData]; this class
- * knows nothing about mdoc, DeviceResponse, or any other envelope.  Additional suites should
- * be added as separate implementations or explicit suite branches after independent vectors
- * have been verified.
+ * Defaults to [HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM] (ISO/IEC TS 18013-7
+ * Annex C baseline) and supports all 11 KEMs (5 classical DHKEMs, 3 pure ML-KEMs, 3 PQ/T hybrid
+ * KEMs), all 3 HKDFs, and all 3 encryption AEADs (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20Poly1305`)
+ * across every Kotlin Multiplatform target.
  */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<HpkeProvider>())
 class Rfc9180HpkeProvider : HpkeProvider {
-    override fun supports(suite: HpkeSuite, recipientPublicKey: CoseKey): Boolean =
-        suite == HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM &&
-            runCatching { requireP256Public(recipientPublicKey.cborToJwk()) }.isSuccess
+    override fun supports(
+        suite: HpkeSuite,
+        recipientPublicKey: CoseKey,
+    ): Boolean {
+        val cipherSuite = resolveCipherSuiteOrNull(suite) ?: return false
+        return runCatching {
+            extractRecipientPublicBytes(cipherSuite.hpkeKem, recipientPublicKey.cborToJwk())
+        }.isSuccess
+    }
 
     override suspend fun seal(
         plaintext: ByteArray,
@@ -67,19 +71,28 @@ class Rfc9180HpkeProvider : HpkeProvider {
         associatedData: ByteArray,
     ): IdkResult<HpkeCiphertext, IdkError> =
         try {
-            requireSupportedSuite(suite)
-            val recipient = requireP256Public(recipientPublicKey.cborToJwk())
-            val ephemeral = EcdhUtils.generateEphemeralKeyPair(Curve.P_256)
-            val enc = publicPoint(ephemeral.publicKeyJwk)
-            val sharedSecret = EcdhUtils.performKeyAgreement(ephemeral.privateKeyDer, recipient, Curve.P_256)
-            val keySchedule = setupBaseMode(
-                sharedSecret = sharedSecret,
-                enc = enc,
-                recipientPublicPoint = publicPoint(recipient),
-                info = info,
-            )
-            val cipherText = aesGcm(keySchedule.key, keySchedule.nonce, plaintext, associatedData, encrypt = true)
-            Ok(HpkeCiphertext(enc = enc, cipherText = cipherText))
+            val cipherSuite = requireSupportedCipherSuite(suite)
+            val kem = cipherSuite.hpkeKem
+            val publicKeyBytes = extractRecipientPublicBytes(kem, recipientPublicKey.cborToJwk())
+            val sealed =
+                if (kem.isDhKem) {
+                    HpkeModeBase.sealDhKem(
+                        suite = cipherSuite,
+                        recipientPublicKeyBytes = publicKeyBytes,
+                        info = info,
+                        aad = associatedData,
+                        plaintext = plaintext,
+                    )
+                } else {
+                    val kemAlg = requireNotNull(kem.kemAlgorithm)
+                    val encap = PureKotlinMlKem.encapsulateHybridOrPure(kemAlg, publicKeyBytes)
+                    val ctx = HpkeModeBase.createSenderContext(cipherSuite, HpkeMode.BASE, encap.sharedSecret, info)
+                    com.sphereon.crypto.core.kms.HpkeSealResult(
+                        encapsulatedKey = encap.ciphertext,
+                        ciphertext = ctx.seal(associatedData, plaintext),
+                    )
+                }
+            Ok(HpkeCiphertext(enc = sealed.encapsulatedKey, cipherText = sealed.ciphertext))
         } catch (e: IllegalArgumentException) {
             Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "HPKE seal failed: ${e.message}", throwable = e))
         } catch (e: CancellationException) {
@@ -97,24 +110,28 @@ class Rfc9180HpkeProvider : HpkeProvider {
         recipientPublicKey: CoseKey?,
     ): IdkResult<ByteArray, IdkError> =
         try {
-            requireSupportedSuite(suite)
-            val recipient = requireP256Private(recipientPrivateKey.cborToJwk())
-            val configuredRecipient = recipientPublicKey?.let { requireP256Public(it.cborToJwk()) }
-            val recipientPoint = publicPoint(configuredRecipient ?: recipient)
-            if (configuredRecipient != null) {
-                require(publicPoint(recipient).contentEquals(recipientPoint)) {
-                    "HPKE private key does not match the requested recipient public key"
+            val cipherSuite = requireSupportedCipherSuite(suite)
+            val kem = cipherSuite.hpkeKem
+            val privateJwk = recipientPrivateKey.cborToJwk()
+            val configuredPublicBytes = recipientPublicKey?.let { extractRecipientPublicBytes(kem, it.cborToJwk()) }
+            val privateKeyBytes = extractRecipientPrivateBytes(kem, privateJwk, configuredPublicBytes)
+            val plaintext =
+                if (kem.isDhKem) {
+                    HpkeModeBase.openDhKem(
+                        suite = cipherSuite,
+                        recipientPrivateKeyBytes = privateKeyBytes,
+                        encapsulatedKey = ciphertext.enc,
+                        info = info,
+                        aad = associatedData,
+                        ciphertext = ciphertext.cipherText,
+                    )
+                } else {
+                    val kemAlg = requireNotNull(kem.kemAlgorithm)
+                    val sharedSecret = PureKotlinMlKem.decapsulateHybridOrPure(kemAlg, privateKeyBytes, ciphertext.enc)
+                    val ctx = HpkeModeBase.createRecipientContext(cipherSuite, HpkeMode.BASE, sharedSecret, info)
+                    ctx.open(associatedData, ciphertext.cipherText)
                 }
-            }
-            val ephemeral = publicJwkFromPoint(ciphertext.enc)
-            val sharedSecret = EcdhUtils.performKeyAgreementForDecryption(recipient, ephemeral, Curve.P_256)
-            val keySchedule = setupBaseMode(
-                sharedSecret = sharedSecret,
-                enc = ciphertext.enc,
-                recipientPublicPoint = recipientPoint,
-                info = info,
-            )
-            Ok(aesGcm(keySchedule.key, keySchedule.nonce, ciphertext.cipherText, associatedData, encrypt = false))
+            Ok(plaintext)
         } catch (e: IllegalArgumentException) {
             Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "HPKE open failed: ${e.message}", throwable = e))
         } catch (e: CancellationException) {
@@ -123,141 +140,137 @@ class Rfc9180HpkeProvider : HpkeProvider {
             Err(IdkError.UNKNOWN_ERROR(message = "HPKE open failed: ${e.message}", exception = e))
         }
 
-    private fun requireSupportedSuite(suite: HpkeSuite) {
-        require(suite == HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM) {
-            "Unsupported HPKE suite kem=${suite.kemId}, kdf=${suite.kdfId}, aead=${suite.aeadId}"
+    private fun resolveCipherSuiteOrNull(suite: HpkeSuite): HpkeCipherSuite? {
+        val cipherSuite = suite.toHpkeCipherSuiteOrNull() ?: return null
+        if (cipherSuite.aead == HpkeAead.EXPORT_ONLY) return null
+        return cipherSuite
+    }
+
+    private fun requireSupportedCipherSuite(suite: HpkeSuite): HpkeCipherSuite =
+        resolveCipherSuiteOrNull(suite)
+            ?: throw IllegalArgumentException(
+                "Unsupported HPKE suite kem=${suite.kemId}, kdf=${suite.kdfId}, aead=${suite.aeadId}",
+            )
+
+    private fun extractRecipientPublicBytes(
+        kem: HpkeKem,
+        key: JwkType,
+    ): ByteArray {
+        require(key.use != JwkUse.sig.value) {
+            "HPKE ${kem.identifier} refuses signing-only key (use=sig)"
+        }
+        return when (kem) {
+            HpkeKem.DHKEM_P256_HKDF_SHA256 -> extractEcUncompressedPoint(key, JwaCurve.P_256, 32)
+            HpkeKem.DHKEM_P384_HKDF_SHA384 -> extractEcUncompressedPoint(key, JwaCurve.P_384, 48)
+            HpkeKem.DHKEM_P521_HKDF_SHA512 -> extractEcUncompressedPoint(key, JwaCurve.P_521, 66)
+            HpkeKem.DHKEM_X25519_HKDF_SHA256 -> extractOkpPublic(key, JwaCurve.X25519, 32)
+            HpkeKem.DHKEM_X448_HKDF_SHA512 -> extractOkpPublic(key, JwaCurve.X448, 56)
+            else -> {
+                require(key.kty == JwaKeyType.AKP) {
+                    "HPKE ${kem.identifier} requires an AKP key, got ${key.kty}"
+                }
+                val pub =
+                    key.pub?.decodeFrom(Encoding.BASE64URL)
+                        ?: throw IllegalArgumentException("HPKE ${kem.identifier} key is missing 'pub'")
+                require(pub.size == kem.nPk) {
+                    "HPKE ${kem.identifier} public key must be ${kem.nPk} bytes, got ${pub.size}"
+                }
+                pub
+            }
         }
     }
 
-    private fun requireP256Public(key: com.sphereon.crypto.core.jose.JwkType): Jwk {
+    private fun extractRecipientPrivateBytes(
+        kem: HpkeKem,
+        key: JwkType,
+        expectedPublicBytes: ByteArray?,
+    ): ByteArray {
+        require(key.use != JwkUse.sig.value) {
+            "HPKE ${kem.identifier} refuses signing-only key (use=sig)"
+        }
+        return when (kem) {
+            HpkeKem.DHKEM_P256_HKDF_SHA256 -> extractEcPrivateScalar(key, JwaCurve.P_256, 32, expectedPublicBytes)
+            HpkeKem.DHKEM_P384_HKDF_SHA384 -> extractEcPrivateScalar(key, JwaCurve.P_384, 48, expectedPublicBytes)
+            HpkeKem.DHKEM_P521_HKDF_SHA512 -> extractEcPrivateScalar(key, JwaCurve.P_521, 66, expectedPublicBytes)
+            HpkeKem.DHKEM_X25519_HKDF_SHA256 -> extractOkpPrivate(key, JwaCurve.X25519, 32, expectedPublicBytes)
+            HpkeKem.DHKEM_X448_HKDF_SHA512 -> extractOkpPrivate(key, JwaCurve.X448, 56, expectedPublicBytes)
+            else -> {
+                require(key.kty == JwaKeyType.AKP) {
+                    "HPKE ${kem.identifier} open requires an AKP key, got ${key.kty}"
+                }
+                val priv =
+                    key.priv?.decodeFrom(Encoding.BASE64URL)
+                        ?: throw IllegalArgumentException("HPKE ${kem.identifier} open requires 'priv'")
+                val kemAlg = requireNotNull(kem.kemAlgorithm)
+                val (derivedPub, canonicalPriv) = PureKotlinMlKem.normalizeHybridOrPureImportedPrivateKey(kemAlg, priv)
+                if (expectedPublicBytes != null) {
+                    require(derivedPub.contentEquals(expectedPublicBytes)) {
+                        "HPKE private key does not match the requested recipient public key"
+                    }
+                }
+                canonicalPriv
+            }
+        }
+    }
+
+    private fun extractEcUncompressedPoint(
+        key: JwkType,
+        expectedCurve: JwaCurve,
+        coordSize: Int,
+    ): ByteArray {
         require(key.kty == JwaKeyType.EC) { "HPKE key must be an EC key" }
-        require(key.crv == JwaCurve.P_256) { "HPKE key must use P-256" }
-        publicPoint(key)
-        return Jwk.from(key)
-    }
-
-    private fun requireP256Private(key: com.sphereon.crypto.core.jose.JwkType): Jwk {
-        val privateKey = requireP256Public(key)
-        require(!privateKey.d.isNullOrBlank()) { "HPKE open requires a P-256 private key" }
-        return privateKey
-    }
-
-    private fun publicJwkFromPoint(encoded: ByteArray): Jwk {
-        require(encoded.size == P256_ENCODED_POINT_SIZE && encoded[0] == 0x04.toByte()) {
-            "HPKE enc must be an uncompressed P-256 point"
-        }
-        return Jwk.Builder()
-            .withKty(JwaKeyType.EC)
-            .withCrv(JwaCurve.P_256)
-            .withX(encoded.copyOfRange(1, 33).encodeToBase64Url())
-            .withY(encoded.copyOfRange(33, 65).encodeToBase64Url())
-            .build()
-    }
-
-    private fun publicPoint(key: com.sphereon.crypto.core.jose.JwkType): ByteArray {
-        require(key.kty == JwaKeyType.EC && key.crv == JwaCurve.P_256) { "HPKE requires a P-256 EC key" }
-        val x = key.x?.decodeFrom(Encoding.BASE64URL) ?: error("P-256 key is missing x")
-        val y = key.y?.decodeFrom(Encoding.BASE64URL) ?: error("P-256 key is missing y")
-        require(x.size == P256_COORDINATE_SIZE && y.size == P256_COORDINATE_SIZE) {
-            "P-256 coordinates must be exactly 32 bytes"
+        require(key.crv == expectedCurve) { "HPKE key must use ${expectedCurve.value}" }
+        val x = key.x?.decodeFrom(Encoding.BASE64URL) ?: throw IllegalArgumentException("${expectedCurve.value} key is missing x")
+        val y = key.y?.decodeFrom(Encoding.BASE64URL) ?: throw IllegalArgumentException("${expectedCurve.value} key is missing y")
+        require(x.size == coordSize && y.size == coordSize) {
+            "${expectedCurve.value} coordinates must be exactly $coordSize bytes"
         }
         return byteArrayOf(0x04) + x + y
     }
 
-    private suspend fun setupBaseMode(
-        sharedSecret: ByteArray,
-        enc: ByteArray,
-        recipientPublicPoint: ByteArray,
-        info: ByteArray,
-    ): KeySchedule {
-        val kemSuiteId = "KEM".encodeToByteArray() + u16(KEM_P256_HKDF_SHA256)
-        val hpkeSuiteId = "HPKE".encodeToByteArray() +
-            u16(KEM_P256_HKDF_SHA256) + u16(KDF_HKDF_SHA256) + u16(AEAD_AES_128_GCM)
-        val eaePrk = labeledExtract(kemSuiteId, ByteArray(0), "eae_prk", sharedSecret)
-        val kemSharedSecret = labeledExpand(kemSuiteId, eaePrk, "shared_secret", enc + recipientPublicPoint, HASH_LENGTH)
-        val pskIdHash = labeledExtract(hpkeSuiteId, ByteArray(0), "psk_id_hash", ByteArray(0))
-        val infoHash = labeledExtract(hpkeSuiteId, ByteArray(0), "info_hash", info)
-        val context = byteArrayOf(0) + pskIdHash + infoHash
-        val secret = labeledExtract(hpkeSuiteId, kemSharedSecret, "secret", ByteArray(0))
-        return KeySchedule(
-            key = labeledExpand(hpkeSuiteId, secret, "key", context, AES_128_KEY_LENGTH),
-            nonce = labeledExpand(hpkeSuiteId, secret, "base_nonce", context, AES_GCM_NONCE_LENGTH),
-        )
-    }
-
-    private suspend fun labeledExtract(
-        suiteId: ByteArray,
-        salt: ByteArray,
-        label: String,
-        input: ByteArray,
-    ): ByteArray =
-        computeHmac(
-            key = if (salt.isEmpty()) ByteArray(HASH_LENGTH) else salt,
-            message = "HPKE-v1".encodeToByteArray() + suiteId + label.encodeToByteArray() + input,
-            algorithm = DigestAlg.SHA256,
-        )
-
-    private suspend fun labeledExpand(
-        suiteId: ByteArray,
-        prk: ByteArray,
-        label: String,
-        info: ByteArray,
-        length: Int,
-    ): ByteArray =
-        hkdfExpand(
-            prk = prk,
-            // RFC 9180 LabeledExpand: I2OSP(L, 2) precedes the domain-separation prefix.
-            info = u16(length) + "HPKE-v1".encodeToByteArray() + suiteId + label.encodeToByteArray() + info,
-            length = length,
-        )
-
-    private suspend fun hkdfExpand(prk: ByteArray, info: ByteArray, length: Int): ByteArray {
-        require(length in 0..(255 * HASH_LENGTH)) { "HKDF output length is outside RFC 5869 bounds" }
-        if (length == 0) return ByteArray(0)
-        val result = ByteArray(length)
-        var previous = ByteArray(0)
-        var offset = 0
-        var counter = 1
-        while (offset < length) {
-            previous = computeHmac(prk, previous + info + byteArrayOf(counter.toByte()), DigestAlg.SHA256)
-            val count = minOf(previous.size, length - offset)
-            previous.copyInto(result, destinationOffset = offset, endIndex = count)
-            offset += count
-            counter++
-        }
-        return result
-    }
-
-    @OptIn(DelicateCryptographyApi::class)
-    private suspend fun aesGcm(
-        key: ByteArray,
-        nonce: ByteArray,
-        input: ByteArray,
-        associatedData: ByteArray,
-        encrypt: Boolean,
+    private fun extractEcPrivateScalar(
+        key: JwkType,
+        expectedCurve: JwaCurve,
+        coordSize: Int,
+        expectedPublicBytes: ByteArray?,
     ): ByteArray {
-        val aesKey = CryptographyProvider.Default.get(AES.GCM).keyDecoder().decodeFromByteArray(AES.Key.Format.RAW, key)
-        val cipher = aesKey.cipher(tagSize = AES_GCM_TAG_BITS.bits)
-        return if (encrypt) {
-            cipher.encryptWithIv(iv = nonce, plaintext = input, associatedData = associatedData)
-        } else {
-            cipher.decryptWithIv(iv = nonce, ciphertext = input, associatedData = associatedData)
+        val pubPoint = extractEcUncompressedPoint(key, expectedCurve, coordSize)
+        if (expectedPublicBytes != null) {
+            require(pubPoint.contentEquals(expectedPublicBytes)) {
+                "HPKE private key does not match the requested recipient public key"
+            }
         }
+        val d = key.d?.decodeFrom(Encoding.BASE64URL) ?: throw IllegalArgumentException("HPKE open requires an EC private key")
+        require(d.size <= coordSize) { "EC private scalar exceeds $coordSize bytes" }
+        return if (d.size == coordSize) d else ByteArray(coordSize - d.size) + d
     }
 
-    private fun u16(value: Int): ByteArray = byteArrayOf((value ushr 8).toByte(), value.toByte())
+    private fun extractOkpPublic(
+        key: JwkType,
+        expectedCurve: JwaCurve,
+        size: Int,
+    ): ByteArray {
+        require(key.kty == JwaKeyType.OKP) { "HPKE key must be an OKP key" }
+        require(key.crv == expectedCurve) { "HPKE key must use ${expectedCurve.value}" }
+        val x = key.x?.decodeFrom(Encoding.BASE64URL) ?: throw IllegalArgumentException("${expectedCurve.value} key is missing x")
+        require(x.size == size) { "${expectedCurve.value} public key must be $size bytes, got ${x.size}" }
+        return x
+    }
 
-    private data class KeySchedule(val key: ByteArray, val nonce: ByteArray)
-
-    private companion object {
-        const val KEM_P256_HKDF_SHA256 = 0x0010
-        const val KDF_HKDF_SHA256 = 0x0001
-        const val AEAD_AES_128_GCM = 0x0001
-        const val HASH_LENGTH = 32
-        const val AES_128_KEY_LENGTH = 16
-        const val AES_GCM_NONCE_LENGTH = 12
-        const val AES_GCM_TAG_BITS = 128
-        const val P256_COORDINATE_SIZE = 32
-        const val P256_ENCODED_POINT_SIZE = 65
+    private fun extractOkpPrivate(
+        key: JwkType,
+        expectedCurve: JwaCurve,
+        size: Int,
+        expectedPublicBytes: ByteArray?,
+    ): ByteArray {
+        val pub = extractOkpPublic(key, expectedCurve, size)
+        if (expectedPublicBytes != null) {
+            require(pub.contentEquals(expectedPublicBytes)) {
+                "HPKE private key does not match the requested recipient public key"
+            }
+        }
+        val d = key.d?.decodeFrom(Encoding.BASE64URL) ?: throw IllegalArgumentException("HPKE open requires an OKP private key")
+        require(d.size == size) { "${expectedCurve.value} private key must be $size bytes, got ${d.size}" }
+        return d
     }
 }

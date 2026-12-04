@@ -10,11 +10,10 @@
 
 package com.sphereon.crypto.core.security
 
+import com.sphereon.crypto.pqc.KmpHashesAndAeads
+
 /**
- * wasmJs has no ChaCha20-Poly1305 AEAD: libsodium-bindings publishes no wasmJs artifact and the
- * WebCrypto provider has no ChaCha20 support. This actual exists only to satisfy the
- * `expect`/`actual` contract; any use throws [UnsupportedOperationException]. Deployments
- * targeting wasmJs use AES-256-GCM ([AesGcmEncryptionService]) for at-rest encryption.
+ * Pure Kotlin RFC 8439 ChaCha20-Poly1305 AEAD implementation for wasmJs.
  */
 internal actual class ChaCha20Poly1305Aead actual constructor() {
     actual suspend fun seal(
@@ -22,18 +21,12 @@ internal actual class ChaCha20Poly1305Aead actual constructor() {
         nonce: ByteArray,
         plaintext: ByteArray,
         associatedData: ByteArray?,
-    ): ByteArray = unsupported()
+    ): ByteArray = KmpHashesAndAeads.chacha20Poly1305Encrypt(key, nonce, associatedData ?: ByteArray(0), plaintext)
 
     actual suspend fun open(
         key: ByteArray,
         nonce: ByteArray,
         ciphertextAndTag: ByteArray,
         associatedData: ByteArray?,
-    ): ByteArray = unsupported()
-
-    private fun unsupported(): Nothing =
-        throw UnsupportedOperationException(
-            "ChaCha20-Poly1305 is not available on wasmJs (no libsodium artifact, and WebCrypto " +
-                "has no ChaCha20 support). Use AES-256-GCM (AesGcmEncryptionService) instead.",
-        )
+    ): ByteArray = KmpHashesAndAeads.chacha20Poly1305Decrypt(key, nonce, associatedData ?: ByteArray(0), ciphertextAndTag)
 }

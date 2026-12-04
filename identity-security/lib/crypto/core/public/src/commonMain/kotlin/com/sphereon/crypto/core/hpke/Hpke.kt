@@ -21,6 +21,10 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.cose.CoseKey
+import com.sphereon.crypto.core.kms.HpkeAead
+import com.sphereon.crypto.core.kms.HpkeCipherSuite
+import com.sphereon.crypto.core.kms.HpkeKdf
+import com.sphereon.crypto.core.kms.HpkeKem
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 
@@ -45,13 +49,98 @@ data class HpkeSuite(
         require(aeadId <= UINT16_MAX) { "HPKE AEAD identifier must fit in 16 bits" }
     }
 
+    /** Converts this numeric suite into a typed [HpkeCipherSuite], or `null` if any identifier is unrecognized. */
+    fun toHpkeCipherSuiteOrNull(): HpkeCipherSuite? {
+        val kem = HpkeKem.fromId(kemId.toInt()) ?: return null
+        val kdf = HpkeKdf.fromId(kdfId.toInt()) ?: return null
+        val aead = HpkeAead.fromId(aeadId.toInt()) ?: return null
+        return HpkeCipherSuite(hpkeKem = kem, kdf = kdf, aead = aead)
+    }
+
     companion object {
-        /** DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. */
+        /** DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-128-GCM (mandatory ISO 18013-7 Annex C baseline). */
         val DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM: HpkeSuite = HpkeSuite(
             kemId = 0x0010u,
             kdfId = 0x0001u,
             aeadId = 0x0001u,
         )
+
+        /** DHKEM(P-384, HKDF-SHA384), HKDF-SHA384, AES-256-GCM. */
+        val DHKEM_P384_HKDF_SHA384_HKDF_SHA384_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0011u,
+            kdfId = 0x0002u,
+            aeadId = 0x0002u,
+        )
+
+        /** DHKEM(P-521, HKDF-SHA512), HKDF-SHA512, AES-256-GCM. */
+        val DHKEM_P521_HKDF_SHA512_HKDF_SHA512_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0012u,
+            kdfId = 0x0003u,
+            aeadId = 0x0002u,
+        )
+
+        /** DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. */
+        val DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_128_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0020u,
+            kdfId = 0x0001u,
+            aeadId = 0x0001u,
+        )
+
+        /** DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305. */
+        val DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_CHACHA20_POLY1305: HpkeSuite = HpkeSuite(
+            kemId = 0x0020u,
+            kdfId = 0x0001u,
+            aeadId = 0x0003u,
+        )
+
+        /** ML-KEM-768, HKDF-SHA256, AES-256-GCM (`draft-ietf-hpke-pq-05`). */
+        val ML_KEM_768_HKDF_SHA256_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0041u,
+            kdfId = 0x0001u,
+            aeadId = 0x0002u,
+        )
+
+        /** ML-KEM-1024, HKDF-SHA384, AES-256-GCM (`draft-ietf-hpke-pq-05`). */
+        val ML_KEM_1024_HKDF_SHA384_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0042u,
+            kdfId = 0x0002u,
+            aeadId = 0x0002u,
+        )
+
+        /** MLKEM768-P256, HKDF-SHA256, AES-128-GCM (`draft-ietf-hpke-pq-05` / Multipaz parity). */
+        val MLKEM768_P256_HKDF_SHA256_AES_128_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0050u,
+            kdfId = 0x0001u,
+            aeadId = 0x0001u,
+        )
+
+        /** MLKEM768-P256, HKDF-SHA256, AES-256-GCM (`draft-ietf-hpke-pq-05` / Multipaz parity). */
+        val MLKEM768_P256_HKDF_SHA256_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0050u,
+            kdfId = 0x0001u,
+            aeadId = 0x0002u,
+        )
+
+        /** MLKEM1024-P384, HKDF-SHA384, AES-256-GCM (`draft-ietf-hpke-pq-05` / Multipaz parity). */
+        val MLKEM1024_P384_HKDF_SHA384_AES_256_GCM: HpkeSuite = HpkeSuite(
+            kemId = 0x0051u,
+            kdfId = 0x0002u,
+            aeadId = 0x0002u,
+        )
+
+        /** MLKEM768-X25519 (X-Wing), HKDF-SHA256, ChaCha20Poly1305 (`draft-ietf-hpke-pq-05` / Multipaz parity). */
+        val MLKEM768_X25519_HKDF_SHA256_CHACHA20_POLY1305: HpkeSuite = HpkeSuite(
+            kemId = 0x647Au,
+            kdfId = 0x0001u,
+            aeadId = 0x0003u,
+        )
+
+        fun fromCipherSuite(cipherSuite: HpkeCipherSuite): HpkeSuite =
+            HpkeSuite(
+                kemId = cipherSuite.hpkeKem.id.toUInt(),
+                kdfId = cipherSuite.kdf.id.toUInt(),
+                aeadId = cipherSuite.aead.id.toUInt(),
+            )
 
         private const val UINT16_MAX: UInt = 0xffffu
     }

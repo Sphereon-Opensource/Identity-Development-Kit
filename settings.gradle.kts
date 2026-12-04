@@ -218,11 +218,6 @@ dependencyResolutionManagement {
         create("sphereonlib") {
             from("com.sphereon.gradle:library-bom:$gbsVersion@toml" as String)
         }
-        // TODO: Move aws sdk to our bom
-        create("awssdk") {
-            from("aws.sdk.kotlin:version-catalog:1.6.107" as String)
-        }
-
     }
     repositories {
         val worktreeMavenRepo = System.getenv("WORKTREE_MAVEN_REPO")?.trim()?.takeIf { it.isNotEmpty() }

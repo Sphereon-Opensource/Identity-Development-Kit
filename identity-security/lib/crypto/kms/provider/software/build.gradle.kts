@@ -101,6 +101,8 @@ kotlin {
         }
         val jvmMain by getting {
             dependencies {
+                // BouncyCastle 1.85+: FIPS-final ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) implementations.
+                implementation(sphereonlib.org.bouncycastle.bcprov.jdk18on)
             }
         }
         val jvmTest by getting {

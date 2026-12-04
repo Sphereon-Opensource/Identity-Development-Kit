@@ -27,6 +27,9 @@ import com.sphereon.core.api.http.describe.MediaType
 import com.sphereon.core.api.http.describe.httpRoutes
 import com.sphereon.core.api.http.response.errorResponse
 import com.sphereon.core.api.http.response.jsonResponse
+import com.sphereon.crypto.core.kms.command.CreateCompositeSignatureCommand
+import com.sphereon.crypto.core.kms.command.GenerateCompositeKeyCommand
+import com.sphereon.crypto.core.kms.command.VerifyCompositeSignatureCommand
 import com.sphereon.crypto.kms.rest.api.generated.infrastructure.Base64ByteArray
 import com.sphereon.crypto.kms.rest.api.generated.models.CreateRawSignature
 import com.sphereon.crypto.kms.rest.api.generated.models.CreateRawSignatureResponse
@@ -90,6 +93,27 @@ class SignaturesHttpAdapter(
                 produces(MediaType.ApplicationJson)
                 handle { req -> handleVerifyRawSignature(req) }
             }
+            post("/composite/generate") {
+                operationId("generateCompositeKeyPair")
+                handlerCommandId(GenerateCompositeKeyCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleCompositeGenerate(req) }
+            }
+            post("/composite/sign") {
+                operationId("createCompositeSignature")
+                handlerCommandId(CreateCompositeSignatureCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleCompositeSign(req) }
+            }
+            post("/composite/verify") {
+                operationId("verifyCompositeSignature")
+                handlerCommandId(VerifyCompositeSignatureCommand.COMMAND_ID)
+                consumes(MediaType.ApplicationJson)
+                produces(MediaType.ApplicationJson)
+                handle { req -> handleCompositeVerify(req) }
+            }
         }
 
     /**
@@ -152,5 +176,44 @@ class SignaturesHttpAdapter(
                 VerifyRawSignatureResponse(isValid = isValid),
             ),
         )
+    }
+
+    private suspend fun handleCompositeGenerate(request: GenericHttpRequest): GenericHttpResponse =
+        handleCompositeBody<CompositeGenerateKeyPairRestRequest, CompositeGenerateKeyPairRestResponse>(request, 201) {
+            signatureService.generateCompositeKeyPair(it)
+        }
+
+    private suspend fun handleCompositeSign(request: GenericHttpRequest): GenericHttpResponse =
+        handleCompositeBody<CompositeSignRestRequest, CompositeSignRestResponse>(request, 201) {
+            signatureService.createCompositeSignature(it)
+        }
+
+    private suspend fun handleCompositeVerify(request: GenericHttpRequest): GenericHttpResponse =
+        handleCompositeBody<CompositeVerifyRestRequest, CompositeVerifyRestResponse>(request, 200) {
+            signatureService.verifyCompositeSignature(it)
+        }
+
+    private suspend inline fun <reified T, reified O> handleCompositeBody(
+        request: GenericHttpRequest,
+        statusCode: Int,
+        crossinline handler: suspend (T) -> O,
+    ): GenericHttpResponse {
+        val body = request.body ?: return errorResponse(400, "Missing request body")
+        if (body.length > 1_048_576) {
+            return errorResponse(413, "Request body exceeds maximum allowed size of 1048576 bytes")
+        }
+        val input =
+            try {
+                json.decodeFromString<T>(body)
+            } catch (expected: Exception) {
+                return errorResponse(400, "Invalid request body: ${expected.message}")
+            }
+        return try {
+            jsonResponse(statusCode, json.encodeToString(handler(input)))
+        } catch (expected: KmsRestErrorException) {
+            errorResponse(expected.statusCode, expected.message)
+        } catch (expected: Exception) {
+            errorResponse(expected)
+        }
     }
 }

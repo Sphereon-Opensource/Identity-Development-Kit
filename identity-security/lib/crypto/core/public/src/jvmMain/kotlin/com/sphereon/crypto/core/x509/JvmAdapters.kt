@@ -77,6 +77,12 @@ fun convertToJavaPrivateKey(keyInfo: Any): PrivateKey {
                     "Symmetric keys cannot be converted to Java PrivateKey; use javax.crypto.spec.SecretKeySpec instead",
                 )
             }
+
+            KeyTypeMapping.AKP -> {
+                throw IllegalArgumentException(
+                    "AKP post-quantum private keys are handled directly by the PQC KMS runtime rather than legacy JDK KeyFactory",
+                )
+            }
         }
 
     // Extract encoded private key bytes

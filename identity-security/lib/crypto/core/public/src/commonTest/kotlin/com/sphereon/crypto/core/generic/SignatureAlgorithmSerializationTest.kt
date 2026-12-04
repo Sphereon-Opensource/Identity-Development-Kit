@@ -25,7 +25,7 @@ class SignatureAlgorithmSerializationTest {
 
     @Test
     fun storedKeyTypeNamesRemainCompatible() {
-        val names = listOf("OKP", "EC", "RSA", "Symmetric")
+        val names = listOf("OKP", "EC", "RSA", "Symmetric", "AKP")
         assertEquals(names, KeyTypeMapping.asList.map { it.serialName })
         for ((keyType, name) in KeyTypeMapping.asList.zip(names)) {
             assertEquals(keyType, KeyTypeMapping.fromValue(name.lowercase()))
@@ -43,7 +43,12 @@ class SignatureAlgorithmSerializationTest {
                 "ED25519", "ED448", "ES256K", "ECDSA_SHA256", "ECDSA_SHA384", "ECDSA_SHA512",
                 "HMAC_SHA256", "HMAC_SHA384", "HMAC_SHA512", "RSA_SHA256", "RSA_SHA384", "RSA_SHA512",
                 "RSA_SSA_PSS_SHA256_MGF1", "RSA_SSA_PSS_SHA384_MGF1", "RSA_SSA_PSS_SHA512_MGF1",
+                "ML_DSA_44", "ML_DSA_65", "ML_DSA_87",
                 "RSA_RAW", "RSA_SSA_PSS_RAW_MGF1", "ECKA_DH_SHA256",
+                "SLH_DSA_SHA2_128S", "SLH_DSA_SHA2_128F", "SLH_DSA_SHA2_192S",
+                "SLH_DSA_SHA2_192F", "SLH_DSA_SHA2_256S", "SLH_DSA_SHA2_256F",
+                "SLH_DSA_SHAKE_128S", "SLH_DSA_SHAKE_128F", "SLH_DSA_SHAKE_192S",
+                "SLH_DSA_SHAKE_192F", "SLH_DSA_SHAKE_256S", "SLH_DSA_SHAKE_256F",
             ),
             SignatureAlgorithm.serialized.map { it.serialName },
         )

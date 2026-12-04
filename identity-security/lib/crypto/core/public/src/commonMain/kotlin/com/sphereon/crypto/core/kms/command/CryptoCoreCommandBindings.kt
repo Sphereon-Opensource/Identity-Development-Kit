@@ -148,6 +148,22 @@ interface CryptoCoreCommandBindings {
         registry.get(VerifyDigestCommand.COMMAND_ID) as? VerifyDigestCommand
             ?: error("No binding for ${VerifyDigestCommand.COMMAND_ID}")
 
+    // PQ/T Composite signature commands
+    @Provides
+    fun generateCompositeKey(registry: SessionScopedCommandRegistry): GenerateCompositeKeyCommand =
+        registry.get(GenerateCompositeKeyCommand.COMMAND_ID) as? GenerateCompositeKeyCommand
+            ?: error("No binding for ${GenerateCompositeKeyCommand.COMMAND_ID}")
+
+    @Provides
+    fun createCompositeSignature(registry: SessionScopedCommandRegistry): CreateCompositeSignatureCommand =
+        registry.get(CreateCompositeSignatureCommand.COMMAND_ID) as? CreateCompositeSignatureCommand
+            ?: error("No binding for ${CreateCompositeSignatureCommand.COMMAND_ID}")
+
+    @Provides
+    fun verifyCompositeSignature(registry: SessionScopedCommandRegistry): VerifyCompositeSignatureCommand =
+        registry.get(VerifyCompositeSignatureCommand.COMMAND_ID) as? VerifyCompositeSignatureCommand
+            ?: error("No binding for ${VerifyCompositeSignatureCommand.COMMAND_ID}")
+
     // Encryption commands
     @Provides
     fun encrypt(registry: SessionScopedCommandRegistry): EncryptCommand =
@@ -183,6 +199,32 @@ interface CryptoCoreCommandBindings {
     fun ecPointMultiply(registry: SessionScopedCommandRegistry): EcPointMultiplyCommand =
         registry.get(EcPointMultiplyCommand.COMMAND_ID) as? EcPointMultiplyCommand
             ?: error("No binding for ${EcPointMultiplyCommand.COMMAND_ID}")
+
+    // KEM and RFC 9180 HPKE commands
+    @Provides
+    fun generateKemKey(registry: SessionScopedCommandRegistry): GenerateKemKeyCommand =
+        registry.get(GenerateKemKeyCommand.COMMAND_ID) as? GenerateKemKeyCommand
+            ?: error("No binding for ${GenerateKemKeyCommand.COMMAND_ID}")
+
+    @Provides
+    fun kemEncapsulate(registry: SessionScopedCommandRegistry): KemEncapsulateCommand =
+        registry.get(KemEncapsulateCommand.COMMAND_ID) as? KemEncapsulateCommand
+            ?: error("No binding for ${KemEncapsulateCommand.COMMAND_ID}")
+
+    @Provides
+    fun kemDecapsulate(registry: SessionScopedCommandRegistry): KemDecapsulateCommand =
+        registry.get(KemDecapsulateCommand.COMMAND_ID) as? KemDecapsulateCommand
+            ?: error("No binding for ${KemDecapsulateCommand.COMMAND_ID}")
+
+    @Provides
+    fun hpkeSeal(registry: SessionScopedCommandRegistry): HpkeSealCommand =
+        registry.get(HpkeSealCommand.COMMAND_ID) as? HpkeSealCommand
+            ?: error("No binding for ${HpkeSealCommand.COMMAND_ID}")
+
+    @Provides
+    fun hpkeOpen(registry: SessionScopedCommandRegistry): HpkeOpenCommand =
+        registry.get(HpkeOpenCommand.COMMAND_ID) as? HpkeOpenCommand
+            ?: error("No binding for ${HpkeOpenCommand.COMMAND_ID}")
 
     // Key resolution commands
     @Provides

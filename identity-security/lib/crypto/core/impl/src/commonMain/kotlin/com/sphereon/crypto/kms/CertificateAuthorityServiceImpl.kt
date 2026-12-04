@@ -34,10 +34,12 @@ import at.asitplus.awesn1.crypto.pki.X509CertificateExtension
 import at.asitplus.awesn1.crypto.pki.X509TbsCertificate
 import at.asitplus.awesn1.encoding.parse
 import at.asitplus.awesn1.serialization.DER
+import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.CoseJoseKeyMappingService
 import com.sphereon.crypto.core.KeyInfo
@@ -46,12 +48,18 @@ import com.sphereon.core.api.log.Log
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.crypto.core.ManagedKeyInfoType
 import com.sphereon.crypto.core.KeyVisibility
+import com.sphereon.crypto.core.agility.AlgorithmPolicyEvaluationRequest
+import com.sphereon.crypto.core.agility.AlgorithmPolicyService
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.CryptoAssetInspector
+import com.sphereon.crypto.core.agility.PermissiveAlgorithmPolicyService
 import com.sphereon.crypto.core.generic.CryptoAlg
 import com.sphereon.crypto.core.generic.Curve
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.interop.ecSignatureToX509SignatureValue
 import com.sphereon.crypto.core.interop.resolveEcdsaKmpCurve
 import com.sphereon.crypto.core.interop.resolveEcdsaKmpDigest
+import com.sphereon.crypto.core.interop.toEdDsaPublicKey
 import com.sphereon.crypto.core.interop.toEcdsaPublicKey
 import com.sphereon.crypto.core.interop.toJwk
 import com.sphereon.crypto.core.interop.toRsaPkcs1PublicKey
@@ -126,7 +134,14 @@ class CertificateAuthorityServiceImpl(
     // The routed signature command, not the key manager service: the key manager signs in process only, while this
     // command follows the session's routing to the KMS that holds the CA key.
     private val createRawSignature: CreateRawSignatureCommand,
+    private val algorithmPolicyService: AlgorithmPolicyService,
 ) : CertificateAuthorityService {
+    constructor(
+        keyManagerService: KeyManagerService,
+        store: IssuedCertificateStore,
+        execution: SessionExecution,
+        createRawSignature: CreateRawSignatureCommand,
+    ) : this(keyManagerService, store, execution, createRawSignature, PermissiveAlgorithmPolicyService())
     override suspend fun issue(request: X509CertificateIssuanceRequest): IdkResult<X509IssuedCertificate, IdkError> =
         guard {
             val subjectRdns = X509NameEncoder.toRelativeDistinguishedNames(request.subject)
@@ -142,7 +157,7 @@ class CertificateAuthorityServiceImpl(
                 issuer = issuer,
                 selfSigned = selfSigned,
                 subjectRdns = subjectRdns,
-                subjectPublicKeyInfo = subjectJwk.toSubjectPublicKeyInfo(),
+                subjectPublicKeyInfo = subjectJwk.toSubjectPublicKeyInfo(request.subjectPublicKey.signatureAlgorithm),
                 subjectThumbprint = generateJwkThumbprint(subjectJwk.toPublicKey()),
                 profile = request.profile,
                 csrExtensions = emptyList(),
@@ -248,6 +263,40 @@ class CertificateAuthorityServiceImpl(
         if (selfSigned) {
             require(subjectThumbprint == issuer.publicKeyThumbprint) {
                 "A self-signed certificate must certify the issuer key itself"
+            }
+        }
+        // Enforce tenant algorithm policy for both the CA signing algorithm and the subject public key.
+        val issuerPolicyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = issuer.authority.tenantId,
+                    purpose = AlgorithmPurposes.CERTIFICATE_ISSUANCE,
+                    algorithmId = issuer.signatureAlgorithm.descriptor?.id ?: issuer.signatureAlgorithm.serialName,
+                    keySizeBits = issuer.keySizeBits ?: issuer.signatureAlgorithm.descriptor?.keySizeBits,
+                    operation = "kms.ca.issue.issuer",
+                    providerId = issuer.authority.providerId,
+                    keyAlias = issuer.authority.keyAlias,
+                ),
+            )
+        if (issuerPolicyCheck.isErr) {
+            return Err(issuerPolicyCheck.error)
+        }
+        val subjectInspection = CryptoAssetInspector.inspectSubjectPublicKeyInfo(subjectPublicKeyInfo)
+        if (subjectInspection.algorithmId != null) {
+            val subjectPolicyCheck =
+                algorithmPolicyService.enforce(
+                    AlgorithmPolicyEvaluationRequest(
+                        tenantId = issuer.authority.tenantId,
+                        purpose = AlgorithmPurposes.CERTIFICATE_ISSUANCE,
+                        algorithmId = subjectInspection.algorithmId,
+                        keySizeBits = subjectInspection.keySizeBits,
+                        operation = "kms.ca.issue.subject",
+                        providerId = issuer.authority.providerId,
+                        keyAlias = issuer.authority.keyAlias,
+                    ),
+                )
+            if (subjectPolicyCheck.isErr) {
+                return Err(subjectPolicyCheck.error)
             }
         }
         val subjectKeyIdentifier = sha1(subjectPublicKeyInfo.subjectPublicKey.bitCarryingBytes)
@@ -399,7 +448,24 @@ class CertificateAuthorityServiceImpl(
                         }
                     jwk.toRsaPkcs1PublicKey(provider = CryptographyProvider.Default, digest = digest).signatureVerifier().tryVerifySignature(toBeSigned, signature)
                 }
-                else -> throw IllegalArgumentException("CSR signature algorithm $algorithm is not supported")
+                SignatureAlgorithm.ED25519, SignatureAlgorithm.ED448 -> {
+                    val curve = if (algorithm == SignatureAlgorithm.ED448) Curve.Ed448 else Curve.Ed25519
+                    jwk.toEdDsaPublicKey(provider = CryptographyProvider.Default, curve = curve)
+                        .signatureVerifier()
+                        .tryVerifySignature(toBeSigned, signature)
+                }
+                else -> {
+                    val pubBytes =
+                        jwk.pub?.decodeFrom(com.sphereon.core.api.Encoding.BASE64URL)
+                            ?: throw IllegalArgumentException("CSR signature algorithm $algorithm is not supported")
+                    when {
+                        com.sphereon.crypto.pqc.PureKotlinMlDsa.paramsOrNull(algorithm) != null ->
+                            com.sphereon.crypto.pqc.PureKotlinMlDsa.verify(algorithm, pubBytes, toBeSigned, signature)
+                        com.sphereon.crypto.pqc.PureKotlinSlhDsa.paramsOrNull(algorithm) != null ->
+                            com.sphereon.crypto.pqc.PureKotlinSlhDsa.verify(algorithm, pubBytes, toBeSigned, signature)
+                        else -> throw IllegalArgumentException("CSR signature algorithm $algorithm is not supported")
+                    }
+                }
             }
         require(valid) { "The CSR signature does not verify against its public key" }
         return csr
@@ -436,6 +502,21 @@ class CertificateAuthorityServiceImpl(
         records: List<IssuedCertificateRecord>,
     ): IdkResult<X509CrlResult, IdkError> {
         require(request.validity.isPositive()) { "CRL validity must be positive" }
+        val crlPolicyCheck =
+            algorithmPolicyService.enforce(
+                AlgorithmPolicyEvaluationRequest(
+                    tenantId = issuer.authority.tenantId,
+                    purpose = AlgorithmPurposes.CERTIFICATE_ISSUANCE,
+                    algorithmId = issuer.signatureAlgorithm.descriptor?.id ?: issuer.signatureAlgorithm.serialName,
+                    keySizeBits = issuer.keySizeBits ?: issuer.signatureAlgorithm.descriptor?.keySizeBits,
+                    operation = "kms.ca.crl",
+                    providerId = issuer.authority.providerId,
+                    keyAlias = issuer.authority.keyAlias,
+                ),
+            )
+        if (crlPolicyCheck.isErr) {
+            return Err(crlPolicyCheck.error)
+        }
         val issuerNameDer = crlIssuerName(issuer, records)
         val keyIdentifier = crlAuthorityKeyIdentifier(issuer, records)
         val thisUpdate = Instant.fromEpochSeconds((request.thisUpdate ?: Clock.System.now()).epochSeconds)
@@ -509,6 +590,7 @@ class CertificateAuthorityServiceImpl(
         val authority: CertificateAuthorityKey,
         val signingKeyInfo: KeyInfoType<KeyType>,
         val signatureAlgorithm: SignatureAlgorithm,
+        val keySizeBits: Int?,
         val publicKeyThumbprint: String,
         /** Issuer name for issued certificates; null when only self-signed issuance is possible. */
         val name: List<X500RelativeDistinguishedName>?,
@@ -547,7 +629,7 @@ class CertificateAuthorityServiceImpl(
         val name = nameCertificate?.let { certificate -> x509Of(certificate).tbsCertificate.subjectName } ?: explicitName
         val keyIdentifier =
             nameCertificate?.let { subjectKeyIdentifierOf(it) }
-                ?: sha1(publicJwk.toSubjectPublicKeyInfo().subjectPublicKey.bitCarryingBytes)
+                ?: sha1(publicJwk.toSubjectPublicKeyInfo(signatureAlgorithm).subjectPublicKey.bitCarryingBytes)
         return ResolvedIssuer(
             authority = authority,
             signingKeyInfo =
@@ -558,6 +640,7 @@ class CertificateAuthorityServiceImpl(
                     signatureAlgorithm = signatureAlgorithm,
                 ),
             signatureAlgorithm = signatureAlgorithm,
+            keySizeBits = CryptoAssetInspector.extractKeySizeBitsFromJwk(publicJwk),
             publicKeyThumbprint = publicKeyThumbprint,
             name = name,
             keyIdentifier = keyIdentifier,
@@ -583,7 +666,11 @@ class CertificateAuthorityServiceImpl(
                     else -> SignatureAlgorithm.ECDSA_SHA256
                 }
             JwaKeyType.RSA -> SignatureAlgorithm.RSA_SHA256
-            JwaKeyType.OKP -> SignatureAlgorithm.ED25519
+            JwaKeyType.OKP ->
+                if (jwk.crv == JwaCurve.Ed448) SignatureAlgorithm.ED448 else SignatureAlgorithm.ED25519
+            JwaKeyType.AKP ->
+                jwk.getSignatureAlgorithm()
+                    ?: throw IllegalArgumentException("AKP certificate authority key must declare a signature algorithm")
             else -> throw IllegalArgumentException("Unsupported certificate authority key type ${jwk.kty}")
         }
 

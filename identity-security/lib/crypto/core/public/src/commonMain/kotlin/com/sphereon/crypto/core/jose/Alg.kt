@@ -20,6 +20,8 @@
 package com.sphereon.crypto.core.jose
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.crypto.core.agility.AlgorithmCatalog
+import com.sphereon.crypto.core.agility.AlgorithmDescriptor
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.PrimitiveKind
@@ -72,6 +74,10 @@ enum class JwaAlgorithm(
     PS384("PS384", AlgorithmType.SIGNATURE, JwaKeyType.RSA),
     PS512("PS512", AlgorithmType.SIGNATURE, JwaKeyType.RSA),
     EdDSA("EdDSA", AlgorithmType.SIGNATURE, JwaKeyType.OKP),
+    // Post-quantum signature algorithms (IANA registered by RFC 9964)
+    ML_DSA_44("ML-DSA-44", AlgorithmType.SIGNATURE, JwaKeyType.AKP),
+    ML_DSA_65("ML-DSA-65", AlgorithmType.SIGNATURE, JwaKeyType.AKP),
+    ML_DSA_87("ML-DSA-87", AlgorithmType.SIGNATURE, JwaKeyType.AKP),
 
     // encryption
     RSA1_5("RSA1_5", AlgorithmType.ENCRYPTION, JwaKeyType.RSA),
@@ -93,6 +99,14 @@ enum class JwaAlgorithm(
     ;
 
     override fun toString() = value
+
+    /** Primary descriptor in [AlgorithmCatalog] for this JOSE algorithm identifier. */
+    val descriptor: AlgorithmDescriptor?
+        get() = AlgorithmCatalog.forJwaAlgorithm(this)
+
+    /** All descriptors in [AlgorithmCatalog] matching this JOSE algorithm identifier. */
+    val descriptors: List<AlgorithmDescriptor>
+        get() = AlgorithmCatalog.byJoseIdentifier(value)
 
     companion object {
         @JsStatic

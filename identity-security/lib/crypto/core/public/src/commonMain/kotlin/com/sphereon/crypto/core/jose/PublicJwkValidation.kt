@@ -48,14 +48,28 @@ fun hasWellFormedPublicJwkMaterial(jwk: JsonObject): Boolean {
                 "X448" -> 56
                 else -> return false
             }
-            jwk.noFields("n", "e", "y") && canonicalBase64Url(jwk.stringField("x"))?.size == coordinateSize
+            jwk.noFields("n", "e", "y", "pub") && canonicalBase64Url(jwk.stringField("x"))?.size == coordinateSize
+        }
+        "AKP" -> {
+            // RFC 9964 §3.1: AKP requires an explicit 'alg' binding the key material to its parameter set.
+            val expectedPubSize = when (jwk.stringField("alg")) {
+                "ML-DSA-44" -> 1312
+                "ML-DSA-65" -> 1952
+                "ML-DSA-87" -> 2592
+                "ML-KEM-512" -> 800
+                "ML-KEM-768" -> 1184
+                "ML-KEM-1024" -> 1568
+                else -> return false
+            }
+            val pubBytes = canonicalBase64Url(jwk.stringField("pub")) ?: return false
+            jwk.noFields("n", "e", "crv", "x", "y") && pubBytes.size == expectedPubSize
         }
         else -> false
     }
 }
 
-private val PRIVATE_FIELDS = setOf("d", "p", "q", "dp", "dq", "qi", "oth")
-private val KNOWN_STRING_FIELDS = setOf("kid", "kty", "alg", "use", "crv", "n", "e", "x", "y")
+private val PRIVATE_FIELDS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "priv")
+private val KNOWN_STRING_FIELDS = setOf("kid", "kty", "alg", "use", "crv", "n", "e", "x", "y", "pub")
 private val BASE64URL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-".toSet()
 
 private fun JsonObject.stringField(name: String): String? = (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content

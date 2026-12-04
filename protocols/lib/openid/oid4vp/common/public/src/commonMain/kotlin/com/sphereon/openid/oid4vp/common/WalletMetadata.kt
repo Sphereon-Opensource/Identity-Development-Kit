@@ -18,6 +18,11 @@ package com.sphereon.openid.oid4vp.common
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
+import com.sphereon.crypto.core.agility.AlgorithmPolicy
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.ProtocolAlgorithmAdvertisement
+import com.sphereon.crypto.core.agility.ProtocolAlgorithmAdvertisementOptions
+import com.sphereon.crypto.core.jose.JwaAlgorithm
 import io.konform.validation.Validation
 import io.konform.validation.jsonschema.pattern
 import kotlinx.serialization.SerialName
@@ -199,17 +204,17 @@ val validateVpFormatSupport =
                 !it.deviceAuthAlgValuesSupported.isNullOrEmpty()
         }
 
-        // Validate algorithm format if present (simple constraint-based validation)
+        // Validate algorithm format if present (simple constraint-based validation; allows mixed-case IANA names like EdDSA)
         constrain("sd-jwt_alg_values must contain valid JWS algorithm identifiers") {
-            it.sdJwtAlgValuesSupported?.all { alg -> alg.matches("[A-Z0-9-]+".toRegex()) } ?: true
+            it.sdJwtAlgValuesSupported?.all { alg -> alg.matches("[A-Za-z0-9_-]+".toRegex()) } ?: true
         }
 
         constrain("kb-jwt_alg_values must contain valid JWS algorithm identifiers") {
-            it.kbJwtAlgValuesSupported?.all { alg -> alg.matches("[A-Z0-9-]+".toRegex()) } ?: true
+            it.kbJwtAlgValuesSupported?.all { alg -> alg.matches("[A-Za-z0-9_-]+".toRegex()) } ?: true
         }
 
         constrain("alg_values must contain valid JWS algorithm identifiers") {
-            it.algValuesSupported?.all { alg -> alg.matches("[A-Z0-9-]+".toRegex()) } ?: true
+            it.algValuesSupported?.all { alg -> alg.matches("[A-Za-z0-9_-]+".toRegex()) } ?: true
         }
 
         constrain("proof_type_values must not be empty if specified") {
@@ -474,6 +479,27 @@ class WalletMetadataBuilder {
     fun requestObjectSigningAlgs(vararg algs: String) =
         apply {
             requestObjectSigningAlgValuesSupported = algs.toMutableList()
+        }
+
+    /**
+     * Populates supported JAR signing algorithms from a tenant [AlgorithmPolicy].
+     *
+     * Preserves classical defaults unless [options] or an explicit tenant PQ rule opts into
+     * post-quantum advertisement (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`).
+     */
+    fun requestObjectSigningAlgsFromPolicy(
+        policy: AlgorithmPolicy,
+        options: ProtocolAlgorithmAdvertisementOptions = ProtocolAlgorithmAdvertisementOptions(),
+        classicalBaseline: List<JwaAlgorithm> = ProtocolAlgorithmAdvertisement.HAIP_CLASSICAL_JOSE,
+    ) =
+        apply {
+            requestObjectSigningAlgValuesSupported =
+                ProtocolAlgorithmAdvertisement.resolveJoseSigningAlgorithmNames(
+                    policy = policy,
+                    purpose = AlgorithmPurposes.SIGN,
+                    classicalBaseline = classicalBaseline,
+                    options = options,
+                ).toMutableList()
         }
 
     /**

@@ -1060,3 +1060,452 @@ components:
         - X5C
         - DID
       example: JWK
+
+    CryptoInventoryAssetKind:
+      type: string
+      enum:
+        - KEY_REFERENCE
+        - ISSUED_CERTIFICATE
+        - REGISTERED_CERTIFICATE
+        - TRUSTED_CERTIFICATE
+      description: Kind of cryptographic asset included in the tenant inventory.
+
+    QuantumReadinessVerdict:
+      type: string
+      enum:
+        - READY
+        - NOT_READY
+        - NOT_APPLICABLE
+        - UNKNOWN
+      description: Quantum-readiness verdict computed by the versioned readiness ruleset.
+
+    AlgorithmPolicyStatus:
+      type: string
+      enum:
+        - ALLOWED
+        - DEPRECATED
+        - FORBIDDEN
+      description: Effective tenant algorithm policy disposition for this asset and purpose.
+
+    CryptoInventoryItem:
+      type: object
+      required:
+        - assetKind
+        - assetId
+        - purpose
+        - policyStatus
+        - quantumReadiness
+      properties:
+        assetKind:
+          $ref: '#/components/schemas/CryptoInventoryAssetKind'
+        assetId:
+          type: string
+        alias:
+          type: string
+          nullable: true
+        providerId:
+          type: string
+          nullable: true
+        algorithmId:
+          type: string
+          nullable: true
+        algorithmFamily:
+          type: string
+          nullable: true
+        parameterSet:
+          type: string
+          nullable: true
+        keySizeBits:
+          type: integer
+          format: int32
+          nullable: true
+        purpose:
+          type: string
+        policyStatus:
+          $ref: '#/components/schemas/AlgorithmPolicyStatus'
+        policySunsetDate:
+          type: string
+          format: date
+          nullable: true
+        quantumReadiness:
+          $ref: '#/components/schemas/QuantumReadinessVerdict'
+        quantumReadinessReason:
+          type: string
+          nullable: true
+        subjectDn:
+          type: string
+          nullable: true
+        notAfter:
+          type: string
+          format: date-time
+          nullable: true
+        revoked:
+          type: boolean
+          nullable: true
+        source:
+          type: string
+          nullable: true
+
+    CryptoInventorySummary:
+      type: object
+      required:
+        - totalAssets
+        - keyCount
+        - issuedCertificateCount
+        - registeredCertificateCount
+        - trustedCertificateCount
+        - readyCount
+        - notReadyCount
+        - notApplicableCount
+        - unknownCount
+        - allowedCount
+        - deprecatedCount
+        - forbiddenCount
+      properties:
+        totalAssets:
+          type: integer
+          format: int32
+        keyCount:
+          type: integer
+          format: int32
+        issuedCertificateCount:
+          type: integer
+          format: int32
+        registeredCertificateCount:
+          type: integer
+          format: int32
+        trustedCertificateCount:
+          type: integer
+          format: int32
+        readyCount:
+          type: integer
+          format: int32
+        notReadyCount:
+          type: integer
+          format: int32
+        notApplicableCount:
+          type: integer
+          format: int32
+        unknownCount:
+          type: integer
+          format: int32
+        allowedCount:
+          type: integer
+          format: int32
+        deprecatedCount:
+          type: integer
+          format: int32
+        forbiddenCount:
+          type: integer
+          format: int32
+
+    CryptoInventoryResponse:
+      type: object
+      required:
+        - tenantId
+        - rulesetVersion
+        - generatedAt
+        - summary
+        - items
+      properties:
+        tenantId:
+          type: string
+        rulesetVersion:
+          type: string
+        generatedAt:
+          type: string
+          format: date-time
+        summary:
+          $ref: '#/components/schemas/CryptoInventorySummary'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CryptoInventoryItem'
+
+    GenerateKemKeyRequest:
+      type: object
+      required:
+        - algorithm
+      properties:
+        algorithm:
+          type: string
+          description: KEM algorithm identifier (`ML-KEM-512`, `ML-KEM-768`, `ML-KEM-1024`, `MLKEM768-P256`, `MLKEM1024-P384`, `MLKEM768-X25519`).
+          example: "ML-KEM-768"
+        providerId:
+          type: string
+          nullable: true
+        alias:
+          type: string
+          nullable: true
+
+    GenerateKemKeyResponse:
+      type: object
+      required:
+        - alias
+        - providerId
+        - algorithm
+      properties:
+        alias:
+          type: string
+        kid:
+          type: string
+          nullable: true
+        providerId:
+          type: string
+        algorithm:
+          type: string
+        publicKeyBase64:
+          type: string
+          nullable: true
+
+    KemEncapsulateRequest:
+      type: object
+      required:
+        - publicKeyInfo
+        - algorithm
+      properties:
+        publicKeyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+        algorithm:
+          type: string
+          example: "ML-KEM-768"
+        providerId:
+          type: string
+          nullable: true
+
+    KemEncapsulateResponse:
+      type: object
+      required:
+        - ciphertext
+        - sharedSecret
+      properties:
+        ciphertext:
+          type: string
+          format: byte
+        sharedSecret:
+          type: string
+          format: byte
+
+    KemDecapsulateRequest:
+      type: object
+      required:
+        - privateKeyInfo
+        - ciphertext
+        - algorithm
+      properties:
+        privateKeyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+        ciphertext:
+          type: string
+          format: byte
+        algorithm:
+          type: string
+          example: "ML-KEM-768"
+        providerId:
+          type: string
+          nullable: true
+
+    KemDecapsulateResponse:
+      type: object
+      required:
+        - sharedSecret
+      properties:
+        sharedSecret:
+          type: string
+          format: byte
+
+    HpkeSealRequest:
+      type: object
+      required:
+        - recipientKeyInfo
+        - kem
+        - plaintext
+      properties:
+        recipientKeyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+        kem:
+          type: string
+          description: RFC 9180 or `draft-ietf-hpke-pq-05` KEM identifier (e.g. `ML-KEM-768`, `MLKEM768-P256`, `MLKEM768-X25519`, `DHKEM(P-256, HKDF-SHA256)`).
+          example: "MLKEM768-P256"
+        kdf:
+          type: string
+          default: "HKDF-SHA256"
+        aead:
+          type: string
+          default: "AES-256-GCM"
+        plaintext:
+          type: string
+          format: byte
+        info:
+          type: string
+          format: byte
+          nullable: true
+        aad:
+          type: string
+          format: byte
+          nullable: true
+        providerId:
+          type: string
+          nullable: true
+
+    HpkeSealResponse:
+      type: object
+      required:
+        - encapsulatedKey
+        - ciphertext
+      properties:
+        encapsulatedKey:
+          type: string
+          format: byte
+        ciphertext:
+          type: string
+          format: byte
+
+    HpkeOpenRequest:
+      type: object
+      required:
+        - recipientKeyInfo
+        - kem
+        - encapsulatedKey
+        - ciphertext
+      properties:
+        recipientKeyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+        kem:
+          type: string
+          example: "MLKEM768-P256"
+        kdf:
+          type: string
+          default: "HKDF-SHA256"
+        aead:
+          type: string
+          default: "AES-256-GCM"
+        encapsulatedKey:
+          type: string
+          format: byte
+        ciphertext:
+          type: string
+          format: byte
+        info:
+          type: string
+          format: byte
+          nullable: true
+        aad:
+          type: string
+          format: byte
+          nullable: true
+        providerId:
+          type: string
+          nullable: true
+
+    HpkeOpenResponse:
+      type: object
+      required:
+        - plaintext
+      properties:
+        plaintext:
+          type: string
+          format: byte
+
+    CompositeGenerateKeyPairRequest:
+      type: object
+      required:
+        - algorithm
+      properties:
+        algorithm:
+          type: string
+          description: Composite signature algorithm (`ML-DSA-44-ES256`, `ML-DSA-65-ES256`, `ML-DSA-65-ES384`, `ML-DSA-87-ES384`, `ML-DSA-44-Ed25519`).
+          example: "ML-DSA-44-ES256"
+        providerId:
+          type: string
+          nullable: true
+        alias:
+          type: string
+          nullable: true
+
+    CompositeGenerateKeyPairResponse:
+      type: object
+      required:
+        - alias
+        - kid
+        - providerId
+        - algorithm
+        - publicKey
+      properties:
+        alias:
+          type: string
+        kid:
+          type: string
+        providerId:
+          type: string
+        algorithm:
+          type: string
+        publicKey:
+          type: string
+          format: byte
+
+    CompositeSignRequest:
+      type: object
+      required:
+        - keyInfo
+        - algorithm
+        - input
+      properties:
+        keyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+        algorithm:
+          type: string
+          example: "ML-DSA-44-ES256"
+        input:
+          type: string
+          format: byte
+        providerId:
+          type: string
+          nullable: true
+
+    CompositeSignResponse:
+      type: object
+      required:
+        - algorithm
+        - signature
+      properties:
+        algorithm:
+          type: string
+        signature:
+          type: string
+          format: byte
+
+    CompositeVerifyRequest:
+      type: object
+      required:
+        - algorithm
+        - input
+        - signature
+      properties:
+        algorithm:
+          type: string
+          example: "ML-DSA-44-ES256"
+        publicKey:
+          type: string
+          format: byte
+          nullable: true
+        keyInfo:
+          $ref: '#/components/schemas/KeyInfo'
+          nullable: true
+        input:
+          type: string
+          format: byte
+        signature:
+          type: string
+          format: byte
+        providerId:
+          type: string
+          nullable: true
+
+    CompositeVerifyResponse:
+      type: object
+      required:
+        - isValid
+      properties:
+        isValid:
+          type: boolean

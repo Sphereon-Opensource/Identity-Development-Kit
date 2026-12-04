@@ -53,6 +53,19 @@ subprojects {
         apply(plugin = "com.sphereon.gradle.plugin.dependency-analysis")
     }
 
+    // Prevent transitive strict 1.79 Bouncy Castle constraints (e.g. signum:indispensable) from
+    // splitting bcutil/bcpkix 1.79 against bcprov 1.85.2, which crashes BouncyCastleProvider init.
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "org.bouncycastle") {
+                when (requested.name) {
+                    "bcprov-jdk18on" -> useVersion("1.85.2")
+                    "bcutil-jdk18on", "bcpkix-jdk18on", "bcpg-jdk18on", "bctls-jdk18on" -> useVersion("1.85")
+                }
+            }
+        }
+    }
+
     plugins.withType<MavenPublishPlugin> {
         configure<PublishingExtension> {
             repositories {

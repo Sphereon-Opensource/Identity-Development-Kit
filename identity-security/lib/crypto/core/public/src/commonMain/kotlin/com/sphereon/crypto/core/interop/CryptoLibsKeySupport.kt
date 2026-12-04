@@ -143,6 +143,38 @@ private fun rsaPssParams(
         },
     )
 
+private val PQC_SIGNATURE_ALGS: List<Triple<SignatureAlgorithm, ObjectIdentifier, List<Asn1Element>>> =
+    listOf(
+        SignatureAlgorithm.ML_DSA_44,
+        SignatureAlgorithm.ML_DSA_65,
+        SignatureAlgorithm.ML_DSA_87,
+        SignatureAlgorithm.SLH_DSA_SHA2_128S,
+        SignatureAlgorithm.SLH_DSA_SHA2_128F,
+        SignatureAlgorithm.SLH_DSA_SHA2_192S,
+        SignatureAlgorithm.SLH_DSA_SHA2_192F,
+        SignatureAlgorithm.SLH_DSA_SHA2_256S,
+        SignatureAlgorithm.SLH_DSA_SHA2_256F,
+        SignatureAlgorithm.SLH_DSA_SHAKE_128S,
+        SignatureAlgorithm.SLH_DSA_SHAKE_128F,
+        SignatureAlgorithm.SLH_DSA_SHAKE_192S,
+        SignatureAlgorithm.SLH_DSA_SHAKE_192F,
+        SignatureAlgorithm.SLH_DSA_SHAKE_256S,
+        SignatureAlgorithm.SLH_DSA_SHAKE_256F,
+    ).map { alg ->
+        val oid =
+            requireNotNull(alg.descriptor?.x509Oid) {
+                "AlgorithmCatalog descriptor for ${alg.serialName} must define an X.509 OID"
+            }
+        // RFC 9881 (ML-DSA) and RFC 9909 (SLH-DSA): AlgorithmIdentifier parameters MUST be absent.
+        Triple(alg, ObjectIdentifier(oid), emptyList())
+    }
+
+private val PQC_OID_TO_SIGNATURE_ALG: Map<ObjectIdentifier, SignatureAlgorithm> =
+    PQC_SIGNATURE_ALGS.associate { (alg, oid, _) -> oid to alg }
+
+private val PQC_SIGNATURE_ALG_OIDS: Map<SignatureAlgorithm, ObjectIdentifier> =
+    PQC_SIGNATURE_ALGS.associate { (alg, oid, _) -> alg to oid }
+
 private val SIGNATURE_ALGS =
     listOf(
         Triple(SignatureAlgorithm.RSA_SHA256, ObjectIdentifier("1.2.840.113549.1.1.11"), listOf(Asn1.Null())),
@@ -156,7 +188,7 @@ private val SIGNATURE_ALGS =
         Triple(SignatureAlgorithm.ECDSA_SHA512, ObjectIdentifier("1.2.840.10045.4.3.4"), emptyList()),
         Triple(SignatureAlgorithm.ED25519, ED25519_OID, emptyList()),
         Triple(SignatureAlgorithm.ED448, ED448_OID, emptyList()),
-    )
+    ) + PQC_SIGNATURE_ALGS
 private val SIGNATURE_ALG_OIDS = SIGNATURE_ALGS.associate { (alg, oid, params) -> alg to Pair(oid, params) }
 private val OID_TO_SIGNATURE_ALG =
     SIGNATURE_ALGS.associate { (alg, oid, _) -> oid to alg } +
@@ -231,6 +263,9 @@ fun SignatureAlgorithm.toJwaAlgorithm(): JwaAlgorithm =
         SignatureAlgorithm.ECDSA_SHA256 -> JwaAlgorithm.ES256
         SignatureAlgorithm.ECDSA_SHA384 -> JwaAlgorithm.ES384
         SignatureAlgorithm.ECDSA_SHA512 -> JwaAlgorithm.ES512
+        SignatureAlgorithm.ML_DSA_44 -> JwaAlgorithm.ML_DSA_44
+        SignatureAlgorithm.ML_DSA_65 -> JwaAlgorithm.ML_DSA_65
+        SignatureAlgorithm.ML_DSA_87 -> JwaAlgorithm.ML_DSA_87
         else -> throw IllegalArgumentException("Algorithm $this cannot be mapped to JwaAlgorithm")
     }
 
@@ -464,17 +499,70 @@ fun SubjectPublicKeyInfo.toJwk(
                 .build()
         }
 
+        in PQC_OID_TO_SIGNATURE_ALG -> {
+            require(algorithmParameters == null) {
+                "RFC 9881/9909 mandates absent AlgorithmIdentifier parameters for $algorithmOid"
+            }
+            val sigAlg = PQC_OID_TO_SIGNATURE_ALG.getValue(algorithmOid)
+            Builder()
+                .withGenerateKid(generateKid)
+                .withKty(JwaKeyType.AKP)
+                .withAlg(alg ?: sigAlg.jose)
+                .withPub(subjectPublicKey.bitCarryingBytes.toJwkProp())
+                .withX5c(x5c)
+                .build()
+        }
+
+        in ML_KEM_OID_TO_ALG -> {
+            require(algorithmParameters == null) {
+                "RFC 9935 mandates absent AlgorithmIdentifier parameters for $algorithmOid"
+            }
+            Builder()
+                .withGenerateKid(generateKid)
+                .withKty(JwaKeyType.AKP)
+                .withUse("enc")
+                .withPub(subjectPublicKey.bitCarryingBytes.toJwkProp())
+                .withX5c(x5c)
+                .build()
+        }
+
         else -> {
             throw IllegalArgumentException("Unsupported public key algorithm: $algorithmOid")
         }
     }
 
-private fun okpSubjectPublicKeyInfo(
+private val ML_KEM_OID_TO_ALG: Map<ObjectIdentifier, com.sphereon.crypto.core.kms.KemAlgorithm> =
+    com.sphereon.crypto.core.kms.KemAlgorithm.entries
+        .mapNotNull { alg -> alg.x509Oid?.let { ObjectIdentifier(it) to alg } }
+        .toMap()
+
+/** Resolves the signature algorithm represented by a post-quantum SubjectPublicKeyInfo OID, if applicable. */
+fun SubjectPublicKeyInfo.pqcSignatureAlgorithm(): SignatureAlgorithm? = PQC_OID_TO_SIGNATURE_ALG[algorithmOid]
+
+/** Resolves the ML-KEM algorithm represented by an RFC 9935 SubjectPublicKeyInfo OID, if applicable. */
+fun SubjectPublicKeyInfo.mlKemAlgorithm(): com.sphereon.crypto.core.kms.KemAlgorithm? = ML_KEM_OID_TO_ALG[algorithmOid]
+
+/** Encodes an AKP ML-KEM public JWK to RFC 9935 SubjectPublicKeyInfo with absent parameters. */
+fun Jwk.toMlKemSubjectPublicKeyInfo(algorithm: com.sphereon.crypto.core.kms.KemAlgorithm): SubjectPublicKeyInfo {
+    val oid =
+        requireNotNull(algorithm.x509Oid) {
+            "KEM algorithm ${algorithm.identifier} does not have a standardized RFC 9935 X.509 OID"
+        }
+    require(kty == JwaKeyType.AKP) { "ML-KEM public key JWK must have kty=AKP, got $kty" }
+    val pubBytes =
+        pub?.decodeFromBase64Url()
+            ?: throw IllegalArgumentException("ML-KEM AKP key must have pub")
+    require(pubBytes.size == algorithm.publicKeyBytes) {
+        "ML-KEM ${algorithm.identifier} public key must be ${algorithm.publicKeyBytes} bytes, got ${pubBytes.size}"
+    }
+    return rawPublicKeySubjectPublicKeyInfo(ObjectIdentifier(oid), pubBytes)
+}
+
+private fun rawPublicKeySubjectPublicKeyInfo(
     algorithmOid: ObjectIdentifier,
     publicKeyBytes: ByteArray,
 ): SubjectPublicKeyInfo {
-    // awesn1 0.4 exposes EC/RSA convenience factories but no generic OKP factory.
-    // Build the RFC 8410 SubjectPublicKeyInfo and let its own DER serializer validate it.
+    // Build SubjectPublicKeyInfo with absent AlgorithmIdentifier parameters (RFC 8410, RFC 9881, RFC 9909).
     val der =
         Asn1
             .Sequence {
@@ -484,7 +572,8 @@ private fun okpSubjectPublicKeyInfo(
     return DER.decodeFromByteArray(der)
 }
 
-fun Jwk.toSubjectPublicKeyInfo(): SubjectPublicKeyInfo =
+@JvmOverloads
+fun Jwk.toSubjectPublicKeyInfo(signatureAlgorithm: SignatureAlgorithm? = null): SubjectPublicKeyInfo =
     when (kty) {
         JwaKeyType.EC -> {
             val crv = crv ?: throw IllegalArgumentException("EC key must have crv")
@@ -525,7 +614,21 @@ fun Jwk.toSubjectPublicKeyInfo(): SubjectPublicKeyInfo =
             val xBytes =
                 x?.decodeFromBase64Url()
                     ?: throw IllegalArgumentException("OKP key must have x")
-            okpSubjectPublicKeyInfo(algorithmOid, xBytes)
+            rawPublicKeySubjectPublicKeyInfo(algorithmOid, xBytes)
+        }
+
+        JwaKeyType.AKP -> {
+            val resolvedAlg =
+                signatureAlgorithm
+                    ?: alg?.let { SignatureAlgorithm.tryFromJose(it).getOrNull() }
+                    ?: throw IllegalArgumentException("AKP key requires an explicit signatureAlgorithm or registered alg to build SubjectPublicKeyInfo")
+            val algorithmOid =
+                PQC_SIGNATURE_ALG_OIDS[resolvedAlg]
+                    ?: throw IllegalArgumentException("Unsupported AKP SubjectPublicKeyInfo algorithm: $resolvedAlg")
+            val pubBytes =
+                pub?.decodeFromBase64Url()
+                    ?: throw IllegalArgumentException("AKP key must have pub")
+            rawPublicKeySubjectPublicKeyInfo(algorithmOid, pubBytes)
         }
 
         else -> {

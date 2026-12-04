@@ -199,6 +199,7 @@ class ResolveDidCommandImpl(
             JwaKeyType.OKP -> "OKP"
             JwaKeyType.RSA -> "RSA"
             JwaKeyType.oct -> "oct"
+            JwaKeyType.AKP -> "AKP"
             null -> "unknown"
         }
 }

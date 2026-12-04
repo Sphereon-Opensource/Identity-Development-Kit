@@ -74,6 +74,17 @@ class InMemoryIssuedCertificateStore : IssuedCertificateStore {
     override suspend fun list(authority: CertificateAuthorityKey): IdkResult<List<IssuedCertificateRecord>, IdkError> =
         synchronized(monitor) { Ok(certificates[authority]?.values?.reversed().orEmpty()) }
 
+    override suspend fun listByTenant(tenantId: String): IdkResult<List<IssuedCertificateRecord>, IdkError> =
+        synchronized(monitor) {
+            Ok(
+                certificates
+                    .filterKeys { it.tenantId == tenantId }
+                    .values
+                    .flatMap { it.values }
+                    .sortedByDescending { it.issuedAt },
+            )
+        }
+
     override suspend fun revoke(
         authority: CertificateAuthorityKey,
         serialNumberHex: String,

@@ -221,6 +221,12 @@ sealed interface JwkDTOType : KeyDTOType {
      */
     override val y: String?
 
+    /** Public key bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+    val pub: String?
+
+    /** Private key / seed bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+    val priv: String?
+
     fun toJwk(): Jwk = Jwk.fromDTO(this)
 }
 
@@ -349,6 +355,12 @@ sealed interface JwkType : KeyType {
      */
     override val x: String?
 
+    /** Public key bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+    val pub: String?
+
+    /** Private key / seed bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+    val priv: String?
+
     /**
      * Represents the X.509 certificate chain associated with the key.
      *
@@ -456,6 +468,8 @@ Jwk
         @SerialName("x5t#S256")
         override val x5t_S256: String? = null,
         override val y: String? = null,
+        override val pub: String? = null,
+        override val priv: String? = null,
     ) : JwkType,
         HasToJsonString,
         HasToJsonDTO {
@@ -491,7 +505,7 @@ Jwk
                 "e=$e, k=${k.maskKeyMaterial()}, q=${q.maskKeyMaterial()}, dP=${dP.maskKeyMaterial()}, " +
                 "dQ=${dQ.maskKeyMaterial()}, qInv=${qInv.maskKeyMaterial()}, key_ops=${key_ops?.contentToString()}, " +
                 "kid=$kid, kty=$kty, n=$n, use=$use, x=$x, x5c=${x5c?.contentToString()}, x5t=$x5t, x5u=$x5u, " +
-                "x5t_S256=$x5t_S256, y=$y)"
+                "x5t_S256=$x5t_S256, y=$y, pub=$pub, priv=${priv.maskKeyMaterial()})"
 
         /**
          * Retrieves the algorithm mapping for the current JWK (JSON Web Key) instance.
@@ -628,6 +642,7 @@ Jwk
                 dP = null,
                 dQ = null,
                 qInv = null,
+                priv = null,
             )
 
         /**
@@ -682,6 +697,17 @@ Jwk
                             kty = kty,
                             crv = crv,
                             x = x,
+                        ),
+                    )
+                }
+
+                JwaKeyType.AKP -> {
+                    // RFC 9964 §3.3: AKP minimal JWK is alg, kty, pub.
+                    Ok(
+                        Jwk(
+                            kty = kty,
+                            alg = alg,
+                            pub = pub,
                         ),
                     )
                 }
@@ -953,6 +979,12 @@ Jwk
              */
             var y: String? = null
 
+            /** Public key bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+            var pub: String? = null
+
+            /** Private key / seed bytes (base64url) for `kty = "AKP"` keys (RFC 9964). */
+            var priv: String? = null
+
             /**
              * Sets the JSON Web Algorithm (JWA) for this builder instance.
              *
@@ -1086,6 +1118,10 @@ Jwk
              */
             fun withY(y: String?) = apply { this.y = y }
 
+            fun withPub(pub: String?) = apply { this.pub = pub }
+
+            fun withPriv(priv: String?) = apply { this.priv = priv }
+
             /**
              * Safely constructs a new `Jwk` instance using the provided properties.
              *
@@ -1119,6 +1155,8 @@ Jwk
                         x5u = x5u,
                         x5t_S256 = x5t_S256,
                         y = y,
+                        pub = pub,
+                        priv = priv,
                     ),
                 )
             }
@@ -1171,6 +1209,11 @@ Jwk
                     .withDP(dP)
                     .withDQ(dQ)
                     .withQInv(qInv)
+            } else if (kty == JwaKeyType.AKP) {
+                // RFC 9964 Algorithm Key Pair
+                builder
+                    .withPub(pub)
+                    .withPriv(priv)
             } else {
                 // EC/OKP key
                 builder
@@ -1269,6 +1312,8 @@ Jwk
                         x5u = x5u,
                         x5t_S256 = x5t_S256,
                         y = y,
+                        pub = pub,
+                        priv = priv,
                     )
                 }
 
@@ -1311,6 +1356,8 @@ Jwk
                             x5u = get("x5u")?.jsonPrimitive?.content,
                             x5t_S256 = get("x5t#S256")?.jsonPrimitive?.content,
                             y = get("y")?.jsonPrimitive?.content,
+                            pub = get("pub")?.jsonPrimitive?.content,
+                            priv = get("priv")?.jsonPrimitive?.content,
                         ),
                     )
                 }
@@ -1361,6 +1408,8 @@ Jwk
                         x5u = x5u,
                         x5t_S256 = x5t_S256,
                         y = y,
+                        pub = pub,
+                        priv = priv,
                     )
                 }
 
@@ -1395,6 +1444,11 @@ Jwk
                             .withDP(dP)
                             .withDQ(dQ)
                             .withQInv(qInv)
+                    } else if (joseKty == JwaKeyType.AKP) {
+                        // RFC 9964 Algorithm Key Pair
+                        builder
+                            .withPub(pub)
+                            .withPriv(priv)
                     } else {
                         // EC/OKP key
                         builder
@@ -1531,6 +1585,26 @@ fun tryGenerateJwkThumbprint(jwk: JwkType): IdkResult<String, IdkError> {
                     "kty" to jwk.kty.value,
                     "x" to x,
                 )
+            }
+
+            JwaKeyType.AKP -> {
+                // RFC 9964 §3.3: AKP thumbprint subset is {alg, kty, pub} in lexicographic order.
+                val pub =
+                    jwk.pub
+                        ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "pub is required for AKP key thumbprint"))
+                val alg = jwk.alg?.value
+                if (alg != null) {
+                    mapOf(
+                        "alg" to alg,
+                        "kty" to jwk.kty.value,
+                        "pub" to pub,
+                    )
+                } else {
+                    mapOf(
+                        "kty" to jwk.kty.value,
+                        "pub" to pub,
+                    )
+                }
             }
 
             else -> {

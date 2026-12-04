@@ -110,6 +110,7 @@ me.tatarka.inject:kotlin-inject-runtime:0.9.0=jvmMainRuntimeClasspath,jvmRuntime
 net.java.dev.jna:jna:5.18.1=jvmMainRuntimeClasspath,jvmRuntimeClasspath
 net.thauvin.erik.urlencoder:urlencoder-lib-jvm:1.6.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
 net.thauvin.erik.urlencoder:urlencoder-lib:1.6.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
+org.bouncycastle:bcprov-jdk18on:1.85.2=jvmMainRuntimeClasspath,jvmRuntimeClasspath
 org.jetbrains.kotlin:kotlin-bom:2.4.20=jvmMainRuntimeClasspath,jvmRuntimeClasspath
 org.jetbrains.kotlin:kotlin-reflect:2.4.20=jvmMainRuntimeClasspath,jvmRuntimeClasspath
 org.jetbrains.kotlin:kotlin-stdlib-common:2.4.20=jvmMainRuntimeClasspath

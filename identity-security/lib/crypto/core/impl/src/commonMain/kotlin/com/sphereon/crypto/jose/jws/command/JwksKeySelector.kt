@@ -84,6 +84,9 @@ private fun requirementsFor(alg: String): SignatureRequirements? =
         JwaAlgorithm.ES512 -> SignatureRequirements(kty = "EC", curves = setOf("P-521"), coordinateSize = 66)
         JwaAlgorithm.ES256K -> SignatureRequirements(kty = "EC", curves = setOf("secp256k1"), coordinateSize = 32)
         JwaAlgorithm.EdDSA -> SignatureRequirements(kty = "OKP", curves = setOf("Ed25519", "Ed448"))
+        JwaAlgorithm.ML_DSA_44 -> SignatureRequirements(kty = "AKP", coordinateSize = 1312)
+        JwaAlgorithm.ML_DSA_65 -> SignatureRequirements(kty = "AKP", coordinateSize = 1952)
+        JwaAlgorithm.ML_DSA_87 -> SignatureRequirements(kty = "AKP", coordinateSize = 2592)
         else -> null
     }
 
@@ -124,15 +127,21 @@ private fun isCompatible(
             val curve = jwk.stringField("crv")
             val expectedSize = if (curve == "Ed25519") 32 else if (curve == "Ed448") 57 else null
             curve in requirements.curves && validBase64Url(jwk.stringField("x"), expectedSize) &&
-                jwk.noFields("n", "e", "y", "k")
+                jwk.noFields("n", "e", "y", "k", "pub")
+        }
+        "AKP" -> {
+            // RFC 9964 §3.1: AKP keys require an explicit matching `alg` parameter and `pub` octets.
+            jwk.stringField("alg") == headerAlg &&
+                validBase64Url(jwk.stringField("pub"), requirements.coordinateSize) &&
+                jwk.noFields("n", "e", "crv", "x", "y", "k")
         }
         else -> false
     }
 }
 
-private val PRIVATE_FIELDS = setOf("d", "p", "q", "dp", "dq", "qi", "oth")
+private val PRIVATE_FIELDS = setOf("d", "p", "q", "dp", "dq", "qi", "oth", "priv")
 
-private val KNOWN_STRING_FIELDS = setOf("kid", "kty", "alg", "use", "crv", "n", "e", "x", "y", "d", "p", "q", "dp", "dq", "qi", "k")
+private val KNOWN_STRING_FIELDS = setOf("kid", "kty", "alg", "use", "crv", "n", "e", "x", "y", "d", "p", "q", "dp", "dq", "qi", "k", "pub", "priv")
 
 private fun JsonObject.hasValidKnownStringFields(): Boolean =
     KNOWN_STRING_FIELDS.all { field ->

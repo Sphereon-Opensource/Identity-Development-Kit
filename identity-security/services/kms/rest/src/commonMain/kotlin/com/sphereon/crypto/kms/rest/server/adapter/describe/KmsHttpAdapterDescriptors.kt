@@ -22,11 +22,20 @@ import com.sphereon.core.api.http.describe.HttpAdapterMount
 import com.sphereon.core.api.http.describe.HttpEndpointDescriptor
 import com.sphereon.core.api.http.describe.HttpMethod
 import com.sphereon.core.api.http.describe.MediaType
+import com.sphereon.crypto.core.kms.command.CreateCompositeSignatureCommand
+import com.sphereon.crypto.core.kms.command.GenerateCompositeKeyCommand
+import com.sphereon.crypto.core.kms.command.GenerateKemKeyCommand
+import com.sphereon.crypto.core.kms.command.HpkeOpenCommand
+import com.sphereon.crypto.core.kms.command.HpkeSealCommand
+import com.sphereon.crypto.core.kms.command.KemDecapsulateCommand
+import com.sphereon.crypto.core.kms.command.KemEncapsulateCommand
+import com.sphereon.crypto.core.kms.command.VerifyCompositeSignatureCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateFromCsrServiceCommand
 import com.sphereon.crypto.kms.rest.api.command.IssueCertificateServiceCommand
 import com.sphereon.crypto.kms.rest.server.adapter.CapabilitiesHttpAdapter
 import com.sphereon.crypto.kms.rest.server.adapter.CertificatesHttpAdapter
 import com.sphereon.crypto.kms.rest.server.adapter.EncryptionHttpAdapter
+import com.sphereon.crypto.kms.rest.server.adapter.InventoryHttpAdapter
 import com.sphereon.crypto.kms.rest.server.adapter.KeysHttpAdapter
 import com.sphereon.crypto.kms.rest.server.adapter.ProvidersHttpAdapter
 import com.sphereon.crypto.kms.rest.server.adapter.ResolversHttpAdapter
@@ -325,6 +334,56 @@ class EncryptionHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvider {
                         commandId = "kms.encryption.agree",
                         handlerCommandId = "kms.encryption.agree",
                     ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/encryption/kem/generate",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "generateKemKey",
+                        commandId = GenerateKemKeyCommand.COMMAND_ID,
+                        handlerCommandId = GenerateKemKeyCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/encryption/kem/encapsulate",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "kemEncapsulate",
+                        commandId = KemEncapsulateCommand.COMMAND_ID,
+                        handlerCommandId = KemEncapsulateCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/encryption/kem/decapsulate",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "kemDecapsulate",
+                        commandId = KemDecapsulateCommand.COMMAND_ID,
+                        handlerCommandId = KemDecapsulateCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/encryption/hpke/seal",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "hpkeSeal",
+                        commandId = HpkeSealCommand.COMMAND_ID,
+                        handlerCommandId = HpkeSealCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/encryption/hpke/open",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "hpkeOpen",
+                        commandId = HpkeOpenCommand.COMMAND_ID,
+                        handlerCommandId = HpkeOpenCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
                 ),
         )
 }
@@ -566,6 +625,58 @@ class SignaturesHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvider {
                         commandId = "kms.signatures.verify-raw",
                         handlerCommandId = "kms.signatures.verify-raw",
                     ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/signatures/composite/generate",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "generateCompositeKeyPair",
+                        commandId = GenerateCompositeKeyCommand.COMMAND_ID,
+                        handlerCommandId = GenerateCompositeKeyCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/signatures/composite/sign",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "createCompositeSignature",
+                        commandId = CreateCompositeSignatureCommand.COMMAND_ID,
+                        handlerCommandId = CreateCompositeSignatureCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                    HttpEndpointDescriptor(
+                        method = HttpMethod.POST,
+                        pathPattern = "/signatures/composite/verify",
+                        consumes = setOf(MediaType.ApplicationJson),
+                        produces = setOf(MediaType.ApplicationJson),
+                        operationId = "verifyCompositeSignature",
+                        commandId = VerifyCompositeSignatureCommand.COMMAND_ID,
+                        handlerCommandId = VerifyCompositeSignatureCommand.COMMAND_ID,
+                        maxRequestBodyBytes = 1_048_576,
+                    ),
+                ),
+        )
+}
+
+/** AppScope descriptor provider for [InventoryHttpAdapter]. */
+@Inject
+@SingleIn(AppScope::class)
+@ContributesIntoSet(AppScope::class, binding = binding<HttpAdapterDescriptorProvider>())
+class InventoryHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvider {
+    override val id: String = InventoryHttpAdapter.ID
+
+    override fun describe(): HttpAdapterDescription =
+        HttpAdapterDescription(
+            id = id,
+            mount =
+                HttpAdapterMount(
+                    serverPrefix = "",
+                    adapterBasePath = "",
+                ),
+            endpoints =
+                listOf(
+                    com.sphereon.crypto.core.agility.GetCryptoInventoryCommand.ENDPOINT,
                 ),
         )
 }

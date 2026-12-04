@@ -520,6 +520,9 @@ internal fun ManagedKeyInfoType<*>.safePublicJwk(): IdkResult<String?, IdkError>
             JwaKeyType.OKP -> {
                 require(jwk.crv != null && !jwk.x.isNullOrBlank())
             }
+            JwaKeyType.AKP -> {
+                require(!jwk.pub.isNullOrBlank())
+            }
             JwaKeyType.oct -> return Ok(null)
         }
         val publicJwk =

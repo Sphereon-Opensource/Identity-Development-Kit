@@ -29,6 +29,7 @@ import com.sphereon.crypto.core.jose.JwkUse
 import com.sphereon.crypto.core.kms.CertificateOptions
 import com.sphereon.crypto.core.kms.ContentEncryptionAlgorithm
 import com.sphereon.crypto.core.kms.EncryptionResult
+import com.sphereon.crypto.core.kms.KemAlgorithm
 import com.sphereon.crypto.core.kms.KeyAgreementAlgorithm
 import com.sphereon.crypto.core.kms.KeyStorageType
 import com.sphereon.crypto.core.kms.KeyStoreService
@@ -76,7 +77,7 @@ abstract class BaseAwsKmsCryptoProvider(
                     OperationCapability(
                         operation = KmsProviderOperation.GENERATE_KEY,
                         supported = true,
-                        notes = "Supports EC (P-256, P-384, P-521) and RSA (2048, 3072, 4096) key generation",
+                        notes = "Supports EC (P-256, P-384, P-521), RSA (2048, 3072, 4096), ML-DSA (44, 65, 87), and ML-KEM (512, 768, 1024) key generation",
                     ),
                     OperationCapability(
                         operation = KmsProviderOperation.IMPORT_KEY,
@@ -110,8 +111,11 @@ abstract class BaseAwsKmsCryptoProvider(
                                 SignatureAlgorithm.RSA_SHA256,
                                 SignatureAlgorithm.RSA_SHA384,
                                 SignatureAlgorithm.RSA_SHA512,
+                                SignatureAlgorithm.ML_DSA_44,
+                                SignatureAlgorithm.ML_DSA_65,
+                                SignatureAlgorithm.ML_DSA_87,
                             ),
-                        notes = "Supports ECDSA and RSA (PKCS#1 v1.5 and PSS) signatures",
+                        notes = "Supports ECDSA, RSA (PKCS#1 v1.5 and PSS), and FIPS 204 ML-DSA (ML_DSA_SHAKE_256, RAW/EXTERNAL_MU)",
                     ),
                     OperationCapability(
                         operation = KmsProviderOperation.SIGN_DIGEST,
@@ -144,8 +148,11 @@ abstract class BaseAwsKmsCryptoProvider(
                                 SignatureAlgorithm.RSA_SHA256,
                                 SignatureAlgorithm.RSA_SHA384,
                                 SignatureAlgorithm.RSA_SHA512,
+                                SignatureAlgorithm.ML_DSA_44,
+                                SignatureAlgorithm.ML_DSA_65,
+                                SignatureAlgorithm.ML_DSA_87,
                             ),
-                        notes = "Supports ECDSA and RSA (PKCS#1 v1.5 and PSS) signature verification",
+                        notes = "Supports ECDSA, RSA (PKCS#1 v1.5 and PSS), and FIPS 204 ML-DSA signature verification",
                     ),
                     OperationCapability(
                         operation = KmsProviderOperation.VERIFY_DIGEST,
@@ -237,6 +244,28 @@ abstract class BaseAwsKmsCryptoProvider(
                         notes = "Provider-backed raw-X point multiplication via AWS KMS DeriveSharedSecret",
                     ),
                     OperationCapability(
+                        operation = KmsProviderOperation.KEM_ENCAPSULATE,
+                        supported = true,
+                        kemAlgorithms =
+                            arrayOf(
+                                KemAlgorithm.ML_KEM_512,
+                                KemAlgorithm.ML_KEM_768,
+                                KemAlgorithm.ML_KEM_1024,
+                            ),
+                        notes = "FIPS 203 ML-KEM encapsulation via AWS KMS Encapsulate API (EncapsulationAlgorithm=ML_KEM)",
+                    ),
+                    OperationCapability(
+                        operation = KmsProviderOperation.KEM_DECAPSULATE,
+                        supported = true,
+                        kemAlgorithms =
+                            arrayOf(
+                                KemAlgorithm.ML_KEM_512,
+                                KemAlgorithm.ML_KEM_768,
+                                KemAlgorithm.ML_KEM_1024,
+                            ),
+                        notes = "FIPS 203 ML-KEM decapsulation inside AWS KMS FIPS 140-3 Level 3 HSMs via Decapsulate API",
+                    ),
+                    OperationCapability(
                         operation = KmsProviderOperation.GENERATE_CERTIFICATE,
                         supported = false,
                     ),
@@ -259,10 +288,10 @@ abstract class BaseAwsKmsCryptoProvider(
                     ),
                 ),
             // Key type support
-            supportedKeyTypes = arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA),
+            supportedKeyTypes = arrayOf(KeyTypeMapping.EC, KeyTypeMapping.RSA, KeyTypeMapping.AKP),
             supportedCurves = arrayOf(Curve.P_256, Curve.P_384, Curve.P_521),
             // Algorithm support
-            supportedCryptoAlgorithms = arrayOf(CryptoAlg.ECDSA, CryptoAlg.RSA),
+            supportedCryptoAlgorithms = arrayOf(CryptoAlg.ECDSA, CryptoAlg.RSA, CryptoAlg.ML_DSA, CryptoAlg.ML_KEM),
             supportedDigestAlgorithms = arrayOf(DigestAlg.SHA256, DigestAlg.SHA384, DigestAlg.SHA512),
             signatureAlgorithms =
                 arrayOf(
@@ -275,6 +304,9 @@ abstract class BaseAwsKmsCryptoProvider(
                     SignatureAlgorithm.RSA_SHA256,
                     SignatureAlgorithm.RSA_SHA384,
                     SignatureAlgorithm.RSA_SHA512,
+                    SignatureAlgorithm.ML_DSA_44,
+                    SignatureAlgorithm.ML_DSA_65,
+                    SignatureAlgorithm.ML_DSA_87,
                 ),
             contentEncryptionAlgorithms =
                 arrayOf(
@@ -292,6 +324,12 @@ abstract class BaseAwsKmsCryptoProvider(
             // Public key resolution
             supportsPublicKeyResolution = true,
             resolutionMethods = emptyArray(),
+            supportedKemAlgorithms =
+                arrayOf(
+                    KemAlgorithm.ML_KEM_512,
+                    KemAlgorithm.ML_KEM_768,
+                    KemAlgorithm.ML_KEM_1024,
+                ),
         )
 
     @Deprecated("Use getCapabilities().supportedCurves instead")

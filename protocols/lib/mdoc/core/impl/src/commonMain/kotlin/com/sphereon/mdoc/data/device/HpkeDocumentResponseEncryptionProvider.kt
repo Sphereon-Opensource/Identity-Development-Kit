@@ -11,9 +11,11 @@ import com.sphereon.cbor.Cbor
 import com.sphereon.cbor.CborArray
 import com.sphereon.cbor.CborEncodedItem
 import com.sphereon.cbor.CborItem
+import com.sphereon.core.api.Encoding
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.decodeFrom
 import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.cose.CoseKey
@@ -21,6 +23,9 @@ import com.sphereon.crypto.core.cose.CoseKeyCborCodec
 import com.sphereon.crypto.core.cose.CoseKeyCborCodecImpl
 import com.sphereon.crypto.core.hpke.HpkeProvider
 import com.sphereon.crypto.core.hpke.HpkeSuite
+import com.sphereon.crypto.core.jose.JwaKeyType
+import com.sphereon.crypto.core.jose.cborToJwk
+import com.sphereon.crypto.core.kms.KemAlgorithm
 import com.sphereon.mdoc.SessionTranscriptCborCodec
 import com.sphereon.mdoc.SessionTranscriptCborCodecImpl
 import com.sphereon.mdoc.transfer.reader.SessionTranscript
@@ -32,23 +37,75 @@ import dev.zacsweers.metro.binding
 import kotlinx.coroutines.CancellationException
 
 /**
- * RFC 9180 HPKE Base-mode provider for ISO/IEC 18013-5 document-response encryption.
+ * RFC 9180 HPKE Base-mode provider for ISO/IEC 18013-5 / TS 18013-7 document-response encryption.
  *
- * The ballot-resolution profile is fixed to DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and
- * AES-128-GCM. The provider rejects other curves/parameters rather than silently switching to a
- * different KEM or content-encryption scheme.
+ * Defaults strictly to the mandatory ballot-resolution profile: DHKEM(P-256, HKDF-SHA256),
+ * HKDF-SHA256, and AES-128-GCM. When [allowPqSuites] is explicitly enabled by callers (for
+ * post-quantum / hybrid Annex C profiles), an AKP recipient key resolves deterministically to
+ * its corresponding `draft-ietf-hpke-pq-05` suite (`MLKEM768-P256`, `MLKEM1024-P384`,
+ * `MLKEM768-X25519`, `ML-KEM-768`, or `ML-KEM-1024`); classical keys always remain pinned to
+ * the P-256 baseline and mismatched curves are rejected.
  */
-@Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class, binding = binding<DocumentResponseEncryptionProvider>())
-class HpkeDocumentResponseEncryptionProvider(
-    private val plaintextCodec: EncryptedDocumentsPlaintextCborCodec = EncryptedDocumentsPlaintextCborCodecImpl(),
-    private val sessionTranscriptCodec: SessionTranscriptCborCodec = SessionTranscriptCborCodecImpl(),
-    private val coseKeyCodec: CoseKeyCborCodec = CoseKeyCborCodecImpl(),
+class HpkeDocumentResponseEncryptionProvider private constructor(
+    private val plaintextCodec: EncryptedDocumentsPlaintextCborCodec,
+    private val sessionTranscriptCodec: SessionTranscriptCborCodec,
+    private val coseKeyCodec: CoseKeyCborCodec,
     private val hpkeProvider: HpkeProvider,
+    private val allowPqSuites: Boolean,
 ) : DocumentResponseEncryptionProvider {
+    @Inject
+    constructor(
+        plaintextCodec: EncryptedDocumentsPlaintextCborCodec = EncryptedDocumentsPlaintextCborCodecImpl(),
+        sessionTranscriptCodec: SessionTranscriptCborCodec = SessionTranscriptCborCodecImpl(),
+        coseKeyCodec: CoseKeyCborCodec = CoseKeyCborCodecImpl(),
+        hpkeProvider: HpkeProvider,
+    ) : this(
+        plaintextCodec = plaintextCodec,
+        sessionTranscriptCodec = sessionTranscriptCodec,
+        coseKeyCodec = coseKeyCodec,
+        hpkeProvider = hpkeProvider,
+        allowPqSuites = false,
+    )
+
+    companion object {
+        /** Creates an instance that explicitly opts into `draft-ietf-hpke-pq-05` suites for AKP recipient keys. */
+        fun withPqSuitesEnabled(
+            hpkeProvider: HpkeProvider,
+            plaintextCodec: EncryptedDocumentsPlaintextCborCodec = EncryptedDocumentsPlaintextCborCodecImpl(),
+            sessionTranscriptCodec: SessionTranscriptCborCodec = SessionTranscriptCborCodecImpl(),
+            coseKeyCodec: CoseKeyCborCodec = CoseKeyCborCodecImpl(),
+        ): HpkeDocumentResponseEncryptionProvider =
+            HpkeDocumentResponseEncryptionProvider(
+                plaintextCodec = plaintextCodec,
+                sessionTranscriptCodec = sessionTranscriptCodec,
+                coseKeyCodec = coseKeyCodec,
+                hpkeProvider = hpkeProvider,
+                allowPqSuites = true,
+            )
+    }
+    private fun resolveSuite(recipientPublicKey: CoseKey): HpkeSuite {
+        if (!allowPqSuites) {
+            return HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM
+        }
+        val jwk = runCatching { recipientPublicKey.cborToJwk() }.getOrNull()
+        if (jwk?.kty == JwaKeyType.AKP) {
+            val pubLen = jwk.pub?.let { pubStr -> runCatching { pubStr.decodeFrom(Encoding.BASE64URL).size }.getOrNull() }
+            return when (pubLen?.let { KemAlgorithm.fromPublicKeyBytes(it) }) {
+                KemAlgorithm.MLKEM768_P256 -> HpkeSuite.MLKEM768_P256_HKDF_SHA256_AES_128_GCM
+                KemAlgorithm.MLKEM1024_P384 -> HpkeSuite.MLKEM1024_P384_HKDF_SHA384_AES_256_GCM
+                KemAlgorithm.MLKEM768_X25519 -> HpkeSuite.MLKEM768_X25519_HKDF_SHA256_CHACHA20_POLY1305
+                KemAlgorithm.ML_KEM_768 -> HpkeSuite.ML_KEM_768_HKDF_SHA256_AES_256_GCM
+                KemAlgorithm.ML_KEM_1024 -> HpkeSuite.ML_KEM_1024_HKDF_SHA384_AES_256_GCM
+                else -> HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM
+            }
+        }
+        return HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM
+    }
+
     override fun supports(parameters: EncryptionParameters): Boolean =
-        hpkeProvider.supports(HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM, parameters.recipientPublicKey)
+        hpkeProvider.supports(resolveSuite(parameters.recipientPublicKey), parameters.recipientPublicKey)
 
     override suspend fun encrypt(
         plaintext: EncryptedDocumentsPlaintext,
@@ -64,7 +121,7 @@ class HpkeDocumentResponseEncryptionProvider(
             hpkeProvider.seal(
                 plaintext = plainBytes,
                 recipientPublicKey = parameters.recipientPublicKey,
-                suite = HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM,
+                suite = resolveSuite(parameters.recipientPublicKey),
                 info = sessionTranscriptBytes(sessionTranscript, parameters),
             ).map { encrypted ->
                 EncryptedDocuments(enc = encrypted.enc, cipherText = encrypted.cipherText, docRequestID = docRequestID)
@@ -90,7 +147,7 @@ class HpkeDocumentResponseEncryptionProvider(
                     cipherText = encrypted.cipherText,
                 ),
                 recipientPrivateKey = recipientPrivateKey,
-                suite = HpkeSuite.DHKEM_P256_HKDF_SHA256_HKDF_SHA256_AES_128_GCM,
+                suite = resolveSuite(parameters.recipientPublicKey),
                 info = sessionTranscriptBytes(sessionTranscript, parameters),
                 recipientPublicKey = parameters.recipientPublicKey,
             ).map { plaintextCodec.decode(it).getOrThrow() }

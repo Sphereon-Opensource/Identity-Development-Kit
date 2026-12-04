@@ -824,6 +824,7 @@ class VerifyClientAuthenticationCommandImpl(
             JwaKeyType.RSA -> a.n == b.n && a.e == b.e
             JwaKeyType.EC -> a.crv == b.crv && a.x == b.x && a.y == b.y
             JwaKeyType.OKP -> a.crv == b.crv && a.x == b.x
+            JwaKeyType.AKP -> a.alg == b.alg && a.pub != null && a.pub == b.pub
             JwaKeyType.oct -> false
         }
     }

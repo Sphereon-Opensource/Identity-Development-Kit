@@ -17,6 +17,10 @@
 package com.sphereon.openid.oid4vci.common.dsl
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.crypto.core.agility.AlgorithmPolicy
+import com.sphereon.crypto.core.agility.AlgorithmPurposes
+import com.sphereon.crypto.core.agility.ProtocolAlgorithmAdvertisement
+import com.sphereon.crypto.core.agility.ProtocolAlgorithmAdvertisementOptions
 import com.sphereon.crypto.core.jose.JwaAlgorithm
 import com.sphereon.openid.oid4vc.common.CredentialFormat
 import com.sphereon.openid.oid4vc.common.DisplayProperties
@@ -252,6 +256,52 @@ class CredentialConfigurationBuilder(
     }
 
     /**
+     * Populates credential signing algorithms from a tenant [AlgorithmPolicy].
+     *
+     * Preserves classical defaults unless [options] or an explicit tenant PQ rule opts into
+     * post-quantum advertisement (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`).
+     */
+    fun signingAlgsFromPolicy(
+        policy: AlgorithmPolicy,
+        options: ProtocolAlgorithmAdvertisementOptions = ProtocolAlgorithmAdvertisementOptions(),
+        classicalBaseline: List<JwaAlgorithm> = ProtocolAlgorithmAdvertisement.HAIP_CLASSICAL_JOSE,
+        purpose: String = AlgorithmPurposes.SIGN,
+    ) {
+        signingAlgorithms.addAll(
+            ProtocolAlgorithmAdvertisement.resolveJoseSigningAlgorithms(
+                policy = policy,
+                purpose = purpose,
+                classicalBaseline = classicalBaseline,
+                options = options,
+            ),
+        )
+    }
+
+    /**
+     * Adds a supported proof type with signing algorithms resolved from a tenant [AlgorithmPolicy].
+     */
+    fun proofTypeFromPolicy(
+        proofType: ProofType,
+        policy: AlgorithmPolicy,
+        options: ProtocolAlgorithmAdvertisementOptions = ProtocolAlgorithmAdvertisementOptions(),
+        classicalBaseline: List<JwaAlgorithm> = ProtocolAlgorithmAdvertisement.HAIP_CLASSICAL_JOSE,
+        keyAttestationsRequired: KeyAttestationsRequired? = null,
+    ) {
+        val resolved =
+            ProtocolAlgorithmAdvertisement.resolveJoseSigningAlgorithmNames(
+                policy = policy,
+                purpose = AlgorithmPurposes.SIGN,
+                classicalBaseline = classicalBaseline,
+                options = options,
+            )
+        proofTypes[proofType.value] =
+            ProofTypeSupported(
+                proofSigningAlgValuesSupported = resolved,
+                keyAttestationsRequired = keyAttestationsRequired,
+            )
+    }
+
+    /**
      * Add a supported proof type with its signing algorithms.
      *
      * [proofType] is typically [ProofType.JWT].
@@ -441,6 +491,9 @@ private fun JwaAlgorithm.toCoseAlgorithmIdOrNull(): Int? =
         "ES512" -> -36
         "EdDSA" -> -8
         "ES256K" -> -47
+        "ML-DSA-44" -> -48
+        "ML-DSA-65" -> -49
+        "ML-DSA-87" -> -50
         else -> null
     }
 

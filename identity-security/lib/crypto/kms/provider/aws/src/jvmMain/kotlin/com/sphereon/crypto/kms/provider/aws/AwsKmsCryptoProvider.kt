@@ -17,14 +17,19 @@
 
 package com.sphereon.crypto.kms.provider.aws
 
+import at.asitplus.awesn1.crypto.SubjectPublicKeyInfo
+import at.asitplus.awesn1.serialization.DER
 import aws.sdk.kotlin.services.kms.KmsClient
 import aws.sdk.kotlin.services.kms.model.CreateAliasRequest
 import aws.sdk.kotlin.services.kms.model.CreateKeyRequest
 import aws.sdk.kotlin.services.kms.model.CreateKeyResponse
+import aws.sdk.kotlin.services.kms.model.DecapsulateRequest
 import aws.sdk.kotlin.services.kms.model.DeleteAliasRequest
 import aws.sdk.kotlin.services.kms.model.DecryptRequest
 import aws.sdk.kotlin.services.kms.model.DeriveSharedSecretRequest
 import aws.sdk.kotlin.services.kms.model.DescribeKeyRequest
+import aws.sdk.kotlin.services.kms.model.EncapsulateRequest
+import aws.sdk.kotlin.services.kms.model.EncapsulationAlgorithmSpec
 import aws.sdk.kotlin.services.kms.model.EncryptRequest
 import aws.sdk.kotlin.services.kms.model.EncryptionAlgorithmSpec
 import aws.sdk.kotlin.services.kms.model.GetPublicKeyRequest
@@ -53,11 +58,16 @@ import aws.sdk.kotlin.runtime.auth.credentials.StaticCredentialsProvider
 import aws.smithy.kotlin.runtime.auth.awscredentials.CredentialsProvider
 import aws.smithy.kotlin.runtime.net.url.Url
 import com.sphereon.crypto.core.ManagedKeyReference
+import com.sphereon.crypto.core.interop.mlKemAlgorithm
+import com.sphereon.crypto.core.interop.pqcSignatureAlgorithm
+import com.sphereon.crypto.core.interop.toJwk
 import com.sphereon.crypto.core.kms.model.KeyProviderSettings
 import com.sphereon.crypto.core.kms.model.AwsKmsClientConfig
 import com.sphereon.crypto.core.kms.model.CredentialMode
 import com.sphereon.crypto.core.toKeyReference
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.serialization.decodeFromByteArray
+import org.bouncycastle.crypto.digests.SHAKEDigest
 import com.sphereon.crypto.core.kms.ManagedKeyCreationAttempt
 import com.sphereon.crypto.core.kms.ManagedKeyCreationAttemptState
 import com.sphereon.crypto.core.kms.ManagedKeyCreationAttemptIntent
@@ -95,6 +105,8 @@ import com.sphereon.crypto.core.kms.BackendSymmetricKmsKeyLifecycle
 import com.sphereon.crypto.core.kms.CertificateOptions
 import com.sphereon.crypto.core.kms.ContentEncryptionAlgorithm
 import com.sphereon.crypto.core.kms.EncryptionResult
+import com.sphereon.crypto.core.kms.KemAlgorithm
+import com.sphereon.crypto.core.kms.KemEncapsulationResult
 import com.sphereon.crypto.core.kms.KeyAgreementAlgorithm
 import com.sphereon.crypto.core.kms.KeyWrapAlgorithm
 import com.sphereon.crypto.core.kms.PredefinedKmsProviderTypes
@@ -291,6 +303,10 @@ actual class AwsKmsCryptoProvider actual constructor(
             SignatureAlgorithm.RSA_SHA384 -> KeySpec.Rsa3072
             SignatureAlgorithm.RSA_SSA_PSS_SHA512_MGF1,
             SignatureAlgorithm.RSA_SHA512 -> KeySpec.Rsa4096
+            // Post-quantum ML-DSA (FIPS 204) natively supported by AWS KMS
+            SignatureAlgorithm.ML_DSA_44 -> KeySpec.fromValue("ML_DSA_44")
+            SignatureAlgorithm.ML_DSA_65 -> KeySpec.fromValue("ML_DSA_65")
+            SignatureAlgorithm.ML_DSA_87 -> KeySpec.fromValue("ML_DSA_87")
             else -> throw IllegalArgumentException("Unsupported signature algorithm: $signingAlgorithm")
         }
         require(
@@ -389,9 +405,13 @@ actual class AwsKmsCryptoProvider actual constructor(
         resolved.signingPolicyInfo().requireSigningKeyCompatible(algorithm)
 
         val client = getAWSKmsClient()
+        val (awsMessage, awsMessageType) = resolveAwsMessageAndType(algorithm, resolved, input)
         val signResponse = client.sign(SignRequest {
             this.keyId = determineAwsKeyId(keyInfo)
-            message = input
+            message = awsMessage
+            if (awsMessageType != null) {
+                messageType = awsMessageType
+            }
             this.signingAlgorithm = algorithm.toSigningAlgorithmSpec()
         })
 
@@ -399,7 +419,7 @@ actual class AwsKmsCryptoProvider actual constructor(
     }
 
     /**
-     * Verifies a raw signature using a key stored in Azure Key Vault.
+     * Verifies a raw signature using a key stored in AWS KMS.
      */
     override suspend fun isValidRawSignature(
         keyInfo: KeyInfoType<*>,
@@ -413,18 +433,59 @@ actual class AwsKmsCryptoProvider actual constructor(
         resolved.verificationPolicyInfo().requireVerificationKeyCompatible(algorithm)
 
         val client = getAWSKmsClient()
+        val (awsMessage, awsMessageType) = resolveAwsMessageAndType(algorithm, resolved, input)
         try {
             val verifyResponse = client.verify(VerifyRequest {
                 this.keyId = determineAwsKeyId(keyInfo)
-                message = input
+                message = awsMessage
+                if (awsMessageType != null) {
+                    messageType = awsMessageType
+                }
                 this.signature = signature
-                this.signingAlgorithm = algorithm?.toSigningAlgorithmSpec()
+                this.signingAlgorithm = algorithm.toSigningAlgorithmSpec()
             })
             return verifyResponse.signatureValid
         } catch (_: KmsInvalidSignatureException) {
             // Signature validation failed
             return false
         }
+    }
+
+    /**
+     * AWS KMS accepts RAW ML-DSA messages up to 4096 bytes; larger messages use FIPS 204 §6.2
+     * external mu (64-byte SHAKE256(tr || 0x00 || 0x00 || M) with tr = SHAKE256(pk, 64)).
+     */
+    private fun resolveAwsMessageAndType(
+        algorithm: SignatureAlgorithm,
+        resolvedKey: ManagedKeyInfoType<*>,
+        input: ByteArray,
+    ): Pair<ByteArray, MessageType?> {
+        if (algorithm.cryptoAlgorithm != CryptoAlg.ML_DSA) {
+            return input to null
+        }
+        if (input.size <= 4096) {
+            return input to MessageType.Raw
+        }
+        val jwk =
+            CoseJoseKeyMappingService.toJoseJwk(resolvedKey.key)
+        val pkBytes =
+            jwk.pub?.let { java.util.Base64.getUrlDecoder().decode(it) }
+                ?: throw IllegalArgumentException("ML-DSA EXTERNAL_MU computation requires resolved AKP public key bytes")
+        val tr = ByteArray(64)
+        SHAKEDigest(256).apply {
+            update(pkBytes, 0, pkBytes.size)
+            doFinal(tr, 0, tr.size)
+        }
+        val mu = ByteArray(64)
+        SHAKEDigest(256).apply {
+            update(tr, 0, tr.size)
+            // Pure ML-DSA empty context: M' = 0x00 || 0x00 || M
+            update(0x00.toByte())
+            update(0x00.toByte())
+            update(input, 0, input.size)
+            doFinal(mu, 0, mu.size)
+        }
+        return mu to MessageType.fromValue("EXTERNAL_MU")
     }
 
     override suspend fun signDigest(
@@ -493,6 +554,10 @@ actual class AwsKmsCryptoProvider actual constructor(
             SignatureAlgorithm.RSA_SHA256 -> SigningAlgorithmSpec.fromValue("RSASSA_PKCS1_V1_5_SHA_256")
             SignatureAlgorithm.RSA_SHA384 -> SigningAlgorithmSpec.fromValue("RSASSA_PKCS1_V1_5_SHA_384")
             SignatureAlgorithm.RSA_SHA512 -> SigningAlgorithmSpec.fromValue("RSASSA_PKCS1_V1_5_SHA_512")
+            // ML-DSA (FIPS 204): AWS KMS uses ML_DSA_SHAKE_256 across ML_DSA_44/65/87
+            SignatureAlgorithm.ML_DSA_44,
+            SignatureAlgorithm.ML_DSA_65,
+            SignatureAlgorithm.ML_DSA_87 -> SigningAlgorithmSpec.fromValue("ML_DSA_SHAKE_256")
             else -> throw IllegalArgumentException("Unsupported signature algorithm: $this")
         }
     }
@@ -560,6 +625,19 @@ actual class AwsKmsCryptoProvider actual constructor(
         signatureAlgorithm: SignatureAlgorithm? = null,
         joseKeyOperations: Array<JoseKeyOperations> = arrayOf(JoseKeyOperations.SIGN, JoseKeyOperations.VERIFY),
     ): Jwk {
+        // Post-quantum SPKI (RFC 9881 ML-DSA or RFC 9935 ML-KEM) decodes directly to AKP JWK
+        val pqcSpki = runCatching { DER.decodeFromByteArray<SubjectPublicKeyInfo>(publicKeyDer) }.getOrNull()
+        if (pqcSpki?.pqcSignatureAlgorithm() != null) {
+            return pqcSpki
+                .toJwk(generateKid = false)
+                .copy(kid = keyId, key_ops = joseKeyOperations)
+        }
+        if (pqcSpki?.mlKemAlgorithm() != null) {
+            return pqcSpki
+                .toJwk(generateKid = false)
+                .copy(kid = keyId, use = JwkUse.enc.value, key_ops = null)
+        }
+
         val keySpec = X509EncodedKeySpec(publicKeyDer)
 
         // Convert BigInteger to a fixed-length byte array (unsigned representation)
@@ -1152,6 +1230,134 @@ actual class AwsKmsCryptoProvider actual constructor(
             ).derivedSecret
         return EcPointMultiplyResult(rawX = rawX)
     }
+
+    override suspend fun generateKemKey(
+        algorithm: KemAlgorithm,
+        alias: String?,
+        keyVisibility: KeyVisibility,
+    ): ManagedKeyPair {
+        if (keyVisibility == KeyVisibility.PRIVATE) {
+            throw UnsupportedOperationException(
+                "AWS KMS does not allow exporting private keys during KEM key generation (keyVisibility=PRIVATE)",
+            )
+        }
+        val awsKeySpec = algorithm.toAwsKemKeySpec()
+        val client = getAWSKmsClient()
+        val attempt = currentCoroutineContext()[ManagedKeyCreationAttempt]
+        val createRequest =
+            CreateKeyRequest {
+                if (attempt != null) tags = managedCreationTags(attempt)
+                this.keyUsage = KeyUsageType.EncapsulateDecapsulate
+                this.keySpec = awsKeySpec
+            }
+        val createResponse =
+            if (attempt == null) client.createKey(createRequest) else managedCreationCall(client, createRequest)
+        val rawKeyId = createResponse.keyMetadata?.keyId
+        val kid =
+            rawKeyId?.let(::awsCanonicalKeyId)
+                ?: throw IllegalStateException("AWS KMS did not return key ID for created ${algorithm.identifier} key")
+
+        try {
+            if (alias != null) {
+                client.createAlias(
+                    CreateAliasRequest {
+                        aliasName = if (alias.startsWith("alias/")) alias else "alias/$alias"
+                        targetKeyId = rawKeyId ?: createResponse.keyMetadata?.arn
+                    },
+                )
+            }
+
+            val publicKeyDer =
+                client.getPublicKey(GetPublicKeyRequest { keyId = kid }).publicKey
+                    ?: throw IllegalStateException("AWS KMS did not return public key for ${algorithm.identifier} key $kid")
+            val jwk = createJwkFromPublicKey(publicKeyDer, kid)
+            return ManagedKeyPair(
+                providerId = id,
+                alias = alias ?: kid,
+                kid = kid,
+                jose = JoseKeyPair(null, jwk),
+                cose = CoseKeyPair(null, CoseJoseKeyMappingService.toCoseKey(jwk)),
+            )
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            // Avoid leaking an orphaned billable AWS KMS key when alias creation or public-key fetch fails
+            runCatching {
+                client.scheduleKeyDeletion(
+                    ScheduleKeyDeletionRequest {
+                        keyId = rawKeyId
+                        pendingWindowInDays = 7
+                    },
+                )
+            }
+            throw e
+        }
+    }
+
+    override suspend fun encapsulate(
+        publicKeyInfo: KeyInfoType<*>,
+        algorithm: KemAlgorithm,
+    ): KemEncapsulationResult {
+        algorithm.toAwsKemKeySpec()
+        val client = getAWSKmsClient()
+        val response =
+            client.encapsulate(
+                EncapsulateRequest {
+                    this.keyId = determineAwsKeyId(publicKeyInfo)
+                    this.encapsulationAlgorithm = EncapsulationAlgorithmSpec.MlKem
+                },
+            )
+        val ciphertext =
+            response.sharedSecretCiphertextBlob
+                ?: throw IllegalStateException("AWS KMS Encapsulate did not return ciphertext blob")
+        val sharedSecret =
+            response.sharedSecret
+                ?: throw IllegalStateException("AWS KMS Encapsulate did not return shared secret")
+        require(ciphertext.size == algorithm.ciphertextBytes) {
+            "AWS KMS returned ${ciphertext.size}-byte ciphertext for ${algorithm.identifier}, expected ${algorithm.ciphertextBytes}"
+        }
+        require(sharedSecret.size == algorithm.sharedSecretBytes) {
+            "AWS KMS returned ${sharedSecret.size}-byte shared secret for ${algorithm.identifier}, expected ${algorithm.sharedSecretBytes}"
+        }
+        return KemEncapsulationResult(
+            ciphertext = ciphertext,
+            sharedSecret = sharedSecret,
+        )
+    }
+
+    override suspend fun decapsulate(
+        privateKeyInfo: KeyInfoType<*>,
+        ciphertext: ByteArray,
+        algorithm: KemAlgorithm,
+    ): ByteArray {
+        algorithm.toAwsKemKeySpec()
+        require(ciphertext.size == algorithm.ciphertextBytes) {
+            "${algorithm.identifier} ciphertext must be ${algorithm.ciphertextBytes} bytes, got ${ciphertext.size}"
+        }
+        val client = getAWSKmsClient()
+        val response =
+            client.decapsulate(
+                DecapsulateRequest {
+                    this.keyId = determineAwsKeyId(privateKeyInfo)
+                    this.sharedSecretCiphertextBlob = ciphertext
+                    this.encapsulationAlgorithm = EncapsulationAlgorithmSpec.MlKem
+                },
+            )
+        val sharedSecret =
+            response.sharedSecret
+                ?: throw IllegalStateException("AWS KMS Decapsulate did not return shared secret")
+        require(sharedSecret.size == algorithm.sharedSecretBytes) {
+            "AWS KMS returned ${sharedSecret.size}-byte shared secret for ${algorithm.identifier}, expected ${algorithm.sharedSecretBytes}"
+        }
+        return sharedSecret
+    }
+
+    private fun KemAlgorithm.toAwsKemKeySpec(): KeySpec =
+        when (this) {
+            KemAlgorithm.ML_KEM_512 -> KeySpec.MlKem512
+            KemAlgorithm.ML_KEM_768 -> KeySpec.MlKem768
+            KemAlgorithm.ML_KEM_1024 -> KeySpec.MlKem1024
+            else -> throw UnsupportedOperationException("AWS KMS does not support KEM algorithm $identifier (only FIPS 203 ML-KEM-512/768/1024)")
+        }
 
     /**
      * Converts ContentEncryptionAlgorithm to AWS KMS EncryptionAlgorithmSpec.

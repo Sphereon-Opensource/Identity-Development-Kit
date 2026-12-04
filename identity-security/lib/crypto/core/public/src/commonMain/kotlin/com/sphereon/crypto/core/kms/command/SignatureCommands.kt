@@ -22,6 +22,7 @@ import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.crypto.core.KeyInfoType
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
+import com.sphereon.crypto.core.kms.CompositeSignatureAlgorithm
 import kotlinx.serialization.Serializable
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.jvm.JvmOverloads
@@ -414,5 +415,184 @@ interface VerifyDigestCommand : ServiceCommand<VerifyDigestArgs, VerifyDigestRes
 
     companion object {
         const val COMMAND_ID = "kms.signature.verify-digest"
+    }
+}
+
+// ============================================================================
+// PQ/T Composite Signature Commands (managed-key backed, no raw private keys over HTTP)
+// ============================================================================
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("GenerateCompositeKeyArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class GenerateCompositeKeyArgs(
+    val algorithm: CompositeSignatureAlgorithm,
+    val alias: String? = null,
+    val providerId: String? = null,
+    val purpose: String? = null,
+    val keyVisibility: com.sphereon.crypto.core.KeyVisibility = com.sphereon.crypto.core.KeyVisibility.PUBLIC,
+)
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("GenerateCompositeKeyResult", exact = true)
+@JsExportCompat
+@Serializable
+data class GenerateCompositeKeyResult(
+    val alias: String,
+    val kid: String,
+    val providerId: String,
+    val algorithm: CompositeSignatureAlgorithm,
+    val publicKeyBytes: ByteArray,
+    val privateKeyBytes: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is GenerateCompositeKeyResult) return false
+        val privMatch =
+            when {
+                privateKeyBytes == null && other.privateKeyBytes == null -> true
+                privateKeyBytes != null && other.privateKeyBytes != null -> privateKeyBytes.contentEquals(other.privateKeyBytes)
+                else -> false
+            }
+        return alias == other.alias &&
+            kid == other.kid &&
+            providerId == other.providerId &&
+            algorithm == other.algorithm &&
+            publicKeyBytes.contentEquals(other.publicKeyBytes) &&
+            privMatch
+    }
+
+    override fun hashCode(): Int {
+        var result = alias.hashCode()
+        result = 31 * result + kid.hashCode()
+        result = 31 * result + providerId.hashCode()
+        result = 31 * result + algorithm.hashCode()
+        result = 31 * result + publicKeyBytes.contentHashCode()
+        result = 31 * result + (privateKeyBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
+
+@JsExportCompat
+interface GenerateCompositeKeyCommand : ServiceCommand<GenerateCompositeKeyArgs, GenerateCompositeKeyResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.signature.composite-generate"
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CreateCompositeSignatureArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class CreateCompositeSignatureArgs(
+    @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+    val keyInfo: KeyInfoType<*>? = null,
+    val algorithm: CompositeSignatureAlgorithm,
+    val input: ByteArray,
+    val providerId: String? = null,
+    val purpose: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CreateCompositeSignatureArgs) return false
+        return keyInfo == other.keyInfo &&
+            algorithm == other.algorithm &&
+            input.contentEquals(other.input) &&
+            providerId == other.providerId &&
+            purpose == other.purpose
+    }
+
+    override fun hashCode(): Int {
+        var result = keyInfo?.hashCode() ?: 0
+        result = 31 * result + algorithm.hashCode()
+        result = 31 * result + input.contentHashCode()
+        result = 31 * result + (providerId?.hashCode() ?: 0)
+        result = 31 * result + (purpose?.hashCode() ?: 0)
+        return result
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CreateCompositeSignatureResult", exact = true)
+@JsExportCompat
+@Serializable
+data class CreateCompositeSignatureResult(
+    val algorithm: CompositeSignatureAlgorithm,
+    val signature: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CreateCompositeSignatureResult) return false
+        return algorithm == other.algorithm && signature.contentEquals(other.signature)
+    }
+
+    override fun hashCode(): Int = 31 * algorithm.hashCode() + signature.contentHashCode()
+}
+
+@JsExportCompat
+interface CreateCompositeSignatureCommand : ServiceCommand<CreateCompositeSignatureArgs, CreateCompositeSignatureResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.signature.composite-sign"
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("VerifyCompositeSignatureArgs", exact = true)
+@JsExportCompat
+@Serializable
+data class VerifyCompositeSignatureArgs(
+    val algorithm: CompositeSignatureAlgorithm,
+    val publicKeyBytes: ByteArray? = null,
+    @Serializable(with = com.sphereon.crypto.core.KeyInfoTypeSerializer::class)
+    val keyInfo: KeyInfoType<*>? = null,
+    val input: ByteArray,
+    val signature: ByteArray,
+    val providerId: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VerifyCompositeSignatureArgs) return false
+        if (algorithm != other.algorithm) return false
+        if (publicKeyBytes != null) {
+            if (other.publicKeyBytes == null || !publicKeyBytes.contentEquals(other.publicKeyBytes)) return false
+        } else if (other.publicKeyBytes != null) {
+            return false
+        }
+        return keyInfo == other.keyInfo &&
+            input.contentEquals(other.input) &&
+            signature.contentEquals(other.signature) &&
+            providerId == other.providerId
+    }
+
+    override fun hashCode(): Int {
+        var result = algorithm.hashCode()
+        result = 31 * result + (publicKeyBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (keyInfo?.hashCode() ?: 0)
+        result = 31 * result + input.contentHashCode()
+        result = 31 * result + signature.contentHashCode()
+        result = 31 * result + (providerId?.hashCode() ?: 0)
+        return result
+    }
+}
+
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("VerifyCompositeSignatureResult", exact = true)
+@JsExportCompat
+@Serializable
+data class VerifyCompositeSignatureResult(
+    val isValid: Boolean,
+)
+
+@JsExportCompat
+interface VerifyCompositeSignatureCommand : ServiceCommand<VerifyCompositeSignatureArgs, VerifyCompositeSignatureResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "kms.signature.composite-verify"
     }
 }

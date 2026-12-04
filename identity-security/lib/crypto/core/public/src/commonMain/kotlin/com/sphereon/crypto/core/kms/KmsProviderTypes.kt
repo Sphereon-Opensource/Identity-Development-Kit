@@ -44,6 +44,7 @@ import dev.zacsweers.metro.ContributesTo
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.experimental.ExperimentalObjCName
+import kotlin.js.JsName
 import kotlin.js.JsStatic
 import kotlin.jvm.JvmField
 import kotlin.jvm.JvmOverloads
@@ -326,6 +327,31 @@ interface KmsProvider :
         alg: SignatureAlgorithm? = null,
         certificateOptions: CertificateOptions? = null,
     ): ManagedKeyPair
+
+    /**
+     * Generates a key pair with an explicit caller-requested [keyVisibility].
+     *
+     * Only software KMS providers may return private key material when
+     * [keyVisibility] is [KeyVisibility.PRIVATE]; all HSM/hardware/remote
+     * providers inherit this default refusal so private keys can never be
+     * exported during generation.
+     */
+    @JsName("generateKeyWithVisibilityAsync")
+    suspend fun generateKeyAsync(
+        alias: String? = null,
+        use: JwkUse? = null,
+        keyOperations: Array<out KeyOperations>? = null,
+        alg: SignatureAlgorithm? = null,
+        certificateOptions: CertificateOptions? = null,
+        keyVisibility: com.sphereon.crypto.core.KeyVisibility,
+    ): ManagedKeyPair {
+        if (keyVisibility == com.sphereon.crypto.core.KeyVisibility.PRIVATE) {
+            throw UnsupportedOperationException(
+                "Private key exposure during key generation (keyVisibility=PRIVATE) is only supported by software KMS providers, not '$id' ($kmsProviderType)",
+            )
+        }
+        return generateKeyAsync(alias, use, keyOperations, alg, certificateOptions)
+    }
 
     /**
      * Creates a signature over caller-supplied digest data.

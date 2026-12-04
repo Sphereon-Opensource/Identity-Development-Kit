@@ -47,6 +47,8 @@ enum class JwaKeyType(
     RSA("RSA"),
     oct("oct"),
     OKP("OKP"),
+    /** Algorithm Key Pair (RFC 9964), used for post-quantum keys such as ML-DSA. */
+    AKP("AKP"),
     ;
 
     override fun toString() = value

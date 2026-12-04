@@ -17,6 +17,8 @@
 
 package com.sphereon.crypto.core.generic
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.crypto.core.agility.AlgorithmCatalog
+import com.sphereon.crypto.core.agility.AlgorithmDescriptor
 import kotlinx.serialization.Serializable
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.js.JsStatic
@@ -119,7 +121,24 @@ enum class CryptoAlg(
      * This instance has its `internalName` set to "HMAC" and an empty OID string.
      */
     HMAC("HMAC", ""),
+
+    /** FIPS 204 Module-Lattice-Based Digital Signature Algorithm (RFC 9881 / RFC 9964). */
+    ML_DSA("ML-DSA", "2.16.840.1.101.3.4.3.18"),
+
+    /** FIPS 205 Stateless Hash-Based Digital Signature Algorithm (RFC 9909). */
+    SLH_DSA("SLH-DSA", "2.16.840.1.101.3.4.3.20"),
+
+    /** FIPS 203 Module-Lattice-Based Key-Encapsulation Mechanism (RFC 9935). */
+    ML_KEM("ML-KEM", "2.16.840.1.101.3.4.4.2"),
     ;
+
+    /** Primary descriptor in [AlgorithmCatalog] for this algorithm. */
+    val descriptor: AlgorithmDescriptor?
+        get() = AlgorithmCatalog.primaryForCryptoAlg(this)
+
+    /** All descriptors in [AlgorithmCatalog] associated with this algorithm. */
+    val descriptors: List<AlgorithmDescriptor>
+        get() = AlgorithmCatalog.byCryptoAlg(this)
 
     /**
      * Companion object for the CryptoAlg enum that provides utility methods for the enum.

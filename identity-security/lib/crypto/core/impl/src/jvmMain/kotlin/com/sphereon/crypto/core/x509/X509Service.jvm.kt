@@ -31,6 +31,7 @@ import software.amazon.app.platform.scope.Scope
 import software.amazon.app.platform.scope.Scoped
 import java.io.ByteArrayInputStream
 import java.security.KeyStore
+import java.security.Security
 import java.security.cert.CertPathValidator
 import java.security.cert.CertificateFactory
 import java.security.cert.PKIXCertPathValidatorResult
@@ -43,6 +44,14 @@ import java.util.Date
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import dev.zacsweers.metro.ExposeImplBinding
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+
+private fun ensureBouncyCastleProvider(): String {
+    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+        Security.addProvider(BouncyCastleProvider())
+    }
+    return BouncyCastleProvider.PROVIDER_NAME
+}
 
 fun X509CoroutinesCallback.register() = DefaultCallbacks.setX509Default(X509VerifyServiceJvmAdapter())
 
@@ -98,8 +107,10 @@ class X509VerifyServiceJvmAdapter :
                 )
             val validationDate = Date.from(zdt.toInstant())
 
-            // Parse certificate chain
-            val cf = CertificateFactory.getInstance("X.509")
+            // Parse certificate chain with Bouncy Castle so classical + post-quantum (ML-DSA RFC 9881,
+            // SLH-DSA RFC 9909) certificates and PKIX paths validate cleanly on Java 21+.
+            val bcProvider = ensureBouncyCastleProvider()
+            val cf = CertificateFactory.getInstance("X.509", bcProvider)
             require(certificateChain.isNotEmpty()) { "No certificate chain provided" }
 
             // Determine trust anchors. The request carries the chain to validate in `chainPEM`
@@ -151,9 +162,10 @@ class X509VerifyServiceJvmAdapter :
                 PKIXParameters(anchors).apply {
                     isRevocationEnabled = false
                     date = validationDate
+                    sigProvider = bcProvider
                 }
             val certPath = cf.generateCertPath(certificateChain.map { cf.generateCertificate(ByteArrayInputStream(it.der)) })
-            val validator = CertPathValidator.getInstance("PKIX")
+            val validator = CertPathValidator.getInstance("PKIX", bcProvider)
             validator.validate(certPath, params) as PKIXCertPathValidatorResult
 
             // Successful verification
