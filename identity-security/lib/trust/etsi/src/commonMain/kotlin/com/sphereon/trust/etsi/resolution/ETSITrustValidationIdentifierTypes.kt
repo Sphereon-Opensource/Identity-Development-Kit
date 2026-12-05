@@ -284,9 +284,9 @@ data class TrustListValidationInfo(
      */
     val listIssueDateTime: Instant,
     /**
-     * When the trust list should be updated
+     * When the trust list should be updated (null for a final list instance)
      */
-    val nextUpdate: Instant,
+    val nextUpdate: Instant? = null,
     /**
      * Whether the trust list was loaded from cache
      */

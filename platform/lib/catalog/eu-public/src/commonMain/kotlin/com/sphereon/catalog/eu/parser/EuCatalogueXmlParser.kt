@@ -114,12 +114,15 @@ class DefaultEuCatalogueXmlParser : EuCatalogueXmlParser {
             val lote = LoTEXml.parse(text)
             val info = root.child("ListAndSchemeInformation")
             val pointerNodes = info?.child("PointersToOtherLoTE")?.all("OtherLoTEPointer").orEmpty()
+            val locNextUpdate =
+                lote.listAndSchemeInformation.nextUpdate
+                    ?: throw SchemaViolation("List of Catalogues requires NextUpdate", "ListAndSchemeInformation/NextUpdate")
             val loc =
                 ListOfCatalogues(
                     lote = lote,
                     loteTag = root.attr("LOTETag"),
                     pointers = pointerNodes.map { parsePointer(it) },
-                    nextUpdate = lote.listAndSchemeInformation.nextUpdate,
+                    nextUpdate = locNextUpdate,
                     hasSignature = root.hasSignature(),
                     criticalSchemeExtensions = criticalSchemeExtensions(info),
                 )

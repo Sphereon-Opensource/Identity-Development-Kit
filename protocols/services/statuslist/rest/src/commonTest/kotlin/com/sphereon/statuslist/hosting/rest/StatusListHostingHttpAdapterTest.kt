@@ -150,6 +150,147 @@ class StatusListHostingHttpAdapterTest {
         }
 
     @Test
+    fun publicHostingSupportsHistoricalTimeQueryForTokenAndBitstringLists() =
+        runTest {
+            val tCreate = kotlinx.datetime.Instant.parse("2026-01-01T00:00:00Z")
+            val tRevoke = kotlinx.datetime.Instant.parse("2026-01-01T02:00:00Z")
+            for ((spec, format, contentType) in listOf(
+                Triple(StatusListSpec.TOKEN_STATUS_LIST, StatusProofFormat.JWT, StatusListContentTypes.STATUSLIST_JWT),
+                Triple(StatusListSpec.BITSTRING_STATUS_LIST, StatusProofFormat.VC_JWT, StatusListContentTypes.VC_JWT),
+            )) {
+                val store = InMemoryStatusListStore()
+                val ownerExecution = createTestSessionExecution(tenantId = "owner-tenant")
+                val publicExecution = createTestSessionExecution(tenantId = "public-tenant")
+                val signer = object : StatusListSigner {
+                    override suspend fun signStatusListToken(args: SignStatusListTokenArgs): IdkResult<StatusListToken, IdkError> =
+                        Ok(
+                            StatusListToken(
+                                token = "token@${args.issuedAtEpochSeconds}|${args.encodedList}",
+                                contentType = contentType,
+                                ttlSeconds = args.ttlSeconds,
+                                issuedAt = kotlinx.datetime.Instant.fromEpochSeconds(args.issuedAtEpochSeconds),
+                                expiresAt = args.expiresAtEpochSeconds?.let { kotlinx.datetime.Instant.fromEpochSeconds(it) },
+                            ),
+                        )
+                }
+                val owner = InMemoryStatusListDriver(store, signer, ownerExecution)
+                val publicDriver = InMemoryStatusListDriver(store, signer, publicExecution)
+                val adapter = TestAdapter(
+                    publicExecution,
+                    listOf(
+                        GetStatusListTokenByCorrelationIdEndpointCommandImpl(
+                            publicExecution,
+                            GetStatusListTokenCommandImpl(publicExecution, publicDriver),
+                            StatusListHostingConfig(),
+                        ),
+                    ),
+                )
+
+                val created = owner.createStatusList(
+                    CreateStatusListArgs(
+                        correlationId = "hist-list",
+                        spec = spec,
+                        proofFormat = format,
+                        issuer = "did:example:issuer",
+                        statusListUri = "https://issuer.example/public/statuslists/hist-list",
+                        validFrom = tCreate,
+                        ttlSeconds = 86_400L,
+                        historicalResolutionEnabled = true,
+                    ),
+                ).getOrElse { error(it.toString()) }
+                owner.allocateEntry(
+                    com.sphereon.statuslist.AllocateEntryArgs(
+                        statusList = StatusListRef(id = created.id),
+                        explicitIndex = 5,
+                        credentialId = "cred-5",
+                        effectiveAt = tCreate,
+                    ),
+                ).getOrElse { error(it.toString()) }
+                owner.updateEntryStatus(
+                    com.sphereon.statuslist.UpdateEntryStatusArgs(
+                        entry = com.sphereon.statuslist.EntryRef(statusListId = created.id, credentialId = "cred-5"),
+                        value = com.sphereon.statuslist.StatusValues.INVALID,
+                        effectiveAt = tRevoke,
+                    ),
+                ).getOrElse { error(it.toString()) }
+
+                // 1. Valid historical timestamp before revocation -> 200 OK with immutable Cache-Control
+                val beforeResp = adapter.dispatch(
+                    GenericHttpRequest.withTextBody(
+                        method = "GET",
+                        path = base("/hist-list"),
+                        body = null,
+                        headers = mapOf("Host" to "issuer.example", "X-Forwarded-Proto" to "https"),
+                        queryParameters = mapOf("time" to (tCreate.epochSeconds + 300L).toString()),
+                    ),
+                )
+                assertEquals(200, beforeResp.statusCode)
+                assertEquals(contentType, beforeResp.contentType)
+                assertEquals("public, max-age=31536000, immutable", beforeResp.headers["Cache-Control"])
+                assertEquals(true, beforeResp.bodyBytes?.decodeToString()?.startsWith("token@${tCreate.epochSeconds}|"))
+
+                // 2. Valid historical timestamp after revocation -> 200 OK with post-revocation token
+                val afterResp = adapter.dispatch(
+                    GenericHttpRequest.withTextBody(
+                        method = "GET",
+                        path = base("/hist-list"),
+                        body = null,
+                        headers = mapOf("Host" to "issuer.example", "X-Forwarded-Proto" to "https"),
+                        queryParameters = mapOf("time" to (tRevoke.epochSeconds + 300L).toString()),
+                    ),
+                )
+                assertEquals(200, afterResp.statusCode)
+                assertEquals(true, afterResp.bodyBytes?.decodeToString()?.startsWith("token@${tRevoke.epochSeconds}|"))
+
+                // 3. Out-of-range timestamp (before list existed) -> 404 Not Found
+                val notFoundResp = adapter.dispatch(
+                    GenericHttpRequest.withTextBody(
+                        method = "GET",
+                        path = base("/hist-list"),
+                        body = null,
+                        headers = mapOf("Host" to "issuer.example", "X-Forwarded-Proto" to "https"),
+                        queryParameters = mapOf("time" to (tCreate.epochSeconds - 60L).toString()),
+                    ),
+                )
+                assertEquals(404, notFoundResp.statusCode)
+
+                // 4. Malformed time query param -> 400 Bad Request
+                val badTimeResp = adapter.dispatch(
+                    GenericHttpRequest.withTextBody(
+                        method = "GET",
+                        path = base("/hist-list"),
+                        body = null,
+                        headers = mapOf("Host" to "issuer.example", "X-Forwarded-Proto" to "https"),
+                        queryParameters = mapOf("time" to "not-a-timestamp"),
+                    ),
+                )
+                assertEquals(400, badTimeResp.statusCode)
+
+                // 5. List with historicalResolutionEnabled = false -> 501 Not Implemented
+                owner.createStatusList(
+                    CreateStatusListArgs(
+                        correlationId = "no-hist-list",
+                        spec = spec,
+                        proofFormat = format,
+                        issuer = "did:example:issuer",
+                        statusListUri = "https://issuer.example/public/statuslists/no-hist-list",
+                        historicalResolutionEnabled = false,
+                    ),
+                ).getOrElse { error(it.toString()) }
+                val unsupportedResp = adapter.dispatch(
+                    GenericHttpRequest.withTextBody(
+                        method = "GET",
+                        path = base("/no-hist-list"),
+                        body = null,
+                        headers = mapOf("Host" to "issuer.example", "X-Forwarded-Proto" to "https"),
+                        queryParameters = mapOf("time" to tCreate.epochSeconds.toString()),
+                    ),
+                )
+                assertEquals(501, unsupportedResp.statusCode)
+            }
+        }
+
+    @Test
     fun cwtHostingPreservesTaggedBinaryAndContentType() =
         runTest {
             val bytes = byteArrayOf(0xd2.toByte(), 0x84.toByte(), 0x40, 0xa0.toByte(), 0x40, 0x40)

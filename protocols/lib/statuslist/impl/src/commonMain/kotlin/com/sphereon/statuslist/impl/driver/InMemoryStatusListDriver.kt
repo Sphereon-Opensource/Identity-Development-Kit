@@ -29,6 +29,7 @@ import com.sphereon.statuslist.CreateStatusListArgs
 import com.sphereon.statuslist.EntryRef
 import com.sphereon.statuslist.ListStatusListsArgs
 import com.sphereon.statuslist.StatusListEntry
+import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListErrors
 import com.sphereon.statuslist.StatusListRef
 import com.sphereon.statuslist.StatusListResult
@@ -73,6 +74,8 @@ internal class ListState(
     val indexByEntryCorrelationId = mutableMapOf<String, Int>()
     val indexByCredentialId = mutableMapOf<String, Int>()
     val indexByIdentifier = mutableMapOf<List<Byte>, Int>()
+    val entryHistory = mutableListOf<StatusListEntryHistoryRecord>()
+    val snapshots = mutableListOf<StatusListToken>()
     var signedToken: StatusListToken? = null
 }
 
@@ -163,9 +166,34 @@ class InMemoryStatusListStore {
     internal suspend fun getToken(
         tenantId: String,
         ref: StatusListRef
-    ): StatusListToken? = mutex.withLock {
-        val state = resolveHostedList(tenantId, ref) ?: return@withLock null
-        state.signedToken?.copy(hostingMode = state.args.hostingMode)
+    ): IdkResult<StatusListToken?, IdkError> = mutex.withLock {
+        val state = resolveHostedList(tenantId, ref) ?: return@withLock Ok(null)
+        val atTime = ref.atTime
+        if (atTime == null) {
+            return@withLock Ok(state.signedToken?.copy(hostingMode = state.args.hostingMode))
+        }
+        if (!state.args.historicalResolutionEnabled) {
+            return@withLock Err(StatusListErrors.historicalResolutionNotSupported(ref.statusListUri ?: ref.correlationId ?: state.id))
+        }
+        val now = Clock.System.now()
+        if (atTime > now) {
+            return@withLock Err(StatusListErrors.historicalTimeNotFound(ref.statusListUri ?: ref.correlationId ?: state.id, atTime.epochSeconds))
+        }
+        val match =
+            state.snapshots
+                .filter { snap ->
+                    val issued = snap.issuedAt ?: return@filter false
+                    val expires = snap.expiresAt
+                    issued <= atTime && (expires == null || atTime < expires)
+                }
+                .maxByOrNull { it.issuedAt!! }
+                ?: return@withLock Err(
+                    StatusListErrors.historicalTimeNotFound(
+                        ref.statusListUri ?: ref.correlationId ?: state.id,
+                        atTime.epochSeconds,
+                    ),
+                )
+        Ok(match.copy(hostingMode = state.args.hostingMode))
     }
 
     internal suspend fun updateToken(
@@ -176,7 +204,29 @@ class InMemoryStatusListStore {
         mutex.withLock {
             val state = resolveManagedList(tenantId, ref) ?: return@withLock Err(listNotFound(ref))
             state.signedToken = token
+            if (token.issuedAt != null) {
+                state.snapshots.add(token.copy(hostingMode = state.args.hostingMode))
+            }
             Ok(Unit)
+        }
+
+    internal suspend fun listEntryHistory(
+        tenantId: String,
+        ref: EntryRef,
+    ): List<StatusListEntryHistoryRecord> =
+        mutex.withLock {
+            val state = resolveEntryListState(tenantId, ref) ?: return@withLock emptyList()
+            val targetIndex =
+                ref.statusListIndex
+                    ?: ref.entryCorrelationId?.let { state.indexByEntryCorrelationId[it] }
+                    ?: ref.credentialId?.let { state.indexByCredentialId[it] }
+            state.entryHistory
+                .filter { record ->
+                    (targetIndex == null || record.statusListIndex == targetIndex) &&
+                        (ref.entryCorrelationId == null || record.entryCorrelationId == ref.entryCorrelationId || targetIndex != null) &&
+                        (ref.credentialId == null || record.credentialId == ref.credentialId || targetIndex != null)
+                }
+                .sortedByDescending { it.effectiveAt }
         }
 
     suspend fun listSummaries(
@@ -236,6 +286,7 @@ class InMemoryStatusListStore {
                 }
             }
             state.bitset.set(index, args.initialValue)
+            val effectiveAt = args.effectiveAt ?: Clock.System.now()
             val entry =
                 StatusListEntry(
                     statusListId = state.id,
@@ -246,8 +297,21 @@ class InMemoryStatusListStore {
                     value = args.initialValue,
                     purpose = args.purpose,
                     identifier = args.identifier?.copyOf(),
+                    createdAt = effectiveAt,
+                    updatedAt = effectiveAt,
                 )
             indexEntry(state, entry)
+            state.entryHistory.add(
+                StatusListEntryHistoryRecord(
+                    statusListId = state.id,
+                    statusListIndex = index,
+                    value = args.initialValue,
+                    purpose = args.purpose,
+                    effectiveAt = effectiveAt,
+                    entryCorrelationId = args.entryCorrelationId,
+                    credentialId = args.credentialId,
+                ),
+            )
             state.updatedAt = Clock.System.now()
             Ok(entry)
         }
@@ -277,8 +341,10 @@ class InMemoryStatusListStore {
                 return@withLock Err(StatusListErrors.indexOutOfRange(index, state.args.length))
             }
             state.bitset.set(index, args.value)
+            val effectiveAt = args.effectiveAt ?: Clock.System.now()
+            val purpose = existing?.purpose ?: state.args.purposes.firstOrNull() ?: StatusPurpose.REVOCATION
             val updated =
-                existing?.copy(value = args.value)
+                existing?.copy(value = args.value, updatedAt = effectiveAt)
                     ?: StatusListEntry(
                         statusListId = state.id,
                         statusListIndex = index,
@@ -286,10 +352,23 @@ class InMemoryStatusListStore {
                         credentialId = null,
                         credentialHash = null,
                         value = args.value,
-                        purpose = state.args.purposes.firstOrNull() ?: StatusPurpose.REVOCATION,
+                        purpose = purpose,
                         identifier = null,
+                        createdAt = effectiveAt,
+                        updatedAt = effectiveAt,
                     )
             indexEntry(state, updated)
+            state.entryHistory.add(
+                StatusListEntryHistoryRecord(
+                    statusListId = state.id,
+                    statusListIndex = index,
+                    value = args.value,
+                    purpose = purpose,
+                    effectiveAt = effectiveAt,
+                    entryCorrelationId = updated.entryCorrelationId,
+                    credentialId = updated.credentialId,
+                ),
+            )
             state.updatedAt = Clock.System.now()
             Ok(updated)
         }
@@ -555,6 +634,7 @@ class InMemoryStatusListStore {
             updatedAt = updatedAt,
             mdocProfile = args.mdocProfile,
             aggregationUri = args.aggregationUri,
+            historicalResolutionEnabled = args.historicalResolutionEnabled,
         )
 
     private fun listNotFound(ref: StatusListRef): IdkError = StatusListErrors.listNotFound(ref.id ?: ref.correlationId ?: "<none>")
@@ -662,7 +742,7 @@ class InMemoryStatusListDriver(
 
     override suspend fun allocateEntry(args: AllocateEntryArgs): IdkResult<StatusListEntry, IdkError> {
         val entry = store.allocateEntry(tenantId(), args).getOrElse { return Err(it) }
-        val refreshed = refreshToken(StatusListRef(id = entry.statusListId))
+        val refreshed = refreshToken(StatusListRef(id = entry.statusListId), issuedAtOverride = args.effectiveAt)
         if (refreshed.isErr) {
             store.rollbackAllocation(tenantId(), entry)
             return Err(refreshed.error)
@@ -685,7 +765,7 @@ class InMemoryStatusListDriver(
     override suspend fun updateEntryStatus(args: UpdateEntryStatusArgs): IdkResult<StatusListEntry, IdkError> {
         val previous = store.getEntry(tenantId(), args.entry)
         val entry = store.updateEntryStatus(tenantId(), args).getOrElse { return Err(it) }
-        val refreshed = refreshToken(StatusListRef(id = entry.statusListId))
+        val refreshed = refreshToken(StatusListRef(id = entry.statusListId), issuedAtOverride = args.effectiveAt)
         if (refreshed.isErr) {
             store.restoreEntryStatus(tenantId(), entry, previous)
             return Err(refreshed.error)
@@ -701,15 +781,24 @@ class InMemoryStatusListDriver(
 
     override suspend fun getEntry(ref: EntryRef): IdkResult<StatusListEntry?, IdkError> = Ok(store.getEntry(tenantId(), ref))
 
-    override suspend fun getStatusListToken(ref: StatusListRef): IdkResult<StatusListToken?, IdkError> = Ok(store.getToken(tenantId(), ref))
+    override suspend fun getStatusListToken(ref: StatusListRef): IdkResult<StatusListToken?, IdkError> = store.getToken(tenantId(), ref)
 
-    private suspend fun refreshToken(ref: StatusListRef): IdkResult<Unit, IdkError> {
+    override suspend fun listEntryHistory(ref: EntryRef): IdkResult<List<StatusListEntryHistoryRecord>, IdkError> =
+        Ok(store.listEntryHistory(tenantId(), ref))
+
+    private suspend fun refreshToken(
+        ref: StatusListRef,
+        issuedAtOverride: Instant? = null,
+    ): IdkResult<Unit, IdkError> {
         val state = store.getState(tenantId(), ref) ?: return Err(listNotFound(ref))
-        val token = signToken(state).getOrElse { return Err(it) }
+        val token = signToken(state, issuedAtOverride = issuedAtOverride).getOrElse { return Err(it) }
         return store.updateToken(tenantId(), ref, token)
     }
 
-    private suspend fun signToken(state: ListState): IdkResult<StatusListToken, IdkError> {
+    private suspend fun signToken(
+        state: ListState,
+        issuedAtOverride: Instant? = null,
+    ): IdkResult<StatusListToken, IdkError> {
         val keyName = signingKeyName(state.args.correlationId, state.args.signingKeyAlias)
         val encoded = StatusListCodec.encode(state.bitset, state.args.spec)
         val mdocPayload =
@@ -734,6 +823,14 @@ class InMemoryStatusListDriver(
                     )
                 }
             }
+        val issuedAtSec = (issuedAtOverride ?: state.args.validFrom?.takeIf { state.signedToken == null } ?: Clock.System.now()).epochSeconds
+        val expiresAtSec =
+            state.args.validUntil?.epochSeconds
+                ?: if (state.args.historicalResolutionEnabled) {
+                    issuedAtSec + (state.args.ttlSeconds?.takeIf { it > 0 } ?: DEFAULT_HISTORICAL_TOKEN_LIFETIME_SECONDS)
+                } else {
+                    null
+                }
         return signer.signStatusListToken(
             SignStatusListTokenArgs(
                 spec = state.args.spec,
@@ -749,14 +846,19 @@ class InMemoryStatusListDriver(
                 length = state.args.length,
                 purposes = state.args.purposes,
                 encodedList = encoded,
-                issuedAtEpochSeconds = Clock.System.now().epochSeconds,
+                issuedAtEpochSeconds = issuedAtSec,
                 ttlSeconds = state.args.ttlSeconds,
-                expiresAtEpochSeconds = state.args.validUntil?.epochSeconds,
+                expiresAtEpochSeconds = expiresAtSec,
                 mdocProfile = state.args.mdocProfile,
                 mdocPayload = mdocPayload,
                 aggregationUri = state.args.aggregationUri,
             ),
-        )
+        ).map { token ->
+            token.copy(
+                issuedAt = token.issuedAt ?: Instant.fromEpochSeconds(issuedAtSec),
+                expiresAt = token.expiresAt ?: expiresAtSec?.let(Instant::fromEpochSeconds),
+            )
+        }
     }
 
     private suspend fun buildResult(state: ListState): IdkResult<StatusListResult, IdkError> {
@@ -778,6 +880,7 @@ class InMemoryStatusListDriver(
                 mdocProfile = state.args.mdocProfile,
                 aggregationUri = state.args.aggregationUri,
                 validUntil = state.args.validUntil,
+                historicalResolutionEnabled = state.args.historicalResolutionEnabled,
             ),
         )
     }
@@ -785,6 +888,7 @@ class InMemoryStatusListDriver(
     private companion object {
         // Fallback tenant when the session execution carries no tenant id.
         private const val DEFAULT_TENANT = "default"
+        private const val DEFAULT_HISTORICAL_TOKEN_LIFETIME_SECONDS = 86_400L
     }
 
     private fun listNotFound(ref: StatusListRef): IdkError = StatusListErrors.listNotFound(ref.statusListUri ?: ref.id ?: ref.correlationId ?: "<none>")

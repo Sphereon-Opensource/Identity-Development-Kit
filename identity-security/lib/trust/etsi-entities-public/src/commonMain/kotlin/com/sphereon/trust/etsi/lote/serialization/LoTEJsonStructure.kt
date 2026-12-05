@@ -38,7 +38,7 @@ internal object LoTEJsonStructure {
     private val rules = mapOf(
         "Document" to Rule("object", fields = mapOf("LoTE" to "LoTE"), required = setOf("LoTE")),
         "LoTE" to Rule("object", fields = mapOf("ListAndSchemeInformation" to "ListAndSchemeInformation", "TrustedEntitiesList" to "TrustedEntitiesList"), required = setOf("ListAndSchemeInformation")),
-        "ListAndSchemeInformation" to Rule("object", fields = mapOf("LoTEVersionIdentifier" to "LoTEVersionIdentifier", "LoTESequenceNumber" to "LoTESequenceNumber", "LoTEType" to "LoTEType", "SchemeOperatorName" to "SchemeOperatorName", "SchemeOperatorAddress" to "SchemeOperatorAddress", "SchemeName" to "SchemeName", "SchemeInformationURI" to "SchemeInformationURI", "StatusDeterminationApproach" to "StatusDeterminationApproach", "SchemeTypeCommunityRules" to "SchemeTypeCommunityRules", "SchemeTerritory" to "SchemeTerritory", "PolicyOrLegalNotice" to "PolicyOrLegalNotice", "HistoricalInformationPeriod" to "HistoricalInformationPeriod", "PointersToOtherLoTE" to "PointersToOtherLoTE", "ListIssueDateTime" to "ListIssueDateTime", "NextUpdate" to "NextUpdate", "DistributionPoints" to "DistributionPoints", "SchemeExtensions" to "SchemeExtensions"), required = setOf("LoTEVersionIdentifier", "LoTESequenceNumber", "SchemeOperatorName", "ListIssueDateTime", "NextUpdate")),
+        "ListAndSchemeInformation" to Rule("object", fields = mapOf("LoTEVersionIdentifier" to "LoTEVersionIdentifier", "LoTESequenceNumber" to "LoTESequenceNumber", "LoTEType" to "LoTEType", "SchemeOperatorName" to "SchemeOperatorName", "SchemeOperatorAddress" to "SchemeOperatorAddress", "SchemeName" to "SchemeName", "SchemeInformationURI" to "SchemeInformationURI", "StatusDeterminationApproach" to "StatusDeterminationApproach", "SchemeTypeCommunityRules" to "SchemeTypeCommunityRules", "SchemeTerritory" to "SchemeTerritory", "PolicyOrLegalNotice" to "PolicyOrLegalNotice", "HistoricalInformationPeriod" to "HistoricalInformationPeriod", "PointersToOtherLoTE" to "PointersToOtherLoTE", "ListIssueDateTime" to "ListIssueDateTime", "NextUpdate" to "NextUpdate", "DistributionPoints" to "DistributionPoints", "SchemeExtensions" to "SchemeExtensions"), required = setOf("LoTEVersionIdentifier", "LoTESequenceNumber", "SchemeOperatorName", "ListIssueDateTime")),
         "LoTEVersionIdentifier" to Rule("integer"),
         "LoTESequenceNumber" to Rule("integer"),
         "LoTEType" to Rule("string", format = "uri"),
@@ -121,6 +121,9 @@ internal object LoTEJsonStructure {
     private fun validate(value: JsonElement, name: String, path: String) {
         if (name == "PublicKeyValue") {
             require(value is JsonObject && value["kty"] is JsonPrimitive) { "$path requires a JWK object with kty" }
+            return
+        }
+        if (name == "NextUpdate" && value is JsonNull) {
             return
         }
         val rule = rules.getValue(name)

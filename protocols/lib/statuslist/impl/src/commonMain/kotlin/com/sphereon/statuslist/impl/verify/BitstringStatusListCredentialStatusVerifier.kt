@@ -30,6 +30,7 @@ import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.datetime.Instant
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -76,6 +77,12 @@ class BitstringStatusListCredentialStatusVerifier(
     }
 
     override suspend fun resolve(reference: CredentialStatusReference): IdkResult<ResolvedStatus, IdkError> =
+        resolve(reference, atTime = null)
+
+    override suspend fun resolve(
+        reference: CredentialStatusReference,
+        atTime: Instant?,
+    ): IdkResult<ResolvedStatus, IdkError> =
         resolver.resolveStatus(
             ResolveStatusArgs(
                 uri = reference.uri,
@@ -83,6 +90,7 @@ class BitstringStatusListCredentialStatusVerifier(
                 expectedPurpose = reference.purpose,
                 expectedStatusSize = reference.statusSize,
                 expectedSpec = StatusListSpec.BITSTRING_STATUS_LIST,
+                atTime = atTime,
             ),
         )
 

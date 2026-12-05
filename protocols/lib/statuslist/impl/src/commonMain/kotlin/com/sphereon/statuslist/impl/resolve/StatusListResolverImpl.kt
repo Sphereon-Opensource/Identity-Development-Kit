@@ -109,62 +109,136 @@ private fun isMdocStatusListType(type: String?): Boolean =
 private fun isMdocIdentifierListType(type: String?): Boolean =
     type == StatusListContentTypes.IDENTIFIERLIST_CWT || type == MDOC_IDENTIFIER_LIST_CWT_SHORT_TYP
 
+internal data class ValidatedTemporalBounds(
+    val issuedAtEpochSeconds: Long? = null,
+    val expiresAtEpochSeconds: Long? = null,
+)
+
 /**
- * Validates the optional temporal claims of a JWT status-list envelope without relying on resolver
- * state or a wall clock. The caller supplies the current epoch second so this logic is directly
- * testable in common code.
+ * Validates the temporal claims of a JWT status-list envelope without relying on resolver state
+ * or a wall clock.
+ *
+ * When [requestedHistoricalEpochSeconds] is non-null (IETF `draft-ietf-oauth-status-list` §8.4
+ * `?time=<unix_ts>` or W3C Bitstring Status List historical lookup):
+ * - Both lower bound (`iat` / `validFrom`) and upper bound (`exp` / `validUntil`) MUST be present.
+ * - The requested timestamp MUST fall within `[issuedAt, expiresAt)` (`issuedAt <= time < expiresAt`),
+ *   rejecting static file hosts or CDNs that ignored `?time=` and served the current list.
+ * When [requestedHistoricalEpochSeconds] is null (live lookup), expiry is verified against [nowEpochSeconds].
  */
 internal fun validateJwtStatusListTemporalClaims(
     payload: JsonObject,
     spec: StatusListSpec,
     nowEpochSeconds: Long,
-): IdkResult<Unit, String> {
+    requestedHistoricalEpochSeconds: Long? = null,
+): IdkResult<ValidatedTemporalBounds, String> {
     when (spec) {
         StatusListSpec.TOKEN_STATUS_LIST -> {
-            val expiryClaim = payload["exp"] ?: return Ok(Unit)
+            val issuedAt =
+                payload["iat"]?.let { claim ->
+                    (claim as? JsonPrimitive)
+                        ?.takeUnless { it.isString }
+                        ?.doubleOrNull
+                        ?.takeIf { it.isFinite() }
+                        ?: return Err("Token Status List JWT iat must be a finite number")
+                }
             val expiry =
-                (expiryClaim as? JsonPrimitive)
-                    ?.takeUnless { it.isString }
-                    ?.doubleOrNull
-                    ?.takeIf { it.isFinite() }
-                    ?: return Err("Token Status List JWT exp must be a finite number")
-            if (expiry <= nowEpochSeconds) {
-                return Err("Token Status List JWT exp must be greater than the current time")
+                payload["exp"]?.let { claim ->
+                    (claim as? JsonPrimitive)
+                        ?.takeUnless { it.isString }
+                        ?.doubleOrNull
+                        ?.takeIf { it.isFinite() }
+                        ?: return Err("Token Status List JWT exp must be a finite number")
+                }
+            if (requestedHistoricalEpochSeconds != null) {
+                if (issuedAt == null || expiry == null) {
+                    return Err("Historical Token Status List JWT requires both iat and exp claims to verify the requested time window")
+                }
+                if (requestedHistoricalEpochSeconds < issuedAt || requestedHistoricalEpochSeconds >= expiry) {
+                    return Err(
+                        "Historical Token Status List JWT validity window [${issuedAt.toLong()}, ${expiry.toLong()}) " +
+                            "does not cover requested time $requestedHistoricalEpochSeconds",
+                    )
+                }
+            } else {
+                if (expiry != null && expiry <= nowEpochSeconds) {
+                    return Err("Token Status List JWT exp must be greater than the current time")
+                }
             }
+            return Ok(ValidatedTemporalBounds(issuedAt?.toLong(), expiry?.toLong()))
         }
 
         StatusListSpec.BITSTRING_STATUS_LIST -> {
-            val validUntilClaim = payload["validUntil"] ?: return Ok(Unit)
-            val validUntil =
-                (validUntilClaim as? JsonPrimitive)
-                    ?.takeIf { it.isString }
-                    ?.content
-                    ?.let { value ->
-                        try {
-                            Instant.parse(value)
-                        } catch (_: IllegalArgumentException) {
-                            null
+            val validFrom =
+                payload["validFrom"]?.let { claim ->
+                    (claim as? JsonPrimitive)
+                        ?.takeIf { it.isString }
+                        ?.content
+                        ?.let { value ->
+                            try {
+                                Instant.parse(value)
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
                         }
-                    }
-                    ?: return Err("Bitstring Status List VC-JWT validUntil must be an ISO Instant")
-            if (validUntil.epochSeconds <= nowEpochSeconds) {
-                return Err("Bitstring Status List VC-JWT validUntil must be greater than the current time")
+                        ?: return Err("Bitstring Status List VC-JWT validFrom must be an ISO Instant")
+                }
+            val validUntil =
+                payload["validUntil"]?.let { claim ->
+                    (claim as? JsonPrimitive)
+                        ?.takeIf { it.isString }
+                        ?.content
+                        ?.let { value ->
+                            try {
+                                Instant.parse(value)
+                            } catch (_: IllegalArgumentException) {
+                                null
+                            }
+                        }
+                        ?: return Err("Bitstring Status List VC-JWT validUntil must be an ISO Instant")
+                }
+            if (requestedHistoricalEpochSeconds != null) {
+                if (validFrom == null || validUntil == null) {
+                    return Err("Historical Bitstring Status List VC-JWT requires both validFrom and validUntil to verify the requested time window")
+                }
+                if (requestedHistoricalEpochSeconds < validFrom.epochSeconds || requestedHistoricalEpochSeconds >= validUntil.epochSeconds) {
+                    return Err(
+                        "Historical Bitstring Status List VC-JWT validity window [${validFrom.epochSeconds}, ${validUntil.epochSeconds}) " +
+                            "does not cover requested time $requestedHistoricalEpochSeconds",
+                    )
+                }
+            } else {
+                if (validUntil != null && validUntil.epochSeconds <= nowEpochSeconds) {
+                    return Err("Bitstring Status List VC-JWT validUntil must be greater than the current time")
+                }
             }
+            return Ok(ValidatedTemporalBounds(validFrom?.epochSeconds, validUntil?.epochSeconds))
         }
     }
-    return Ok(Unit)
 }
 
 /**
  * Validates the required expiration claim of an ISO mdoc status-list CWT. The current epoch
  * second is supplied by the caller so the strict boundary is deterministic in common tests.
+ * When [requestedHistoricalEpochSeconds] is non-null, verifies `[iat, exp)` covers the historical time.
  */
 internal fun validateMdocStatusListTemporalClaims(
     expiresAtEpochSeconds: Long,
     issuedAtEpochSeconds: Long?,
     ttlSeconds: Long?,
     nowEpochSeconds: Long,
+    requestedHistoricalEpochSeconds: Long? = null,
 ): IdkResult<Unit, String> {
+    if (requestedHistoricalEpochSeconds != null) {
+        val issuedAt = issuedAtEpochSeconds
+            ?: return Err("Historical mdoc revocation CWT requires iat claim to verify the requested time window")
+        if (requestedHistoricalEpochSeconds < issuedAt || requestedHistoricalEpochSeconds >= expiresAtEpochSeconds) {
+            return Err(
+                "Historical mdoc revocation CWT validity window [$issuedAt, $expiresAtEpochSeconds) " +
+                    "does not cover requested time $requestedHistoricalEpochSeconds",
+            )
+        }
+        return Ok(Unit)
+    }
     if (expiresAtEpochSeconds <= nowEpochSeconds) {
         return Err("mdoc revocation CWT is expired")
     }
@@ -196,16 +270,49 @@ internal fun validateMdocStatusListProtectedAlgorithm(algorithm: CoseAlgorithm?)
         else -> Err("mdoc revocation CWT protected alg is unsupported")
     }
 
-/** Validates the optional integer expiration claim of a generic status-list CWT. */
+/** Validates the integer temporal claims of a generic status-list CWT (live or historical). */
 internal fun validateGenericCwtTemporalClaims(
     expiresAtEpochSeconds: Long?,
     nowEpochSeconds: Long,
-): IdkResult<Unit, String> =
-    if (expiresAtEpochSeconds != null && expiresAtEpochSeconds <= nowEpochSeconds) {
+    issuedAtEpochSeconds: Long? = null,
+    requestedHistoricalEpochSeconds: Long? = null,
+): IdkResult<Unit, String> {
+    if (requestedHistoricalEpochSeconds != null) {
+        if (issuedAtEpochSeconds == null || expiresAtEpochSeconds == null) {
+            return Err("Historical status-list CWT requires both iat (6) and exp (4) claims to verify the requested time window")
+        }
+        if (requestedHistoricalEpochSeconds < issuedAtEpochSeconds || requestedHistoricalEpochSeconds >= expiresAtEpochSeconds) {
+            return Err(
+                "Historical status-list CWT validity window [$issuedAtEpochSeconds, $expiresAtEpochSeconds) " +
+                    "does not cover requested time $requestedHistoricalEpochSeconds",
+            )
+        }
+        return Ok(Unit)
+    }
+    return if (expiresAtEpochSeconds != null && expiresAtEpochSeconds <= nowEpochSeconds) {
         Err("status-list CWT is expired")
     } else {
         Ok(Unit)
     }
+}
+
+/** Appends `?time=<unix_timestamp>` (or `&time=...`) per IETF `draft-ietf-oauth-status-list` §8.4. */
+internal fun appendHistoricalTimeQueryParam(
+    canonicalUri: String,
+    epochSeconds: Long,
+): String {
+    require(epochSeconds >= 0L) { "historical status-list timestamp must be non-negative" }
+    val parsed = Url(canonicalUri)
+    val existingTime = parsed.parameters["time"]
+    if (existingTime != null) {
+        require(existingTime == epochSeconds.toString()) {
+            "status-list URI already contains a conflicting 'time' query parameter"
+        }
+        return canonicalUri
+    }
+    val separator = if (parsed.encodedQuery.isEmpty()) "?" else "&"
+    return "$canonicalUri${separator}time=$epochSeconds"
+}
 
 /**
  * Default [StatusListResolver]: fetches the hosted token, verifies its JWS or COSE_Sign1 signature
@@ -260,11 +367,17 @@ class StatusListResolverImpl(
         if (args.index < 0) {
             return Err(StatusListErrors.resolutionFailed(args.uri, "status index ${args.index} is negative"))
         }
-        val canonicalUri =
+        val baseCanonicalUri =
             try {
                 validateUrl(args.uri)
             } catch (e: Exception) {
                 return Err(StatusListErrors.resolutionFailed(args.uri, e.message ?: "invalid status-list URI", e))
+            }
+        val canonicalUri =
+            try {
+                args.atTime?.let { appendHistoricalTimeQueryParam(baseCanonicalUri, it.epochSeconds) } ?: baseCanonicalUri
+            } catch (e: Exception) {
+                return Err(StatusListErrors.resolutionFailed(args.uri, e.message ?: "invalid historical status-list timestamp", e))
             }
         val key =
             try {
@@ -342,6 +455,17 @@ class StatusListResolverImpl(
                         )
                     } catch (cancelled: CancellationException) {
                         throw cancelled
+                    } catch (http: StatusListHttpStatusException) {
+                        val requestedAt = args.atTime
+                        val error =
+                            when {
+                                http.statusCode == 501 && requestedAt != null ->
+                                    StatusListErrors.historicalResolutionNotSupported(args.uri)
+                                http.statusCode == 404 && requestedAt != null ->
+                                    StatusListErrors.historicalTimeNotFound(args.uri, requestedAt.epochSeconds)
+                                else -> StatusListErrors.resolutionFailed(args.uri, http.message ?: "fetch failed", http)
+                            }
+                        FetchOutcome.Failure(Err(error))
                     } catch (e: Exception) {
                         FetchOutcome.Failure(Err(StatusListErrors.resolutionFailed(args.uri, e.message ?: "fetch failed", e)))
                     }
@@ -451,8 +575,13 @@ class StatusListResolverImpl(
             val payload =
                 decodeJwtPayload(token)
                     ?: return ValidatedFetch(Err(StatusListErrors.verificationFailed(args.uri, "malformed JWT payload")))
-            validateJwtStatusListTemporalClaims(payload, spec, kotlinx.datetime.Clock.System.now().epochSeconds)
-                .getOrElse { return ValidatedFetch(Err(StatusListErrors.verificationFailed(args.uri, it))) }
+            val temporalBounds =
+                validateJwtStatusListTemporalClaims(
+                    payload = payload,
+                    spec = spec,
+                    nowEpochSeconds = kotlinx.datetime.Clock.System.now().epochSeconds,
+                    requestedHistoricalEpochSeconds = args.atTime?.epochSeconds,
+                ).getOrElse { return ValidatedFetch(Err(StatusListErrors.verificationFailed(args.uri, it))) }
             val (encodedList, bits, purpose) =
                 when (spec) {
                     StatusListSpec.TOKEN_STATUS_LIST -> {
@@ -499,6 +628,9 @@ class StatusListResolverImpl(
                         purpose = purpose,
                         valid = value == StatusValues.VALID,
                         statusListUri = args.uri,
+                        resolvedAt = args.atTime,
+                        tokenIssuedAt = temporalBounds.issuedAtEpochSeconds?.let { Instant.fromEpochSeconds(it) },
+                        tokenExpiresAt = temporalBounds.expiresAtEpochSeconds?.let { Instant.fromEpochSeconds(it) },
                     ),
                 ),
             )
@@ -533,8 +665,9 @@ class StatusListResolverImpl(
                 continue
             }
             if (!response.status.isSuccess()) {
+                val statusCode = response.status.value
                 discard(response)
-                error("status-list HTTP response was rejected: ${response.status.value}")
+                throw StatusListHttpStatusException(statusCode, "status-list HTTP response was rejected: $statusCode")
             }
             val body = readBounded(response)
             return HttpFetchResult(
@@ -863,9 +996,15 @@ class StatusListResolverImpl(
             }
             val exp = (item(4L) as? CborUInt)?.value
                 ?: if (item(4L) == null) null else error("status-list CWT exp must be unsigned")
+            val iat = (item(6L) as? CborUInt)?.value
+                ?: if (item(6L) == null) null else error("status-list CWT iat must be unsigned")
             val now = kotlinx.datetime.Clock.System.now().epochSeconds
-            validateGenericCwtTemporalClaims(exp, now)
-                .getOrElse { return Err(StatusListErrors.verificationFailed(args.uri, it)) }
+            validateGenericCwtTemporalClaims(
+                expiresAtEpochSeconds = exp,
+                nowEpochSeconds = now,
+                issuedAtEpochSeconds = iat,
+                requestedHistoricalEpochSeconds = args.atTime?.epochSeconds,
+            ).getOrElse { return Err(StatusListErrors.verificationFailed(args.uri, it)) }
             val statusList = item(65533L) as? CborMap<*, *>
                 ?: error("status-list CWT status_list claim is missing")
             fun field(name: String): CborItem<*>? =
@@ -883,6 +1022,9 @@ class StatusListResolverImpl(
                     purpose = null,
                     valid = value == StatusValues.VALID,
                     statusListUri = args.uri,
+                    resolvedAt = args.atTime,
+                    tokenIssuedAt = iat?.let { Instant.fromEpochSeconds(it) },
+                    tokenExpiresAt = exp?.let { Instant.fromEpochSeconds(it) },
                 ),
             )
         } catch (cancelled: CancellationException) {
@@ -981,16 +1123,17 @@ class StatusListResolverImpl(
             return Err(StatusListErrors.verificationFailed(args.uri, "mdoc revocation CWT subject does not match requested URI"))
         }
         val now = kotlinx.datetime.Clock.System.now().epochSeconds
-        // RFC 7519-style exp semantics require now to be strictly before exp.
+        // RFC 7519-style exp semantics require now (or requested historical time) to be strictly before exp.
         validateMdocStatusListTemporalClaims(
             expiresAtEpochSeconds = claims.expiresAtEpochSeconds,
             issuedAtEpochSeconds = claims.issuedAtEpochSeconds,
             ttlSeconds = claims.ttlSeconds,
             nowEpochSeconds = now,
+            requestedHistoricalEpochSeconds = args.atTime?.epochSeconds,
         )
             .getOrElse { return Err(StatusListErrors.verificationFailed(args.uri, it)) }
         val issuedAt = claims.issuedAtEpochSeconds
-        if (issuedAt != null && issuedAt > now) {
+        if (args.atTime == null && issuedAt != null && issuedAt > now) {
             return Err(StatusListErrors.verificationFailed(args.uri, "mdoc revocation CWT iat is in the future"))
         }
         val value =
@@ -1045,9 +1188,17 @@ class StatusListResolverImpl(
                 purpose = null,
                 valid = value == StatusValues.VALID,
                 statusListUri = args.uri,
+                resolvedAt = args.atTime,
+                tokenIssuedAt = claims.issuedAtEpochSeconds?.let { Instant.fromEpochSeconds(it) },
+                tokenExpiresAt = Instant.fromEpochSeconds(claims.expiresAtEpochSeconds),
             ),
         )
     }
+
+    private class StatusListHttpStatusException(
+        val statusCode: Int,
+        message: String,
+    ) : RuntimeException(message)
 
     private fun decodeJwtPayload(jwt: String): JsonObject? {
         val parts = jwt.split(".")

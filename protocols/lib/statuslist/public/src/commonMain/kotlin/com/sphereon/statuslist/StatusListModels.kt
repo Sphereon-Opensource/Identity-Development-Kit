@@ -227,6 +227,13 @@ data class StatusListRef(
     val id: String? = null,
     val correlationId: String? = null,
     val statusListUri: String? = null,
+    /**
+     * Optional historical point-in-time query (IETF `draft-ietf-oauth-status-list` §8.4 `?time=<unix_ts>`
+     * and W3C Bitstring Status List historical snapshot lookup). When non-null, drivers with
+     * `historicalResolutionEnabled = true` return the signed snapshot whose validity window covers [atTime];
+     * otherwise they fail with [StatusListErrors.historicalResolutionNotSupported] (HTTP 501).
+     */
+    val atTime: Instant? = null,
 )
 
 /**
@@ -268,6 +275,8 @@ data class StatusListResult(
     val aggregationUri: String? = null,
     /** The persisted expiry used as the mdoc CWT `exp` claim, when configured. */
     val validUntil: Instant? = null,
+    /** Whether public historical `?time=<unix_timestamp>` resolution (IETF TSL §8.4 / W3C historical snapshots) is enabled. */
+    val historicalResolutionEnabled: Boolean = false,
 )
 
 /**
@@ -287,6 +296,10 @@ data class StatusListToken(
     val tokenBytes: ByteArray? = null,
     /** Publication mode of the same persisted list that supplied this token. */
     val hostingMode: StatusListHostingMode = StatusListHostingMode.HOSTED,
+    /** Token issue timestamp (`iat` for JWT/CWT, `validFrom` for W3C Bitstring). */
+    val issuedAt: Instant? = null,
+    /** Token expiration timestamp (`exp` for JWT/CWT, `validUntil` for W3C Bitstring). */
+    val expiresAt: Instant? = null,
 ) {
     /** The exact bytes to serve: the binary [tokenBytes] when present (CWT), else the UTF-8 [token] (JWT/VC-JWT). */
     fun rawBytes(): ByteArray = tokenBytes ?: token.encodeToByteArray()
@@ -310,9 +323,10 @@ data class StatusListSummary(
     val updatedAt: Instant,
     val mdocProfile: MdocStatusListProfile? = null,
     val aggregationUri: String? = null,
+    val historicalResolutionEnabled: Boolean = false,
 )
 
-/** A single allocated entry within a status list. */
+/** A single allocated entry within a status list, including creation and last-transition timestamps. */
 @Serializable
 @JsExportCompat
 data class StatusListEntry(
@@ -325,6 +339,23 @@ data class StatusListEntry(
     val purpose: StatusPurpose,
     /** ISO mdoc identifier used by an Identifier List profile, when applicable. */
     val identifier: ByteArray? = null,
+    /** Timestamp when this status-list entry was initially allocated. */
+    val createdAt: Instant? = null,
+    /** Timestamp when this entry's status value was last updated (effective transition time). */
+    val updatedAt: Instant? = null,
+)
+
+/** Immutable timestamped status transition recorded for an entry to support historical resolution and auditing. */
+@Serializable
+@JsExportCompat
+data class StatusListEntryHistoryRecord(
+    val statusListId: String,
+    val statusListIndex: Int,
+    val value: Int,
+    val purpose: StatusPurpose,
+    val effectiveAt: Instant,
+    val entryCorrelationId: String? = null,
+    val credentialId: String? = null,
 )
 
 // endregion
@@ -401,6 +432,11 @@ data class CreateStatusListArgs(
     val mdocProfile: MdocStatusListProfile? = null,
     /** Optional ISO aggregation endpoint carried in the mdoc status-list payload. */
     val aggregationUri: String? = null,
+    /**
+     * Opt-in flag enabling historical `?time=<unix_timestamp>` resolution (IETF `draft-ietf-oauth-status-list`
+     * §8.4 / §12.7 and W3C Bitstring Status List historical snapshots). Disabled by default for privacy.
+     */
+    val historicalResolutionEnabled: Boolean = false,
 )
 
 /**
@@ -423,6 +459,8 @@ data class AllocateEntryArgs(
     val initialValue: Int = StatusValues.VALID,
     /** Binary MSO identifier required for an Identifier List profile. */
     val identifier: ByteArray? = null,
+    /** Optional explicit effective timestamp for the initial entry allocation (defaults to server clock). */
+    val effectiveAt: Instant? = null,
 )
 
 @Serializable
@@ -431,6 +469,8 @@ data class UpdateEntryStatusArgs(
     val entry: EntryRef,
     /** New status value in `[0, 2^bitsPerStatus)`, e.g. [StatusValues.INVALID] to revoke. */
     val value: Int,
+    /** Optional explicit effective timestamp for this status transition (defaults to server clock). */
+    val effectiveAt: Instant? = null,
 )
 
 /** Semantic status change for the ergonomic revoke command (no raw status values). */
@@ -497,6 +537,14 @@ data class ResolveStatusArgs(
      * validate [trustedCerts] and must reject a chain that does not contain this certificate.
      */
     val expectedCertificate: ByteArray? = null,
+    /**
+     * Optional historical point-in-time timestamp. When non-null:
+     * - Appends `?time=<epochSeconds>` to the status-list URI per IETF `draft-ietf-oauth-status-list` §8.4
+     *   (and for W3C Bitstring Status List historical snapshots).
+     * - Validates that the returned signed status list strictly covers [atTime] via `iat`/`exp` (JWT/CWT)
+     *   or `validFrom`/`validUntil` (W3C Bitstring), rejecting static-hosting responses that ignore `?time=`.
+     */
+    val atTime: Instant? = null,
 )
 
 /** Verifier-side resolved status. */
@@ -508,6 +556,12 @@ data class ResolvedStatus(
     /** True iff [value] == [StatusValues.VALID]. */
     val valid: Boolean,
     val statusListUri: String,
+    /** The requested point-in-time for a historical lookup, or null for live resolution. */
+    val resolvedAt: Instant? = null,
+    /** Token issue time (`iat` for JWT/CWT, `validFrom` for W3C Bitstring), when present. */
+    val tokenIssuedAt: Instant? = null,
+    /** Token expiration time (`exp` for JWT/CWT, `validUntil` for W3C Bitstring), when present. */
+    val tokenExpiresAt: Instant? = null,
 )
 
 // endregion

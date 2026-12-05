@@ -372,7 +372,8 @@ class LoTERoleVerificationServiceImpl(
         if (useCache) {
             tslCache[tslUri]?.let { cached ->
                 val age = Clock.System.now().toEpochMilliseconds() - cached.timestamp
-                if (age < maxCacheAge && Clock.System.now() < cached.trustList.nextUpdate) {
+                val cachedNextUpdate = cached.trustList.nextUpdate
+                if (age < maxCacheAge && (cachedNextUpdate == null || Clock.System.now() < cachedNextUpdate)) {
                     return (cached.trustList to true).asOkResult()
                 }
             }

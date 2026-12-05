@@ -120,9 +120,11 @@ object LoTEXml {
             writer.endTag(NAMESPACE_602, "PointersToOtherLoTE", "")
         }
         writer.writeSimpleElement(NAMESPACE_602, "ListIssueDateTime", info.listIssueDateTime.toString())
-        writer.startTag(NAMESPACE_602, "NextUpdate", "")
-        writer.writeSimpleElement(NAMESPACE_602, "dateTime", info.nextUpdate.toString())
-        writer.endTag(NAMESPACE_602, "NextUpdate", "")
+        info.nextUpdate?.let { nextUpdate ->
+            writer.startTag(NAMESPACE_602, "NextUpdate", "")
+            writer.writeSimpleElement(NAMESPACE_602, "dateTime", nextUpdate.toString())
+            writer.endTag(NAMESPACE_602, "NextUpdate", "")
+        }
         if (info.distributionPoints.isNotEmpty()) {
             writer.startTag(NAMESPACE_602, "DistributionPoints", "")
             for (uri in info.distributionPoints) {
@@ -465,14 +467,12 @@ object LoTEXml {
             listIssueDateTime =
                 listIssueDateTime
                     ?: throw IllegalArgumentException("ListIssueDateTime is required"),
-            nextUpdate =
-                nextUpdate
-                    ?: throw IllegalArgumentException("NextUpdate is required"),
+            nextUpdate = nextUpdate,
             distributionPoints = distributionPoints,
         )
     }
 
-    private fun parseNextUpdate(reader: XmlReader): Instant {
+    private fun parseNextUpdate(reader: XmlReader): Instant? {
         var dateTime: Instant? = null
         val elementName = reader.localName
         val depth = reader.depth
@@ -484,7 +484,10 @@ object LoTEXml {
             if (reader.eventType == EventType.START_ELEMENT) {
                 when (reader.localName) {
                     "dateTime" -> {
-                        dateTime = Instant.parse(reader.readSimpleElement())
+                        val text = reader.readSimpleElement().trim()
+                        if (text.isNotEmpty()) {
+                            dateTime = Instant.parse(text)
+                        }
                     }
 
                     else -> {
@@ -497,8 +500,8 @@ object LoTEXml {
                 }
             }
         }
-        // If no child element, the NextUpdate itself may contain the text
-        return dateTime ?: throw IllegalArgumentException("NextUpdate dateTime is required")
+        // Empty NextUpdate indicates the final LoTE instance (ETSI TS 119 605 clause 4.2.4 PRO-4.2.4-08)
+        return dateTime
     }
 
     private fun parseMultiLangStrings(reader: XmlReader): List<MultiLangString> {

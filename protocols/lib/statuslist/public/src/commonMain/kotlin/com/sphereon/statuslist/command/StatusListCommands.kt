@@ -27,6 +27,7 @@ import com.sphereon.statuslist.ResolveStatusArgs
 import com.sphereon.statuslist.ResolvedStatus
 import com.sphereon.statuslist.RevokeCredentialStatusArgs
 import com.sphereon.statuslist.StatusListEntry
+import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListRef
 import com.sphereon.statuslist.StatusListResult
 import com.sphereon.statuslist.StatusListSummary
@@ -104,6 +105,16 @@ interface GetStatusListEntryCommand : ServiceCommand<EntryRef, StatusListEntry, 
 
     companion object {
         const val COMMAND_ID = "statuslist.entry.get"
+    }
+}
+
+/** List the timestamped status-transition history of an entry (issuer/management). */
+@JsExportCompat
+interface ListStatusListEntryHistoryCommand : ServiceCommand<EntryRef, List<StatusListEntryHistoryRecord>, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "statuslist.entry.history"
     }
 }
 

@@ -32,6 +32,7 @@ import com.sphereon.statuslist.ResolveStatusArgs
 import com.sphereon.statuslist.ResolvedStatus
 import com.sphereon.statuslist.RevokeCredentialStatusArgs
 import com.sphereon.statuslist.StatusListEntry
+import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListErrors
 import com.sphereon.statuslist.StatusListRef
 import com.sphereon.statuslist.StatusListResult
@@ -44,6 +45,7 @@ import com.sphereon.statuslist.command.DeleteStatusListCommand
 import com.sphereon.statuslist.command.GetStatusListCommand
 import com.sphereon.statuslist.command.GetStatusListEntryCommand
 import com.sphereon.statuslist.command.GetStatusListTokenCommand
+import com.sphereon.statuslist.command.ListStatusListEntryHistoryCommand
 import com.sphereon.statuslist.command.ListStatusListsCommand
 import com.sphereon.statuslist.command.RevokeCredentialStatusCommand
 import com.sphereon.statuslist.command.UpdateCredentialStatusCommand
@@ -291,4 +293,28 @@ class RevokeCredentialStatusCommandImpl(
         val applied = applyDuring(args)
         return driver.updateEntryStatus(UpdateEntryStatusArgs(entry = applied.entry, value = applied.action.value))
     }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+@ContributesBinding(SessionScope::class, binding = binding<ListStatusListEntryHistoryCommand>())
+class ListStatusListEntryHistoryCommandImpl(
+    execution: SessionExecution,
+    private val driver: StatusListDriver,
+) : TypedServiceCommandAdapter<EntryRef, List<StatusListEntryHistoryRecord>, IdkError>(
+        commandId = ListStatusListEntryHistoryCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<EntryRef>(),
+        outputTypeToken = typeToken<List<StatusListEntryHistoryRecord>>(),
+    ),
+    ListStatusListEntryHistoryCommand {
+    override val commandId: String get() = ListStatusListEntryHistoryCommand.COMMAND_ID
+
+    override suspend fun supports(args: Any): Boolean = args is EntryRef
+
+    override suspend fun doExecute(
+        args: EntryRef,
+        applyDuring: (EntryRef) -> EntryRef,
+    ): IdkResult<List<StatusListEntryHistoryRecord>, IdkError> = driver.listEntryHistory(applyDuring(args))
 }

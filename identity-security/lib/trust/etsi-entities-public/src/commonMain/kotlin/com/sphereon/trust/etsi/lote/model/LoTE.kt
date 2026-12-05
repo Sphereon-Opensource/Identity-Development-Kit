@@ -73,7 +73,7 @@ data class ListAndSchemeInformation(
     @SerialName("ListIssueDateTime")
     val listIssueDateTime: Instant,
     @SerialName("NextUpdate")
-    val nextUpdate: Instant,
+    val nextUpdate: Instant? = null,
     @SerialName("DistributionPoints")
     val distributionPoints: List<String> = emptyList(),
     @SerialName("SchemeExtensions")

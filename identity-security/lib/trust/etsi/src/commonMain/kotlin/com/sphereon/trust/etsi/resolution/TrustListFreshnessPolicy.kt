@@ -17,12 +17,12 @@ import kotlin.time.Instant
 internal object TrustListFreshnessPolicy {
     fun failureReason(
         sequenceNumber: Int,
-        nextUpdate: Instant,
+        nextUpdate: Instant?,
         previousSequenceNumber: Int?,
         now: Instant,
     ): String? =
         when {
-            nextUpdate <= now -> TrustDiagnosticReasonCodes.TRUST_LIST_NEXT_UPDATE_EXPIRED
+            nextUpdate != null && nextUpdate <= now -> TrustDiagnosticReasonCodes.TRUST_LIST_NEXT_UPDATE_EXPIRED
             previousSequenceNumber != null && sequenceNumber < previousSequenceNumber ->
                 TrustDiagnosticReasonCodes.TRUST_LIST_SEQUENCE_ROLLBACK
             else -> null

@@ -24,6 +24,7 @@ import com.sphereon.statuslist.CreateStatusListArgs
 import com.sphereon.statuslist.EntryRef
 import com.sphereon.statuslist.ListStatusListsArgs
 import com.sphereon.statuslist.StatusListEntry
+import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListRef
 import com.sphereon.statuslist.StatusListResult
 import com.sphereon.statuslist.StatusListSummary
@@ -103,6 +104,20 @@ interface StatusListDriver {
      * The stored, signed, hostable token projection reflecting the last persisted bit state; null
      * when [ref] is unknown. Implementations refresh this projection during create/status mutation
      * paths and must not re-sign on read, because public hosting reads can be anonymous.
+     *
+     * When [StatusListRef.atTime] is non-null, returns the archived signed snapshot whose validity
+     * window covers that timestamp if `historicalResolutionEnabled = true` on the list, fails with
+     * [com.sphereon.statuslist.StatusListErrors.historicalResolutionNotSupported] (HTTP 501) when
+     * historical resolution is disabled, or fails with
+     * [com.sphereon.statuslist.StatusListErrors.historicalTimeNotFound] (HTTP 404) when no snapshot
+     * covers the requested timestamp.
      */
     suspend fun getStatusListToken(ref: StatusListRef): IdkResult<StatusListToken?, IdkError>
+
+    /**
+     * Returns the immutable timestamped status-transition history for [ref] ordered newest-first.
+     * Drivers that do not track entry history return an empty list by default.
+     */
+    suspend fun listEntryHistory(ref: EntryRef): IdkResult<List<StatusListEntryHistoryRecord>, IdkError> =
+        com.sphereon.core.api.Ok(emptyList())
 }

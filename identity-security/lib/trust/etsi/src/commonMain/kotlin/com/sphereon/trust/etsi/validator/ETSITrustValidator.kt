@@ -349,7 +349,8 @@ class ETSITrustValidator(
             val cachedData =
                 kotlinx.serialization.json.Json
                     .decodeFromString<CachedLoTEData>(cached)
-            if (Clock.System.now() < cachedData.nextUpdate) {
+            val cachedNextUpdate = cachedData.nextUpdate
+            if (cachedNextUpdate == null || Clock.System.now() < cachedNextUpdate) {
                 logger.debug("Using cached trust list for $tslUri")
                 return trustListParser.parseFromBytes(cachedData.rawData)
             }
@@ -593,7 +594,7 @@ class ETSITrustValidator(
     @Serializable
     private data class CachedLoTEData(
         val rawData: ByteArray,
-        val nextUpdate: Instant,
+        val nextUpdate: Instant? = null,
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) {
@@ -605,7 +606,7 @@ class ETSITrustValidator(
             return rawData.contentEquals(other.rawData) && nextUpdate == other.nextUpdate
         }
 
-        override fun hashCode(): Int = rawData.contentHashCode() * 31 + nextUpdate.hashCode()
+        override fun hashCode(): Int = rawData.contentHashCode() * 31 + (nextUpdate?.hashCode() ?: 0)
     }
 
     private data class MatchedService(

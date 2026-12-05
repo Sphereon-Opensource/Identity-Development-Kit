@@ -151,6 +151,8 @@ class CwtStatusListSigner(
                 contentType = StatusListContentTypes.STATUSLIST_CWT,
                 ttlSeconds = args.ttlSeconds,
                 tokenBytes = bytes,
+                issuedAt = kotlinx.datetime.Instant.fromEpochSeconds(args.issuedAtEpochSeconds),
+                expiresAt = args.expiresAtEpochSeconds?.let { kotlinx.datetime.Instant.fromEpochSeconds(it) },
             ),
         )
     }

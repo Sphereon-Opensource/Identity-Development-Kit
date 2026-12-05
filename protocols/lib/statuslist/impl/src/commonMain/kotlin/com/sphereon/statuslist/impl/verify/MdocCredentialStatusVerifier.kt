@@ -114,7 +114,13 @@ class MdocCredentialStatusVerifier(
     private fun JsonObject.stringValue(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
-    override suspend fun resolve(reference: CredentialStatusReference): IdkResult<ResolvedStatus, IdkError> {
+    override suspend fun resolve(reference: CredentialStatusReference): IdkResult<ResolvedStatus, IdkError> =
+        resolve(reference, atTime = null)
+
+    override suspend fun resolve(
+        reference: CredentialStatusReference,
+        atTime: kotlinx.datetime.Instant?,
+    ): IdkResult<ResolvedStatus, IdkError> {
         if (reference.uri.isBlank()) {
             return Err(StatusListErrors.verificationFailed("", "mdoc status reference has an invalid URI or identifier"))
         }
@@ -164,6 +170,7 @@ class MdocCredentialStatusVerifier(
                 identifier = reference.identifier,
                 trustedCerts = trustedCerts,
                 expectedCertificate = reference.certificate,
+                atTime = atTime,
             ),
         )
     }

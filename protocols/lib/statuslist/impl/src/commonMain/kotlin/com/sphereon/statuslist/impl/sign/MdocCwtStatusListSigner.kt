@@ -162,6 +162,8 @@ class MdocCwtStatusListSigner(
                 contentType = contentType,
                 ttlSeconds = args.ttlSeconds,
                 tokenBytes = encoded,
+                issuedAt = args.issuedAtEpochSeconds?.let { kotlinx.datetime.Instant.fromEpochSeconds(it) },
+                expiresAt = args.expiresAtEpochSeconds?.let { kotlinx.datetime.Instant.fromEpochSeconds(it) },
             ),
         )
     }

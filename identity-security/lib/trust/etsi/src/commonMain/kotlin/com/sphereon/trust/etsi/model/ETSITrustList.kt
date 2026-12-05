@@ -78,9 +78,9 @@ data class ETSILoTE(
      */
     val listIssueDateTime: Instant,
     /**
-     * Next update date and time
+     * Next update date and time (null indicates the final LoTE/TSL instance)
      */
-    val nextUpdate: Instant,
+    val nextUpdate: Instant? = null,
     /**
      * Distribution points (URIs where this LoTE can be obtained)
      */

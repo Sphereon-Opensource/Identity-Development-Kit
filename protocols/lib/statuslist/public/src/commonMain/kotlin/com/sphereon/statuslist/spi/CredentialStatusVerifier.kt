@@ -16,11 +16,14 @@
 
 package com.sphereon.statuslist.spi
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.statuslist.CredentialStatusReference
 import com.sphereon.statuslist.CredentialStatusInput
 import com.sphereon.statuslist.ResolvedStatus
+import com.sphereon.statuslist.StatusListErrors
+import kotlinx.datetime.Instant
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -51,4 +54,15 @@ interface CredentialStatusVerifier {
 
     /** Resolve the live status of one [reference] this verifier produced. */
     suspend fun resolve(reference: CredentialStatusReference): IdkResult<ResolvedStatus, IdkError>
+
+    /**
+     * Resolve the status of one [reference] at a specific point in time [atTime] (or live when
+     * [atTime] is null). Supports IETF `draft-ietf-oauth-status-list` §8.4 historical resolution
+     * (`?time=<unix_timestamp>`) and W3C Bitstring Status List historical snapshot resolution.
+     */
+    suspend fun resolve(
+        reference: CredentialStatusReference,
+        atTime: Instant?,
+    ): IdkResult<ResolvedStatus, IdkError> =
+        if (atTime == null) resolve(reference) else Err(StatusListErrors.historicalResolutionNotSupported(reference.uri))
 }

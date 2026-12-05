@@ -153,7 +153,15 @@ class JwsStatusListSigner(
                         ),
                     ),
                 ).getOrElse { return Err(it) }
-        return Ok(StatusListToken(token = result.jwt, contentType = contentType, ttlSeconds = effectiveArgs.ttlSeconds))
+        return Ok(
+            StatusListToken(
+                token = result.jwt,
+                contentType = contentType,
+                ttlSeconds = effectiveArgs.ttlSeconds,
+                issuedAt = kotlinx.datetime.Instant.fromEpochSeconds(effectiveArgs.issuedAtEpochSeconds),
+                expiresAt = effectiveArgs.expiresAtEpochSeconds?.let { kotlinx.datetime.Instant.fromEpochSeconds(it) },
+            ),
+        )
     }
 
     /**

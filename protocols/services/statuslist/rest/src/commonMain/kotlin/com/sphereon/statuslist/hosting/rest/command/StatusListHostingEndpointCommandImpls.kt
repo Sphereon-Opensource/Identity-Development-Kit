@@ -19,6 +19,7 @@ import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
 import com.sphereon.core.api.http.command.HttpEndpointCommandAdapter
 import com.sphereon.core.api.http.command.HttpEndpointCommand
+import com.sphereon.core.api.http.command.optionalQueryParam
 import com.sphereon.core.api.http.command.requirePathParam
 import com.sphereon.core.api.http.describe.HttpEndpointDescriptor
 import com.sphereon.core.api.http.response.ResponseBuilder
@@ -72,29 +73,73 @@ abstract class AbstractGetStatusListTokenEndpointCommand(
         applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
     ): IdkResult<GenericHttpResponse, IdkError> {
         val request = applyDuring(args)
-        val ref = resolveRef(request).getOrElse { return Err(it) }
+        val rawTime = request.optionalQueryParam(PARAM_TIME).getOrElse { return Err(it) }
+        val atTime =
+            if (rawTime != null) {
+                val epochSeconds = parseUnixTimestampSeconds(rawTime)
+                    ?: return Ok(
+                        ResponseBuilder.error(
+                            statusCode = 400,
+                            code = StatusListErrors.CODE_INVALID_HISTORICAL_TIME,
+                            message = "Invalid 'time' query parameter '$rawTime': expected a non-negative Unix timestamp in seconds",
+                        ),
+                    )
+                kotlinx.datetime.Instant.fromEpochSeconds(epochSeconds)
+            } else {
+                null
+            }
+        val baseRef = resolveRef(request).getOrElse { return Err(it) }
+        val ref = if (atTime != null) baseRef.copy(atTime = atTime) else baseRef
         // Read publication mode and token from the same URL-resolved list. A tenant-scoped
         // management lookup can miss this list or select another tenant's correlation-id match.
-        val token = service.execute(ref).getOrElse { return Err(it) }
+        val tokenResult = service.execute(ref)
+        if (tokenResult.isErr) {
+            val err = tokenResult.error
+            if (err.code == StatusListErrors.CODE_HISTORICAL_RESOLUTION_NOT_SUPPORTED) {
+                // Per IETF draft-ietf-oauth-status-list §8.4: return HTTP 501 when ?time= is not supported.
+                return Ok(ResponseBuilder.error(statusCode = 501, code = err.code, message = err.message.defaultMessage))
+            }
+            if (err.code == StatusListErrors.CODE_HISTORICAL_TIME_NOT_FOUND) {
+                // Per IETF draft-ietf-oauth-status-list §8.4: return HTTP 404 when the requested time is unavailable.
+                return Ok(ResponseBuilder.error(statusCode = 404, code = err.code, message = err.message.defaultMessage))
+            }
+            return Err(err)
+        }
+        val token = tokenResult.value
         if (token.hostingMode == StatusListHostingMode.EXPORT) {
             return Err(StatusListErrors.listNotFound(ref.correlationId ?: ref.statusListUri ?: "<none>"))
         }
-        return Ok(token.toRawResponse())
+        return Ok(token.toRawResponse(isHistorical = atTime != null))
     }
 
-    private fun StatusListToken.toRawResponse(): GenericHttpResponse {
-        val maxAge =
-            hostingConfig.cacheMaxAgeSeconds
-                ?: ttlSeconds
-                ?: StatusListHostingApiConstants.DEFAULT_CACHE_MAX_AGE_SECONDS
+    private fun parseUnixTimestampSeconds(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || !trimmed.all { it.isDigit() }) return null
+        return trimmed.toLongOrNull()?.takeIf { it >= 0L }
+    }
+
+    private fun StatusListToken.toRawResponse(isHistorical: Boolean): GenericHttpResponse {
+        val cacheControl =
+            if (isHistorical) {
+                // Historical tokens at a fixed past timestamp are immutable once issued.
+                "public, max-age=31536000, immutable"
+            } else {
+                val maxAge =
+                    hostingConfig.cacheMaxAgeSeconds
+                        ?: ttlSeconds
+                        ?: StatusListHostingApiConstants.DEFAULT_CACHE_MAX_AGE_SECONDS
+                "public, max-age=$maxAge"
+            }
         return ResponseBuilder.bytesResponse(
             // rawBytes() serves the binary CWT (COSE_Sign1) verbatim, or the UTF-8 JWS for JWT/VC-JWT.
             data = rawBytes(),
             contentType = contentType,
-            cacheControl = "public, max-age=$maxAge",
+            cacheControl = cacheControl,
         )
     }
 }
+
+private const val PARAM_TIME = "time"
 
 /** `GET /public/statuslists/{correlationId}` resolves the token by business correlation id. */
 @Inject

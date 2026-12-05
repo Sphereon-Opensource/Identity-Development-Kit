@@ -46,9 +46,11 @@ object LoTEProfileValidation {
         val role = requireNotNull(EidasRole.fromLoTEType(expectedType)) { "Unsupported LoTE profile" }
         val scheme = requireNotNull(schemes[role]) { "Not a published TS 119 602 profile" }
         require(info.versionIdentifier == 1 && info.sequenceNumber > 0) { "Unsupported version or nonpositive sequence" }
-        require(info.nextUpdate > info.listIssueDateTime) { "NextUpdate must follow ListIssueDateTime" }
-        require(info.nextUpdate <= info.listIssueDateTime.plus(6, DateTimeUnit.MONTH, TimeZone.UTC)) { "Validity exceeds six calendar months" }
-        if (at != null) require(info.listIssueDateTime <= at && at < info.nextUpdate) { "LoTE is not current" }
+        info.nextUpdate?.let { nextUpdate ->
+            require(nextUpdate > info.listIssueDateTime) { "NextUpdate must follow ListIssueDateTime" }
+            require(nextUpdate <= info.listIssueDateTime.plus(6, DateTimeUnit.MONTH, TimeZone.UTC)) { "Validity exceeds six calendar months" }
+        }
+        if (at != null) require(info.listIssueDateTime <= at && (info.nextUpdate == null || at < info.nextUpdate)) { "LoTE is not current" }
         require(info.schemeTerritory == "EU") { "Published EU profile requires EU scheme territory" }
         require(info.schemeOperatorAddress != null && info.schemeName.isNotEmpty() && info.schemeInformationURI.isNotEmpty() && info.policyOrLegalNotice.isNotEmpty()) { "Explicit scheme information is incomplete" }
         require(info.statusDeterminationApproach == URI_BASE + scheme.status + "/StatusDetn/EU") { "Incorrect published status determination URI" }

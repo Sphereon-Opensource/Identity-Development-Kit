@@ -342,9 +342,9 @@ data class ETSITslResolutionMetadata(
      */
     val sequenceNumber: Int,
     /**
-     * Next update time
+     * Next update time (null for a final list instance)
      */
-    val nextUpdate: Instant,
+    val nextUpdate: Instant? = null,
     /**
      * Scheme territory
      */

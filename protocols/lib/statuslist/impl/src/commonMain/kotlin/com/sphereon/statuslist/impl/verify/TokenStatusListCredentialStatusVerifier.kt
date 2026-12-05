@@ -29,6 +29,7 @@ import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.datetime.Instant
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -54,8 +55,19 @@ class TokenStatusListCredentialStatusVerifier(
     }
 
     override suspend fun resolve(reference: CredentialStatusReference): IdkResult<ResolvedStatus, IdkError> =
+        resolve(reference, atTime = null)
+
+    override suspend fun resolve(
+        reference: CredentialStatusReference,
+        atTime: Instant?,
+    ): IdkResult<ResolvedStatus, IdkError> =
         resolver.resolveStatus(
-            ResolveStatusArgs(uri = reference.uri, index = reference.index, expectedSpec = StatusListSpec.TOKEN_STATUS_LIST),
+            ResolveStatusArgs(
+                uri = reference.uri,
+                index = reference.index,
+                expectedSpec = StatusListSpec.TOKEN_STATUS_LIST,
+                atTime = atTime,
+            ),
         )
 
     companion object {

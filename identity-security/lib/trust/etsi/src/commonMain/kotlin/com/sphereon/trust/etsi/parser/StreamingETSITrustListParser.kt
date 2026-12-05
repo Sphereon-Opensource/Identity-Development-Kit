@@ -136,7 +136,7 @@ class StreamingETSITrustListParser : ETSITrustListParser {
         val statusDeterminationApproach: String,
         val schemeTerritory: String,
         val listIssueDateTime: Instant,
-        val nextUpdate: Instant,
+        val nextUpdate: Instant?,
         val distributionPoints: List<String>,
         val schemeTypeCommunityRules: List<MultiLangURI>,
         val policyOrLegalNotice: List<MultiLangString>,
@@ -202,7 +202,7 @@ class StreamingETSITrustListParser : ETSITrustListParser {
             statusDeterminationApproach = statusDeterminationApproach,
             schemeTerritory = schemeTerritory ?: throw ETSIParseException("SchemeTerritory is required"),
             listIssueDateTime = listIssueDateTime ?: throw ETSIParseException("ListIssueDateTime is required"),
-            nextUpdate = nextUpdate ?: throw ETSIParseException("NextUpdate is required"),
+            nextUpdate = nextUpdate,
             distributionPoints = distributionPoints,
             schemeTypeCommunityRules = schemeTypeCommunityRules,
             policyOrLegalNotice = policyOrLegalNotice,
@@ -211,7 +211,7 @@ class StreamingETSITrustListParser : ETSITrustListParser {
         )
     }
 
-    private fun parseNextUpdate(reader: XmlReader): Instant {
+    private fun parseNextUpdate(reader: XmlReader): Instant? {
         var dateTime: Instant? = null
         val elementName = reader.localName
         val depth = reader.depth
@@ -219,10 +219,13 @@ class StreamingETSITrustListParser : ETSITrustListParser {
             reader.next()
             if (reader.hasExitedElement(depth, elementName)) break
             if (reader.eventType == EventType.START_ELEMENT && reader.localName == "dateTime") {
-                dateTime = Instant.parse(reader.readSimpleElement())
+                val text = reader.readSimpleElement().trim()
+                if (text.isNotEmpty()) {
+                    dateTime = Instant.parse(text)
+                }
             }
         }
-        return dateTime ?: throw ETSIParseException("NextUpdate dateTime is required")
+        return dateTime
     }
 
     private fun parseMultiLangStrings(reader: XmlReader): List<MultiLangString> {

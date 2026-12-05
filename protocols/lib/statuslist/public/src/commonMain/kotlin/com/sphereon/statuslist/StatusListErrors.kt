@@ -259,6 +259,34 @@ object StatusListErrors {
             category = ErrorCategory.UNAVAILABLE,
         )
 
+    const val CODE_HISTORICAL_RESOLUTION_NOT_SUPPORTED = "STATUSLIST_HISTORICAL_RESOLUTION_NOT_SUPPORTED"
+    const val CODE_HISTORICAL_TIME_NOT_FOUND = "STATUSLIST_HISTORICAL_TIME_NOT_FOUND"
+    const val CODE_INVALID_HISTORICAL_TIME = "STATUSLIST_INVALID_HISTORICAL_TIME"
+
+    fun historicalResolutionNotSupported(ref: String): IdkError =
+        IdkError.fromString(
+            code = CODE_HISTORICAL_RESOLUTION_NOT_SUPPORTED,
+            message = "Historical status list resolution (?time=) is not enabled or supported for '$ref'",
+            category = ErrorCategory.PROTOCOL,
+        )
+
+    fun historicalTimeNotFound(
+        ref: String,
+        timeEpochSeconds: Long,
+    ): IdkError =
+        IdkError.fromString(
+            code = CODE_HISTORICAL_TIME_NOT_FOUND,
+            message = "No historical status list token available for '$ref' at unix timestamp $timeEpochSeconds",
+            category = ErrorCategory.NOT_FOUND,
+        )
+
+    fun invalidHistoricalTime(raw: String): IdkError =
+        IdkError.fromString(
+            code = CODE_INVALID_HISTORICAL_TIME,
+            message = "Invalid historical 'time' query parameter '$raw': expected a non-negative Unix timestamp in seconds",
+            category = ErrorCategory.VALIDATION,
+        )
+
     fun publisherNotImplemented(publisherId: String): IdkError =
         IdkError.fromString(
             code = "STATUSLIST_PUBLISHER_NOT_IMPLEMENTED",

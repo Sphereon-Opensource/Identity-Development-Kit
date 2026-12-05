@@ -62,3 +62,11 @@ object LoTEServiceStatus {
     const val NOTIFIED = "http://uri.etsi.org/19602/PubEAAProvidersList/SvcStatus/notified"
     const val WITHDRAWN = "http://uri.etsi.org/19602/PubEAAProvidersList/SvcStatus/withdrawn"
 }
+
+/**
+ * Registered URIs per ETSI TS 119 605 Annex A.
+ */
+object LoTEStatusDeterminationUri {
+    const val IMPLICIT_STATUS_APPLICABLE = "http://uri.etsi.org/19605/StatusDetn/ImplicitStatus/Applicable"
+    const val IMPLICIT_STATUS_NOT_APPLICABLE = "http://uri.etsi.org/19605/StatusDetn/ImplicitStatus/NotApplicable"
+}
