@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
+import com.sphereon.oauth2.server.authorization.storage.AuthorizationCodeStorage
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.binary.typeToken
@@ -60,6 +61,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
     userAuthProviderFactory: () -> UserAuthenticationProvider,
     private val loginSessionIdProvider: OidcLoginSessionIdProvider,
     private val loginSessionStore: OidcLoginSessionStore,
+    private val codeStorage: AuthorizationCodeStorage? = null,
 ) : TypedServiceCommandAdapter<HandleAuthorizeCallbackArgs, AuthorizationResponseData, IdkError>(
         commandId = HandleAuthorizeCallbackCommand.COMMAND_ID,
         execution = execution,
@@ -77,7 +79,9 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
         userAuthProvider: UserAuthenticationProvider,
         loginSessionIdProvider: OidcLoginSessionIdProvider,
         loginSessionStore: OidcLoginSessionStore,
+        codeStorage: AuthorizationCodeStorage? = null,
     ) : this(
+        codeStorage = codeStorage,
         execution = execution,
         authorizationServerService = authorizationServerService,
         pendingAuthorizationSessionStore = pendingAuthorizationSessionStore,
@@ -179,6 +183,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                         consent = consent,
                         userClaims = userClaims,
                         acr = authenticatedUser.acr,
+                        authenticationMethod = authenticatedUser.authenticationMethod,
                         amr = authenticatedUser.amr,
                     ),
                 ).getOrElse { error -> return Err(error) }
@@ -192,8 +197,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                 code = code.value,
                 subject = authenticatedUser.userId,
                 authTime = session.authTime,
-                acr = authenticatedUser.acr,
-                amr = authenticatedUser.amr,
+                codeStorage = codeStorage,
                 baseUrlOverride = applied.baseUrlOverride,
             ).getOrElse { error -> return Err(error) }
 

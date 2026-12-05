@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
+import com.sphereon.oauth2.server.authorization.storage.AuthorizationCodeStorage
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
@@ -74,7 +75,7 @@ internal fun AuthorizationSession.responseTypeSet(): Set<ResponseType> =
  * @param code The just-minted authorization code (used for `c_hash` on the id_token).
  * @param subject Resolved subject identifier.
  * @param authTime Unix-second timestamp of the user authentication event.
- * @param acr / [amr] Authentication context class / methods, when known.
+ * @param codeStorage The grant containing the exact ACR and AMR used by code redemption.
  * @param baseUrlOverride Per-request issuer base when `serverConfig.issuer` is unset.
  */
 internal suspend fun mintFrontChannelTokens(
@@ -83,8 +84,7 @@ internal suspend fun mintFrontChannelTokens(
     code: String,
     subject: String,
     authTime: Long?,
-    acr: String?,
-    amr: List<String>?,
+    codeStorage: AuthorizationCodeStorage?,
     baseUrlOverride: String?,
 ): IdkResult<FrontChannelTokens, IdkError> {
     val responseTypes = session.responseTypeSet()
@@ -93,6 +93,9 @@ internal suspend fun mintFrontChannelTokens(
     if (!needsIdToken && !needsAccessToken) {
         return Ok(FrontChannelTokens())
     }
+
+    val grant = codeStorage?.findAuthorizationCode(code)?.getOrElse { return Err(IdkError.fromDTO(it)) }
+        ?: return Err(IdkError.INVALID_STATE(message = "The issued authorization grant is unavailable"))
 
     // Mint the access token first when needed — its value is required for `at_hash` on the
     // id_token (when both are requested). Lifetime is the standard access-token lifetime;
@@ -108,8 +111,8 @@ internal suspend fun mintFrontChannelTokens(
                         scope = session.scope,
                         expiresInSeconds = accessTokenExpiresIn,
                         authTime = authTime,
-                        acr = acr,
-                        amr = amr,
+                        acr = grant.acr,
+                        amr = grant.amr,
                         baseUrlOverride = baseUrlOverride,
                     ),
                 ).getOrElse { return Err(it) }
@@ -127,8 +130,8 @@ internal suspend fun mintFrontChannelTokens(
                         clientId = session.clientId,
                         nonce = session.nonce,
                         authTime = authTime,
-                        acr = acr,
-                        amr = amr,
+                        acr = grant.acr,
+                        amr = grant.amr,
                         // c_hash binding to the code (OIDC §3.3.2.11). Always set when the
                         // code is being returned alongside (Hybrid Flow always returns code).
                         authorizationCode = code,

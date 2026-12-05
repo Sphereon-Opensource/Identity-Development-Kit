@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
+import com.sphereon.oauth2.common.config.acrVocabulary
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
@@ -134,7 +135,7 @@ class CreateAuthorizationCodeCommandImpl(
         applyDuring: (CreateAuthorizationCodeArgs) -> CreateAuthorizationCodeArgs,
     ): IdkResult<StringResult, IdkError> {
         val applied = applyDuring(args)
-        return executeInternal(applied.session, applied.userId, applied.consent, applied.userClaims, applied.acr, applied.amr).map { StringResult(it) }.mapError { IdkError.fromDTO(it) }
+        return executeInternal(applied.session, applied.userId, applied.consent, applied.userClaims, applied.acr, applied.amr, applied.authenticationMethod).map { StringResult(it) }.mapError { IdkError.fromDTO(it) }
     }
 
     private suspend fun executeInternal(
@@ -144,6 +145,7 @@ class CreateAuthorizationCodeCommandImpl(
         userClaims: Map<String, Any> = emptyMap(),
         acr: String? = null,
         amr: List<String>? = null,
+        authenticationMethod: com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod? = null,
     ): IdkResult<String, AuthorizationServerError> {
         val now = artifactClock.now()
         val effectiveLifetime = configProvider.serverConfig.authorizationCodeLifetimeSeconds
@@ -188,7 +190,8 @@ class CreateAuthorizationCodeCommandImpl(
         // we use that level; otherwise default to AAL1 so a request for AAL2+ correctly
         // demands step-up. EDK deployments with a real authenticator can rebind
         // [OAuth2AcrEnforcer] to use [AuthenticatedUser.aal] directly.
-        val achievedAal = inferAalFromAcr(acr) ?: AuthAssuranceLevel.AAL1
+        val vocabulary = configProvider.serverConfig.acrVocabulary
+        val achievedAal = acr?.let(vocabulary::requestedLevel) ?: inferAalFromAcr(acr) ?: AuthAssuranceLevel.AAL1
         val achievedAmr = amr?.toSet().orEmpty()
         val enforcement =
             acrEnforcer.enforce(
@@ -199,6 +202,8 @@ class CreateAuthorizationCodeCommandImpl(
                 authTimeEpochSeconds = session.authTime,
                 maxAge = session.maxAge,
                 nowEpochSeconds = now.epochSeconds,
+                vocabulary = vocabulary,
+                passkeyAuthenticated = authenticationMethod == com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod.WEBAUTHN,
             )
         val effectiveAcr: String? =
             when (enforcement) {

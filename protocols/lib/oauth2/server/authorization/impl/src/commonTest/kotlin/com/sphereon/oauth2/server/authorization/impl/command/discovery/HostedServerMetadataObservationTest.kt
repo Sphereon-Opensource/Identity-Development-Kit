@@ -198,6 +198,7 @@ class HostedServerMetadataObservationTest {
             signingIdentifierResolver = resolver,
             grantHandlers = emptyMap(),
             kmsProviderRegistry = kms,
+            metadataContributors = emptySet(),
             buildSignedMetadata = signer,
         )
         val command = ObserveHostedServerMetadataCommandImpl(executionOverride, provider, current, builder)

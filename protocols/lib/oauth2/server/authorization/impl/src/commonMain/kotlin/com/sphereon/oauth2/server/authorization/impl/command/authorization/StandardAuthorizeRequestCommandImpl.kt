@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.authorization
 
+import com.sphereon.oauth2.server.authorization.storage.AuthorizationCodeStorage
+import com.sphereon.oauth2.common.config.acrVocabulary
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
@@ -43,6 +45,7 @@ import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationHint
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
+import com.sphereon.oauth2.server.authorization.provider.VerifiedClaimsRequests
 import com.sphereon.oauth2.server.authorization.routing.AuthenticationRoute
 import com.sphereon.oauth2.server.authorization.routing.AuthenticationRoutePlanner
 import com.sphereon.oauth2.server.authorization.routing.AuthenticationRouteRequest
@@ -98,6 +101,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
     private val loginSessionListener: LoginSessionListener,
+    private val codeStorage: AuthorizationCodeStorage? = null,
 ) : TypedServiceCommandAdapter<HandleAuthorizeRequestArgs, AuthorizationRequestOutcome, IdkError>(
         commandId = COMMAND_ID,
         execution = execution,
@@ -125,7 +129,9 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
         unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
         loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
+        codeStorage: AuthorizationCodeStorage? = null,
     ) : this(
+        codeStorage = codeStorage,
         execution = execution,
         authorizationServerService = authorizationServerService,
         clientRegistry = clientRegistry,
@@ -593,6 +599,13 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
             }
         }
 
+        // Identity assurance (`verified_claims`): only the sign-in knows what the account has reached, so
+        // the login page resolves it for the existing session. Without interaction the session stands and
+        // the claims the account cannot back are left out.
+        if (VerifiedClaimsRequests.requested(parsed.claims) && Prompt.NONE !in parsed.prompt) {
+            return SessionEvaluation.RedirectToLogin(forceReauth = false)
+        }
+
         return SessionEvaluation.IssueCode(activeSession)
     }
 
@@ -661,6 +674,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                     consent = consent,
                     userClaims = userClaims,
                     acr = oidcSession.acr,
+                    authenticationMethod = oidcSession.authMethod,
                     amr = oidcSession.amr,
                 ),
             )
@@ -685,8 +699,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                 code = codeResult.value.value,
                 subject = oidcSession.sub,
                 authTime = oidcSession.authTime.epochSeconds,
-                acr = oidcSession.acr,
-                amr = oidcSession.amr,
+                codeStorage = codeStorage,
                 baseUrlOverride = baseUrlOverride,
             ).getOrElse { error ->
                 return Ok(
@@ -820,7 +833,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         sessionAcr: String?,
         requested: List<String>,
     ): Boolean {
-        val levels = requested.mapNotNull { acr -> AuthAssuranceLevel.entries.firstOrNull { it.acr == acr } }
+        val levels = requested.mapNotNull(serversConfigProvider.serverConfig.acrVocabulary::requestedLevel)
         if (levels.isEmpty()) return true
         val current = AuthAssuranceLevel.entries.firstOrNull { it.acr == sessionAcr } ?: AuthAssuranceLevel.AAL1
         return levels.any { current.ordinal >= it.ordinal }

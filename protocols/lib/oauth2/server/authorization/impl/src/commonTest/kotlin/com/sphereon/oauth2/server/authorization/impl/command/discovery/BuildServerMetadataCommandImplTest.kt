@@ -37,7 +37,16 @@ import com.sphereon.oauth2.server.authorization.impl.testutil.StubBuildSignedAut
 import com.sphereon.oauth2.server.authorization.impl.testutil.TestOAuth2ServersConfigProvider
 import com.sphereon.oauth2.server.authorization.impl.testutil.fixedSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.impl.testutil.newBuildServerMetadataCommand
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.oauth2.server.authorization.provider.DiscoveryMetadataContext
+import com.sphereon.oauth2.server.authorization.provider.DiscoveryMetadataContributor
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -67,6 +76,7 @@ class BuildServerMetadataCommandImplTest {
                 ),
                 grantHandlers = emptyMap(),
                 kmsProviderRegistry = ctx.kmsProviderRegistry,
+                metadataContributors = emptySet(),
                 buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
                 hostedDiscoveryMetadataCache = metadataCache,
             )
@@ -83,6 +93,63 @@ class BuildServerMetadataCommandImplTest {
 
         properties.putProperty(issuerKey, "https://new-auth.example.com")
         assertEquals("https://new-auth.example.com", command("tenant-a").execute(args).value.issuer)
+    }
+
+    @Test
+    fun contributedMembersAreAddedForTheTenantButNeverReplaceTheServersOwn() = runTest {
+        val seen = mutableListOf<DiscoveryMetadataContext>()
+        val assurance =
+            object : DiscoveryMetadataContributor {
+                override val id: String = "a-assurance"
+
+                override suspend fun contribute(context: DiscoveryMetadataContext): IdkResult<Map<String, JsonElement>, IdkError> {
+                    seen += context
+                    return Ok(
+                        mapOf(
+                            "acr_values_supported" to JsonArray(listOf(JsonPrimitive("urn:nist:sp:800-63:aal2"))),
+                            "verified_claims_supported" to JsonPrimitive(true),
+                            "issuer" to JsonPrimitive("https://evil.example"),
+                        ),
+                    )
+                }
+            }
+        val later =
+            object : DiscoveryMetadataContributor {
+                override val id: String = "b-later"
+
+                override suspend fun contribute(context: DiscoveryMetadataContext): IdkResult<Map<String, JsonElement>, IdkError> =
+                    Ok(mapOf("acr_values_supported" to JsonArray(emptyList())))
+            }
+        val failing =
+            object : DiscoveryMetadataContributor {
+                override val id: String = "c-failing"
+
+                override suspend fun contribute(context: DiscoveryMetadataContext): IdkResult<Map<String, JsonElement>, IdkError> =
+                    throw IllegalStateException("store down")
+            }
+        val config = OAuth2ServerInstanceConfig(issuer = "https://auth.example.com")
+        val execution = TestSessionExecution(TypeAwarePrincipalConfigService(emptyMap()), tenantId = "tenant-a")
+        val command =
+            BuildServerMetadataCommandImpl(
+                execution = execution,
+                configProvider = TestOAuth2ServersConfigProvider(OAuth2ServersConfig(servers = mapOf("default" to config))),
+                asInstanceIdProvider = DefaultOAuth2ServerInstanceIdProvider(),
+                signingIdentifierResolver = fixedSigningIdentifierResolver(
+                    ManagedOptsKeyInfo(KeyInfo<KeyType>(signatureAlgorithm = SignatureAlgorithm.RSA_SHA256, alias = "key")),
+                ),
+                grantHandlers = emptyMap(),
+                kmsProviderRegistry = ctx.kmsProviderRegistry,
+                metadataContributors = setOf(failing, later, assurance),
+                buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
+            )
+        val metadata = command.execute(BuildServerMetadataArgs()).value
+        assertEquals("https://auth.example.com", metadata.issuer)
+        assertEquals(JsonArray(listOf(JsonPrimitive("urn:nist:sp:800-63:aal2"))), metadata.additionalMetadata["acr_values_supported"])
+        assertEquals(JsonPrimitive(true), metadata.additionalMetadata["verified_claims_supported"])
+        assertNull(metadata.additionalMetadata["issuer"])
+        assertEquals("tenant-a", seen.single().tenantId)
+        val json = Json.encodeToString(com.sphereon.oauth2.common.model.AuthorizationServerMetadata.serializer(), metadata)
+        assertTrue(json.contains("\"acr_values_supported\":[\"urn:nist:sp:800-63:aal2\"]"), json)
     }
 
     @Test

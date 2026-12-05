@@ -36,6 +36,22 @@ import com.sphereon.core.compat.JsExportCompat
  */
 
 @JsExportCompat
+interface WebAuthnRelatedOriginsHttpEndpointCommand : HttpEndpointCommand {
+    companion object {
+        const val COMMAND_ID = "oauth2.discovery.webauthn-related-origins"
+        val ENDPOINT = HttpEndpointDescriptor(
+            method = HttpMethod.GET,
+            pathPattern = "/.well-known/webauthn",
+            produces = setOf(MediaType.ApplicationJson),
+            operationId = "webAuthnRelatedOrigins",
+            commandId = COMMAND_ID,
+            handlerCommandId = COMMAND_ID,
+            authPolicy = EndpointAuthPolicy.PUBLIC,
+        )
+    }
+}
+
+@JsExportCompat
 interface OAuth2ServerMetadataHttpEndpointCommand : HttpEndpointCommand {
     companion object {
         const val COMMAND_ID = "oauth2.discovery.oauth2-server-metadata-endpoint"

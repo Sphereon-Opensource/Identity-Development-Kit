@@ -37,10 +37,19 @@ import com.sphereon.identity.idv.model.CancelWork
 import com.sphereon.identity.idv.model.DispatchOutcome
 import com.sphereon.identity.idv.model.DispatchWork
 import com.sphereon.identity.idv.model.DriverError
+import com.sphereon.identity.idv.model.AuthAssuranceLevel
 import com.sphereon.identity.idv.model.EidasAssuranceLevel
+import com.sphereon.identity.idv.model.IdvBindingMethod
+import com.sphereon.identity.idv.model.IdvBindingRecord
 import com.sphereon.identity.idv.model.IdvError
-import com.sphereon.identity.idv.model.IdvEvidence
+import com.sphereon.identity.idv.model.IdvEvidenceId
+import com.sphereon.identity.idv.model.IdvEvidenceIssuer
+import com.sphereon.identity.idv.model.IdvEvidenceRecord
+import com.sphereon.identity.idv.model.IdvEvidenceRole
 import com.sphereon.identity.idv.model.IdvEvidenceType
+import com.sphereon.identity.idv.model.IdvStepAudit
+import com.sphereon.identity.idv.model.IdvTask
+import com.sphereon.identity.idv.model.IdvValidationResult
 import com.sphereon.identity.idv.model.IdvMethodDefinition
 import com.sphereon.identity.idv.model.IdvMethodDriver
 import com.sphereon.identity.idv.model.IdvMethodType
@@ -98,8 +107,13 @@ import kotlin.time.Duration.Companion.minutes
  * metadata) and answers with a redirect to the authorization endpoint. The callback requires `state`,
  * exchanges the code with the client secret resolved from the tenant's secret store, and verifies the
  * ID token: its signature against the provider's JWKS, chosen by the JOSE header `kid`, and `iss`,
- * `aud`, `azp` when present, `exp`, `iat` (with clock skew) and `nonce`. The step reports the method's
- * configured levels; `amr` and `acr` come from the ID token as the provider sent them, never added here.
+ * `aud`, `azp` when present, `exp`, `iat` (with clock skew) and `nonce`. The step's authentication
+ * assurance is what the provider asserted ([OidcAssertedLevels]: `acr`, `amr`), capped by the method and
+ * absent when the provider asserted nothing; `amr` keeps only the provider's registered values and nothing
+ * is added here. Identity assurance comes only from a provider the method flags as an eID means
+ * ([isEidMeans]): the level it asserted (`verified_claims` or a registered eIDAS `acr`), capped by the
+ * method, recorded as `eid_means` evidence bound by `eid_authentication` ([eidMeansEvidence]). Any other
+ * sign-in carries no identity level and no evidence record.
  *
  * Every fetch at the provider (discovery, JWKS, token, userinfo) runs under the counterparty egress
  * rule: https only, and no loopback, private, link-local or otherwise internal address, by name or by
@@ -290,8 +304,32 @@ class OidcMethodDriver(
         val subjectPath = definition.subjectBinding.target.attributePath
         val subjectValue = attributes[subjectPath] ?: extractValue(subjectPath, claims) ?: JsonPrimitive(validated.payload.sub)
         attributes[subjectPath] = subjectValue
-        val assurance = definition.assurance.maxAssurance
-        val identifiers = buildIdentifiers(mappings, attributes, assurance)
+        // The levels are what the provider asserted, capped by the method; nothing asserted means none.
+        val amr = OidcAssertedLevels.registeredAmr(validated.payload.amr)
+        // Identity: only a provider the method flags as an eID means (`upstreamEvidence: eid_means`) gives
+        // evidence with a level, and only the level it asserted, capped by the method. A plain sign-in proves
+        // control of an account at the provider, not who the person is.
+        val eidMeans = isEidMeans(definition)
+        val identityAssurance =
+            if (eidMeans) {
+                OidcAssertedLevels.capped(
+                    OidcAssertedLevels.identityAssurance(validated.payload.acr, idTokenClaims),
+                    definition.assurance.maxIdentityAssurance.takeIf { definition.assurance.providesIdentityEvidence },
+                )
+            } else {
+                null
+            }
+        val authenticationAssurance =
+            OidcAssertedLevels.capped(
+                OidcAssertedLevels.authenticationAssurance(validated.payload.acr, amr),
+                definition.assurance.maxAuthenticationAssurance.takeIf { definition.assurance.providesAuthentication },
+            )
+        // A level the identity provider does not assert stays absent, on the step and on its identifiers.
+        val identifiers = buildIdentifiers(mappings, attributes, identityAssurance)
+        val evidence =
+            identityAssurance?.let { level ->
+                eidMeansEvidence(work.nodeId, pending.metadata.issuer, validated.payload.acr, level, mappings.map { it.targetAttribute }.toSet() + subjectPath)
+            }
 
         val result =
             IdvNodeResult(
@@ -299,11 +337,13 @@ class OidcMethodDriver(
                 methodId = definition.id,
                 identifiers = identifiers,
                 attributes = attributes,
-                assurance = assurance,
-                aal = definition.assurance.maxAal,
-                amr = validated.payload.amr.orEmpty().filter { it.isNotBlank() }.map(::AuthMethodReference).toSet(),
-                evidence =
-                    IdvEvidence(
+                identityAssurance = identityAssurance,
+                authenticationAssurance = authenticationAssurance,
+                amr = amr.map(::AuthMethodReference).toSet(),
+                evidence = listOfNotNull(evidence),
+                bindings = listOfNotNull(evidence?.let { IdvBindingRecord(evidenceId = it.id, method = IdvBindingMethod.EID_AUTHENTICATION, passed = true) }),
+                audit =
+                    IdvStepAudit(
                         provider = pending.metadata.issuer,
                         method = "oidc",
                         timestamp = clock.now(),
@@ -312,14 +352,15 @@ class OidcMethodDriver(
                                 put("issuer", JsonPrimitive(pending.metadata.issuer))
                                 put("subject", JsonPrimitive(validated.payload.sub))
                                 validated.payload.acr?.let { put("acr", JsonPrimitive(it)) }
-                                validated.payload.amr?.let { amr -> put("amr", JsonArray(amr.map(::JsonPrimitive))) }
+                                put("amr", JsonArray(amr.map(::JsonPrimitive)))
+                                identityAssurance?.let { put("identity_assurance", JsonPrimitive(it.serializedValue)) }
+                                authenticationAssurance?.let { put("authentication_assurance", JsonPrimitive(it.name.lowercase())) }
                                 validated.payload.authTime?.let { put("auth_time", JsonPrimitive(it)) }
                             },
-                        evidenceType = IdvEvidenceType.ELECTRONIC_RECORD,
                     ),
                 trustFramework = definition.compliance.trustFramework,
                 evidenceStrength = definition.compliance.evidenceStrength,
-                proofingScenario = definition.compliance.proofingScenario,
+                applicantPresence = definition.compliance.applicantPresence,
             )
         return Ok(CallbackComplete(result))
     }
@@ -357,12 +398,12 @@ class OidcMethodDriver(
     private fun buildIdentifiers(
         mappings: List<AttributeMapping>,
         attributes: Map<AttributePath, JsonElement>,
-        assurance: EidasAssuranceLevel,
+        assurance: EidasAssuranceLevel?,
     ): List<ResolvedIdentifier> =
         mappings.mapNotNull { mapping ->
             val identifierType = mapping.identifierType ?: return@mapNotNull null
             val value = (attributes[mapping.targetAttribute] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
-            ResolvedIdentifier(type = identifierType, value = value, verified = true, assurance = assurance)
+            ResolvedIdentifier(type = identifierType, value = value, verified = true, identityAssurance = assurance)
         }
 
     private fun buildAuthorizationUrl(
@@ -416,6 +457,50 @@ class OidcMethodDriver(
 
         /** The issuer of a discovery URL: the URL without its `/.well-known/openid-configuration` suffix. */
         fun issuerOf(discoveryUrl: String): String = discoveryUrl.trim().removeSuffix("/").removeSuffix(DISCOVERY_SUFFIX).trimEnd('/')
+
+        /** The scheme recorded on eID means evidence from an upstream OpenID Connect provider. */
+        const val SCHEME_OIDC: String = "oidc"
+
+        /** The provider's ID token signature, issuer, audience and nonce were verified. */
+        const val CHECK_ID_TOKEN: String = "id_token_validation"
+
+        /**
+         * True when the method treats its provider as an eID means: its profile lists `eid_means` among the
+         * evidence it produces, which the method's `upstreamEvidence: eid_means` setting turns on.
+         */
+        fun isEidMeans(definition: OidcMethodDefinition): Boolean = definition.assurance.evidenceProduced.any { it.type == IdvEvidenceType.EID_MEANS }
+
+        /**
+         * The evidence of a sign-in at a provider flagged as an eID means: authoritative `eid_means` at the level the
+         * provider asserted ([level], already capped), issued by [issuer], validating [attributes]. The sign-in
+         * itself binds it to the applicant (`eid_authentication`).
+         */
+        fun eidMeansEvidence(
+            nodeId: IdvNodeId,
+            issuer: String,
+            acr: String?,
+            level: EidasAssuranceLevel,
+            attributes: Set<AttributePath>,
+        ): IdvEvidenceRecord =
+            IdvEvidenceRecord(
+                id = IdvEvidenceId("${nodeId.value}:eid_means"),
+                type = IdvEvidenceType.EID_MEANS,
+                role = IdvEvidenceRole.AUTHORITATIVE,
+                validation =
+                    IdvValidationResult(
+                        typeAccepted = true,
+                        issuerTrusted = true,
+                        signatureValid = true,
+                        withinValidity = true,
+                        genuine = true,
+                        checks = setOf(CHECK_ID_TOKEN),
+                    ),
+                issuer = IdvEvidenceIssuer(id = issuer),
+                assertedLevel = level,
+                scheme = acr?.takeIf { it in OidcAssertedLevels.EIDAS_ACR } ?: SCHEME_OIDC,
+                attributesValidated = attributes,
+                tasks = setOf(IdvTask.COLLECTION, IdvTask.VALIDATION, IdvTask.BINDING),
+            )
 
         /** The requested scopes, always with `openid`. */
         fun scopesOf(definition: OidcMethodDefinition): List<String> = (listOf("openid") + definition.scopes).filter { it.isNotBlank() }.distinct()

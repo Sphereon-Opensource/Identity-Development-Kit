@@ -111,10 +111,10 @@ class LoginWebAuthnAssertionBeginHttpEndpointCommandImpl(
                     origin = body.origin,
                     rpId = config.rpId!!.trim(),
                     allowedOrigins = config.allowedOrigins,
-                    attestationPolicy = config.attestationPolicy,
-                    userVerification = config.userVerification,
-                    allowedTransports = config.allowedTransports,
-                    backupStatePolicy = config.backupStatePolicy,
+                    attestationPolicy = "none",
+                    userVerification = "required",
+                    allowedTransports = emptySet(),
+                    backupStatePolicy = "allow-any",
                     challengeTtlSeconds = config.challengeTtlSeconds,
                     level3PrfEnabled = config.level3PrfEnabled,
                     credentialId = body.credentialId?.takeIf { it.isNotBlank() },
@@ -137,11 +137,6 @@ class LoginWebAuthnAssertionBeginHttpEndpointCommandImpl(
         if (allowedOrigins.isEmpty() || allowedOrigins.any { it.isBlank() }) return "Missing WebAuthn allowed origins"
         if (allowedOrigins.any { !it.startsWith("https://") && !it.startsWith("http://localhost") && !it.startsWith("http://127.0.0.1") }) {
             return "Invalid WebAuthn allowed origins"
-        }
-        if (attestationPolicy !in setOf("none", "indirect", "direct", "enterprise")) return "Invalid WebAuthn attestation policy"
-        if (userVerification !in setOf("required", "preferred", "discouraged")) return "Invalid WebAuthn user verification policy"
-        if (backupStatePolicy !in setOf("allow-any", "require-backup-eligible", "require-backed-up", "forbid-backed-up")) {
-            return "Invalid WebAuthn backup-state policy"
         }
         if (challengeTtlSeconds <= 0) return "Invalid WebAuthn challenge TTL"
         return null

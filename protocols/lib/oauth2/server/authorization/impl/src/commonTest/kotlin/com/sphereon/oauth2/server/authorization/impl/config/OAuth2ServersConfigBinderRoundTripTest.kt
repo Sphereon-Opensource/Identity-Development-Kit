@@ -316,10 +316,7 @@ class OAuth2ServersConfigBinderRoundTripTest {
         assertEquals(true, server.webAuthn.enabled, "webAuthn.enabled")
         assertEquals("login.example", server.webAuthn.rpId, "webAuthn.rpId")
         assertEquals(setOf("https://login.example"), server.webAuthn.allowedOrigins, "webAuthn.allowedOrigins")
-        assertEquals("direct", server.webAuthn.attestationPolicy, "webAuthn.attestationPolicy")
-        assertEquals("preferred", server.webAuthn.userVerification, "webAuthn.userVerification")
-        assertEquals(setOf("internal", "hybrid"), server.webAuthn.allowedTransports, "webAuthn.allowedTransports")
-        assertEquals("require-backed-up", server.webAuthn.backupStatePolicy, "webAuthn.backupStatePolicy")
+        assertEquals(setOf("https://alt.example"), server.webAuthn.relatedOrigins)
         assertEquals(7_003L, server.webAuthn.challengeTtlSeconds, "webAuthn.challengeTtlSeconds")
         assertEquals(true, server.webAuthn.level3PrfEnabled, "webAuthn.level3PrfEnabled")
         assertEquals(LoginInteraction.CHOOSER, server.login.interaction, "login.interaction")
@@ -430,10 +427,7 @@ class OAuth2ServersConfigBinderRoundTripTest {
             "$prefix.webauthn.enabled" to true,
             "$prefix.webauthn.rp-id" to "login.example",
             "$prefix.webauthn.allowed-origins" to "https://login.example",
-            "$prefix.webauthn.attestation-policy" to "direct",
-            "$prefix.webauthn.user-verification" to "preferred",
-            "$prefix.webauthn.allowed-transports" to "internal,hybrid",
-            "$prefix.webauthn.backup-state-policy" to "require-backed-up",
+            "$prefix.webauthn.related-origins" to "https://alt.example",
             "$prefix.webauthn.challenge-ttl-seconds" to 7_003L,
             "$prefix.webauthn.level3-prf-enabled" to true,
             "$prefix.login.interaction" to "chooser",

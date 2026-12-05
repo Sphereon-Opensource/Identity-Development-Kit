@@ -33,7 +33,9 @@ data class IdvMethodType(
         val DOCUMENT = IdvMethodType("document")
         val WALLET = IdvMethodType("wallet")
         val REST_API = IdvMethodType("rest_api")
-        val CLAIM_MATCH = IdvMethodType("claim_match")
+
+        /** Looks an attribute value up in an auxiliary record or a trusted register (supplementary evidence). */
+        val RECORD_MATCH = IdvMethodType("record_match")
         val EMAIL = IdvMethodType("email")
 
         /**
@@ -126,32 +128,6 @@ data class OtpChannel(
 
 @JsExportCompat
 @Serializable
-data class BiometricProviderType(
-    val value: String,
-) {
-    companion object {
-        val IPROOV = BiometricProviderType("iproov")
-        val ONFIDO = BiometricProviderType("onfido")
-        val JUMIO = BiometricProviderType("jumio")
-        val CUSTOM = BiometricProviderType("custom")
-    }
-}
-
-@JsExportCompat
-@Serializable
-data class DocumentProviderType(
-    val value: String,
-) {
-    companion object {
-        val ONFIDO = DocumentProviderType("onfido")
-        val JUMIO = DocumentProviderType("jumio")
-        val READID = DocumentProviderType("readid")
-        val CUSTOM = DocumentProviderType("custom")
-    }
-}
-
-@JsExportCompat
-@Serializable
 data class DocumentType(
     val value: String,
 ) {
@@ -190,6 +166,44 @@ enum class IdvFactorKind {
     INHERENCE,
 }
 
+/**
+ * Authenticator type of NIST SP 800-63B-4 section 2. The single-factor physical types
+ * ([LOOK_UP_SECRET], [OUT_OF_BAND], [OTP], [CRYPTOGRAPHIC_SOFTWARE], [CRYPTOGRAPHIC_HARDWARE]) reach
+ * AAL2 together with a password or biometric comparison in the same event.
+ */
+@JsExportCompat
+@Serializable
+enum class IdvAuthenticatorType {
+    @SerialName("password")
+    PASSWORD,
+
+    @SerialName("look_up_secret")
+    LOOK_UP_SECRET,
+
+    @SerialName("out_of_band")
+    OUT_OF_BAND,
+
+    @SerialName("otp")
+    OTP,
+
+    @SerialName("cryptographic_software")
+    CRYPTOGRAPHIC_SOFTWARE,
+
+    @SerialName("cryptographic_hardware")
+    CRYPTOGRAPHIC_HARDWARE,
+
+    @SerialName("multi_factor_otp")
+    MULTI_FACTOR_OTP,
+
+    @SerialName("multi_factor_cryptographic")
+    MULTI_FACTOR_CRYPTOGRAPHIC,
+    ;
+
+    /** True for the single-factor "something you have" types that pair with a password or biometric for AAL2. */
+    val physical: Boolean
+        get() = this == LOOK_UP_SECRET || this == OUT_OF_BAND || this == OTP || this == CRYPTOGRAPHIC_SOFTWARE || this == CRYPTOGRAPHIC_HARDWARE
+}
+
 @JsExportCompat
 @Serializable
 data class AuthMethodReference(
@@ -226,18 +240,6 @@ data class EvidenceStrength(
         val FAIR = EvidenceStrength("fair")
         val STRONG = EvidenceStrength("strong")
         val SUPERIOR = EvidenceStrength("superior")
-    }
-}
-
-@JsExportCompat
-@Serializable
-data class ProofingScenario(
-    val value: String,
-) {
-    companion object {
-        val FACE_TO_FACE = ProofingScenario("face_to_face")
-        val REMOTE_ASSISTED = ProofingScenario("remote_assisted")
-        val UNATTENDED_REMOTE = ProofingScenario("unattended_remote")
     }
 }
 
@@ -286,56 +288,12 @@ data class IdvTriggerType(
     }
 }
 
-@JsExportCompat
-@Serializable
-data class IdvEvidenceType(
-    val value: String,
-) {
-    companion object {
-        val DOCUMENT = IdvEvidenceType("document")
-        val ELECTRONIC_RECORD = IdvEvidenceType("electronic_record")
-        val VOUCH = IdvEvidenceType("vouch")
-        val BIOMETRIC = IdvEvidenceType("biometric")
-    }
-}
-
+/** Kind of an identity verification provider, as a provider instance names it. Carries no built-in values. */
 @JsExportCompat
 @Serializable
 data class IdvProviderType(
     val value: String,
 )
-
-@JsExportCompat
-@Serializable
-data class ConfigReference(
-    val key: String,
-    val required: Boolean = true,
-)
-
-@JsExportCompat
-@Serializable
-data class SecretReference(
-    val providerId: String? = null,
-    val path: String,
-    val key: String? = null,
-)
-
-/**
- * Canonical definition in core/api/public. This typealias preserves existing import paths.
- */
-typealias LegalBasis = com.sphereon.core.api.compliance.LegalBasis
-
-@JsExportCompat
-@Serializable
-data class EtsiLoip(
-    val value: String,
-) {
-    companion object {
-        val FACE_TO_FACE = EtsiLoip("face_to_face")
-        val REMOTE_ASSISTED = EtsiLoip("remote_assisted")
-        val UNATTENDED_REMOTE = EtsiLoip("unattended_remote")
-    }
-}
 
 @JsExportCompat
 @Serializable
@@ -394,14 +352,6 @@ enum class ConsentType {
     BIOMETRIC_PROCESSING,
     DATA_SHARING,
     CROSS_BORDER_TRANSFER,
-}
-
-@JsExportCompat
-@Serializable
-enum class CddLevel {
-    SDD,
-    CDD,
-    EDD,
 }
 
 @JsExportCompat

@@ -232,6 +232,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
                     consent = consent,
                     userClaims = userClaims,
                     acr = authenticatedUser.acr,
+                    authenticationMethod = authenticatedUser.authenticationMethod,
                     amr = authenticatedUser.amr,
                 ),
             )

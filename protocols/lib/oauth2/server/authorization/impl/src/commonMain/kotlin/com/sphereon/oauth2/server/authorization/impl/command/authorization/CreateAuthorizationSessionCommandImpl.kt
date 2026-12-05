@@ -28,9 +28,11 @@ import com.sphereon.oauth2.server.authorization.command.VerifiedAuthorizationReq
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_ID_TOKEN
+import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_REQUEST
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_USERINFO
 import com.sphereon.oauth2.server.authorization.model.SessionStatus
 import com.sphereon.oauth2.server.authorization.provider.ClientApplicationResolver
+import com.sphereon.oauth2.server.authorization.provider.VerifiedClaimsRequests
 import com.sphereon.oauth2.server.authorization.storage.SessionStorage
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -197,6 +199,11 @@ class CreateAuthorizationSessionCommandImpl(
                             }
                             (claimsObj["id_token"] as? JsonObject)?.keys?.toList()?.takeIf { it.isNotEmpty() }?.let {
                                 put(SESSION_KEY_OIDC_CLAIMS_ID_TOKEN, it)
+                            }
+                            // OpenID Connect for Identity Assurance: the sign-in reads the requested
+                            // identity assurance from the whole request for a step-up.
+                            if (VerifiedClaimsRequests.requested(claimsObj)) {
+                                put(SESSION_KEY_OIDC_CLAIMS_REQUEST, claimsObj.toString())
                             }
                         }
                     },

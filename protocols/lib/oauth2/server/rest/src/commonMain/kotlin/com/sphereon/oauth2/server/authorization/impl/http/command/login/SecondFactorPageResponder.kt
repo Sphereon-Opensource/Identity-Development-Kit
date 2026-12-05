@@ -10,7 +10,9 @@
 
 package com.sphereon.oauth2.server.authorization.impl.http.command.login
 
+import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.context.SessionExecution
+import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.core.api.http.GenericHttpResponse
 import com.sphereon.di.context.IdentityConstants
@@ -27,19 +29,21 @@ import com.sphereon.oauth2.server.authorization.provider.LoginCsrfToken
 import com.sphereon.oauth2.server.authorization.provider.LoginCsrfTokenizer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageContext
 import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
+import com.sphereon.oauth2.server.authorization.provider.LoginPageResponse
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeProvider
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeSnapshot
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorChallenge
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorPageContext
+import com.sphereon.oauth2.server.authorization.provider.PlainSecondFactorPage
 import dev.zacsweers.metro.Provider
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 
 /**
- * Serves the second sign-in factor page for the login commands: mints a fresh CSRF tuple (the tuple of
- * the form that led here was used up), builds the page context with the tenant's branding and the
- * negotiated locale, lets the [LoginPageRenderer] draw it, and answers 200 with the CSRF cookie and the
- * HTML security headers.
+ * Serves the pages of a sign-in that goes on after its first page, for the login commands: the second
+ * factor page and the steps of a step-up verification. Mints a fresh CSRF tuple (the tuple of the form that
+ * led here was used up), builds the page context with the tenant's branding and the negotiated locale, lets
+ * the [LoginPageRenderer] draw it, and answers 200 with the CSRF cookie and the HTML security headers.
  */
 internal class SecondFactorPageResponder(
     private val execution: SessionExecution,
@@ -60,9 +64,56 @@ internal class SecondFactorPageResponder(
         errorMessage: String? = null,
         attemptsRemaining: Int? = null,
         csrf: LoginCsrfToken? = null,
+    ): GenericHttpResponse =
+        page(request, trustedBase, sessionId, returnUrl, csrf, extraCookies = emptyList()) { renderer, page ->
+            renderer.renderSecondFactor(SecondFactorPageContext(page, challenge, errorMessage, attemptsRemaining))
+        }
+
+    /**
+     * The return from a step-up verification: a page that posts the result handle ([result]) with a fresh
+     * CSRF tuple to `/login`, where it is redeemed and the raised sign-in is minted. The form submits itself;
+     * without script the person presses Continue. [extraCookies] clear the verification cookie.
+     */
+    suspend fun respondVerificationReturn(
+        request: GenericHttpRequest,
+        trustedBase: String,
+        sessionId: String,
+        returnUrl: String,
+        result: String,
+        extraCookies: List<String> = emptyList(),
+    ): GenericHttpResponse =
+        page(request, trustedBase, sessionId, returnUrl, csrf = null, extraCookies) { _, page ->
+            val nonce = page.cspNonce.orEmpty()
+            val e = PlainSecondFactorPage::escapeHtml
+            val html =
+                "<!DOCTYPE html><html lang=\"${e(page.locale)}\"><head><meta charset=\"utf-8\">" +
+                    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\">" +
+                    "<title>${e(if (page.locale.startsWith("nl")) "Verder" else "Continue")}</title></head><body>" +
+                    "<form id=\"step-up-return\" method=\"post\" action=\"${e("$trustedBase/login")}\">" +
+                    hidden("session_id", sessionId) +
+                    hidden("return_url", returnUrl) +
+                    hidden("tab_id", page.tabId.orEmpty()) +
+                    hidden("session_code", page.sessionCode.orEmpty()) +
+                    hidden(STEP_UP_RESULT_FIELD, result) +
+                    "<button type=\"submit\">${e(if (page.locale.startsWith("nl")) "Verder" else "Continue")}</button></form>" +
+                    "<script nonce=\"${e(nonce)}\">document.getElementById('step-up-return').submit();</script></body></html>"
+            com.sphereon.core.api.Ok(LoginPageResponse(html = html, cspNonce = nonce))
+        }
+
+    private fun hidden(name: String, value: String): String =
+        "<input type=\"hidden\" name=\"${PlainSecondFactorPage.escapeHtml(name)}\" value=\"${PlainSecondFactorPage.escapeHtml(value)}\">"
+
+    private suspend fun page(
+        request: GenericHttpRequest,
+        trustedBase: String,
+        sessionId: String,
+        returnUrl: String,
+        csrf: LoginCsrfToken?,
+        extraCookies: List<String>,
+        render: suspend (LoginPageRenderer, LoginPageContext) -> IdkResult<LoginPageResponse, IdkError>,
     ): GenericHttpResponse {
         val pageRenderer = renderer
-            ?: return oauth2ErrorResponse(503, "temporarily_unavailable", "Second factor page is not available", json)
+            ?: return oauth2ErrorResponse(503, "temporarily_unavailable", "Sign-in page is not available", json)
         val token = csrf ?: try {
             csrfTokenizer.mint(sessionId)
         } catch (e: CancellationException) {
@@ -92,12 +143,16 @@ internal class SecondFactorPageResponder(
                 lightBranding = theming.lightBranding,
                 darkBranding = theming.darkBranding,
             )
-        val rendered = pageRenderer.renderSecondFactor(SecondFactorPageContext(page, challenge, errorMessage, attemptsRemaining))
+        val rendered = render(pageRenderer, page)
         if (!rendered.isOk) {
             return oauth2ErrorResponse(500, "server_error", rendered.error.message.defaultMessage, json)
         }
         val response = rendered.value
         val secure = request.effectiveScheme(configProvider) == "https"
+        val csrfCookie = loginCsrfCookieHeader(token.tabId, secure, loginCsrfCookiePath(trustedBase))
+        // Cookies travel as separate Set-Cookie field lines; a single cookie stays a plain header.
+        val single = if (extraCookies.isEmpty()) mapOf("Set-Cookie" to csrfCookie) else emptyMap()
+        val multiple = if (extraCookies.isEmpty()) emptyMap() else mapOf("Set-Cookie" to listOf(csrfCookie) + extraCookies)
         return GenericHttpResponse(
             statusCode = 200,
             headers =
@@ -105,9 +160,9 @@ internal class SecondFactorPageResponder(
                     "Content-Type" to response.contentType,
                     "Cache-Control" to "no-store",
                     "Pragma" to "no-cache",
-                    "Set-Cookie" to loginCsrfCookieHeader(token.tabId, secure, loginCsrfCookiePath(trustedBase)),
-                ),
+                ) + single,
             body = response.html,
+            multiValueHeaders = multiple,
         ).withSecurityHeaders(
             ResponseCategory.HTML,
             response.cspNonce,
@@ -146,7 +201,10 @@ internal class SecondFactorPageResponder(
         return "$scheme://${hostPort.lowercase()}"
     }
 
-    private companion object {
-        val HOST_PORT = Regex("""(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?""")
+    companion object {
+        /** Form field of the return page that carries the verification result handle. */
+        const val STEP_UP_RESULT_FIELD: String = "step_up_result"
+
+        private val HOST_PORT = Regex("""(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?""")
     }
 }

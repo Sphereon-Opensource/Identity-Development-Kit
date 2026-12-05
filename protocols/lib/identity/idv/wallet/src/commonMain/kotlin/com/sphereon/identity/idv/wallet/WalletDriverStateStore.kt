@@ -16,6 +16,7 @@
 
 package com.sphereon.identity.idv.wallet
 
+import com.sphereon.identity.idv.model.WalletPresentationChannel
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -39,8 +40,19 @@ data class WalletDriverState(
     val verifierId: String,
     val correlationId: String,
     val requestUri: String,
+    /** The channel the request went out on; it decides whether a PID presentation is phishing resistant. */
+    val channel: WalletPresentationChannel = WalletPresentationChannel.REDIRECT,
     val issuedAt: Instant,
     val expiresAt: Instant,
+    /** Requests on other channels offered in the same step; the first one the wallet answers completes it. */
+    val alternatives: List<WalletDriverSession> = emptyList(),
+)
+
+/** A verifier session of a step: its [correlationId] and the [channel] it went out on. */
+@Serializable
+data class WalletDriverSession(
+    val correlationId: String,
+    val channel: WalletPresentationChannel,
 )
 
 /** Pending wallet presentation requests of a tenant, one per execution step. */

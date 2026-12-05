@@ -37,6 +37,7 @@ import com.sphereon.oauth2.server.authorization.command.device.DeviceVerificatio
 import com.sphereon.oauth2.server.authorization.command.device.DeviceVerificationSubmitHttpEndpointCommand
 import com.sphereon.oauth2.server.authorization.command.discovery.JwksHttpEndpointCommand
 import com.sphereon.oauth2.server.authorization.command.discovery.OAuth2ServerMetadataHttpEndpointCommand
+import com.sphereon.oauth2.server.authorization.command.discovery.WebAuthnRelatedOriginsHttpEndpointCommand
 import com.sphereon.oauth2.server.authorization.command.discovery.OpenidDiscoveryHttpEndpointCommand
 import com.sphereon.oauth2.server.authorization.command.discovery.OAuth2DiscoveryHttpContract
 import com.sphereon.oauth2.server.authorization.command.federation.FederationAuthorizeHttpEndpointCommand
@@ -115,6 +116,7 @@ class OAuth2DiscoveryHttpAdapterDescriptorProvider : HttpAdapterDescriptorProvid
             // anonymously to verify signatures.
             endpoints =
                 listOf(
+                    WebAuthnRelatedOriginsHttpEndpointCommand.ENDPOINT,
                     HttpEndpointDescriptor(
                         method = HttpMethod.GET,
                         pathPattern = "/.well-known/oauth-authorization-server",

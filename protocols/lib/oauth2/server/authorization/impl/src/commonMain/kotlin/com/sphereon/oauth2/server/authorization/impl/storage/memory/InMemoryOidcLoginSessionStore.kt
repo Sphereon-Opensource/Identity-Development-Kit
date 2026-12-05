@@ -79,11 +79,11 @@ class InMemoryOidcLoginSessionStore(
         val updated =
             mutex.withLock {
                 val candidate = sessions[sessionId] ?: return@withLock null
-                if (now >= candidate.absoluteExpiresAt) {
+                if (candidate.isExpired(now)) {
                     sessions.remove(sessionId)
                     return@withLock null
                 }
-                val nextIdle = now + idleTtlSeconds.seconds
+                val nextIdle = now + OidcLoginSession.idleLimitSeconds(candidate.acr, idleTtlSeconds).seconds
                 val cappedIdle = if (nextIdle > candidate.absoluteExpiresAt) candidate.absoluteExpiresAt else nextIdle
                 val refreshed = candidate.copy(idleExpiresAt = cappedIdle)
                 sessions[sessionId] = refreshed

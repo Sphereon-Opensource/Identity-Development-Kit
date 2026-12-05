@@ -33,6 +33,8 @@ import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_USERINFO
+import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_REQUEST
+import com.sphereon.oauth2.server.authorization.provider.VerifiedClaimsRequests
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
 import dev.zacsweers.metro.Inject
@@ -186,6 +188,7 @@ class GetUserInfoCommandImpl(
                         grantedScopes = scopes,
                         requestedClaims = explicitUserinfoClaims,
                         subjectClaims = providerClaims,
+                        claimsRequest = VerifiedClaimsRequests.parse(tokenData.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] as? String),
                     ),
                 ).getOrElse { error ->
                     return Err(AuthorizationServerError.ServerError(details = "Claim resolution failed: ${error.message.defaultMessage}", exception = null))

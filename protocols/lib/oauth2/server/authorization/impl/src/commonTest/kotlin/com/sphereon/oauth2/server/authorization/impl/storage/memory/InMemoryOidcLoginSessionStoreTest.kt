@@ -36,6 +36,19 @@ import kotlin.time.Instant
  */
 class InMemoryOidcLoginSessionStoreTest {
     @Test
+    fun aal3SessionLimitsApplyToInitialLifetimeAndTouches() = runTest {
+        val clock = MutableClock(Instant.fromEpochSeconds(1_700_000_000))
+        val store = InMemoryOidcLoginSessionStore(clock)
+        val acr = com.sphereon.core.api.service.AuthAssuranceLevel.AAL3.acr
+        assertEquals(43_200, OidcLoginSession.absoluteLimitSeconds(acr, 86_400))
+        assertEquals(300, OidcLoginSession.idleLimitSeconds(acr, 300))
+        assertTrue(store.create(newSession("strong", clock.now()).copy(acr = acr)).isOk)
+        store.touch("strong", clock.now(), 3_600)
+        clock.advance(901.seconds)
+        assertNull(store.findById("strong").value)
+    }
+
+    @Test
     fun createAndFindRoundTrip() =
         runTest {
             val clock = MutableClock(Instant.fromEpochSeconds(1_700_000_000))

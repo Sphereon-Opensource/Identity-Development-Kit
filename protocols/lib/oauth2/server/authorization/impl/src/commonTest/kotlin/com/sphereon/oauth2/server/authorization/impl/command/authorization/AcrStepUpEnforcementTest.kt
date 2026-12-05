@@ -51,6 +51,23 @@ class AcrStepUpEnforcementTest {
     private val now = Clock.System.now()
 
     @Test
+    fun tenantVocabularyAndPhishingResistanceAreCheckedAgainstTheAuthenticatedSession() {
+        val vocabulary = com.sphereon.core.api.service.HttpsAcrAalVocabulary("https://tenant.example/acr")
+        fun grant(request: List<String>?, level: AuthAssuranceLevel, passkey: Boolean = false) =
+            DefaultOAuth2AcrEnforcer().enforce(request, level.acr, level, setOf("mfa"), 10L, null, 10L, vocabulary, passkey)
+
+        val aal2 = AuthAssuranceLevel.AAL2
+        val aal3 = AuthAssuranceLevel.AAL3
+        val accepted = com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Sufficient("https://tenant.example/acr/aal/2")
+        assertEquals(accepted, grant(null, aal2))
+        assertEquals(accepted, grant(listOf(vocabulary.acrFor(aal3), vocabulary.acrFor(aal2)), aal2))
+        assertTrue(grant(listOf(aal2.acr), aal2) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        assertTrue(grant(listOf("phr"), aal2) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        assertTrue(grant(listOf("phrh"), aal2, true) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        assertEquals(com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Sufficient("phrh"), grant(listOf("phrh"), aal3, true))
+    }
+
+    @Test
     fun mintsCodeWhenNoAcrValuesRequested() =
         runTest {
             val command = newCommand()
@@ -90,12 +107,12 @@ class AcrStepUpEnforcementTest {
         }
 
     @Test
-    fun mintsCodeWhenRequestedNistAcrIsSatisfied() =
+    fun mintsCodeWhenRequestedPlatformAcrIsSatisfied() =
         runTest {
             val command = newCommand()
             val session =
                 newSession(
-                    acrValues = listOf(AuthAssuranceLevel.AAL2.acr),
+                    acrValues = listOf("https://sphereon.com/assurance/aal/2"),
                 )
 
             val result =
@@ -108,7 +125,7 @@ class AcrStepUpEnforcementTest {
                         amr = listOf("mfa"),
                     ),
                 )
-            assertTrue(result.isOk, "canonical NIST AAL2 demand + NIST AAL2 achieved → code must mint")
+            assertTrue(result.isOk, "platform AAL2 demand + NIST AAL2 achieved → code must mint")
         }
 
     @Test

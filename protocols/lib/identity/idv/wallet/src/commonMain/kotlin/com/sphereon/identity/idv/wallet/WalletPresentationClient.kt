@@ -18,6 +18,10 @@ package com.sphereon.identity.idv.wallet
 
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.encodeUrlComponent
+import com.sphereon.core.api.http.GenericHttpRequest
+import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.session.AppCommandInvoker
@@ -52,6 +56,15 @@ interface WalletPresentationClient {
         tenantId: String,
         correlationId: String,
     ): IdkResult<GetAuthorizationRequestStatusOutput, IdkError>
+
+    /**
+     * Hands the verifier a wallet's Digital Credentials API response (the encrypted `dc_api.jwt`
+     * `response`) that the person's browser returned to the step.
+     */
+    suspend fun submitDigitalCredentialsResponse(
+        tenantId: String,
+        response: String,
+    ): IdkResult<Unit, IdkError> = Err(IdkError.SERVICE_UNAVAILABLE_ERROR(message = "The verifier cannot take Digital Credentials API responses here"))
 }
 
 /** The workload identity under which an IDV run asks a verifier for a presentation. */
@@ -61,6 +74,9 @@ object WalletPresentationRequester {
     /** Correlation prefix of a requester call. */
     const val CORRELATION_PREFIX: String = "idv-wallet-presentation-requester:"
 }
+
+/** Command id of the verifier's public OID4VP response endpoint (`POST /oid4vp/auth/response`). */
+private const val DIRECT_POST_RESPONSE_COMMAND_ID: String = "oid4vp.directpost.response"
 
 private object WalletPresentationRequesterPrincipalInput : PrincipalInputString, ClassifiedPrincipalInput {
     override val principal: String = WalletPresentationRequester.PRINCIPAL_ID
@@ -102,6 +118,32 @@ class InvokerWalletPresentationClient(
                 GetAuthRequestStatusInput(correlationId = correlationId),
                 correlation(),
             )
+        }
+    }
+
+    /**
+     * Posts the response to the verifier's public response endpoint command, as a browser relaying a
+     * `dc_api.jwt` response would. The endpoint finds the verifier session from the JWE `kid`.
+     */
+    override suspend fun submitDigitalCredentialsResponse(
+        tenantId: String,
+        response: String,
+    ): IdkResult<Unit, IdkError> {
+        val command = resolve(DIRECT_POST_RESPONSE_COMMAND_ID) as? HttpEndpointCommand ?: return Err(unavailable())
+        val request = GenericHttpRequest(
+            method = "POST",
+            path = "/auth/response",
+            headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+            bodySupplier = { "response=" + response.encodeUrlComponent() },
+        )
+        return run(tenantId) {
+            command.execute(request).flatMap { answer ->
+                if (answer.statusCode in 200..299) {
+                    Ok(Unit)
+                } else {
+                    Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "The verifier refused the wallet response (HTTP ${answer.statusCode})"))
+                }
+            }
         }
     }
 

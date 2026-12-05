@@ -113,6 +113,7 @@ fun OAuth2ServerTestContext.newBuildServerMetadataCommand(configProvider: OAuth2
         ),
             grantHandlers = emptyMap(),
         kmsProviderRegistry = this.kmsProviderRegistry,
+        metadataContributors = emptySet(),
         // Discovery tests don't exercise signed_metadata; the stub returns Err so a
         // test that accidentally enables signed_metadata + serverIdentifier=null gets
         // a clear failure instead of silently producing an unsigned response.

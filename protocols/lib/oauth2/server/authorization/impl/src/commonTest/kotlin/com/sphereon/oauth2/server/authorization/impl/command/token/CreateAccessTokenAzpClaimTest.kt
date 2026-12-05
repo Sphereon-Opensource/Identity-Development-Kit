@@ -484,7 +484,7 @@ class CreateAccessTokenAzpClaimTest {
             assertTrue(result.isOk, "user token mint must succeed: ${if (result.isErr) result.error else ""}")
             val payload = decodePayload(result.value.value)
             assertEquals(1_784_485_200L, payload["auth_time"]?.jsonPrimitive?.content?.toLong())
-            assertEquals("urn:nist:sp:800-63:aal1", payload["acr"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("https://sphereon.com/assurance/aal/1", payload["acr"]?.jsonPrimitive?.contentOrNull)
             assertEquals(listOf("pwd"), payload["amr"]?.jsonArray?.map { it.jsonPrimitive.content })
         }
 

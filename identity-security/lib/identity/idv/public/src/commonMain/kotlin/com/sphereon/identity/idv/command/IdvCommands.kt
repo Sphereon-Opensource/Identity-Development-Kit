@@ -22,7 +22,9 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.ServiceCommand
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
+import com.sphereon.identity.idv.model.AuthAssuranceLevel
 import com.sphereon.identity.idv.model.CompiledIdvGraph
+import com.sphereon.identity.idv.model.EidasAssuranceLevel
 import com.sphereon.identity.idv.model.IdvExecution
 import com.sphereon.identity.idv.model.IdvExecutionContext
 import com.sphereon.identity.idv.model.IdvExecutionId
@@ -64,12 +66,20 @@ data class CompileIdvGraphArgs(
     val useCaseDefinition: IdvUseCaseDefinition,
 )
 
+/**
+ * Starts a run of the use case [useCaseId]. [minimumIdentityAssurance] and
+ * [minimumAuthenticationAssurance] are a run-time minimum, such as the levels a client asked for at
+ * step-up, on top of the use case's own: the run must reach the higher of the two for each level.
+ * The run offers only the paths that can still reach it.
+ */
 @JsExportCompat
 @Serializable
 data class StartIdvExecutionArgs(
     val useCaseId: IdvUseCaseId,
     val context: IdvExecutionContext,
     val callbackBaseUrl: String? = null,
+    val minimumIdentityAssurance: EidasAssuranceLevel? = null,
+    val minimumAuthenticationAssurance: AuthAssuranceLevel? = null,
 )
 
 /**
@@ -98,6 +108,9 @@ data class StartAdhocIdvExecutionArgs(
      * filterable; defaults work for tests.
      */
     val syntheticUseCaseName: String = "adhoc",
+    /** Run-time minimum, as on [StartIdvExecutionArgs]; the synthetic use case has none of its own. */
+    val minimumIdentityAssurance: EidasAssuranceLevel? = null,
+    val minimumAuthenticationAssurance: AuthAssuranceLevel? = null,
 )
 
 @JsExportCompat

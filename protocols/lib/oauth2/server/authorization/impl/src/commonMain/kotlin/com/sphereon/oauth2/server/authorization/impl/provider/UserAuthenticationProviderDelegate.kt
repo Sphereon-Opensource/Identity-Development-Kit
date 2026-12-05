@@ -101,6 +101,8 @@ class UserAuthenticationProviderDelegate @Inject constructor(
 
     override suspend fun getUserInfo(userId: String): IdkResult<UserInfo, AuthenticationError> = selected.getUserInfo(userId)
 
+    override suspend fun conditionalPasskeyUiEnabled(): Boolean = selected.conditionalPasskeyUiEnabled()
+
     override suspend fun isAuthenticationMethodAvailable(method: AuthenticationMethod,): IdkResult<Boolean, AuthenticationError> = selected.isAuthenticationMethodAvailable(method)
 
     companion object {

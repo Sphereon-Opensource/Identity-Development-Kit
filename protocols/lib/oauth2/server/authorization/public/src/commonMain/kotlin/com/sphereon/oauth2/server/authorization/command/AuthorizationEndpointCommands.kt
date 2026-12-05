@@ -111,6 +111,7 @@ data class CreateAuthorizationCodeArgs(
     val userClaims: Map<String, Any> = emptyMap(),
     val acr: String? = null,
     val amr: List<String>? = null,
+    val authenticationMethod: com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod? = null,
 )
 
 /**

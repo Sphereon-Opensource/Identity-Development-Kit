@@ -49,6 +49,11 @@ import com.sphereon.oauth2.server.authorization.impl.authzdetails.AuthorizationD
 import com.sphereon.oauth2.server.authorization.impl.config.OAuth2ServersConfigBinder
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapper
 import com.sphereon.oauth2.server.authorization.impl.oidc.OidcScopeClaimsMapperImpl
+import com.sphereon.oauth2.server.authorization.provider.DiscoveryMetadataContext
+import com.sphereon.oauth2.server.authorization.provider.DiscoveryMetadataContributor
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonObject
 import com.sphereon.oauth2.server.authorization.signing.AsServerSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.signing.AsSigningRequirement
 import com.sphereon.oauth2.server.authorization.signing.CapturedAsServerConfig
@@ -139,6 +144,8 @@ class BuildServerMetadataCommandImpl(
     private val grantHandlers: Map<String, Lazy<GrantHandler>>,
     private val kmsProviderRegistry: KmsProviderRegistry,
     private val buildSignedMetadata: com.sphereon.oauth2.server.authorization.command.BuildSignedAuthorizationServerMetadataCommand,
+    /** Discovery members that depend on deployment data, such as a tenant's reachable `acr_values_supported`. */
+    private val metadataContributors: Set<DiscoveryMetadataContributor>,
     /** Supplies the scopes and claims that token claim contributors declare. */
     private val scopeClaimsMapper: OidcScopeClaimsMapper = OidcScopeClaimsMapperImpl(),
     /** Supplies `authorization_details_types_supported` from the registered type handlers. */
@@ -153,6 +160,8 @@ class BuildServerMetadataCommandImpl(
     BuildServerMetadataCommand,
     CapturedServerMetadataAssembler {
     override val commandId: String get() = BuildServerMetadataCommand.COMMAND_ID
+
+    private val discoveryJson = Json { encodeDefaults = false }
 
     override suspend fun supports(args: Any): Boolean = args is BuildServerMetadataArgs
 
@@ -171,8 +180,11 @@ class BuildServerMetadataCommandImpl(
         includeSignedMetadata: Boolean,
     ): IdkResult<AuthorizationServerMetadata, AuthorizationServerError> {
         val requestedServer = serverId ?: asInstanceIdProvider.currentAsInstanceId()
+        // Contributed members follow data outside the AS configuration (a tenant policy), which the
+        // configuration revision of the cache does not track, so such documents are not cached.
         val cacheOwner = hostedDiscoveryMetadataCache?.takeIf {
-            configProvider is OAuth2ServersConfigBinder && execution.isAnonymous() && (baseUrlOverride?.length ?: 0) <= 2048
+            metadataContributors.isEmpty() &&
+                configProvider is OAuth2ServersConfigBinder && execution.isAnonymous() && (baseUrlOverride?.length ?: 0) <= 2048
         }
         val tenantId = cacheOwner?.let { execution.tenantId }
             ?.takeIf { it.isNotBlank() && it != IdentityConstants.ANONYMOUS_TENANT_ID }
@@ -339,7 +351,7 @@ class BuildServerMetadataCommandImpl(
                 emptyList()
             }
 
-        val metadata =
+        val built =
             AuthorizationServerMetadata(
                 issuer = issuerUrl,
                 tokenEndpoint = canonicalTokenEndpointForIssuer(issuerUrl),
@@ -559,6 +571,8 @@ class BuildServerMetadataCommandImpl(
                 authorizationResponseIssParameterSupported = true,
             )
 
+        val metadata = withContributions(built, captured.serverKey, config.oidc.isEnabled, config.acrAalBaseUri)
+
         // RFC 8414 §2 — when the deployment opts into signed_metadata, sign the
         // unsigned document with the AS's active signing key and embed the JWS as the
         // `signed_metadata` member. The signing key is the same one the AS uses for
@@ -597,6 +611,47 @@ class BuildServerMetadataCommandImpl(
             }
 
         return Ok(CapturedServerMetadataAssembly(effective, signing))
+    }
+
+    /**
+     * Adds the members of the [DiscoveryMetadataContributor]s to [metadata]. A member the document already
+     * carries is never replaced; a contributor that fails is left out and logged.
+     */
+    private suspend fun withContributions(
+        metadata: AuthorizationServerMetadata,
+        serverId: String?,
+        oidcEnabled: Boolean,
+        acrAalBaseUri: String,
+    ): AuthorizationServerMetadata {
+        if (metadataContributors.isEmpty()) return metadata
+        val tenantId =
+            runCatching { execution.tenantId }.getOrNull()?.takeIf { it.isNotBlank() && it != IdentityConstants.ANONYMOUS_TENANT_ID }
+        val context = DiscoveryMetadataContext(tenantId = tenantId, serverId = serverId, oidcEnabled = oidcEnabled, acrAalBaseUri = acrAalBaseUri)
+        val present = discoveryJson.encodeToJsonElement(AuthorizationServerMetadata.serializer(), metadata).jsonObject.keys
+        val added = linkedMapOf<String, JsonElement>()
+        for (contributor in metadataContributors.sortedBy { it.id }) {
+            val contributed =
+                try {
+                    contributor.contribute(context)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    execution.log.warn("Discovery contributor '${contributor.id}' failed: ${failure::class.simpleName}")
+                    continue
+                }
+            if (contributed.isErr) {
+                execution.log.warn("Discovery contributor '${contributor.id}' failed: ${contributed.error.message.defaultMessage}")
+                continue
+            }
+            contributed.value.forEach { (name, value) ->
+                when {
+                    name in present -> execution.log.warn("Discovery contributor '${contributor.id}' cannot replace '$name'")
+                    name in added -> execution.log.warn("Discovery member '$name' of '${contributor.id}' is already contributed")
+                    else -> added[name] = value
+                }
+            }
+        }
+        return if (added.isEmpty()) metadata else metadata.copy(additionalMetadata = metadata.additionalMetadata + added)
     }
 
     /**

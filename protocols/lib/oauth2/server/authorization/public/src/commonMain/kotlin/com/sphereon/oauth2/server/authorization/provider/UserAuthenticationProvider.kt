@@ -23,6 +23,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
 import com.sphereon.core.compat.JsExportCompat
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -45,6 +46,9 @@ import kotlin.time.Instant
  * Implementation must be provided by the application deploying the Authorization Server.
  */
 interface UserAuthenticationProvider {
+    /** Whether the hosted sign-in page offers discoverable passkeys in the username field. */
+    suspend fun conditionalPasskeyUiEnabled(): Boolean = false
+
     /**
      * Check if a user is currently authenticated
      *
@@ -181,6 +185,13 @@ data class AuthenticationContext(
     val sessionId: String? = null,
     val applicationId: String? = null,
     val acrValues: List<String> = emptyList(),
+    /**
+     * The OIDC `claims` request of the authorization (Core 1.0 section 5.5), with its `id_token` and
+     * `userinfo` members, or null. A step-up reads requested `verified_claims` from it.
+     */
+    val claims: JsonObject? = null,
+    /** The step-up method the person picked under "Use another way", or null for the default order. */
+    val preferredMethod: String? = null,
 )
 
 /**

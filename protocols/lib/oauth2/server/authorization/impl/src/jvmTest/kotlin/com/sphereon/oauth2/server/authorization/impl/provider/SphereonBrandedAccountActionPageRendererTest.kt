@@ -131,8 +131,19 @@ class SphereonBrandedAccountActionPageRendererTest {
         assertTrue(markup.indexOf("window.AccountActionVerification = ") < markup.indexOf("resolved.verificationRequired"))
         assertTrue(markup.contains("verify.run("))
         assertTrue(markup.contains("body.verificationId = verificationId"))
-        // A mailed verification link opens the page without an action token and is confirmed on its own.
-        assertTrue(markup.contains("verify.confirmLink("))
-        assertTrue(markup.contains(".verify-qr"))
+        // The verification itself runs on the hosted verification pages; the page only returns from them.
+        assertTrue(markup.contains("verify.pending()"))
+        assertTrue(!markup.contains("verify.confirmLink("))
+    }
+
+    @Test
+    fun aRunThatSetTheCredentialsCompletesWithoutACredentialPage() = runTest {
+        val markup = html()
+        assertTrue(markup.contains("credentials: Array.isArray(verification.credentials)"))
+        assertTrue(markup.contains("if (runCredentials.length) return completeFromRun();"))
+        val fromRun = markup.substringAfter("function completeFromRun() {").substringBefore("function showCredentialChoice()")
+        assertTrue(fromRun.contains("{ token: token }"))
+        assertTrue(!fromRun.contains("password:"), "no password is sent after a run that set the credentials")
+        assertTrue(!fromRun.contains("enrollPasskey("), "no passkey ceremony after a run that set the credentials")
     }
 }

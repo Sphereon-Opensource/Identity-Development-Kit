@@ -89,6 +89,7 @@ class BuildServerMetadataGoldenTest {
                     signingIdentifierResolver = fixedSigningIdentifierResolver(publicEs256Descriptor()),
             grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata =
                         com.sphereon.oauth2.server.authorization.impl.testutil
                             .StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
@@ -151,6 +152,7 @@ class BuildServerMetadataGoldenTest {
                     signingIdentifierResolver = fixedSigningIdentifierResolver(publicEs256Descriptor()),
             grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata =
                         com.sphereon.oauth2.server.authorization.impl.testutil
                             .StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
@@ -174,6 +176,7 @@ class BuildServerMetadataGoldenTest {
                     signingIdentifierResolver = fixedSigningIdentifierResolver(publicEs256Descriptor()),
             grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata =
                         com.sphereon.oauth2.server.authorization.impl.testutil
                             .StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
@@ -234,6 +237,7 @@ class BuildServerMetadataGoldenTest {
                     ),
             grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata =
                         com.sphereon.oauth2.server.authorization.impl.testutil
                             .StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
@@ -311,6 +315,7 @@ class BuildServerMetadataGoldenTest {
                         ),
             grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata =
                         com.sphereon.oauth2.server.authorization.impl.testutil
                             .StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),

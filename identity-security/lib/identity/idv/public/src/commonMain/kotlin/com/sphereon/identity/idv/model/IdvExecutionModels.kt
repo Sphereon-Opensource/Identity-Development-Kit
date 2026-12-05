@@ -71,6 +71,8 @@ data class DriverError(
     val methodId: IdvMethodId,
     val providerErrorCode: String? = null,
     val retryable: Boolean = false,
+    /** Why the step failed, in the stable failure vocabulary; null when the driver cannot say. */
+    val reason: IdvFailureReason? = null,
 ) : IdvError
 
 @Serializable
@@ -81,17 +83,18 @@ data class GraphEvaluationError(
 ) : IdvError
 
 /**
- * A run ended below a required level. [required]/[achieved] are identity levels (null when none is
- * required, or none was proven); [requiredAal]/[achievedAal] are sign-in strengths.
+ * A run ended below a required level. [requiredIdentityAssurance]/[achievedIdentityAssurance] are
+ * identity levels (null when none is required, or none was proven);
+ * [requiredAuthenticationAssurance]/[achievedAuthenticationAssurance] are authentication levels.
  */
 @Serializable
 data class AssuranceError(
     override val message: String,
     override val nodeId: IdvNodeId? = null,
-    val required: EidasAssuranceLevel? = null,
-    val achieved: EidasAssuranceLevel? = null,
-    val requiredAal: AuthAssuranceLevel? = null,
-    val achievedAal: AuthAssuranceLevel? = null,
+    val requiredIdentityAssurance: EidasAssuranceLevel? = null,
+    val achievedIdentityAssurance: EidasAssuranceLevel? = null,
+    val requiredAuthenticationAssurance: AuthAssuranceLevel? = null,
+    val achievedAuthenticationAssurance: AuthAssuranceLevel? = null,
 ) : IdvError
 
 @Serializable
@@ -116,12 +119,24 @@ data class MaterializationError(
     val failedRules: List<String> = emptyList(),
 ) : IdvError
 
+/**
+ * A step refused to act now because of a rate limit, such as a resend interval. The step stays where it was;
+ * it can act again after [retryAfterMs]. As an `IdkError` it carries [CODE] and [RETRY_AFTER_MS_META].
+ */
 @Serializable
 data class RateLimitError(
     override val message: String,
     override val nodeId: IdvNodeId? = null,
     val retryAfterMs: Long? = null,
-) : IdvError
+) : IdvError {
+    companion object {
+        /** The `IdkError` code of a rate-limited step. */
+        const val CODE: String = "IDV_RATE_LIMIT_ERROR"
+
+        /** The `IdkError` meta key that holds [retryAfterMs]. */
+        const val RETRY_AFTER_MS_META: String = "retryAfterMs"
+    }
+}
 
 @Serializable
 data class ConcurrencyError(
@@ -156,20 +171,29 @@ data class IdvTargetPolicy(
     val autoCreateParty: Boolean = true,
 )
 
+/**
+ * What a run of a use case must reach and how long it may take.
+ *
+ * - [etsiUseCase]: the ETSI TS 119 461 identity proofing use case the flow is tagged with, for example
+ *   `9.2.4`; null for an untagged flow. Only a tagged run records a level of identity proofing.
+ * - [targetLoip]: the level of identity proofing the tagged use case is aimed at.
+ * - [proofingContext]: the identity proofing context of the purpose the run serves, when one is bound.
+ */
 @JsExportCompat
 @Serializable
 data class IdvExecutionPolicy(
-    /** Identity level a completed run must reach; null when the use case proves no identity. */
-    val minimumAssurance: EidasAssuranceLevel?,
-    /** Sign-in strength a completed run must reach; null for no floor. */
-    val minimumAal: AuthAssuranceLevel?,
+    /** Identity assurance a completed run must reach; null when the use case proves no identity. */
+    val minimumIdentityAssurance: EidasAssuranceLevel?,
+    /** Authentication assurance a completed run must reach; null for no floor. */
+    val minimumAuthenticationAssurance: AuthAssuranceLevel?,
     val sessionTtlSeconds: Int = 3600,
     val allowPartialCompletion: Boolean = false,
     val rateLimitPolicy: RateLimitPolicy? = null,
-    val regulatoryContext: RegulatoryContext? = null,
-    val evidenceRetentionPolicy: RetentionPolicy? = null,
-    @JsExportIgnoreCompat
-    val requiredConsents: Set<ConsentType> = emptySet(),
+    val etsiUseCase: String? = null,
+    val targetLoip: IdvLoip? = null,
+    val proofingContext: IdvProofingContext? = null,
+    /** Who a run proves; the proofing rules use it (an eID use case proves a natural person). */
+    val applicant: IdvApplicantKind? = null,
     val territoryId: String? = null,
 )
 
@@ -180,23 +204,6 @@ data class RateLimitPolicy(
     val maxExecutionsPerDay: Int? = null,
     val maxConcurrentExecutions: Int? = null,
     val perSubjectLimit: Boolean = true,
-)
-
-@JsExportCompat
-@Serializable
-data class RegulatoryContext(
-    val framework: TrustFrameworkType,
-    val cddLevel: CddLevel? = null,
-    val reviewCycleDays: Int? = null,
-    val etsiLoip: EtsiLoip? = null,
-)
-
-@JsExportCompat
-@Serializable
-data class RetentionPolicy(
-    val evidenceRetentionDays: Int,
-    val identifierRetentionDays: Int? = null,
-    val legalBasis: LegalBasis,
 )
 
 @JsExportCompat
@@ -285,12 +292,34 @@ data class IdvExecution(
      * definition store wrote them. Null when the store keeps no snapshots.
      */
     val methodSnapshot: JsonObject? = null,
-    /** Identity level the completed steps reached; set when the run completes, null when none proved identity. */
-    val achievedAssurance: EidasAssuranceLevel? = null,
-    /** Sign-in strength the completed steps reached; set when the run completes. */
-    val achievedAal: AuthAssuranceLevel? = null,
+    /** Identity assurance the completed steps reached; set when the run completes, null when no step gave identity evidence. */
+    val achievedIdentityAssurance: EidasAssuranceLevel? = null,
+    /** Authentication assurance the completed steps reached; set when the run completes, null when no step authenticated. */
+    val achievedAuthenticationAssurance: AuthAssuranceLevel? = null,
+    /** Whether the authentication the completed steps reached resists phishing; set when the run completes. */
+    val achievedPhishingResistant: Boolean? = null,
     /** Whether the achieved levels meet the use case minimums; set when the run completes. */
     val meetsUseCaseRequirements: Boolean? = null,
+    /**
+     * Identity assurance the run must reach: the higher of the use case minimum and the minimum the
+     * run was started with. Null for no minimum. The run offers only the paths that can reach it.
+     */
+    val minimumIdentityAssurance: EidasAssuranceLevel? = null,
+    /** Authentication assurance the run must reach, as [minimumIdentityAssurance]. */
+    val minimumAuthenticationAssurance: AuthAssuranceLevel? = null,
+    /**
+     * Level of identity proofing the completed run reached in its tagged use case; set when the run
+     * completes, null for an untagged flow or when the use case was not met.
+     */
+    val achievedLoip: IdvLoip? = null,
+    /** The tagged identity proofing use case the completed run met, for example `9.2.4`; null when none. */
+    val achievedUseCase: String? = null,
+    /** Why the run failed, when it failed for a reason of the failure vocabulary. */
+    val failureReason: IdvFailureReason? = null,
+    /** Where the applicant can contest a failed proofing; taken from the proofing context when the run starts. */
+    val redressUri: String? = null,
+    /** When the run reached a terminal status (completed, failed, expired or cancelled); null while it is open. */
+    val completedAt: Instant? = null,
 )
 
 /**
@@ -307,6 +336,16 @@ data class NodePendingAction(
     val skipNodeId: IdvNodeId? = null,
 )
 
+/**
+ * What one completed step produced. [identityAssurance] is the standalone identity assurance the step
+ * reached (only bound eID evidence has one) and [authenticationAssurance] the authentication assurance;
+ * each is null when the step reached none (a contact check is no identity evidence, a form is no
+ * authenticator). [phishingResistant] is true when the step's authentication resisted phishing.
+ *
+ * [evidence] holds the identity evidence the step collected and validated, and [bindings] how evidence
+ * (of this step or an earlier one, named by its id) was bound to the applicant. The levels of identity
+ * proofing are computed over the evidence and bindings of the whole run. [audit] records how the step ran.
+ */
 @JsExportCompat
 @Serializable
 data class IdvNodeResult(
@@ -315,14 +354,19 @@ data class IdvNodeResult(
     val identifiers: List<ResolvedIdentifier>,
     @JsExportIgnoreCompat
     val attributes: Map<AttributePath, JsonElement>,
-    val assurance: EidasAssuranceLevel,
-    val aal: AuthAssuranceLevel,
+    val identityAssurance: EidasAssuranceLevel?,
+    val authenticationAssurance: AuthAssuranceLevel?,
+    val phishingResistant: Boolean = false,
     @JsExportIgnoreCompat
     val amr: Set<AuthMethodReference>,
-    val evidence: IdvEvidence,
+    val audit: IdvStepAudit,
+    @JsExportIgnoreCompat
+    val evidence: List<IdvEvidenceRecord> = emptyList(),
+    @JsExportIgnoreCompat
+    val bindings: List<IdvBindingRecord> = emptyList(),
     val trustFramework: TrustFrameworkType? = null,
     val evidenceStrength: EvidenceStrength? = null,
-    val proofingScenario: ProofingScenario? = null,
+    val applicantPresence: IdvApplicantPresence? = null,
     val verifiedAttributesMetadata: VerifiedAttributesMetadata? = null,
 )
 
@@ -332,26 +376,35 @@ data class ResolvedIdentifier(
     val type: IdentifierType,
     val value: String,
     val verified: Boolean,
-    val assurance: EidasAssuranceLevel,
+    /**
+     * The identity level the identifier was proven at: set only when the step's evidence carries a level
+     * of its own (an eID means bound to the applicant). Null for a verified contact address or a matched
+     * record, which prove control or a match, not identity.
+     */
+    val identityAssurance: EidasAssuranceLevel? = null,
 )
 
+/**
+ * How a step ran, for audit: the component ([provider]) and operation ([method]) that produced the
+ * result, when, a hash of the upstream response and free metadata. Not identity evidence; see
+ * [IdvEvidenceRecord] for that.
+ */
 @JsExportCompat
 @Serializable
-data class IdvEvidence(
+data class IdvStepAudit(
     val provider: String,
     val method: String,
     val timestamp: Instant,
     @JsExportIgnoreCompat
     val metadata: Map<String, JsonElement> = emptyMap(),
     val responseHash: String? = null,
-    val evidenceType: IdvEvidenceType? = null,
 )
 
 @JsExportCompat
 @Serializable
 data class VerifiedAttributesMetadata(
     val trustFramework: TrustFrameworkType,
-    val assuranceLevel: EidasAssuranceLevel,
+    val identityAssurance: EidasAssuranceLevel,
     val evidenceType: IdvEvidenceType,
     val verificationMethod: String,
 )
@@ -361,9 +414,11 @@ data class VerifiedAttributesMetadata(
 data class IdvExecutionResult(
     val executionId: IdvExecutionId,
     val status: IdvExecutionStatus,
-    /** Identity level the run reached; null when no completed step proved identity. */
-    val overallAssurance: EidasAssuranceLevel?,
-    val overallAal: AuthAssuranceLevel,
+    /** Identity assurance the run reached; null when no completed step gave identity evidence. */
+    val identityAssurance: EidasAssuranceLevel?,
+    /** Authentication assurance the run reached; null when no completed step authenticated. */
+    val authenticationAssurance: AuthAssuranceLevel?,
+    val phishingResistant: Boolean = false,
     @JsExportIgnoreCompat
     val combinedAmr: Set<AuthMethodReference>,
     val allIdentifiers: List<ResolvedIdentifier>,
@@ -371,6 +426,14 @@ data class IdvExecutionResult(
     val meetsUseCaseRequirements: Boolean,
     val errors: List<IdvError>,
     val materializationStatus: IdvMaterializationResult? = null,
+    /** Level of identity proofing reached in the flow's tagged use case; null when untagged or not met. */
+    val loip: IdvLoip? = null,
+    /** The tagged identity proofing use case the run met, for example `9.2.4`; null when none. */
+    val useCase: String? = null,
+    /** Why the run failed, when it failed for a reason of the failure vocabulary. */
+    val failureReason: IdvFailureReason? = null,
+    /** Where the applicant can contest a failed proofing, from the proofing context. */
+    val redressUri: String? = null,
 )
 
 @JsExportCompat

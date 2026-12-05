@@ -155,6 +155,13 @@ data class TokenClaimsContext(
     val requestedClaims: Set<String> = emptySet(),
     val subjectClaims: Map<String, JsonElement> = emptyMap(),
     val authorizationDetails: List<JsonObject> = emptyList(),
+    /**
+     * The OpenID Connect `claims` request parameter of the authorization when it asks for structured claims such as
+     * `verified_claims` (OpenID Connect for Identity Assurance), so a contributor can match the requested
+     * verification (for example the assurance level). Null otherwise and for client credentials. A contributor uses
+     * it only to decide what to release and never echoes it.
+     */
+    val claimsRequest: JsonObject? = null,
 )
 
 /**

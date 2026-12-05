@@ -17,6 +17,8 @@
 // Role-neutral OAuth REST capability. Executable server startup remains in services-oauth2-as-rest.
 package com.sphereon.oauth2.server.authorization.impl.http.command.login
 
+import com.sphereon.oauth2.common.config.signInValues
+import com.sphereon.oauth2.common.config.acrVocabulary
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.context.SessionExecution
@@ -51,6 +53,8 @@ import kotlin.coroutines.cancellation.CancellationException
 import com.sphereon.oauth2.server.authorization.impl.http.oauth2ErrorResponse
 import com.sphereon.oauth2.server.authorization.impl.http.parseFormBody
 import com.sphereon.oauth2.server.authorization.impl.http.withSecurityHeaders
+import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
+import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_REQUEST
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
 import com.sphereon.oauth2.server.authorization.provider.LoginCsrfTokenizer
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
@@ -62,6 +66,9 @@ import com.sphereon.oauth2.server.authorization.provider.LoginSecondFactor
 import com.sphereon.oauth2.server.authorization.provider.PlainSecondFactorPage
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorDecision
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorOutcome
+import com.sphereon.oauth2.server.authorization.provider.LoginStepUpVerification
+import com.sphereon.oauth2.server.authorization.provider.StepUpVerificationOutcome
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
 import com.sphereon.oauth2.server.authorization.impl.http.loginSessionCookieValue
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceIdProvider
 import dev.zacsweers.metro.Provider
@@ -123,6 +130,8 @@ class LoginSubmitHttpEndpointCommandImpl(
     private val baseUrlResolver: OAuth2ServerBaseUrlResolver,
     private val loginSessionListener: LoginSessionListener,
     private val loginSecondFactor: LoginSecondFactor,
+    private val loginStepUpVerification: LoginStepUpVerification,
+    private val createAuthorizationErrorResponseCommand: CreateAuthorizationErrorResponseCommand,
     loginPageRenderer: LoginPageRenderer,
     asInstanceIdProvider: OAuth2ServerInstanceIdProvider,
     // Same optional theming as the sign-in page: without a provider the page renders neutral.
@@ -199,6 +208,10 @@ class LoginSubmitHttpEndpointCommandImpl(
         if (challengeId != null) {
             return Ok(completeSecondFactor(request, form, sessionId, returnUrl, challengeId))
         }
+        val stepUpResult = form[SecondFactorPageResponder.STEP_UP_RESULT_FIELD]?.firstOrNull()?.takeIf(String::isNotBlank)
+        if (stepUpResult != null) {
+            return Ok(completeVerification(request, sessionId, returnUrl, stepUpResult))
+        }
 
         val credentials = credentialsFromForm(form, username, password, sessionId)
         if (credentials == null) {
@@ -250,7 +263,7 @@ class LoginSubmitHttpEndpointCommandImpl(
                 AuthenticationContext(
                     sessionId = sessionId,
                     applicationId = applicationId,
-                    acrValues = pendingSession.acrValues.orEmpty(),
+                    acrValues = configProvider.serverConfig.acrVocabulary.signInValues(pendingSession.acrValues.orEmpty()),
                 ),
             )
         if (!authResult.isOk) {
@@ -282,7 +295,7 @@ class LoginSubmitHttpEndpointCommandImpl(
             loginSecondFactor
                 .afterFirstFactor(
                     authenticatedUser,
-                    AuthenticationContext(sessionId = sessionId, applicationId = applicationId, acrValues = pendingSession.acrValues.orEmpty()),
+                    AuthenticationContext(sessionId = sessionId, applicationId = applicationId, acrValues = configProvider.serverConfig.acrVocabulary.signInValues(pendingSession.acrValues.orEmpty())),
                 ).getOrElse { error ->
                     auditEmitter.emit(
                         type = OAuth2AuditEventType.LOGIN_ERROR,
@@ -298,7 +311,101 @@ class LoginSubmitHttpEndpointCommandImpl(
             val trustedBase = baseUrlResolver.resolveBaseUrl(request, configProvider).trimEnd('/')
             return Ok(secondFactorPage.respond(request, trustedBase, sessionId, returnUrl, decision.challenge))
         }
-        return Ok(completeSignIn(request, returnUrl, authenticatedUser, applicationId))
+        return Ok(completeSignIn(request, afterSignIn(request, pendingSession, sessionId, returnUrl), authenticatedUser, applicationId))
+    }
+
+    /**
+     * The return of a step-up verification ([SecondFactorPageResponder.respondVerificationReturn]): redeems the
+     * result handle through the [LoginStepUpVerification] for the person of the live sign-in session and, when
+     * the verification meets the request, mints the raised sign-in session in place of the old one. A
+     * verification that did not reach the request ends the authorization with `unmet_authentication_requirements`.
+     */
+    private suspend fun completeVerification(
+        request: GenericHttpRequest,
+        sessionId: String,
+        returnUrl: String,
+        result: String,
+    ): GenericHttpResponse {
+        val pending =
+            pendingAuthorizationSessionStore.findById(sessionId).getOrNull()
+                ?: return oauth2ErrorResponse(400, "invalid_request", "Unknown or expired login session", json)
+        val user =
+            StepUpSupport.sessionUser(request, loginSessionStore)
+                ?: return redirectBackToLoginWithError(request, sessionId, returnUrl)
+        val trustedBase = baseUrlResolver.resolveBaseUrl(request, configProvider).trimEnd('/')
+        val outcome =
+            loginStepUpVerification
+                .complete(user, StepUpSupport.context(pending, sessionId, vocabulary = configProvider.serverConfig.acrVocabulary), returnUri = "$trustedBase/login", result = result)
+                .getOrElse { error ->
+                    auditEmitter.emit(
+                        type = OAuth2AuditEventType.LOGIN_ERROR,
+                        tenantId = execution.tenantId,
+                        subject = user.userId,
+                        metadata = mapOf("error_subcode" to "step_up_verification_unavailable"),
+                        errorCode = "temporarily_unavailable",
+                        errorMessage = error.message.defaultMessage,
+                    )
+                    return oauth2ErrorResponse(503, "temporarily_unavailable", "Verification could not be completed", json)
+                }
+        val secure = request.effectiveScheme(configProvider) == "https"
+        val clearCookie = StepUpSupport.clearVerificationCookieHeader(secure, loginCsrfCookiePath(trustedBase))
+        val response =
+            when (outcome) {
+                is StepUpVerificationOutcome.Completed -> {
+                    val previous = request.loginSessionCookieValue()
+                    val minted = completeSignIn(request, afterSignIn(request, pending, sessionId, returnUrl), outcome.user, pending.applicationId)
+                    // The verified sign-in replaces the weaker session of the same person.
+                    if (previous != null && minted.statusCode == 302) endReplacedSession(previous, outcome.user.userId)
+                    minted
+                }
+                is StepUpVerificationOutcome.Unmet ->
+                    StepUpSupport.unmetResponse(
+                        createAuthorizationErrorResponseCommand, pendingAuthorizationSessionStore, pending, sessionId,
+                        outcome.description, outcome.reachedAcr, outcome.reachedIdentityAssurance,
+                    )
+                is StepUpVerificationOutcome.Failed -> {
+                    auditEmitter.emit(
+                        type = OAuth2AuditEventType.LOGIN_ERROR,
+                        tenantId = execution.tenantId,
+                        subject = user.userId,
+                        metadata = mapOf("error_subcode" to "step_up_verification_failed"),
+                        errorCode = "unmet_authentication_requirements",
+                        errorMessage = outcome.reason,
+                    )
+                    StepUpSupport.unmetResponse(
+                        createAuthorizationErrorResponseCommand, pendingAuthorizationSessionStore, pending, sessionId,
+                        "The verification did not complete", user.acr, null,
+                    )
+                }
+            }
+        return response.withAddedCookie(clearCookie)
+    }
+
+    private fun GenericHttpResponse.withAddedCookie(cookie: String): GenericHttpResponse {
+        val existing = multiValueHeaders.entries.firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }?.value
+            ?: headers.entries.firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }?.value?.let(::listOf)
+            ?: emptyList()
+        return copy(
+            headers = headers.filterKeys { !it.equals("Set-Cookie", ignoreCase = true) },
+            multiValueHeaders = multiValueHeaders.filterKeys { !it.equals("Set-Cookie", ignoreCase = true) } + ("Set-Cookie" to existing + cookie),
+        )
+    }
+
+    /**
+     * Where a completed sign-in goes: [returnUrl], or back to the sign-in page when the authorization asks
+     * for `verified_claims`, so the identity assurance of the account is resolved for the new session
+     * before the code is issued.
+     */
+    private suspend fun afterSignIn(
+        request: GenericHttpRequest,
+        pendingSession: AuthorizationSession,
+        sessionId: String,
+        returnUrl: String,
+    ): String {
+        if (pendingSession.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] !is String) return returnUrl
+        val trustedBase = baseUrlResolver.resolveBaseUrl(request, configProvider)
+        return "${loginCsrfCookiePath(trustedBase)}?session_id=${percentEncodeQueryComponent(sessionId)}" +
+            "&return_url=${percentEncodeQueryComponent(returnUrl)}"
     }
 
     /**
@@ -316,6 +423,8 @@ class LoginSubmitHttpEndpointCommandImpl(
         val now = clock.nowAtMicroseconds()
         val session = configProvider.serverConfig.session
         val loginSessionId = secureRandom.newToken()
+        val absoluteTtl = OidcLoginSession.absoluteLimitSeconds(authenticatedUser.acr, session.absoluteTtlSeconds)
+        val idleTtl = minOf(absoluteTtl, OidcLoginSession.idleLimitSeconds(authenticatedUser.acr, session.idleTtlSeconds))
         val record =
             OidcLoginSession(
                 sessionId = loginSessionId,
@@ -325,8 +434,8 @@ class LoginSubmitHttpEndpointCommandImpl(
                 authTime = minOf(authenticatedUser.authenticatedAt, now),
                 authMethod = authenticatedUser.authenticationMethod,
                 createdAt = now,
-                absoluteExpiresAt = now + session.absoluteTtlSeconds.seconds,
-                idleExpiresAt = now + session.idleTtlSeconds.seconds,
+                absoluteExpiresAt = now + absoluteTtl.seconds,
+                idleExpiresAt = now + idleTtl.seconds,
                 acr = authenticatedUser.acr,
                 amr = authenticatedUser.amr,
                 claims =
@@ -440,7 +549,8 @@ class LoginSubmitHttpEndpointCommandImpl(
         return when (outcome) {
             is SecondFactorOutcome.Accepted -> {
                 val previous = request.loginSessionCookieValue()
-                val response = completeSignIn(request, returnUrl, outcome.user, pendingSession.applicationId)
+                val response =
+                    completeSignIn(request, afterSignIn(request, pendingSession, sessionId, returnUrl), outcome.user, pendingSession.applicationId)
                 // A step-up replaces the weaker session of the same person.
                 if (previous != null && response.statusCode == 302) endReplacedSession(previous, outcome.user.userId)
                 response

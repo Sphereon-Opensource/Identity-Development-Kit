@@ -89,6 +89,7 @@ class TokenClaimContributions(
         requestedClaims: Set<String> = emptySet(),
         subjectClaims: Map<String, Any> = emptyMap(),
         authorizationDetails: List<JsonObject> = emptyList(),
+        claimsRequest: JsonObject? = null,
     ): TokenClaimsContext =
         TokenClaimsContext(
             target = target,
@@ -102,6 +103,7 @@ class TokenClaimContributions(
             requestedClaims = requestedClaims,
             subjectClaims = if (subjectClaims.isEmpty()) emptyMap() else buildJsonObject { putClaims(subjectClaims, reservedClaims = emptySet()) },
             authorizationDetails = authorizationDetails,
+            claimsRequest = claimsRequest,
         )
 
     /**

@@ -60,6 +60,80 @@ data class CredentialTrustValidation(
     val policyDigest: String? = null,
     val decisionDigest: String? = null,
     val scopedTrustMark: ScopedTrustMarkValidation? = null,
+    /**
+     * The ETSI TS 119 602 list role the issuer was qualified against in the matched trust domain, for example
+     * [CredentialIssuerListProfile.PID_PROVIDER] when the issuer is on a PID Provider list. Null when the issuer was
+     * admitted without a list qualification, or when the qualification was a custom scheme.
+     */
+    val issuerListProfile: CredentialIssuerListProfile? = null,
+    /** The trusted-list service type identifiers (URIs) of the list entries that qualified the issuer, sorted. */
+    val issuerServiceTypes: List<String> = emptyList(),
+    /**
+     * What the matched trust domain states about the holder keys of the credentials it admits and the user
+     * authentication that guards them. Null when the decision is not a trusted credential-issuer decision.
+     */
+    val holderAuthentication: CredentialHolderAuthentication? = null,
+)
+
+/** The ETSI TS 119 602 list roles that admit credential issuers. */
+@JsExportCompat
+@Serializable
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CredentialIssuerListProfile", exact = true)
+enum class CredentialIssuerListProfile {
+    /** A PID Provider list: the issuer issues person identification data. */
+    PID_PROVIDER,
+
+    /** A public-sector EAA provider list. */
+    PUB_EAA_PROVIDER,
+}
+
+/**
+ * Where the holder key of an admitted credential is kept, as the trust domain states it. The terms follow the
+ * OpenID4VCI key attestation `key_storage` and the EUDI ARF requirements on attestation binding.
+ */
+@JsExportCompat
+@Serializable
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CredentialHolderKeyStorage", exact = true)
+enum class CredentialHolderKeyStorage {
+    /** A WSCA/WSCD key at level of security high (`iso_18045_high`; ARF WIAM_14b). */
+    WSCD_HIGH,
+
+    /** A hardware-backed keystore of a certified EUDI Wallet (ARF WIAM_14c). */
+    CERTIFIED_WALLET_KEYSTORE,
+
+    /** The trust domain states nothing about key storage. */
+    UNSPECIFIED,
+}
+
+/**
+ * How the wallet authenticates the user before the holder key is used, as the trust domain states it. The terms
+ * follow the OpenID4VCI key attestation `user_authentication` and the EUDI ARF.
+ */
+@JsExportCompat
+@Serializable
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CredentialHolderUserAuthentication", exact = true)
+enum class CredentialHolderUserAuthentication {
+    /** The WSCA/WSCD authenticates the user at level of assurance high before each use of the key (ARF WIAM_14). */
+    WSCD_HIGH,
+
+    /** The wallet authenticates the user with multi-factor authentication before use (ARF WIAM_15, WIAM_15a). */
+    WALLET_MULTI_FACTOR,
+
+    /** The trust domain states nothing about user authentication beyond what the key storage implies. */
+    UNSPECIFIED,
+}
+
+/** The trust domain's statement on holder key storage and user authentication for the credentials it admits. */
+@JsExportCompat
+@Serializable
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("CredentialHolderAuthentication", exact = true)
+data class CredentialHolderAuthentication(
+    val keyStorage: CredentialHolderKeyStorage = CredentialHolderKeyStorage.UNSPECIFIED,
+    val userAuthentication: CredentialHolderUserAuthentication = CredentialHolderUserAuthentication.UNSPECIFIED,
 )
 
 /** Facts retained from a trust decision for one credential candidate. */

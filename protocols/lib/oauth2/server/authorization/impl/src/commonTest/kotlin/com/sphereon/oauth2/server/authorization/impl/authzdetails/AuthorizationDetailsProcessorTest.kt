@@ -564,6 +564,7 @@ class AuthorizationDetailsProcessorTest {
                         ),
                     grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
                     authorizationDetailsProcessor = AuthorizationDetailsProcessor(setOf(ExampleHandler(), OpenIdCredentialAuthorizationDetailsHandler()), provider),
                 )

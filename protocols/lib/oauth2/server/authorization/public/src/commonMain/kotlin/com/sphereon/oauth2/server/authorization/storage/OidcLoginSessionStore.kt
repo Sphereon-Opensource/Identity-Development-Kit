@@ -61,7 +61,17 @@ data class OidcLoginSession(
      * in this session, per OIDC Back-Channel Logout 1.0 §2.4 / Front-Channel Logout 1.0 §3.
      */
     val rpSessions: Map<String, String> = emptyMap(),
-)
+) {
+    companion object {
+        fun absoluteLimitSeconds(acr: String?, configured: Int): Int =
+            if (isAal3(acr)) minOf(configured, 12 * 60 * 60) else configured
+
+        fun idleLimitSeconds(acr: String?, configured: Int): Int =
+            if (isAal3(acr)) minOf(configured, 15 * 60) else configured
+
+        private fun isAal3(acr: String?): Boolean = acr == com.sphereon.core.api.service.AuthAssuranceLevel.AAL3.acr || acr.equals("aal3", ignoreCase = true)
+    }
+}
 
 /**
  * Storage abstraction for [OidcLoginSession] records keyed by [OidcLoginSession.sessionId]. Records

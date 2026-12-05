@@ -216,14 +216,14 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                 done: document.getElementById("state-done")
               };
               var resolved = null;
-              // Identity verification before the credential: a redirect step comes back without the
-              // fragment, so the token kept for that round trip continues the activation; a mailed
-              // verification link carries only its own token.
+              // Identity verification before the credential runs on the hosted verification pages, which
+              // return here without the fragment: the token kept for that round trip continues the activation.
               var verify = window.AccountActionVerification || null;
               var returning = verify ? verify.pending() : null;
-              var mailedLink = verify && !token && !returning ? verify.linkToken() : null;
               if (!token && returning) token = returning.token;
               var verificationId = null;
+              // The credentials the verification run set for the account; when any, no credential page follows.
+              var runCredentials = [];
 
               function show(name) {
                 for (var key in states) {
@@ -276,16 +276,37 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                         token: token,
                         container: document.getElementById("verification-body"),
                         returning: from
-                      }).then(function (id) {
-                        verificationId = id;
+                      }).then(function (verification) {
+                        verificationId = verification.verificationId;
+                        runCredentials = verification.credentials;
+                        // The run set the sign-in itself (its passkey or password steps): activate with
+                        // the run alone, no credential page of this page's own.
+                        if (runCredentials.length) return completeFromRun();
                         showCredentialChoice();
                       });
                     }
+                    if (runCredentials.length) return completeFromRun();
                     showCredentialChoice();
                   })
                   .catch(function () {
                     show("failed");
                   });
+              }
+
+              function completeFromRun() {
+                var passkey = runCredentials.indexOf("passkey") >= 0;
+                var password = runCredentials.indexOf("password") >= 0;
+                show("checking");
+                return complete(
+                  { token: token },
+                  passkey && password
+                    ? "Sign in with your password or the passkey on this device."
+                    : passkey ? "Sign in with the passkey on this device." : "Sign in with your password."
+                ).catch(function () {
+                  setStatus("");
+                  document.getElementById("failure-message").textContent = "That did not go through. Try again.";
+                  show("failed");
+                });
               }
 
               function showCredentialChoice() {
@@ -348,10 +369,12 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
                         { type: "public-key", alg: -8 },
                         { type: "public-key", alg: -257 }
                       ],
-                      timeout: 60000,
-                      attestation: "none",
+                      timeout: options.timeoutMillis,
+                      attestation: options.attestationPolicy,
+                      extensions: options.requestCredentialProtection ? {
+                        credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: false
+                      } : {},
                       authenticatorSelection: {
-                        authenticatorAttachment: "platform",
                         residentKey: "required",
                         requireResidentKey: true,
                         userVerification: "required"
@@ -464,14 +487,7 @@ class SphereonBrandedAccountActionPageRenderer : AccountActionPageRenderer {
               var retry = document.getElementById("retry-activation");
               if (retry) retry.addEventListener("click", resolveAction);
 
-              if (mailedLink) {
-                if (titleEl) titleEl.hidden = true;
-                if (introEl) introEl.hidden = true;
-                show("verification");
-                verify.confirmLink(document.getElementById("verification-body"), mailedLink);
-              } else {
-                resolveAction();
-              }
+              resolveAction();
             })();
             """.trimIndent()
     }

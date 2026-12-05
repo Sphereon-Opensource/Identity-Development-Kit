@@ -66,6 +66,8 @@ import com.sphereon.oauth2.server.authorization.model.FederationTokenMetadata
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_ID_TOKEN
 import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_USERINFO
+import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_REQUEST
+import com.sphereon.oauth2.server.authorization.provider.VerifiedClaimsRequests
 import com.sphereon.oauth2.server.authorization.wallet.accessTokenClaims
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -287,6 +289,9 @@ class AuthorizationCodeGrantHandlerImpl(
                     ?.filterIsInstance<String>()
                     ?.takeIf { it.isNotEmpty() }
                     ?.let { put(SESSION_KEY_OIDC_CLAIMS_USERINFO, it) }
+                // The structured `claims` request (verified_claims) for userinfo; internal namespace, never in the JWT.
+                (verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] as? String)
+                    ?.let { put(SESSION_KEY_OIDC_CLAIMS_REQUEST, it) }
 
                 context.walletInstanceAttestation?.let { putAll(it.accessTokenClaims()) }
                 // RFC 9396 section 9.1: top-level claim, filtered to the token's audience.
@@ -359,6 +364,10 @@ class AuthorizationCodeGrantHandlerImpl(
                                 grantedScopes = grantedScopes,
                                 requestedClaims = requestedIdTokenClaims,
                                 subjectClaims = verified.userClaims,
+                                claimsRequest =
+                                    VerifiedClaimsRequests.parse(
+                                        verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] as? String,
+                                    ),
                             ),
                         ).getOrElse { error ->
                             logTokenRefusal(log, "Authorization code grant refused stage=id-token-claims")

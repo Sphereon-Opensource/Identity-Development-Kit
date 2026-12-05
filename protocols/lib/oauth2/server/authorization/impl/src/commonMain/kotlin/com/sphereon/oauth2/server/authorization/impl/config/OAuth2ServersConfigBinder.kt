@@ -327,7 +327,7 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
             .map { (key, issuer) -> "$key." to issuer }
         return stripped.keys
             .asSequence()
-            .filterNot { it == DEFAULT_SERVER_KEY || it == NORMALIZED_DEFAULT_SERVER_KEY }
+            .filterNot { it == DEFAULT_SERVER_KEY || it == NORMALIZED_DEFAULT_SERVER_KEY || keyNormalizer.normalize(it) == keyNormalizer.normalize("acr-aal-base-uri") }
             .map { key ->
                 if (normalizedDefaultServer.isNotBlank() && (key == normalizedDefaultServer || key.startsWith("$normalizedDefaultServer."))) {
                     defaultServer
@@ -350,6 +350,9 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
          */
         const val DEFAULT_SERVER_KEY = "default-server"
         const val SERVERS_CONFIG_TIMING_TOKEN = "OAUTH2_SERVERS_CONFIG_TIMING"
+
+        /** Former `webauthn` server keys; see [reportRetiredWebAuthnKeys]. */
+        val RETIRED_WEBAUTHN_KEYS = listOf("attestation-policy", "user-verification", "allowed-transports", "backup-state-policy")
         const val NORMALIZED_DEFAULT_SERVER_KEY = "default.server"
         const val CLIENT_ID_SUFFIX = ".client.id"
         const val CLIENT_SECRET_SUFFIX = ".client.secret"
@@ -516,6 +519,7 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
                 ClientRegistrySourcePrecedence
                     .fromConfigValue(keyspace.getPropertyAsString("$serverPrefix.client-registry-source-precedence", null))
                     ?: defaults.clientRegistrySourcePrecedence,
+            acrAalBaseUri = keyspace.getPropertyAsString(com.sphereon.core.api.service.HttpsAcrAalVocabulary.TENANT_CONFIG_KEY, defaults.acrAalBaseUri) ?: defaults.acrAalBaseUri,
             issuer = keyspace.getPropertyAsString("$serverPrefix.issuer", null),
             // When the AS has no configured issuer, outbound URLs fall back to the request's
             // `X-Forwarded-Proto`/`Host`. Honoring those headers is only safe behind a trusted
@@ -926,6 +930,7 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
     ): WebAuthnLoginConfig {
         val defaults = WebAuthnLoginConfig()
         val webAuthnPrefix = "$serverPrefix.webauthn"
+        reportRetiredWebAuthnKeys(webAuthnPrefix, keyspace)
         return WebAuthnLoginConfig(
             enabled =
                 keyspace.getProperty(
@@ -942,23 +947,8 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
                     ?.filter(String::isNotEmpty)
                     ?.toSet()
                     ?: defaults.allowedOrigins,
-            attestationPolicy =
-                keyspace.getPropertyAsString("$webAuthnPrefix.attestation-policy", null)
-                    ?: defaults.attestationPolicy,
-            userVerification =
-                keyspace.getPropertyAsString("$webAuthnPrefix.user-verification", null)
-                    ?: defaults.userVerification,
-            allowedTransports =
-                keyspace
-                    .getPropertyAsString("$webAuthnPrefix.allowed-transports", null)
-                    ?.split(",")
-                    ?.map(String::trim)
-                    ?.filter(String::isNotEmpty)
-                    ?.toSet()
-                    ?: defaults.allowedTransports,
-            backupStatePolicy =
-                keyspace.getPropertyAsString("$webAuthnPrefix.backup-state-policy", null)
-                    ?: defaults.backupStatePolicy,
+            relatedOrigins = keyspace.getPropertyAsString("$webAuthnPrefix.related-origins", null)
+                ?.split(",")?.map(String::trim)?.filter(String::isNotEmpty)?.toSet().orEmpty(),
             challengeTtlSeconds =
                 keyspace.getProperty(
                     "$webAuthnPrefix.challenge-ttl-seconds",
@@ -972,6 +962,25 @@ class OAuth2ServersConfigBinder @JvmOverloads constructor(
                     defaults.level3PrfEnabled,
                 ) ?: defaults.level3PrfEnabled,
         )
+    }
+
+    /**
+     * Attestation, transports, backup state and user verification of passkey sign-in no longer come from server
+     * configuration: user verification is always required, and the rest is checked on every assertion against the
+     * account passkey settings. A deployment that still sets the old keys is told so instead of having them ignored
+     * without notice. A failed log write never fails the bind.
+     */
+    private fun reportRetiredWebAuthnKeys(webAuthnPrefix: String, keyspace: ServersKeyspace) {
+        val present = RETIRED_WEBAUTHN_KEYS.filter { keyspace.getPropertyAsString("$webAuthnPrefix.$it", null) != null }
+        if (present.isEmpty()) return
+        try {
+            execution.log.warn(
+                "$webAuthnPrefix: ${present.joinToString()} no longer apply and are ignored. User verification is always " +
+                    "required; accepted passkey kinds, attestation and backup state come from the account passkey settings.",
+            )
+        } catch (_: Exception) {
+            // The notice is best effort.
+        }
     }
 
     private fun loadInternalClients(

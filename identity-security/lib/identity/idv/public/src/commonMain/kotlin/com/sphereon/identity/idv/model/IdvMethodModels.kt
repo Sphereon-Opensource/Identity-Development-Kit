@@ -24,6 +24,7 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.data.store.party.model.IdentifierType
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -55,26 +56,44 @@ interface IdvMethodDefinition {
 /**
  * What a method can prove.
  *
- * - [maxAssurance]: the identity level a completed step reports at most. Ignored when
- *   [provesIdentity] is false.
- * - [maxAal]: the sign-in strength a completed step reports at most.
- * - [provesIdentity]: false for methods that only prove control of an authenticator (an
- *   authenticator app); their steps add nothing to the identity level of a run.
+ * - [maxIdentityAssurance]: the identity assurance a completed step reports at most. Ignored when
+ *   [providesIdentityEvidence] is false.
+ * - [maxAuthenticationAssurance]: the authentication assurance a completed step reports at most. Ignored when
+ *   [providesAuthentication] is false.
+ * - [providesIdentityEvidence]: false for steps that validate a contact or attribute, or only prove
+ *   control of an authenticator; they add nothing to the identity assurance of a run.
+ * - [providesAuthentication]: false for steps that are not an authenticator (email, form, record
+ *   match); they add nothing to the authentication assurance of a run.
  * - [factors]: the authentication factor kinds a completed step proves.
+ * - [authenticatorType]: the NIST SP 800-63B-4 authenticator type of the step, when it is one.
+ * - [phishingResistant]: true when the step's authentication resists phishing.
  * - [selfAsserted]: true when the attributes a step produces are the person's own statements (a
  *   form). The engine records them as unverified.
+ * - [evidenceProduced]: the kinds of identity evidence a completed step can collect, with their role.
+ * - [bindingProduced]: the ways a completed step can bind evidence to the applicant.
+ * - [requiresEvidence]: evidence that must already be on the path for the step's bindings to count
+ *   (a face comparison needs a document to compare against).
  */
 @JsExportCompat
 @Serializable
 data class IdvAssuranceProfile(
-    val maxAssurance: EidasAssuranceLevel,
-    val maxAal: AuthAssuranceLevel,
+    val maxIdentityAssurance: EidasAssuranceLevel,
+    val maxAuthenticationAssurance: AuthAssuranceLevel,
     @JsExportIgnoreCompat
     val amrCapabilities: Set<AuthMethodReference>,
-    val provesIdentity: Boolean = true,
+    val providesIdentityEvidence: Boolean = true,
+    val providesAuthentication: Boolean = true,
     @JsExportIgnoreCompat
     val factors: Set<IdvFactorKind> = emptySet(),
+    val authenticatorType: IdvAuthenticatorType? = null,
+    val phishingResistant: Boolean = false,
     val selfAsserted: Boolean = false,
+    @JsExportIgnoreCompat
+    val evidenceProduced: List<IdvEvidenceProduction> = emptyList(),
+    @JsExportIgnoreCompat
+    val bindingProduced: Set<IdvBindingMethod> = emptySet(),
+    @JsExportIgnoreCompat
+    val requiresEvidence: Set<IdvEvidenceType> = emptySet(),
 )
 
 @JsExportCompat
@@ -93,8 +112,7 @@ data class IdvComplianceProfile(
     val regulatoryFrameworks: Set<TrustFrameworkType> = emptySet(),
     val trustFramework: TrustFrameworkType? = null,
     val evidenceStrength: EvidenceStrength? = null,
-    val proofingScenario: ProofingScenario? = null,
-    val padLevel: Int? = null,
+    val applicantPresence: IdvApplicantPresence? = null,
     val requiresExplicitConsent: Boolean = false,
     @JsExportIgnoreCompat
     val restrictedIdentifiers: Set<IdentifierType> = emptySet(),
@@ -170,6 +188,8 @@ data class WalletMethodDefinition(
     val credentialType: String,
     val dcqlQuery: String,
     val dcqlQueryId: String? = null,
+    /** Channels over which the wallet may be asked; see [WalletPresentationChannel]. */
+    val presentationChannels: Set<WalletPresentationChannel> = setOf(WalletPresentationChannel.DC_API, WalletPresentationChannel.REDIRECT),
     /** Verifier instance that owns every OID4VP session created by this method. */
     val verifierInstanceId: String,
     val presentationDefinition: String? = null,
@@ -179,10 +199,31 @@ data class WalletMethodDefinition(
     val acceptedLoAs: Set<EidasAssuranceLevel>? = null,
 ) : IdvMethodDefinition
 
+/**
+ * A channel over which a wallet presentation is requested. [DC_API] is the W3C Digital Credentials API, in which
+ * the browser authenticates the verifier's origin (phishing resistant); [REDIRECT] is an OpenID4VP request by
+ * link or QR code, which is not.
+ */
+@JsExportCompat
+@Serializable
+enum class WalletPresentationChannel {
+    @SerialName("dc_api")
+    DC_API,
+
+    @SerialName("redirect")
+    REDIRECT,
+}
+
+/**
+ * Looks an attribute gathered earlier up in [source] (an auxiliary record of the tenant or a trusted
+ * register). A match is supplementary evidence of the [IdvRecordMatchSource.evidenceType] kind; it never
+ * sets an identity level.
+ */
 @Serializable
 data class AttributeMatchMethodDefinition(
     override val id: IdvMethodId,
-    override val type: IdvMethodType = IdvMethodType.CLAIM_MATCH,
+    override val type: IdvMethodType = IdvMethodType.RECORD_MATCH,
+    val source: IdvRecordMatchSource = IdvRecordMatchSource.AUXILIARY_RECORD,
     val scope: IdvMethodScope = IdvMethodScope.APP,
     val tenantId: String? = null,
     override val enabled: Boolean = true,

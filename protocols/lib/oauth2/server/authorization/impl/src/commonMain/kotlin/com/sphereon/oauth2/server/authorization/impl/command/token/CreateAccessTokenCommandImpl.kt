@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.token
 
+import com.sphereon.oauth2.common.config.acrVocabulary
+import com.sphereon.oauth2.common.config.tokenAcr
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
@@ -206,7 +208,7 @@ class CreateAccessTokenCommandImpl(
                 applied.dpopJkt,
                 applied.certificateThumbprintS256,
                 applied.authTime,
-                applied.acr,
+                applied.acr?.let(config.acrVocabulary::tokenAcr),
                 applied.amr,
                 applied.loginSessionHash,
                 mergedClaims,

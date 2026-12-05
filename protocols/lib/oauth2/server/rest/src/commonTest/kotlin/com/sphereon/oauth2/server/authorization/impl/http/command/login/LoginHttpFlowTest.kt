@@ -25,6 +25,7 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.random.GenerateTokenArgs
 import com.sphereon.core.api.random.NextBytesArgs
 import com.sphereon.core.api.random.SecureRandom
+import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.service.Amr
 import com.sphereon.core.api.service.AuthAssuranceLevel
 import com.sphereon.core.api.service.ByteArrayResult
@@ -69,6 +70,18 @@ import com.sphereon.oauth2.server.authorization.provider.SecondFactorChallenge
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorDecision
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorKind
 import com.sphereon.oauth2.server.authorization.provider.SecondFactorOutcome
+import com.sphereon.oauth2.server.authorization.provider.StepUpAlternative
+import com.sphereon.oauth2.server.authorization.provider.LoginStepUpVerification
+import com.sphereon.oauth2.server.authorization.provider.PlainSecondFactorPage
+import com.sphereon.oauth2.server.authorization.provider.StepUpVerificationOutcome
+import com.sphereon.oauth2.server.authorization.provider.StepUpVerificationStart
+import com.sphereon.oauth2.server.authorization.impl.provider.NoLoginStepUpVerification
+import com.sphereon.oauth2.server.authorization.provider.StepUpMethods
+import com.sphereon.oauth2.server.authorization.provider.VerifiedClaimsRequests
+import com.sphereon.oauth2.server.authorization.model.SESSION_KEY_OIDC_CLAIMS_REQUEST
+import com.sphereon.oauth2.server.authorization.command.AuthorizationErrorResponseData
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseArgs
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
 import com.sphereon.oauth2.server.authorization.storage.LoginSessionContext
 import com.sphereon.oauth2.server.authorization.storage.LoginSessionListener
 import dev.zacsweers.metro.Provider
@@ -129,6 +142,8 @@ class LoginHttpFlowTest {
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
             loginSessionStore = InMemoryLoginSessionStore(),
             loginSecondFactor = NoLoginSecondFactor(),
+            createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
+            loginStepUpVerification = NoLoginStepUpVerification(),
         )
 
     // Command wired with a config provider whose default server carries a fixed `issuer`, so the
@@ -158,6 +173,8 @@ class LoginHttpFlowTest {
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
             loginSessionStore = InMemoryLoginSessionStore(),
             loginSecondFactor = NoLoginSecondFactor(),
+            createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
+            loginStepUpVerification = NoLoginStepUpVerification(),
         )
 
     private fun pagePendingStore(): PendingAuthorizationSessionStore =
@@ -187,10 +204,13 @@ class LoginHttpFlowTest {
         baseUrlResolver: OAuth2ServerBaseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
         loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
         loginSecondFactor: LoginSecondFactor = NoLoginSecondFactor(),
+        pendingData: Map<String, Any> = emptyMap(),
+        stepUpVerification: LoginStepUpVerification = NoLoginStepUpVerification(),
+        pendingAcrValues: List<String>? = null,
     ): Pair<LoginSubmitHttpEndpointCommandImpl, InMemoryLoginSessionStore> {
         val pendingStore = InMemoryPendingAuthorizationSessionStore()
         if (seedPendingSession) {
-            pendingStore.create(pendingSession("sess-1").copy(applicationId = applicationId))
+            pendingStore.create(pendingSession("sess-1").copy(applicationId = applicationId, additionalData = pendingData, acrValues = pendingAcrValues))
             pendingStore.create(pendingSession("sess-csrf").copy(applicationId = applicationId))
         }
         val command =
@@ -207,6 +227,8 @@ class LoginHttpFlowTest {
                 baseUrlResolver = baseUrlResolver,
                 loginSessionListener = loginSessionListener,
                 loginSecondFactor = loginSecondFactor,
+                loginStepUpVerification = stepUpVerification,
+                createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
                 loginPageRenderer = StubLoginPageRenderer(staticAssets = staticAssets),
                 asInstanceIdProvider = StubAsInstanceIdProvider(),
             )
@@ -683,7 +705,6 @@ class LoginHttpFlowTest {
                                                             enabled = true,
                                                             rpId = "login.example",
                                                             allowedOrigins = setOf("https://login.example"),
-                                                            allowedTransports = setOf("internal"),
                                                             level3PrfEnabled = true,
                                                         ),
                                                 ),
@@ -738,7 +759,6 @@ class LoginHttpFlowTest {
                                                             enabled = true,
                                                             rpId = "login.example",
                                                             allowedOrigins = setOf("https://login.example"),
-                                                            allowedTransports = setOf("internal"),
                                                         ),
                                                 ),
                                         ),
@@ -1361,6 +1381,8 @@ class LoginHttpFlowTest {
                     userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
             loginSessionStore = InMemoryLoginSessionStore(),
             loginSecondFactor = NoLoginSecondFactor(),
+            createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
+            loginStepUpVerification = NoLoginStepUpVerification(),
                     themeProvider = Provider { themeProvider },
                 )
             val response = command.execute(loginPageRequest("sess-1"))
@@ -1409,6 +1431,8 @@ class LoginHttpFlowTest {
             userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
             loginSessionStore = InMemoryLoginSessionStore(),
             loginSecondFactor = NoLoginSecondFactor(),
+            createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
+            loginStepUpVerification = NoLoginStepUpVerification(),
             themeProvider = Provider { themeProvider },
         )
 
@@ -1526,8 +1550,9 @@ class LoginHttpFlowTest {
             val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
             val response = command.execute(submitRequest(body, cookie)).value
             assertEquals(200, response.statusCode)
-            assertTrue(response.body.contains("name=\"second_factor_challenge\" value=\"challenge-1\""), response.body)
-            assertTrue(response.body.contains("name=\"otp_code\""))
+            val html = response.body.orEmpty()
+            assertTrue(html.contains("name=\"second_factor_challenge\" value=\"challenge-1\""), html)
+            assertTrue(html.contains("name=\"otp_code\""))
             assertTrue(response.headers["Set-Cookie"].orEmpty().startsWith("oidc_login_csrf="), "the code form gets a fresh CSRF tuple")
             assertNull(store.loaded("login-sid-1"), "no login session before the code")
             assertEquals(AuthenticationMethod.PASSWORD, secondFactor.firstFactorUser?.authenticationMethod)
@@ -1564,7 +1589,7 @@ class LoginHttpFlowTest {
             val (codeBody, codeCookie) = codeFormAndCookie("sess-1", "000000")
             val response = command.execute(submitRequest(codeBody, codeCookie)).value
             assertEquals(200, response.statusCode)
-            assertTrue(response.body.contains("Attempts left: 2"), response.body)
+            assertTrue(response.body.orEmpty().contains("Attempts left: 2"), response.body)
             assertNull(store.loaded("login-sid-1"))
         }
 
@@ -1592,6 +1617,497 @@ class LoginHttpFlowTest {
             assertEquals(400, response.statusCode)
             assertNull(secondFactor.verified)
             assertNull(store.loaded("login-sid-1"))
+        }
+
+    // ── Step-up of an existing sign-in ────────────────────────────────────
+
+    /** Answers every step-up with [decision] and records the context it was asked with. */
+    private class StepUpSecondFactor(
+        private val decision: SecondFactorDecision,
+    ) : LoginSecondFactor {
+        var context: AuthenticationContext? = null
+        var user: AuthenticatedUser? = null
+
+        override suspend fun afterFirstFactor(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+        ): IdkResult<SecondFactorDecision, IdkError> = Ok(SecondFactorDecision.NotRequired)
+
+        override suspend fun forStepUp(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+        ): IdkResult<SecondFactorDecision, IdkError> {
+            this.user = user
+            this.context = context
+            return Ok(decision)
+        }
+
+        override suspend fun verify(
+            challengeId: String,
+            sessionId: String,
+            code: String,
+        ): IdkResult<SecondFactorOutcome, IdkError> = Ok(SecondFactorOutcome.Failed("unused"))
+    }
+
+    private object RedirectingAuthorizationErrorResponse : CreateAuthorizationErrorResponseCommand {
+        override val inputTypeToken get() = typeToken<CreateAuthorizationErrorResponseArgs>()
+        override val outputTypeToken get() = typeToken<AuthorizationErrorResponseData>()
+        override val isEnabled: Boolean = true
+
+        override suspend fun supports(args: Any): Boolean = args is CreateAuthorizationErrorResponseArgs
+
+        override suspend fun execute(args: CreateAuthorizationErrorResponseArgs): IdkResult<AuthorizationErrorResponseData, IdkError> =
+            Ok(
+                AuthorizationErrorResponseData(
+                    error = args.error,
+                    errorDescription = args.errorDescription,
+                    state = args.state,
+                    redirectUri =
+                        "${args.redirectUri}?error=${args.error}" +
+                            "&error_description=${com.sphereon.core.api.http.query.percentEncodeQueryComponent(args.errorDescription.orEmpty())}",
+                    responseMode = args.responseMode,
+                ),
+            )
+    }
+
+    private val verifiedClaimsRequest =
+        """{"id_token":{"verified_claims":{"verification":{"trust_framework":null,"assurance_level":{"value":"substantial"}},"claims":{"given_name":null}}}}"""
+
+    private class StepUpFixture(
+        val command: LoginPageHttpEndpointCommandImpl,
+        val renderer: CapturingLoginPageRenderer,
+        val pendingStore: InMemoryPendingAuthorizationSessionStore,
+    )
+
+    private suspend fun stepUpFixture(
+        secondFactor: LoginSecondFactor,
+        acrValues: List<String>? = listOf("https://sphereon.com/assurance/aal/2"),
+        pendingData: Map<String, Any> = emptyMap(),
+        sessionAcr: String = AuthAssuranceLevel.AAL1.acr,
+        webAuthn: Boolean = false,
+        stepUpVerification: LoginStepUpVerification = NoLoginStepUpVerification(),
+    ): StepUpFixture {
+        val pendingStore = InMemoryPendingAuthorizationSessionStore()
+        pendingStore.create(pendingSession("sess-1").copy(acrValues = acrValues, additionalData = pendingData))
+        val loginSessions = InMemoryLoginSessionStore()
+        val now = Clock.System.now()
+        loginSessions.create(
+            OidcLoginSession(
+                sessionId = "login-sid-1",
+                sub = "alice",
+                authTime = now,
+                authMethod = AuthenticationMethod.PASSWORD,
+                acr = sessionAcr,
+                amr = listOf(Amr.PWD),
+                createdAt = now,
+                absoluteExpiresAt = now + 60.minutes,
+                idleExpiresAt = now + 30.minutes,
+            ),
+        )
+        val renderer = CapturingLoginPageRenderer()
+        val command =
+            LoginPageHttpEndpointCommandImpl(
+                execution = TestSessionExecution(),
+                loginPageRenderer = renderer,
+                asInstanceIdProvider = StubAsInstanceIdProvider(),
+                configProvider =
+                    TestOAuth2ServersConfigProvider(
+                        config =
+                            com.sphereon.oauth2.common.config.OAuth2ServersConfig(
+                                servers =
+                                    mapOf(
+                                        "default" to
+                                            com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig(
+                                                webAuthn = com.sphereon.oauth2.common.config.WebAuthnLoginConfig(enabled = webAuthn),
+                                            ),
+                                    ),
+                            ),
+                    ),
+                baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
+                csrfTokenizer = csrfTokenizer,
+                pendingAuthorizationSessionStore = pendingStore,
+                userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+                loginSessionStore = loginSessions,
+                loginSecondFactor = secondFactor,
+                createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
+                loginStepUpVerification = stepUpVerification,
+            )
+        return StepUpFixture(command, renderer, pendingStore)
+    }
+
+    private fun stepUpPageRequest(extra: Map<String, String> = emptyMap()): GenericHttpRequest =
+        GenericHttpRequest(
+            method = "GET",
+            path = "/login",
+            queryParameters = mapOf("session_id" to "sess-1") + extra,
+            headers = mapOf("Host" to "as.example", "Cookie" to "oidc_login_sid=login-sid-1"),
+        )
+
+    @Test
+    fun aStepUpTheSessionAlreadyMeetsContinuesToTheCallback() =
+        runTest {
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.SessionSufficient))
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            assertTrue(response.headers["Location"].orEmpty().contains("/authorize/callback?session_id=sess-1"), response.headers.toString())
+            assertNull(fixture.renderer.lastContext, "no sign-in page")
+        }
+
+    @Test
+    fun aStepUpAsksOnlyForTheMissingCodeAndOffersAnotherWay() =
+        runTest {
+            val challenge =
+                SecondFactorChallenge(
+                    challengeId = "challenge-1",
+                    kind = SecondFactorKind.CODE,
+                    digits = 6,
+                    stepUp = true,
+                    alternatives = listOf(StepUpAlternative(StepUpMethods.PASSKEY, "Use a passkey")),
+                )
+            val secondFactor = StepUpSecondFactor(SecondFactorDecision.Challenge(challenge))
+            val fixture = stepUpFixture(secondFactor, webAuthn = true)
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(200, response.statusCode)
+            val html = response.body.orEmpty()
+            assertTrue(html.contains("name=\"otp_code\""), html)
+            assertTrue(html.contains("step_up_method=passkey"), html)
+            // Without WebAuthn on the server the passkey way is left out.
+            val noWebAuthn = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Challenge(challenge)))
+            assertTrue(!noWebAuthn.command.execute(stepUpPageRequest()).value.body.orEmpty().contains("step_up_method=passkey"))
+            assertEquals("alice", secondFactor.user?.userId)
+            assertEquals(listOf(AuthAssuranceLevel.AAL2.acr), secondFactor.context?.acrValues)
+        }
+
+    @Test
+    fun aPasskeyStepUpShowsOnlyThePasskeyPrompt() =
+        runTest {
+            val alternatives = listOf(StepUpAlternative(StepUpMethods.OTP, "Enter a code"))
+            val fixture =
+                stepUpFixture(
+                    StepUpSecondFactor(SecondFactorDecision.Passkey(alternatives = alternatives, loginHint = "alice@example.com")),
+                    webAuthn = true,
+                )
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(200, response.statusCode)
+            val ctx = assertNotNull(fixture.renderer.lastContext)
+            assertEquals(false, ctx.showPasswordForm)
+            assertEquals(true, ctx.showWebAuthn)
+            assertEquals(false, ctx.showWallet)
+            assertEquals("alice@example.com", ctx.loginHint)
+            assertEquals(alternatives, ctx.stepUpAlternatives)
+        }
+
+    @Test
+    fun aPasskeyStepUpWithoutWebAuthnShowsTheOrdinarySignInPage() =
+        runTest {
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Passkey()), webAuthn = false)
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(200, response.statusCode)
+            val ctx = assertNotNull(fixture.renderer.lastContext)
+            assertEquals(true, ctx.showPasswordForm)
+            assertTrue(ctx.stepUpAlternatives.isEmpty())
+        }
+
+    @Test
+    fun anUnmetStepUpReturnsUnmetAuthenticationRequirementsToTheClient() =
+        runTest {
+            val fixture =
+                stepUpFixture(
+                    StepUpSecondFactor(
+                        SecondFactorDecision.Unmet(
+                            description = "The account cannot reach the requested assurance",
+                            reachedAcr = AuthAssuranceLevel.AAL1.acr,
+                            reachedIdentityAssurance = "low",
+                        ),
+                    ),
+                )
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            val location = response.headers["Location"].orEmpty()
+            assertTrue(location.startsWith("https://client.example/callback?error=unmet_authentication_requirements"), location)
+            assertTrue(location.contains("urn%3Anist%3Asp%3A800-63%3Aaal1"), location)
+            assertTrue(location.contains("identity_assurance%3Dlow"), location)
+            assertNull(fixture.pendingStore.findById("sess-1").value, "the authorization ends")
+        }
+
+    @Test
+    fun theWayPickedUnderUseAnotherWayReachesTheSecondFactor() =
+        runTest {
+            val secondFactor = StepUpSecondFactor(SecondFactorDecision.SessionSufficient)
+            val fixture = stepUpFixture(secondFactor)
+            fixture.command.execute(stepUpPageRequest(mapOf("step_up_method" to StepUpMethods.PASSKEY)))
+            assertEquals(StepUpMethods.PASSKEY, secondFactor.context?.preferredMethod)
+        }
+
+    @Test
+    fun aVerifiedClaimsRequestStepsUpWithoutAcrValues() =
+        runTest {
+            val secondFactor = StepUpSecondFactor(SecondFactorDecision.SessionSufficient)
+            val fixture =
+                stepUpFixture(
+                    secondFactor,
+                    acrValues = null,
+                    pendingData = mapOf(SESSION_KEY_OIDC_CLAIMS_REQUEST to verifiedClaimsRequest),
+                )
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            val claims = assertNotNull(secondFactor.context?.claims)
+            assertEquals(listOf("substantial"), VerifiedClaimsRequests.assuranceLevels(claims))
+        }
+
+    @Test
+    fun withoutAStepUpAnswerASessionThatMeetsTheAalContinues() =
+        runTest {
+            val fixture =
+                stepUpFixture(
+                    NoLoginSecondFactor(),
+                    acrValues = null,
+                    pendingData = mapOf(SESSION_KEY_OIDC_CLAIMS_REQUEST to verifiedClaimsRequest),
+                )
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+        }
+
+    @Test
+    fun withoutAStepUpAnswerAWeakerSessionSignsInAgain() =
+        runTest {
+            val fixture = stepUpFixture(NoLoginSecondFactor())
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(200, response.statusCode)
+            assertNotNull(fixture.renderer.lastContext)
+        }
+
+    /** Answers the verification with [start] and [outcome] and records the calls. */
+    private class ScriptedVerification(
+        var start: StepUpVerificationStart = StepUpVerificationStart.Redirect("run-1", "https://as.example/idv/run-1"),
+        var outcome: StepUpVerificationOutcome = StepUpVerificationOutcome.Failed("unused"),
+    ) : LoginStepUpVerification {
+        val startedWith = mutableListOf<String>()
+        val completedWith = mutableListOf<Pair<String, String>>()
+        var user: AuthenticatedUser? = null
+
+        override suspend fun start(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+            returnUri: String,
+        ): IdkResult<StepUpVerificationStart, IdkError> {
+            this.user = user
+            startedWith += returnUri
+            return Ok(start)
+        }
+
+        override suspend fun complete(
+            user: AuthenticatedUser,
+            context: AuthenticationContext,
+            returnUri: String,
+            result: String,
+        ): IdkResult<StepUpVerificationOutcome, IdkError> {
+            this.user = user
+            completedWith += returnUri to result
+            return Ok(outcome)
+        }
+    }
+
+    @Test
+    fun aStepUpVerificationSendsTheBrowserToTheVerificationPagesWithTheVerificationCookie() =
+        runTest {
+            val verification = ScriptedVerification()
+            val fixture =
+                stepUpFixture(
+                    StepUpSecondFactor(SecondFactorDecision.Verification),
+                    acrValues = null,
+                    pendingData = mapOf(SESSION_KEY_OIDC_CLAIMS_REQUEST to verifiedClaimsRequest),
+                    stepUpVerification = verification,
+                )
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            assertEquals("https://as.example/idv/run-1", response.headers["Location"])
+            val cookie = response.headers["Set-Cookie"].orEmpty()
+            assertTrue(cookie.startsWith("oidc_login_stepup=sess-1.run-1;"), cookie)
+            assertTrue(verification.startedWith.single().endsWith("/login"), verification.startedWith.toString())
+        }
+
+    @Test
+    fun aStepUpVerificationThatCannotReachTheRequestEndsUnmet() =
+        runTest {
+            val verification = ScriptedVerification(start = StepUpVerificationStart.Unmet("No verification reaches high", reachedIdentityAssurance = "substantial"))
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Verification), stepUpVerification = verification)
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            val location = response.headers["Location"].orEmpty()
+            assertTrue(location.contains("error=unmet_authentication_requirements"), location)
+            assertTrue(location.contains("identity_assurance%3Dsubstantial"), location)
+        }
+
+    @Test
+    fun theReturnFromTheVerificationPagesPostsTheResultToLoginUnderCsrf() =
+        runTest {
+            val verification = ScriptedVerification()
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Verification), stepUpVerification = verification)
+            val back =
+                GenericHttpRequest(
+                    method = "GET",
+                    path = "/login",
+                    queryParameters = mapOf(LoginStepUpVerification.RESULT_PARAMETER to "handle-1"),
+                    headers = mapOf("Host" to "as.example", "Cookie" to "oidc_login_sid=login-sid-1; oidc_login_stepup=sess-1.run-1"),
+                )
+            val response = fixture.command.execute(back).value
+            assertEquals(200, response.statusCode)
+            val html = response.body.orEmpty()
+            assertTrue(html.contains("name=\"step_up_result\" value=\"handle-1\""), html)
+            assertTrue(html.contains("name=\"session_id\" value=\"sess-1\""), html)
+            assertTrue(html.contains("name=\"session_code\""), html)
+            // The handle is redeemed only by the CSRF-protected post, never by the return itself.
+            assertTrue(verification.completedWith.isEmpty())
+        }
+
+    @Test
+    fun aReturnWithoutAVerificationCookieIsRefused() =
+        runTest {
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Verification))
+            val back =
+                GenericHttpRequest(
+                    method = "GET",
+                    path = "/login",
+                    queryParameters = mapOf(LoginStepUpVerification.RESULT_PARAMETER to "handle-1"),
+                    headers = mapOf("Host" to "as.example"),
+                )
+            assertEquals(400, fixture.command.execute(back).value.statusCode)
+        }
+    @Test
+    fun aChoiceOfSetupsShowsOnlyThoseWays() =
+        runTest {
+            val alternatives =
+                listOf(
+                    StepUpAlternative(StepUpMethods.OTP_SETUP, "Set up an authenticator app"),
+                    StepUpAlternative(StepUpMethods.PASSKEY_SETUP, "Add a passkey", href = "https://accounts.example/account-action#t"),
+                    StepUpAlternative(StepUpMethods.PASSKEY, "I added a passkey"),
+                )
+            val withPasskeys = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Choose(alternatives)), webAuthn = true)
+            assertEquals(200, withPasskeys.command.execute(stepUpPageRequest()).value.statusCode)
+            val ctx = assertNotNull(withPasskeys.renderer.lastContext)
+            assertEquals(false, ctx.showPasswordForm)
+            assertEquals(false, ctx.showWebAuthn)
+            assertEquals(alternatives, ctx.stepUpAlternatives)
+            val html = PlainSecondFactorPage.alternativesBlock(ctx)
+            assertTrue(html.contains("href=\"https://accounts.example/account-action#t\" target=\"_blank\" rel=\"noopener\""), html)
+
+            val noPasskeys = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Choose(alternatives)), webAuthn = false)
+            noPasskeys.command.execute(stepUpPageRequest())
+            assertEquals(listOf(StepUpMethods.OTP_SETUP), assertNotNull(noPasskeys.renderer.lastContext).stepUpAlternatives.map { it.method })
+        }
+
+    @Test
+    fun aChoiceWithNothingUsableEndsUnmet() =
+        runTest {
+            val onlyPasskey = listOf(StepUpAlternative(StepUpMethods.PASSKEY_SETUP, "Add a passkey", href = "https://accounts.example/a"))
+            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Choose(onlyPasskey)), webAuthn = false)
+            val response = fixture.command.execute(stepUpPageRequest()).value
+            assertEquals(302, response.statusCode)
+            assertTrue(response.headers["Location"].orEmpty().contains("error=unmet_authentication_requirements"))
+        }
+
+    private suspend fun seededLoginSession(store: InMemoryLoginSessionStore) {
+        val now = Clock.System.now()
+        store.create(
+            OidcLoginSession(
+                sessionId = "login-sid-0",
+                sub = "alice",
+                authTime = now,
+                authMethod = AuthenticationMethod.PASSWORD,
+                acr = AuthAssuranceLevel.AAL1.acr,
+                amr = listOf(Amr.PWD),
+                createdAt = now,
+                absoluteExpiresAt = now + 60.minutes,
+                idleExpiresAt = now + 30.minutes,
+            ),
+        )
+    }
+
+    private suspend fun verificationResultForm(result: String = "handle-1"): Pair<String, String> {
+        val token = csrfTokenizer.mint("sess-1")
+        val returnUrl = "https://as/authorize/callback?session_id=sess-1"
+        val body =
+            "session_id=sess-1&tab_id=${token.tabId}&session_code=${token.sessionCode}" +
+                "&step_up_result=$result" +
+                "&return_url=${com.sphereon.core.api.http.query.percentEncodeQueryComponent(returnUrl)}"
+        return body to "oidc_login_csrf=${token.tabId}; oidc_login_sid=login-sid-0; oidc_login_stepup=sess-1.run-1"
+    }
+
+    @Test
+    fun aCompletedVerificationMintsTheRaisedSessionInPlaceOfTheOldOne() =
+        runTest {
+            val raised =
+                AuthenticatedUser(
+                    userId = "alice",
+                    authenticatedAt = Clock.System.now(),
+                    authenticationMethod = AuthenticationMethod.PASSWORD,
+                    acr = AuthAssuranceLevel.AAL2.acr,
+                    amr = listOf(Amr.PWD, "pop", Amr.MFA),
+                )
+            val verification = ScriptedVerification(outcome = StepUpVerificationOutcome.Completed("run-1", raised))
+            val (command, store) =
+                newSubmitCommand(stepUpVerification = verification, pendingData = mapOf(SESSION_KEY_OIDC_CLAIMS_REQUEST to verifiedClaimsRequest))
+            seededLoginSession(store)
+            val (body, cookie) = verificationResultForm()
+            val response = command.execute(submitRequest(body, cookie)).value
+            assertEquals(302, response.statusCode)
+            val (returnUri, result) = verification.completedWith.single()
+            assertEquals("handle-1", result)
+            assertTrue(returnUri.endsWith("/login"), returnUri)
+            assertEquals("alice", verification.user?.userId)
+            val minted = assertNotNull(store.loaded("login-sid-1"))
+            assertEquals(AuthAssuranceLevel.AAL2.acr, minted.acr)
+            assertTrue(response.headers["Location"].orEmpty().startsWith("/login?session_id=sess-1"), "verified_claims are resolved again")
+            val cookies = response.multiValueHeaders["Set-Cookie"].orEmpty()
+            assertTrue(cookies.any { it.startsWith("oidc_login_stepup=;") && it.contains("Max-Age=0") }, cookies.toString())
+        }
+
+    @Test
+    fun aFailedVerificationEndsTheAuthorizationUnmet() =
+        runTest {
+            val (command, store) = newSubmitCommand(stepUpVerification = ScriptedVerification(outcome = StepUpVerificationOutcome.Failed("verification result refused")))
+            seededLoginSession(store)
+            val (body, cookie) = verificationResultForm()
+            val response = command.execute(submitRequest(body, cookie)).value
+            assertEquals(302, response.statusCode)
+            assertTrue(response.headers["Location"].orEmpty().contains("error=unmet_authentication_requirements"))
+        }
+
+    @Test
+    fun aVerificationResultWithoutASignInSessionReturnsToTheSignInPage() =
+        runTest {
+            val verification = ScriptedVerification()
+            val (command, _) = newSubmitCommand(stepUpVerification = verification)
+            val token = csrfTokenizer.mint("sess-1")
+            val body =
+                "session_id=sess-1&tab_id=${token.tabId}&session_code=${token.sessionCode}&step_up_result=handle-1&return_url=x"
+            val response = command.execute(submitRequest(body, "oidc_login_csrf=${token.tabId}")).value
+            assertEquals(302, response.statusCode)
+            assertTrue(verification.completedWith.isEmpty())
+        }
+
+    @Test
+    fun aVerificationResultWithoutTheCsrfTupleIsRefused() =
+        runTest {
+            val verification = ScriptedVerification()
+            val (command, store) = newSubmitCommand(stepUpVerification = verification)
+            seededLoginSession(store)
+            val body = "session_id=sess-1&tab_id=forged&session_code=forged&step_up_result=handle-1&return_url=x"
+            val response = command.execute(submitRequest(body, "oidc_login_csrf=forged; oidc_login_sid=login-sid-0")).value
+            assertEquals(400, response.statusCode)
+            assertTrue(verification.completedWith.isEmpty())
+        }
+    @Test
+    fun aSignInForVerifiedClaimsReturnsToTheSignInPageToResolveIdentityAssurance() =
+        runTest {
+            val (command, store) = newSubmitCommand(pendingData = mapOf(SESSION_KEY_OIDC_CLAIMS_REQUEST to verifiedClaimsRequest))
+            val (body, cookie) = csrfFormAndCookie("sess-1", "alice", "wonderland")
+            val response = command.execute(submitRequest(body, cookie)).value
+            assertEquals(302, response.statusCode)
+            val location = response.headers["Location"].orEmpty()
+            assertTrue(location.startsWith("/login?session_id=sess-1&return_url="), location)
+            assertNotNull(store.loaded("login-sid-1"))
         }
 
     private class StubLoginPageRenderer(

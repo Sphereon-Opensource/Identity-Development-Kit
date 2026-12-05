@@ -127,6 +127,12 @@ data class LoginPageContext(
      * Tenant DARK branding for this render. Same null semantics as [lightBranding].
      */
     val darkBranding: LoginPageBranding? = null,
+    /**
+     * Step-up only: other ways to complete the step-up, rendered as links under "Use another way"
+     * (see [PlainSecondFactorPage.alternativesBlock]). Empty on an ordinary sign-in.
+     */
+    val stepUpAlternatives: List<StepUpAlternative> = emptyList(),
+    val conditionalPasskeyUi: Boolean = false,
 )
 
 /**

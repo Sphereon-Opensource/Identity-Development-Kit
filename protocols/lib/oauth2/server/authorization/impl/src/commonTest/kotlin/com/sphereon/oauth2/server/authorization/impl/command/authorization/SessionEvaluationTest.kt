@@ -75,9 +75,12 @@ import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionIdProvid
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStoreError
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
+import com.sphereon.core.api.service.AuthAssuranceLevel
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -286,6 +289,63 @@ class SessionEvaluationTest {
         }
 
     @Test
+    fun aSessionBelowTheRequestedAalGoesToTheLoginPageForAStepUp() =
+        runTest {
+            val outcome =
+                runOnce(
+                    acrValues = listOf("https://sphereon.com/assurance/aal/2"),
+                    session = newLoginSession(acr = AuthAssuranceLevel.AAL1.acr),
+                    route = AuthenticationRoute.LOCAL_LOGIN,
+                )
+            val needs = assertIs<AuthorizationRequestOutcome.NeedsLogin>(outcome)
+            assertEquals(false, needs.forceReauth, "a step-up keeps the session so a second factor can raise it")
+        }
+
+    @Test
+    fun aSessionAtTheRequestedAalOrWithUnknownAcrValuesIsReused() =
+        runTest {
+            val atAal2 =
+                runOnce(
+                    acrValues = listOf("https://sphereon.com/assurance/aal/2"),
+                    session = newLoginSession(acr = AuthAssuranceLevel.AAL2.acr),
+                    route = AuthenticationRoute.LOCAL_LOGIN,
+                )
+            assertIs<AuthorizationRequestOutcome.WalletCompleted>(atAal2)
+            val unknown =
+                runOnce(
+                    acrValues = listOf("urn:example:custom-level"),
+                    session = newLoginSession(acr = AuthAssuranceLevel.AAL1.acr),
+                    route = AuthenticationRoute.LOCAL_LOGIN,
+                )
+            assertIs<AuthorizationRequestOutcome.WalletCompleted>(unknown)
+        }
+
+    @Test
+    fun aVerifiedClaimsRequestGoesToTheLoginPageToResolveIdentityAssurance() =
+        runTest {
+            val claims =
+                Json.parseToJsonElement(
+                    """{"id_token":{"verified_claims":{"verification":{"assurance_level":"substantial"},"claims":{"given_name":null}}}}""",
+                ) as JsonObject
+            val outcome =
+                runOnce(
+                    claims = claims,
+                    session = newLoginSession(acr = AuthAssuranceLevel.AAL2.acr),
+                    route = AuthenticationRoute.LOCAL_LOGIN,
+                )
+            val needs = assertIs<AuthorizationRequestOutcome.NeedsLogin>(outcome)
+            assertEquals(false, needs.forceReauth, "the session is kept; the sign-in page resolves the identity level")
+            val silent =
+                runOnce(
+                    prompt = "none",
+                    claims = claims,
+                    session = newLoginSession(acr = AuthAssuranceLevel.AAL2.acr),
+                    route = AuthenticationRoute.LOCAL_LOGIN,
+                )
+            assertIs<AuthorizationRequestOutcome.WalletCompleted>(silent)
+        }
+
+    @Test
     fun idTokenHintWithMatchingSubAcceptsSession() =
         runTest {
             val session = newLoginSession(sub = "alice")
@@ -344,6 +404,8 @@ class SessionEvaluationTest {
         oauthAvailable: Boolean = true,
         loginConfig: LoginPageConfig = LoginPageConfig(),
         providerId: String? = null,
+        acrValues: List<String>? = null,
+        claims: JsonObject? = null,
     ): AuthorizationRequestOutcome {
         capturedCodeArgs = null
         capturedAuthenticationHint = null
@@ -360,6 +422,8 @@ class SessionEvaluationTest {
                         .parseSpaceSeparated(prompt),
                 maxAge = maxAge,
                 idTokenHint = idTokenHint,
+                acrValues = acrValues,
+                claims = claims,
             )
         val verified =
             VerifiedAuthorizationRequest(
@@ -517,12 +581,14 @@ class SessionEvaluationTest {
         sub: String = "alice",
         authTime: Instant = NOW - kotlin.time.Duration.parse("PT1M"),
         claims: Map<String, JsonElement> = emptyMap(),
+        acr: String? = null,
     ): OidcLoginSession =
         OidcLoginSession(
             sessionId = sessionId,
             sub = sub,
             authTime = authTime,
             authMethod = AuthenticationMethod.PASSWORD,
+            acr = acr,
             claims = claims,
             createdAt = authTime,
             absoluteExpiresAt = authTime + kotlin.time.Duration.parse("PT8H"),

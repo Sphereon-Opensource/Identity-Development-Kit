@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.stepup
 
+import com.sphereon.core.api.service.HttpsAcrAalVocabulary
+import com.sphereon.core.api.service.AcrAalVocabulary
 import com.sphereon.core.api.service.AuthAssuranceLevel
 
 /**
@@ -56,6 +58,8 @@ interface OAuth2AcrEnforcer {
         authTimeEpochSeconds: Long?,
         maxAge: Long?,
         nowEpochSeconds: Long,
+        vocabulary: AcrAalVocabulary = HttpsAcrAalVocabulary(),
+        passkeyAuthenticated: Boolean = false,
     ): OAuth2AcrEnforcementResult
 }
 

@@ -31,6 +31,9 @@ import kotlin.time.Instant
  *   its parent and adds nothing to the levels of the run.
  * - [skipIfAttributePresent]: the node is skipped, the same way, when it is reached while the run
  *   already holds this attribute.
+ * - [runOnlyIfAttributePresent]: the node is skipped, the same way, when it is reached while the run
+ *   does not hold this attribute. Use it for a step that only applies once an earlier step produced
+ *   the attribute, such as a sign-in with the factors of an account the run found.
  */
 @JsExportCompat
 @Serializable
@@ -38,6 +41,7 @@ sealed interface IdvNode {
     val nodeId: IdvNodeId
     val optional: Boolean
     val skipIfAttributePresent: AttributePath?
+    val runOnlyIfAttributePresent: AttributePath?
 }
 
 @Serializable
@@ -47,6 +51,7 @@ data class MethodNode(
     val inputBindings: List<AttributeBinding> = emptyList(),
     val configOverrides: JsonObject? = null,
     override val skipIfAttributePresent: AttributePath? = null,
+    override val runOnlyIfAttributePresent: AttributePath? = null,
     val displayOverride: IdvDisplay? = null,
     override val optional: Boolean = false,
 ) : IdvNode
@@ -57,6 +62,9 @@ data class SequenceNode(
     val children: List<IdvNode>,
     override val optional: Boolean = false,
     override val skipIfAttributePresent: AttributePath? = null,
+    override val runOnlyIfAttributePresent: AttributePath? = null,
+    /** The name the flow gives this group; a page that offers its members as a choice shows it as the heading. */
+    val displayOverride: IdvDisplay? = null,
 ) : IdvNode
 
 @Serializable
@@ -67,6 +75,9 @@ data class ParallelNode(
     val failurePolicy: FailurePolicy = FailurePolicy.FailFast,
     override val optional: Boolean = false,
     override val skipIfAttributePresent: AttributePath? = null,
+    override val runOnlyIfAttributePresent: AttributePath? = null,
+    /** The name the flow gives this group; a page that offers its members as a choice shows it as the heading. */
+    val displayOverride: IdvDisplay? = null,
 ) : IdvNode
 
 @Serializable
@@ -76,6 +87,9 @@ data class ChoiceNode(
     val selectionPolicy: SelectionPolicy = SelectionPolicy.UserSelect,
     override val optional: Boolean = false,
     override val skipIfAttributePresent: AttributePath? = null,
+    override val runOnlyIfAttributePresent: AttributePath? = null,
+    /** The name the flow gives this group; a page that offers its members as a choice shows it as the heading. */
+    val displayOverride: IdvDisplay? = null,
 ) : IdvNode
 
 @Serializable
@@ -86,6 +100,9 @@ data class ThresholdNode(
     val failurePolicy: FailurePolicy = FailurePolicy.WaitForAll,
     override val optional: Boolean = false,
     override val skipIfAttributePresent: AttributePath? = null,
+    override val runOnlyIfAttributePresent: AttributePath? = null,
+    /** The name the flow gives this group; a page that offers its members as a choice shows it as the heading. */
+    val displayOverride: IdvDisplay? = null,
 ) : IdvNode
 
 @JsExportCompat
@@ -136,6 +153,10 @@ data class PendingNodeState(
     override val version: Long = 0,
 ) : IdvNodeState
 
+/**
+ * A step waiting for the person or a provider. [attempts] counts the failed tries of the step so far
+ * and [maxAttempts] is the most it allows; null when the step sets no limit.
+ */
 @Serializable
 data class DispatchedNodeState(
     override val nodeId: IdvNodeId,
@@ -144,6 +165,8 @@ data class DispatchedNodeState(
     val pendingAction: IdvPendingAction,
     val driverState: JsonObject? = null,
     val dispatchedAt: Instant,
+    val attempts: Int = 0,
+    val maxAttempts: Int? = null,
 ) : IdvNodeState
 
 @Serializable
@@ -155,6 +178,10 @@ data class CompletedNodeState(
     val completedAt: Instant,
 ) : IdvNodeState
 
+/**
+ * A step that failed. [reason] is the stable failure reason, when known; [attempts] the tries made and
+ * [maxAttempts] the most the step allowed (null when it set no limit).
+ */
 @Serializable
 data class FailedNodeState(
     override val nodeId: IdvNodeId,
@@ -162,6 +189,9 @@ data class FailedNodeState(
     override val version: Long,
     val error: IdvError,
     val failedAt: Instant,
+    val reason: IdvFailureReason? = null,
+    val attempts: Int = 0,
+    val maxAttempts: Int? = null,
 ) : IdvNodeState
 
 @Serializable
@@ -191,6 +221,44 @@ data class RedirectAction(
     val callbackRef: String,
     val expiresAt: Instant? = null,
 ) : IdvPendingAction
+
+/**
+ * A request the person's browser hands to the W3C Digital Credentials API:
+ * `navigator.credentials.get({ digital: { requests } })`. The browser returns the wallet's response
+ * to the page, which sends it back to the run as the step's callback data under
+ * [RESPONSE_PARAMETER] (the `data.response` member of the credential, for OpenID4VP an encrypted
+ * `dc_api.jwt` response). [redirect] is the same-step alternative for a wallet reached through a
+ * link or QR code, set when the method allows both.
+ */
+@Serializable
+data class DigitalCredentialsAction(
+    val requests: List<DigitalCredentialsRequest>,
+    val callbackRef: String,
+    val expiresAt: Instant? = null,
+    val redirect: RedirectAction? = null,
+) : IdvPendingAction {
+    companion object {
+        /** Callback data key under which the page returns the wallet's response. */
+        const val RESPONSE_PARAMETER: String = "response"
+    }
+}
+
+/**
+ * One entry of a Digital Credentials API request: the exchange [protocol] (for OpenID4VP
+ * `openid4vp-v1-signed` or `openid4vp-v1-unsigned`) and its [data] (for the signed protocol
+ * `{"request": "<signed request object>"}`).
+ */
+@JsExportCompat
+@Serializable
+data class DigitalCredentialsRequest(
+    val protocol: String,
+    val data: JsonObject,
+) {
+    companion object {
+        const val PROTOCOL_OPENID4VP_SIGNED: String = "openid4vp-v1-signed"
+        const val PROTOCOL_OPENID4VP_UNSIGNED: String = "openid4vp-v1-unsigned"
+    }
+}
 
 @Serializable
 data class UserInputAction(

@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.oidc
 
+import com.sphereon.oauth2.common.config.acrVocabulary
+import com.sphereon.oauth2.common.config.tokenAcr
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.binary.typeToken
@@ -205,7 +207,7 @@ class CreateIdTokenCommandImpl(
 
                 args.nonce?.let { put("nonce", it) }
                 args.authTime?.let { put("auth_time", it) }
-                args.acr?.let { put("acr", it) }
+                args.acr?.let { put("acr", config.acrVocabulary.tokenAcr(it)) }
                 args.amr?.let { amrList ->
                     put("amr", buildJsonArray { amrList.forEach { add(JsonPrimitive(it)) } })
                 }

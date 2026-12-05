@@ -156,6 +156,13 @@ const val SESSION_KEY_OIDC_CLAIMS_USERINFO: String = "oidc.claims.userinfo"
 const val SESSION_KEY_OIDC_CLAIMS_ID_TOKEN: String = "oidc.claims.id_token"
 
 /**
+ * The whole OIDC Core §5.5 `claims` request parameter as a JSON string, kept only when it asks for
+ * `verified_claims` (OpenID Connect for Identity Assurance). The sign-in reads the requested identity
+ * assurance from it for a step-up.
+ */
+const val SESSION_KEY_OIDC_CLAIMS_REQUEST: String = "oidc.claims.request"
+
+/**
  * Authorization session status
  */
 enum class SessionStatus {

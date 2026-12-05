@@ -80,6 +80,7 @@ class CapturedServerMetadataSelectionTest {
             ),
             grantHandlers = emptyMap(),
             kmsProviderRegistry = ctx.kmsProviderRegistry,
+            metadataContributors = emptySet(),
             buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(execution),
         )
     }

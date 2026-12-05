@@ -16,6 +16,7 @@
 
 package com.sphereon.oauth2.common.config
 
+import com.sphereon.core.api.service.HttpsAcrAalVocabulary
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.oauth2.common.model.GrantType
 import kotlinx.serialization.Serializable
@@ -331,9 +332,12 @@ data class OAuth2ServerInstanceConfig(
      * provisioned from configuration, so it sets [ClientRegistrySourcePrecedence.CONFIGURATION_PRIMARY].
      */
     val clientRegistrySourcePrecedence: ClientRegistrySourcePrecedence = ClientRegistrySourcePrecedence.PERSISTENCE_PRIMARY,
+    val acrAalBaseUri: String = HttpsAcrAalVocabulary.DEFAULT_BASE,
     /** Normal federation admission capability; existing PAR-only behavior is the default. */
     val federationAutomaticRegistrationMode: FederatedAuthorizationRequestMode = FederatedAuthorizationRequestMode.PAR_ONLY,
 ) {
+    init { HttpsAcrAalVocabulary(acrAalBaseUri) }
+
     /** Resolve this already-selected server's issuer without reading configuration again. */
     fun resolveIssuer(serverId: String, tenantId: String): String =
         when {
@@ -397,10 +401,8 @@ data class WebAuthnLoginConfig(
     val enabled: Boolean = false,
     val rpId: String? = null,
     val allowedOrigins: Set<String> = emptySet(),
-    val attestationPolicy: String = "none",
-    val userVerification: String = "required",
-    val allowedTransports: Set<String> = emptySet(),
-    val backupStatePolicy: String = "allow-any",
+    /** HTTPS web origins separately authorized to use this RP ID across registrable domains. */
+    val relatedOrigins: Set<String> = emptySet(),
     val challengeTtlSeconds: Long = 300,
     val level3PrfEnabled: Boolean = false,
 )

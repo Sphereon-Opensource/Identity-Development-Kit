@@ -18,7 +18,7 @@ package com.sphereon.identity.reconciliation.impl.config
 
 import com.sphereon.attribute.mapping.AttributeMapping
 import com.sphereon.core.api.conf.PropertyResolver
-import com.sphereon.identity.idv.model.ConfigReference
+import com.sphereon.identity.reconciliation.model.ConfigReference
 import com.sphereon.identity.reconciliation.model.MappingMode
 import com.sphereon.identity.reconciliation.model.OidcClientConfig
 import com.sphereon.identity.reconciliation.model.ReconciliationProvider

@@ -17,9 +17,16 @@
 package com.sphereon.identity.reconciliation.model
 
 import com.sphereon.core.compat.JsExportCompat
-import com.sphereon.identity.idv.model.ConfigReference
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmOverloads
+
+/** A configuration key whose value is read from the deployment configuration. */
+@JsExportCompat
+@Serializable
+data class ConfigReference(
+    val key: String,
+    val required: Boolean = true,
+)
 
 @JsExportCompat
 @Serializable

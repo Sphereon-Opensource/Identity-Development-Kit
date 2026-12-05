@@ -25,7 +25,6 @@ import com.sphereon.core.api.encodeToBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.log.Log
 import com.sphereon.core.api.json.jcs.Jcs
-import com.sphereon.crypto.core.KeyVisibility
 import com.sphereon.crypto.core.ManagedKeyReference
 import com.sphereon.crypto.core.generic.DigestAlg
 import com.sphereon.crypto.core.generic.KeyOperations
@@ -160,7 +159,6 @@ class KmsBackedIdentifierProtector(
                 alias = alias,
                 use = JwkUse.sig,
                 alg = SignatureAlgorithm.HMAC_SHA256,
-                keyVisibility = KeyVisibility.PRIVATE,
             )
         }.getOrElse { return Err(it) }
         // AES has no [SignatureAlgorithm], so the encryption key keeps `alg` unset and is
@@ -172,7 +170,6 @@ class KmsBackedIdentifierProtector(
                 alias = alias,
                 use = JwkUse.enc,
                 keyOperations = arrayOf(KeyOperations.ENCRYPT, KeyOperations.DECRYPT),
-                keyVisibility = KeyVisibility.PRIVATE,
             )
         }.getOrElse { return Err(it) }
         return Ok(Unit)

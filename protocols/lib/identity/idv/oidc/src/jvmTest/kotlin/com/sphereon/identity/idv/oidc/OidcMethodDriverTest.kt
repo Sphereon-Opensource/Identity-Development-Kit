@@ -58,6 +58,10 @@ import com.sphereon.identity.idv.model.CallbackWork
 import com.sphereon.identity.idv.model.DispatchWork
 import com.sphereon.identity.idv.model.EidasAssuranceLevel
 import com.sphereon.identity.idv.model.IdvAssuranceProfile
+import com.sphereon.identity.idv.model.IdvBindingMethod
+import com.sphereon.identity.idv.model.IdvEvidenceProduction
+import com.sphereon.identity.idv.model.IdvEvidenceRole
+import com.sphereon.identity.idv.model.IdvEvidenceType
 import com.sphereon.identity.idv.model.IdvDisplay
 import com.sphereon.identity.idv.model.IdvExecutionId
 import com.sphereon.identity.idv.model.IdvMethodId
@@ -97,6 +101,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 
@@ -147,7 +152,15 @@ class OidcMethodDriverTest {
             id = IdvMethodId("oidc-acme"),
             tenantId = TENANT,
             display = IdvDisplay(name = "Acme ID"),
-            assurance = IdvAssuranceProfile(maxAssurance = EidasAssuranceLevel.SUBSTANTIAL, maxAal = AuthAssuranceLevel.AAL2, amrCapabilities = emptySet()),
+            // The method flags its provider as an eID means (`upstreamEvidence: eid_means`).
+            assurance =
+                IdvAssuranceProfile(
+                    maxIdentityAssurance = EidasAssuranceLevel.SUBSTANTIAL,
+                    maxAuthenticationAssurance = AuthAssuranceLevel.AAL2,
+                    amrCapabilities = emptySet(),
+                    evidenceProduced = listOf(IdvEvidenceProduction(IdvEvidenceType.EID_MEANS, IdvEvidenceRole.AUTHORITATIVE)),
+                    bindingProduced = setOf(IdvBindingMethod.EID_AUTHENTICATION),
+                ),
             output = IdvOutputProfile(emptySet(), emptySet()),
             discoveryUrl = "$ISSUER/.well-known/openid-configuration",
             clientId = CLIENT_ID,
@@ -190,7 +203,8 @@ class OidcMethodDriverTest {
         nonce: String,
         audience: String = CLIENT_ID,
         expiresIn: Long = 600,
-        amr: List<String>? = listOf("pwd", "otp"),
+        amr: List<String>? = listOf("pwd", "otp", "mfa", "email"),
+        acr: String? = "http://eidas.europa.eu/LoA/high",
     ): JsonObject {
         val now = Clock.System.now().epochSeconds
         return buildJsonObject {
@@ -202,7 +216,7 @@ class OidcMethodDriverTest {
             put("nonce", nonce)
             put("email", "anna@example.com")
             put("given_name", "Anna")
-            put("acr", "substantial")
+            acr?.let { put("acr", it) }
             amr?.let { put("amr", JsonArray(it.map(::JsonPrimitive))) }
         }
     }
@@ -231,10 +245,13 @@ class OidcMethodDriverTest {
         return query.getValue("state") to query.getValue("nonce")
     }
 
-    private fun callback(data: Map<String, String>) = CallbackWork(EXECUTION, NODE, definition, data)
+    private fun callback(
+        data: Map<String, String>,
+        method: OidcMethodDefinition = definition,
+    ) = CallbackWork(EXECUTION, NODE, method, data)
 
     @Test
-    fun aValidIdTokenCompletesWithTheProviderAmr() =
+    fun aValidIdTokenCompletesWithTheAssertedLevelsCappedByTheMethod() =
         runTest {
             prepareKeys()
             val (state, nonce) = dispatch()
@@ -243,24 +260,74 @@ class OidcMethodDriverTest {
             val outcome = driver().callback(callback(mapOf("state" to state, "code" to "auth-code")))
 
             val result = assertIs<CallbackComplete>(outcome.value).result
-            assertEquals(setOf(AuthMethodReference("pwd"), AuthMethodReference("otp")), result.amr)
-            assertEquals(EidasAssuranceLevel.SUBSTANTIAL, result.assurance)
-            assertEquals(AuthAssuranceLevel.AAL2, result.aal)
+            // Only registered values pass; the private `email` value is dropped.
+            assertEquals(setOf(AuthMethodReference("pwd"), AuthMethodReference("otp"), AuthMethodReference("mfa")), result.amr)
+            // The provider asserted eIDAS high; the method allows at most substantial.
+            assertEquals(EidasAssuranceLevel.SUBSTANTIAL, result.identityAssurance)
+            assertEquals(JsonPrimitive("substantial"), result.audit.metadata["identity_assurance"])
+            assertEquals(AuthAssuranceLevel.AAL2, result.authenticationAssurance)
             assertEquals(JsonPrimitive("person-1"), result.attributes[AttributePath("oidc.subject")])
             assertEquals("anna@example.com", result.identifiers.single().value)
-            assertEquals(JsonPrimitive("substantial"), result.evidence.metadata["acr"])
+            assertEquals(EidasAssuranceLevel.SUBSTANTIAL, result.identifiers.single().identityAssurance)
+            assertEquals(JsonPrimitive("http://eidas.europa.eu/LoA/high"), result.audit.metadata["acr"])
+            // A flagged provider gives eID means evidence at the capped level, bound by the sign-in itself.
+            val evidence = result.evidence.single()
+            assertEquals(IdvEvidenceType.EID_MEANS, evidence.type)
+            assertEquals(IdvEvidenceRole.AUTHORITATIVE, evidence.role)
+            assertEquals(EidasAssuranceLevel.SUBSTANTIAL, evidence.assertedLevel)
+            assertEquals("http://eidas.europa.eu/LoA/high", evidence.scheme)
+            assertEquals(ISSUER, evidence.issuer?.id)
+            assertTrue(AttributePath("person.given_name") in evidence.attributesValidated)
+            val binding = result.bindings.single()
+            assertEquals(evidence.id, binding.evidenceId)
+            assertEquals(IdvBindingMethod.EID_AUTHENTICATION, binding.method)
         }
 
     @Test
-    fun noAmrFromTheProviderMeansNoAmr() =
+    fun aProviderNotFlaggedAsAnEidMeansGivesNoIdentityLevelAndNoEvidence() =
         runTest {
             prepareKeys()
             val (state, nonce) = dispatch()
-            idToken = sign(claims(nonce, amr = null))
+            idToken = sign(claims(nonce))
+            val plain = definition.copy(assurance = definition.assurance.copy(evidenceProduced = emptyList(), bindingProduced = emptySet()))
+
+            val result = assertIs<CallbackComplete>(driver().callback(callback(mapOf("state" to state, "code" to "c"), plain)).value).result
+
+            assertNull(result.identityAssurance)
+            assertNull(result.identifiers.single().identityAssurance)
+            assertTrue(result.evidence.isEmpty())
+            assertTrue(result.bindings.isEmpty())
+            // Authentication still follows what the provider asserted.
+            assertEquals(AuthAssuranceLevel.AAL2, result.authenticationAssurance)
+        }
+
+    @Test
+    fun anUnknownAcrGivesNoIdentityLevelEvenForAFlaggedProvider() =
+        runTest {
+            prepareKeys()
+            val (state, nonce) = dispatch()
+            idToken = sign(claims(nonce, acr = "urn:eidas:LoA:high"))
+
+            val result = assertIs<CallbackComplete>(driver().callback(callback(mapOf("state" to state, "code" to "c"))).value).result
+
+            assertNull(result.identityAssurance)
+            assertTrue(result.evidence.isEmpty())
+        }
+
+    @Test
+    fun nothingAssertedMeansNoAmrAndNoLevels() =
+        runTest {
+            prepareKeys()
+            val (state, nonce) = dispatch()
+            idToken = sign(claims(nonce, amr = null, acr = null))
 
             val result = assertIs<CallbackComplete>(driver().callback(callback(mapOf("state" to state, "code" to "c"))).value).result
 
             assertTrue(result.amr.isEmpty(), "the driver must not invent amr values: ${result.amr}")
+            assertNull(result.audit.metadata["identity_assurance"])
+            assertNull(result.audit.metadata["authentication_assurance"])
+            assertNull(result.identityAssurance)
+            assertNull(result.authenticationAssurance)
         }
 
     @Test
@@ -339,6 +406,8 @@ class OidcMethodDriverTest {
         execution: SessionExecution,
     ) : TypedServiceCommandAdapter<CreatePkceArgs, PkceData, IdkError>(CreatePkceCommand.COMMAND_ID, execution, typeToken(), typeToken()),
         CreatePkceCommand {
+        override val commandId: String get() = CreatePkceCommand.COMMAND_ID
+
         override suspend fun doExecute(
             args: CreatePkceArgs,
             applyDuring: (CreatePkceArgs) -> CreatePkceArgs,
@@ -355,6 +424,8 @@ class OidcMethodDriverTest {
             typeToken(),
         ),
         FetchAuthorizationServerMetadataCommand {
+        override val commandId: String get() = FetchAuthorizationServerMetadataCommand.COMMAND_ID
+
         override suspend fun doExecute(
             args: FetchServerMetadataArgs,
             applyDuring: (FetchServerMetadataArgs) -> FetchServerMetadataArgs,
@@ -366,6 +437,8 @@ class OidcMethodDriverTest {
         private val idToken: () -> String,
     ) : TypedServiceCommandAdapter<ExchangeTokenArgs, TokenResponse, IdkError>(ExchangeTokenCommand.COMMAND_ID, execution, typeToken(), typeToken()),
         ExchangeTokenCommand {
+        override val commandId: String get() = ExchangeTokenCommand.COMMAND_ID
+
         override suspend fun doExecute(
             args: ExchangeTokenArgs,
             applyDuring: (ExchangeTokenArgs) -> ExchangeTokenArgs,
@@ -379,6 +452,8 @@ class OidcMethodDriverTest {
         execution: SessionExecution,
     ) : TypedServiceCommandAdapter<FetchUserInfoArgs, FetchUserInfoResult, IdkError>(FetchUserInfoCommand.COMMAND_ID, execution, typeToken(), typeToken()),
         FetchUserInfoCommand {
+        override val commandId: String get() = FetchUserInfoCommand.COMMAND_ID
+
         override suspend fun doExecute(
             args: FetchUserInfoArgs,
             applyDuring: (FetchUserInfoArgs) -> FetchUserInfoArgs,

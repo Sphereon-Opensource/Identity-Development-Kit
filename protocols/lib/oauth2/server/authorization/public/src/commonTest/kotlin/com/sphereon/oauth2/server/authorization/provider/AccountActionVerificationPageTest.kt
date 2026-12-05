@@ -26,25 +26,20 @@ class AccountActionVerificationPageTest {
     }
 
     @Test
-    fun everyStepKindIsPresented() {
-        for (kind in listOf("code_entry", "form", "email_link", "redirect", "wallet")) {
-            assertContains(script, "\"$kind\"")
-        }
-        // Choices, skip and the authenticator enrolment QR code and secret.
-        assertContains(script, "view.choices")
-        assertContains(script, "skipNodeId")
-        assertContains(script, "step.qrSvg")
-        assertContains(script, "step.secret")
-    }
-
-    @Test
-    fun everyDoorIsCalledWithAPostBody() {
-        for (path in listOf("\"/choose\"", "\"/submit\"", "\"/callback\"", "\"/poll\"", "\"/link\"")) {
-            assertContains(script, path)
-        }
-        assertContains(script, "/api/account-actions/v1/verification")
-        assertContains(script, "method: \"POST\"")
-        assertContains(script, "body.token = token")
+    fun theVerificationRunsOnTheHostedPagesAndItsResultIsRedeemed() {
+        // Start: the server answers where to go; the page keeps the token in this tab and goes there.
+        assertContains(script, "post(\"\", { token: token })")
+        assertContains(script, "res.body.verificationUri")
+        assertContains(script, "location.assign(uri)")
+        assertContains(script, "sessionStorage.setItem(STORE")
+        // Return: the one-time result is read once from the address and posted with the token.
+        assertContains(script, "var PARAM = \"idv_result\"")
+        assertContains(script, "post(\"/result\", { token: token, result: returning.result })")
+        assertContains(script, "verification.satisfied === true")
+        // No step is drawn on this page any more.
+        assertFalse(script.contains("\"/submit\""))
+        assertFalse(script.contains("\"/poll\""))
+        assertFalse(script.contains("\"/link\""))
     }
 
     @Test
@@ -54,9 +49,6 @@ class AccountActionVerificationPageTest {
         assertFalse(script.contains("insertAdjacentHTML"))
         assertFalse(script.contains("document.write"))
         assertContains(script, "textContent")
-        // The QR code is parsed as an SVG document and refused when it carries a script.
-        assertContains(script, "image/svg+xml")
-        assertContains(script, "getElementsByTagName(\"script\")")
     }
 
     @Test
@@ -64,9 +56,9 @@ class AccountActionVerificationPageTest {
         assertFalse(script.contains("?token="))
         assertFalse(script.contains("&token="))
         assertFalse(script.contains("location.hash ="))
-        // Provider parameters and the mailed link token are removed from the address bar before posting.
+        // The result handle is removed from the address bar before it is posted.
         assertContains(script, "history.replaceState(null, \"\", location.pathname)")
-        // Only a web address is followed for a redirect step.
+        // Only a web address or a path on this host is followed.
         assertContains(script, "https?:")
     }
 }

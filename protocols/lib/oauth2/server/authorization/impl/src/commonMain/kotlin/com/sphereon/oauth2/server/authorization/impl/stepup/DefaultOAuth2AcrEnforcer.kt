@@ -10,6 +10,7 @@
 
 package com.sphereon.oauth2.server.authorization.impl.stepup
 
+import com.sphereon.core.api.service.AcrAalVocabulary
 import com.sphereon.core.api.service.AuthAssuranceLevel
 import com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult
 import com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcer
@@ -20,8 +21,7 @@ import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 
 /**
- * IDK default [OAuth2AcrEnforcer]. Accepts the canonical NIST
- * [AuthAssuranceLevel.acr] URNs used by command contracts and the legacy SAML 2.0
+ * IDK default [OAuth2AcrEnforcer]. Uses the tenant HTTPS AAL vocabulary at the token boundary and preserves a directly matched SAML 2.0
  * PasswordProtectedTransport / MobileTwoFactorContract / SmartcardPKI vocabulary used by older
  * EDK step-up deployments. Deployments that speak a different ACR vocabulary (eIDAS LoA URIs,
  * custom enterprise URIs, OIDC trust-profile URLs) override the binding via DI.
@@ -40,6 +40,8 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         authTimeEpochSeconds: Long?,
         maxAge: Long?,
         nowEpochSeconds: Long,
+        vocabulary: AcrAalVocabulary,
+        passkeyAuthenticated: Boolean,
     ): OAuth2AcrEnforcementResult {
         val nonEmpty = requestedAcrValues?.filter { it.isNotBlank() }.orEmpty()
 
@@ -48,11 +50,11 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         // because we cannot prove freshness.
         if (maxAge != null) {
             if (authTimeEpochSeconds == null || nowEpochSeconds - authTimeEpochSeconds > maxAge) {
-                val targetAal = strongestRequestedAal(nonEmpty) ?: currentAal
+                val targetAal = nonEmpty.mapNotNull { requestedLevel(it, vocabulary) }.maxByOrNull { it.ordinal } ?: currentAal
                 return OAuth2AcrEnforcementResult.Insufficient(
                     requiredAal = targetAal,
                     currentAal = currentAal,
-                    acrValues = nonEmpty.firstOrNull() ?: acrFor(targetAal),
+                    acrValues = nonEmpty.firstOrNull() ?: vocabulary.acrFor(targetAal),
                     maxAge = maxAge,
                     reason = OAuth2AcrEnforcementResult.Insufficient.Reason.STALE_AUTH,
                 )
@@ -61,14 +63,16 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
 
         // No ACR demand → grant whatever the authenticator surfaced.
         if (nonEmpty.isEmpty()) {
-            return OAuth2AcrEnforcementResult.Sufficient(grantedAcr = currentAcr)
+            return OAuth2AcrEnforcementResult.Sufficient(grantedAcr = currentAcr?.let { vocabulary.acrFor(currentAal) })
         }
 
         // OIDC Core §3.1.2.1 — acr_values is voluntary; OP SHOULD echo a requested ACR when
         // satisfied. First requested ACR whose AAL is ≤ currentAal wins (priority order).
         val matched =
             nonEmpty.firstOrNull { acr ->
-                val requiredAal = aalFor(acr) ?: return@firstOrNull false
+                if (acr == "phr") return@firstOrNull passkeyAuthenticated && currentAal.ordinal >= AuthAssuranceLevel.AAL2.ordinal
+                if (acr == "phrh") return@firstOrNull passkeyAuthenticated && currentAal == AuthAssuranceLevel.AAL3
+                val requiredAal = vocabulary.requestedLevel(acr) ?: return@firstOrNull acr == currentAcr && samlLevel(acr) != null
                 currentAal.ordinal >= requiredAal.ordinal
             }
         if (matched != null) {
@@ -78,7 +82,7 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         // Nothing matched. Demand the strongest requested AAL; surface the first requested
         // ACR as the canonical challenge URI (priority order). Unmappable ACRs fall back to
         // AAL1 so the caller still gets a deterministic challenge.
-        val targetAal = strongestRequestedAal(nonEmpty) ?: AuthAssuranceLevel.AAL1
+        val targetAal = nonEmpty.mapNotNull { requestedLevel(it, vocabulary) }.maxByOrNull { it.ordinal } ?: AuthAssuranceLevel.AAL1
         return OAuth2AcrEnforcementResult.Insufficient(
             requiredAal = targetAal,
             currentAal = currentAal,
@@ -88,18 +92,18 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         )
     }
 
-    private fun strongestRequestedAal(requested: List<String>): AuthAssuranceLevel? = requested.mapNotNull { aalFor(it) }.maxByOrNull { it.ordinal }
+    private fun requestedLevel(acr: String, vocabulary: AcrAalVocabulary): AuthAssuranceLevel? = when (acr) {
+        "phr" -> AuthAssuranceLevel.AAL2
+        "phrh" -> AuthAssuranceLevel.AAL3
+        else -> vocabulary.requestedLevel(acr) ?: samlLevel(acr)
+    }
 
-    private fun aalFor(acr: String): AuthAssuranceLevel? =
-        AuthAssuranceLevel.entries.firstOrNull { it.acr == acr }
-            ?: when (acr) {
-                SAML_PASSWORD_PROTECTED_TRANSPORT -> AuthAssuranceLevel.AAL1
-                SAML_MOBILE_TWO_FACTOR_CONTRACT -> AuthAssuranceLevel.AAL2
-                SAML_SMARTCARD_PKI -> AuthAssuranceLevel.AAL3
-                else -> null
-            }
-
-    private fun acrFor(aal: AuthAssuranceLevel): String = aal.acr
+    private fun samlLevel(acr: String): AuthAssuranceLevel? = when (acr) {
+        SAML_PASSWORD_PROTECTED_TRANSPORT -> AuthAssuranceLevel.AAL1
+        SAML_MOBILE_TWO_FACTOR_CONTRACT -> AuthAssuranceLevel.AAL2
+        SAML_SMARTCARD_PKI -> AuthAssuranceLevel.AAL3
+        else -> null
+    }
 
     companion object {
         const val SAML_PASSWORD_PROTECTED_TRANSPORT: String =

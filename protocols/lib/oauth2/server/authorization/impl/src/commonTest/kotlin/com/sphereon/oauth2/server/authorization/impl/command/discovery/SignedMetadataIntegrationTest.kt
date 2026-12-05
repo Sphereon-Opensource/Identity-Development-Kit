@@ -276,6 +276,7 @@ class SignedMetadataIntegrationTest {
             }),
             grantHandlers = emptyMap(),
             kmsProviderRegistry = ctx.kmsProviderRegistry,
+            metadataContributors = emptySet(),
             buildSignedMetadata = signCommand,
         )
     }

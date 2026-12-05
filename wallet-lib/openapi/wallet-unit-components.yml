@@ -582,11 +582,6 @@ components:
       description: Policy for WebAuthn backup eligibility and backup state metadata.
       enum: [ALLOW_ANY, REQUIRE_BACKUP_ELIGIBLE, REQUIRE_BACKED_UP, FORBID_BACKED_UP]
 
-    PasskeyCredentialStatus:
-      type: string
-      description: Lifecycle status for a stored public passkey credential.
-      enum: [ACTIVE, SUSPENDED, REVOKED]
-
     WebAuthnRpPolicy:
       type: object
       description: Typed relying-party policy enforced by WebAuthn registration and assertion verification.
@@ -622,77 +617,6 @@ components:
         level3PrfEnabled:
           type: boolean
           default: false
-
-    BeginPasskeyRegistrationRequest:
-      type: object
-      description: Starts registration of one WebAuthn passkey as an authentication method attached to an Identity and Identifier.
-      required: [ownerScope, rpPolicy, purpose, expectedOrigin, identityId, identityIdentifierId, credentialIdentifierLookup]
-      properties:
-        ownerScope:
-          $ref: '#/components/schemas/PasskeyOwnerScope'
-        rpPolicy:
-          $ref: '#/components/schemas/WebAuthnRpPolicy'
-        purpose:
-          $ref: '#/components/schemas/PasskeyCeremonyPurpose'
-        expectedOrigin:
-          type: string
-          format: uri
-        identityId:
-          type: string
-        identityIdentifierId:
-          type: string
-        credentialIdentifierLookup:
-          type: string
-          description: Protected lookup value for the passkey credential Identifier; raw credential secrets are not stored here.
-        userHandle:
-          type: string
-          nullable: true
-        displayName:
-          type: string
-          nullable: true
-
-    BeginPasskeyAssertionRequest:
-      type: object
-      description: Starts a WebAuthn assertion challenge for login, step-up, or wallet activation.
-      required: [rpPolicy, purpose, expectedOrigin]
-      properties:
-        ownerScope:
-          $ref: '#/components/schemas/PasskeyOwnerScope'
-          nullable: true
-        rpPolicy:
-          $ref: '#/components/schemas/WebAuthnRpPolicy'
-        purpose:
-          $ref: '#/components/schemas/PasskeyCeremonyPurpose'
-        expectedOrigin:
-          type: string
-          format: uri
-        credentialId:
-          type: string
-          nullable: true
-        credentialIdentifierLookup:
-          type: string
-          nullable: true
-        walletUnitId:
-          type: string
-          nullable: true
-        walletAccountId:
-          type: string
-          nullable: true
-        methodId:
-          type: string
-          nullable: true
-        operationType:
-          type: string
-          nullable: true
-        operationHash:
-          type: string
-          nullable: true
-        nonce:
-          type: string
-          nullable: true
-        audience:
-          type: string
-          nullable: true
 
     PasskeyCeremonyOptions:
       type: object
@@ -733,40 +657,6 @@ components:
           items:
             type: string
 
-    FinishPasskeyRegistrationRequest:
-      type: object
-      description: Finishes WebAuthn registration with public credential material from the browser or wallet edge.
-      required: [challengeId, ownerScope, rpPolicy, credentialId, identityId, identityIdentifierId, credentialIdentifierLookup, attestationObject, clientDataJson, origin, rpId]
-      properties:
-        challengeId:
-          type: string
-        ownerScope:
-          $ref: '#/components/schemas/PasskeyOwnerScope'
-        rpPolicy:
-          $ref: '#/components/schemas/WebAuthnRpPolicy'
-        credentialId:
-          type: string
-        identityId:
-          type: string
-        identityIdentifierId:
-          type: string
-        credentialIdentifierLookup:
-          type: string
-        attestationObject:
-          type: string
-        clientDataJson:
-          type: string
-        origin:
-          type: string
-          format: uri
-        rpId:
-          type: string
-        transports:
-          type: array
-          uniqueItems: true
-          items:
-            type: string
-
     FinishPasskeyAssertionRequest:
       type: object
       description: Finishes WebAuthn assertion with browser or wallet edge authenticator output. ownerScope may be omitted for a discoverable assertion; the server resolves and verifies the credential owner.
@@ -798,130 +688,6 @@ components:
         expectedPurpose:
           $ref: '#/components/schemas/PasskeyCeremonyPurpose'
           nullable: true
-
-    PasskeyCredentialRecord:
-      type: object
-      description: Stored public passkey credential and Identity/Identifier binding metadata. Private keys, PINs, raw PRF output, and assertion secrets are not stored.
-      required: [credentialId, identityId, identityIdentifierId, credentialIdentifierLookup, cosePublicKey, registrationClientDataJson, attestationObject, rpId, allowedOrigins, ownerScope, transports, prfCapable, status, enrolledAt]
-      properties:
-        credentialId:
-          type: string
-        identityId:
-          type: string
-        identityIdentifierId:
-          type: string
-        credentialIdentifierLookup:
-          type: string
-        cosePublicKey:
-          type: string
-        registrationClientDataJson:
-          type: string
-        attestationObject:
-          type: string
-        rpId:
-          type: string
-        allowedOrigins:
-          type: array
-          uniqueItems: true
-          items:
-            type: string
-            format: uri
-        ownerScope:
-          $ref: '#/components/schemas/PasskeyOwnerScope'
-        userHandle:
-          type: string
-          nullable: true
-        transports:
-          type: array
-          uniqueItems: true
-          items:
-            type: string
-        signCount:
-          type: integer
-          format: int64
-          nullable: true
-        attestationFormat:
-          type: string
-          nullable: true
-        attestationTrustPathRef:
-          type: string
-          nullable: true
-        backupEligible:
-          type: boolean
-          nullable: true
-        backupState:
-          type: boolean
-          nullable: true
-        prfCapable:
-          type: boolean
-        status:
-          $ref: '#/components/schemas/PasskeyCredentialStatus'
-        enrolledAt:
-          type: string
-          format: date-time
-        lastUsedAt:
-          type: string
-          format: date-time
-          nullable: true
-        revokedAt:
-          type: string
-          format: date-time
-          nullable: true
-
-    PasskeyAssertionEvidence:
-      type: object
-      description: Verified assertion metadata bound to the passkey challenge and optional wallet operation.
-      required: [credentialId, challengeId, rpId, origin, userVerified, prfCapable, evidence]
-      properties:
-        credentialId:
-          type: string
-        challengeId:
-          type: string
-        rpId:
-          type: string
-        origin:
-          type: string
-          format: uri
-        userVerified:
-          type: boolean
-        walletUnitId:
-          type: string
-          nullable: true
-        walletAccountId:
-          type: string
-          nullable: true
-        methodId:
-          type: string
-          nullable: true
-        operationType:
-          type: string
-          nullable: true
-        operationHash:
-          type: string
-          nullable: true
-        nonce:
-          type: string
-          nullable: true
-        audience:
-          type: string
-          nullable: true
-        signCount:
-          type: integer
-          format: int64
-          nullable: true
-        backupEligible:
-          type: boolean
-          nullable: true
-        backupState:
-          type: boolean
-          nullable: true
-        prfCapable:
-          type: boolean
-        attestationFormat:
-          type: string
-          nullable: true
-        evidence:
-          $ref: '#/components/schemas/StringMap'
 
     ActivationOperation:
       type: object
@@ -1470,29 +1236,6 @@ components:
           nullable: true
         certification:
           $ref: '#/components/schemas/WalletSolutionCertificationEvidence'
-
-    WalletInstanceRef:
-      type: object
-      description: Wallet instance identity and integrity evidence included in WIA issuance.
-      required: [id, evidence]
-      example:
-        id: wi-android-7f9d
-        holderBindingRef: holder-binding-20260702
-        integrityEvidenceRef: device-integrity-20260702
-        evidence:
-          appIntegrity: hardware-backed
-          deviceBinding: mTLS-device-binding
-      properties:
-        id:
-          type: string
-        holderBindingRef:
-          type: string
-          nullable: true
-        integrityEvidenceRef:
-          type: string
-          nullable: true
-        evidence:
-          $ref: '#/components/schemas/StringMap'
 
     WalletKeystoreSecurityLevel:
       type: string

@@ -31,6 +31,12 @@ object PlainSecondFactorPage {
         val cancel: String,
         val wrongCode: String,
         val attemptsLeft: String,
+        val useAnotherWay: String,
+        val withCode: String,
+        val withPasskey: String,
+        val setUpApp: String,
+        val addPasskey: String,
+        val verifyIdentity: String,
     )
 
     private val EN = Copy(
@@ -44,6 +50,12 @@ object PlainSecondFactorPage {
         cancel = "Cancel",
         wrongCode = "That code is not right. Try the code your app shows now.",
         attemptsLeft = "Attempts left: %d",
+        useAnotherWay = "Use another way",
+        withCode = "Enter a code from your authenticator app",
+        withPasskey = "Use a passkey",
+        setUpApp = "Set up an authenticator app",
+        addPasskey = "Add a passkey (opens a new tab)",
+        verifyIdentity = "Verify your identity",
     )
 
     private val NL = Copy(
@@ -57,7 +69,51 @@ object PlainSecondFactorPage {
         cancel = "Annuleren",
         wrongCode = "Die code klopt niet. Probeer de code die je app nu toont.",
         attemptsLeft = "Pogingen over: %d",
+        useAnotherWay = "Op een andere manier",
+        withCode = "Voer een code uit je authenticator-app in",
+        withPasskey = "Gebruik een passkey",
+        setUpApp = "Stel een authenticator-app in",
+        addPasskey = "Voeg een passkey toe (opent een nieuw tabblad)",
+        verifyIdentity = "Bevestig je identiteit",
     )
+
+    /**
+     * Links to the other ways of a step-up under "Use another way", each back to the sign-in page with
+     * `step_up_method`; an empty string when there are none.
+     */
+    fun alternativesBlock(page: LoginPageContext, alternatives: List<StepUpAlternative> = page.stepUpAlternatives): String {
+        if (alternatives.isEmpty()) return ""
+        val copy = copy(page.locale)
+        val base = page.formActionBase.ifBlank { page.returnUrl.substringBefore("/authorize/callback") }
+        val links = alternatives.joinToString("") { alternative ->
+            val label = when (alternative.method) {
+                StepUpMethods.OTP -> copy.withCode
+                StepUpMethods.PASSKEY -> copy.withPasskey
+                StepUpMethods.OTP_SETUP -> copy.setUpApp
+                StepUpMethods.PASSKEY_SETUP -> copy.addPasskey
+                StepUpMethods.VERIFICATION -> copy.verifyIdentity
+                else -> alternative.label
+            }
+            val external = alternative.href
+            val href = external ?: ("$base/login?session_id=${queryEncode(page.sessionId)}&return_url=${queryEncode(page.returnUrl)}" +
+                "&step_up_method=${queryEncode(alternative.method)}")
+            val target = if (external != null) " target=\"_blank\" rel=\"noopener\"" else ""
+            "<li><a href=\"${escapeHtml(href)}\"$target data-step-up-method=\"${escapeHtml(alternative.method)}\">${escapeHtml(label)}</a></li>"
+        }
+        return "<nav class=\"step-up-alternatives\" aria-label=\"${escapeHtml(copy.useAnotherWay)}\">" +
+            "<p>${escapeHtml(copy.useAnotherWay)}</p><ul>$links</ul></nav>"
+    }
+
+    internal fun queryEncode(value: String): String =
+        buildString {
+            for (byte in value.encodeToByteArray()) {
+                val c = byte.toInt() and 0xff
+                val unreserved = (c in 0x30..0x39) || (c in 0x41..0x5a) || (c in 0x61..0x7a) || c == 0x2d || c == 0x2e || c == 0x5f || c == 0x7e
+                if (unreserved) append(c.toChar()) else append('%').append(HEX[c shr 4]).append(HEX[c and 0x0f])
+            }
+        }
+
+    private val HEX = "0123456789ABCDEF".toCharArray()
 
     fun copy(locale: String): Copy = if (locale.lowercase().startsWith("nl")) NL else EN
 
@@ -119,13 +175,14 @@ object PlainSecondFactorPage {
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\">" +
             "<title>${escapeHtml(title(ctx))}</title></head><body><main>" +
             "<h1>${escapeHtml(title(ctx))}</h1><p>${escapeHtml(intro(ctx))}</p>" +
-            errorBlock(ctx) + enrollmentBlock(ctx) + codeForm(ctx) + cancelForm(ctx) +
+            errorBlock(ctx) + enrollmentBlock(ctx) + codeForm(ctx) +
+            alternativesBlock(ctx.page, ctx.challenge.alternatives) + cancelForm(ctx) +
             "</main></body></html>"
 
     /** The Base32 secret in groups of four, as authenticator apps show it. */
     fun groupSecret(secret: String): String = secret.chunked(4).joinToString(" ")
 
-    private fun hidden(name: String, value: String): String =
+    internal fun hidden(name: String, value: String): String =
         "<input type=\"hidden\" name=\"${escapeHtml(name)}\" value=\"${escapeHtml(value)}\">"
 
     fun escapeHtml(value: String): String =

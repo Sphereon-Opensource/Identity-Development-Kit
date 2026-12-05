@@ -2,16 +2,16 @@
 # Manual edits can break the build and are not advised.
 # This file is expected to be part of source control.
 # To regenerate this file, run: ./gradlew :lib-core-compat-annotations:dependencies --write-locks
-org.jetbrains.kotlin:kotlin-stdlib:2.4.20=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.11.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-datetime-jvm:0.7.1-0.6.x-compat=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-datetime:0.7.1-0.6.x-compat=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-serialization-bom:1.10.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.10.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.10.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
-org.jetbrains:annotations:23.0.0=jvmMainRuntimeClasspath,jvmRuntimeClasspath
+org.jetbrains.kotlin:kotlin-stdlib:2.4.20=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.11.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-datetime-jvm:0.7.1-0.6.x-compat=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-datetime:0.7.1-0.6.x-compat=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-serialization-bom:1.10.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.10.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-serialization-core:1.10.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.10.0=jvmMainRuntimeClasspath
+org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0=jvmMainRuntimeClasspath
+org.jetbrains:annotations:23.0.0=jvmMainRuntimeClasspath
 empty=

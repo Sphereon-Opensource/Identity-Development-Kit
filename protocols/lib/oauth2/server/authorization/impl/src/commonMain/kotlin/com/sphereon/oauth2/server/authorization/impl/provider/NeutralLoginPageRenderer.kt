@@ -15,6 +15,7 @@ import com.sphereon.oauth2.server.authorization.provider.LoginPageAsset
 import com.sphereon.oauth2.server.authorization.provider.LoginPageContext
 import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageResponse
+import com.sphereon.oauth2.server.authorization.provider.PlainSecondFactorPage
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -80,7 +81,7 @@ class NeutralLoginPageRenderer : LoginPageRenderer {
                 .replace("{{noticeBlockOrEmpty}}", notice)
                 .replace("{{errorBlockOrEmpty}}", error)
                 .replace("{{methodSections}}", sections)
-                .replace("{{cancelForm}}", cancelForm(ctx, base, labels))
+                .replace("{{cancelForm}}", PlainSecondFactorPage.alternativesBlock(ctx) + cancelForm(ctx, base, labels))
         return Ok(LoginPageResponse(html = html, cspNonce = ctx.cspNonce?.takeIf { themeStyle.isNotEmpty() }))
     }
 

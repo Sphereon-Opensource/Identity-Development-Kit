@@ -403,6 +403,7 @@ class TokenClaimContributionsTest {
                         ),
                     grantHandlers = emptyMap(),
                     kmsProviderRegistry = ctx.kmsProviderRegistry,
+                    metadataContributors = emptySet(),
                     buildSignedMetadata = StubBuildSignedAuthorizationServerMetadataCommand(ctx.execution),
                     scopeClaimsMapper = mapper,
                 )
