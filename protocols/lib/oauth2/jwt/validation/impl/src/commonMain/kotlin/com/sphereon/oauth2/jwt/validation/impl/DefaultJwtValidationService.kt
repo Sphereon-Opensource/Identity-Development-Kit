@@ -109,7 +109,7 @@ class DefaultJwtValidationService(
         if (claimsResult is Err) {
             return claimsResult
         }
-        val claims = (claimsResult as Ok).value
+        val claims = claimsResult.value
         if (claims.issuer != trustMaterial.canonicalIssuer.value) {
             return Err(
                 JwtValidationError.untrustedIssuer(
@@ -214,13 +214,13 @@ class DefaultJwtValidationService(
                 if (idpResult is Err) {
                     return idpResult
                 }
-                val resolvedIdp = (idpResult as Ok).value
+                val resolvedIdp = idpResult.value
                 val resolvedJwks = if (options.trustedIdentifier == null) {
                     val jwksResult = resolveJwksUri(resolvedIdp)
                     if (jwksResult is Err) {
                         return Err(jwksResult.error)
                     }
-                    (jwksResult as Ok).value
+                    jwksResult.value
                 } else {
                     null
                 }
@@ -233,7 +233,7 @@ class DefaultJwtValidationService(
             if (claims is Err) {
                 return claims
             }
-            val tokenIssuer = (claims as Ok).value.issuer
+            val tokenIssuer = claims.value.issuer
             if (tokenIssuer != trustedIssuer) {
                 return Err(
                     JwtValidationError.untrustedIssuer(
@@ -330,13 +330,13 @@ class DefaultJwtValidationService(
             return Err(idpResult.error)
         }
 
-        val idpConfig = (idpResult as Ok).value
+        val idpConfig = idpResult.value
 
         val jwksResult = resolveJwksUri(idpConfig)
         if (jwksResult is Err) {
             return Err(jwksResult.error)
         }
-        val jwksUri = (jwksResult as Ok).value
+        val jwksUri = jwksResult.value
 
         // Verify the JWT
         val verifyResult =
@@ -510,7 +510,7 @@ class DefaultJwtValidationService(
         if (discovered is Err) {
             return Err(discovered.error)
         }
-        val metadata = (discovered as Ok).value
+        val metadata = discovered.value
         return if (metadata.issuer != idpConfig.issuer) {
             Err(
                 JwtValidationError.discoveryFailed(

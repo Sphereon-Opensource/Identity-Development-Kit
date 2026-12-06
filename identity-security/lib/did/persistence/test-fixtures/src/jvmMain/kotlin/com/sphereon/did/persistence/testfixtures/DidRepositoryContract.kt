@@ -263,7 +263,7 @@ abstract class DidRepositoryContract {
 
             assertTrue(repo.save(aggregate) is Ok, "save failed")
 
-            val loaded = (repo.findByDid(tenant, "did:example:123") as Ok).value
+            val loaded = repo.findByDid(tenant, "did:example:123").value
             assertNotNull(loaded)
             assertEquals(rec.id, loaded.record.id)
             assertEquals(1, loaded.verificationMethod.size)
@@ -299,7 +299,7 @@ abstract class DidRepositoryContract {
             val replacementVm = firstVm.copy(id = newId(), kmsKeyAlias = "a2")
             repo.save(DidDetail(record = rec, verificationMethod = listOf(replacementVm)))
 
-            val loaded = (repo.findByDid(tenant, "did:example:123") as Ok).value!!
+            val loaded = repo.findByDid(tenant, "did:example:123").value!!
             assertEquals(1, loaded.verificationMethod.size)
             assertEquals("a2", loaded.verificationMethod[0].kmsKeyAlias)
         }
@@ -313,8 +313,8 @@ abstract class DidRepositoryContract {
             repo.save(DidDetail(record = rec))
             assertTrue(repo.softDelete(tenant, rec.did, now, deletedBy = null) is Ok)
 
-            assertNull((repo.findByDid(tenant, rec.did, includeDeleted = false) as Ok).value)
-            val visible = (repo.findByDid(tenant, rec.did, includeDeleted = true) as Ok).value
+            assertNull(repo.findByDid(tenant, rec.did, includeDeleted = false).value)
+            val visible = repo.findByDid(tenant, rec.did, includeDeleted = true).value
             assertNotNull(visible)
             assertNotNull(visible.record.deletedAt)
         }
@@ -340,7 +340,7 @@ abstract class DidRepositoryContract {
                 )
             repo.save(DidDetail(record = rec, verificationMethod = listOf(vm)))
             assertTrue(repo.delete(tenant, rec.did) is Ok)
-            assertNull((repo.findByDid(tenant, rec.did, includeDeleted = true) as Ok).value)
+            assertNull(repo.findByDid(tenant, rec.did, includeDeleted = true).value)
         }
 
     @Test
@@ -350,7 +350,7 @@ abstract class DidRepositoryContract {
             val repo = repository()
             repo.save(DidDetail(record = record(did = "did:example:a", alias = "alias-a")))
             repo.save(DidDetail(record = record(did = "did:example:b", alias = "alias-b")))
-            val filtered = (repo.findAll(DidRecordFilter(tenantId = tenant, alias = "alias-b")) as Ok).value
+            val filtered = repo.findAll(DidRecordFilter(tenantId = tenant, alias = "alias-b")).value
             assertEquals(1, filtered.size)
             assertEquals("did:example:b", filtered[0].record.did)
         }
@@ -392,13 +392,13 @@ abstract class DidRepositoryContract {
             assertTrue(repo.save(DidDetail(record = recA)) is Ok)
 
             // Tenant A can read by DID + by alias; tenant B sees nothing.
-            assertNotNull((repo.findByDid(tenantA, didValue) as Ok).value, "owner tenant should see its DID")
-            assertNull((repo.findByDid(tenantB, didValue) as Ok).value, "other tenant must not see the DID")
-            assertNotNull((repo.findByAlias(tenantA, "alias-a") as Ok).value)
-            assertNull((repo.findByAlias(tenantB, "alias-a") as Ok).value)
+            assertNotNull(repo.findByDid(tenantA, didValue).value, "owner tenant should see its DID")
+            assertNull(repo.findByDid(tenantB, didValue).value, "other tenant must not see the DID")
+            assertNotNull(repo.findByAlias(tenantA, "alias-a").value)
+            assertNull(repo.findByAlias(tenantB, "alias-a").value)
 
             // findAll scoped to tenant B returns the empty list even though tenant A has rows.
-            val bResults = (repo.findAll(DidRecordFilter(tenantId = tenantB)) as Ok).value
+            val bResults = repo.findAll(DidRecordFilter(tenantId = tenantB)).value
             assertEquals(0, bResults.size, "tenant-scoped list must not leak other tenants' rows")
         }
 
@@ -469,7 +469,7 @@ abstract class DidRepositoryContract {
                 )
             )
             assertTrue(repo.deleteVerificationMethod(tenant, vmId) is Ok)
-            val loaded = (repo.findByDid(tenant, rec.did) as Ok).value!!
+            val loaded = repo.findByDid(tenant, rec.did).value!!
             assertEquals(0, loaded.verificationMethod.size, "VM should be gone")
             assertEquals(0, loaded.verificationRelationship.size, "both relationship flavours should cascade")
             assertEquals(0, loaded.keyMapping.size, "key mappings should cascade via FK ON DELETE")
@@ -506,7 +506,7 @@ abstract class DidRepositoryContract {
                     updatedAt = now,
                 )
             repo.save(DidDetail(record = rec, verificationMethod = listOf(vmRelative, vmAbsolute)))
-            val loaded = (repo.findByDid(tenant, rec.did) as Ok).value!!
+            val loaded = repo.findByDid(tenant, rec.did).value!!
             val byId = loaded.verificationMethod.associateBy { it.vmId }
             assertEquals("#key-1", byId["did:example:123#key-1"]?.vmIdAuthored)
             assertEquals(null, byId["did:example:123#key-2"]?.vmIdAuthored)
@@ -559,13 +559,13 @@ abstract class DidRepositoryContract {
                     ),
                 )
             assertTrue(repo.replaceContexts(tenant, rec.id, newContexts) is Ok)
-            val loaded = (repo.findByDid(tenant, rec.did) as Ok).value!!
+            val loaded = repo.findByDid(tenant, rec.did).value!!
             assertEquals(2, loaded.context.size)
             assertEquals("https://www.w3.org/ns/did/v1.1", loaded.context[0].contextUri)
             assertEquals("https://schema.org", loaded.context[1].contextUri)
             // Replace with empty — clears all.
             assertTrue(repo.replaceContexts(tenant, rec.id, emptyList()) is Ok)
-            val emptied = (repo.findByDid(tenant, rec.did) as Ok).value!!
+            val emptied = repo.findByDid(tenant, rec.did).value!!
             assertEquals(0, emptied.context.size, "replaceContexts(emptyList) must clear all rows")
         }
 
@@ -582,8 +582,8 @@ abstract class DidRepositoryContract {
             repo.save(DidDetail(record = recA))
             repo.save(DidDetail(record = recB))
 
-            val foundA = (repo.findByAlias(tenantA, sharedAlias) as Ok).value
-            val foundB = (repo.findByAlias(tenantB, sharedAlias) as Ok).value
+            val foundA = repo.findByAlias(tenantA, sharedAlias).value
+            val foundB = repo.findByAlias(tenantB, sharedAlias).value
             assertNotNull(foundA)
             assertNotNull(foundB)
             assertEquals(recA.id, foundA.record.id, "tenant-A's alias lookup must not return tenant-B's row")
