@@ -106,6 +106,12 @@ class Oid4vpNestedPresentationExecutor(
                     resolvedRequest = resolved,
                     selectedCredentialIdsByRequirement = approved?.selection ?: selectedIdsByRequirement(action, state),
                 )
+            } catch (_: Oid4vpDisclosurePreviewMismatchException) {
+                return failed(
+                    code = WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH,
+                    messageKey = "wallet.interaction.error.oid4vp_disclosure_preview_mismatch",
+                    retryable = false,
+                )
             } catch (_: Exception) {
                 return failed(
                     code = WalletInteractionFailureCodes.OID4VP_CREDENTIAL_RESOLUTION_FAILED,
@@ -215,6 +221,12 @@ class Oid4vpNestedPresentationExecutor(
                     state = state,
                     resolvedRequest = resolved,
                     selectedCredentialIdsByRequirement = selection,
+                )
+            } catch (_: Oid4vpDisclosurePreviewMismatchException) {
+                return failed(
+                    code = WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH,
+                    messageKey = "wallet.interaction.error.oid4vp_disclosure_preview_mismatch",
+                    retryable = false,
                 )
             } catch (_: Exception) {
                 return failed(

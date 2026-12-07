@@ -37,6 +37,10 @@ import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialSetQuery
 import com.sphereon.openid.oid4vp.dcql.DcqlQuery
 import com.sphereon.openid.oid4vp.dcql.mdocMeta
+import com.sphereon.sdjwt.Disclosure
+import com.sphereon.sdjwt.DisclosureDigest
+import com.sphereon.sdjwt.SaltProvider
+import com.sphereon.sdjwt.SdJwt
 import com.sphereon.openid.oid4vp.dcql.sdJwtVcMeta
 import com.sphereon.openid.oid4vp.dcql.w3cVcMeta
 import com.sphereon.openid.oid4vp.holder.JarmOptions
@@ -83,6 +87,7 @@ import com.sphereon.wallet.interaction.WalletCounterpartyEncounterResult
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustResolver
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustSummary
+import com.sphereon.wallet.interaction.WalletCandidateDisclosure
 import com.sphereon.wallet.interaction.WalletCredentialRequirement
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletCredentialSelection
@@ -1546,6 +1551,88 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun shouldPreviewSdJwtDisclosedSiblingsWithoutAnUnselectedDisclosure() =
+        runTest {
+            val salt = object : SaltProvider {
+                override fun generateSalt(length: Int): String = "fixture-salt"
+            }
+            val address =
+                Disclosure.objectProperty(salt, "address", buildJsonObject {
+                    put("city", JsonPrimitive("Utrecht"))
+                    put("street", JsonPrimitive("Test street"))
+                })
+            val familyName = Disclosure.objectProperty(salt, "family_name", JsonPrimitive("Example"))
+            val disclosures = listOf(address, familyName)
+            val payload = buildJsonObject {
+                put("vct", JsonPrimitive("https://example.com/pid"))
+                put(SdJwt.SD_CLAIM, JsonArray(disclosures.map { JsonPrimitive(DisclosureDigest.calculateDigest(it.encoded)) }))
+            }
+            val record = walletCredentialRecord(
+                id = "pid-record",
+                format = CredentialFormat.SD_JWT_VC,
+                typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                raw = sdJwtCredential(payload) + disclosures.joinToString(separator = "~", postfix = "~") { it.encoded },
+            )
+            val resolver = WalletStoreOid4vpCredentialResolver(
+                RecordingWalletCredentialStore(record),
+                credentialClaimValuesResolver = claimValuesResolver(),
+            )
+            val resolved = resolvedRequest(
+                DcqlCredentialQuery(
+                    id = "pid",
+                    format = "dc+sd-jwt",
+                    meta = sdJwtVcMeta("https://example.com/pid"),
+                    claims = listOf(DcqlClaimQuery(path = claimsPathPointer("address", "city"))),
+                ),
+            )
+            val context = walletContext()
+
+            val projected = resolver.candidateDisclosures(context, resolved, resolver.candidateCredentialIds(context, resolved))
+
+            assertEquals(
+                setOf(claimsPathPointer("address", "city").components, claimsPathPointer("address", "street").components),
+                projected.getValue("pid").single().disclosedClaims.map { it.path }.toSet(),
+            )
+        }
+
+    @Test
+    fun shouldPreviewTheFirstSatisfiableMdocClaimSetByNamespace() =
+        runTest {
+            val record = walletCredentialRecord(
+                id = "pid-record",
+                format = CredentialFormat.MSO_MDOC,
+                typeRefs = setOf(credentialTypeRef(CredentialFormat.MSO_MDOC, CredentialTypeRefKind.MDOC_DOCTYPE, "eu.europa.ec.eudi.pid.1")),
+                raw = mdocCredential(
+                    validFrom = "2020-01-20T12:00:00Z",
+                    validUntil = "2099-12-31T23:59:59Z",
+                    claims = mapOf("family_name" to "Lindgren", "given_name" to "Anna"),
+                ),
+            )
+            val resolver = WalletStoreOid4vpCredentialResolver(
+                RecordingWalletCredentialStore(record),
+                credentialClaimValuesResolver = claimValuesResolver(),
+            )
+            val correctPath = claimsPathPointer("org.iso.18013.5.1", "given_name")
+            val resolved = resolvedRequest(
+                DcqlCredentialQuery(
+                    id = "pid",
+                    format = "mso_mdoc",
+                    meta = mdocMeta("eu.europa.ec.eudi.pid.1"),
+                    claims = listOf(
+                        DcqlClaimQuery(id = "wrong-namespace", path = claimsPathPointer("other.namespace", "given_name")),
+                        DcqlClaimQuery(id = "name", path = correctPath),
+                    ),
+                    claim_sets = listOf(listOf("wrong-namespace"), listOf("name")),
+                ),
+            )
+            val context = walletContext()
+
+            val projected = resolver.candidateDisclosures(context, resolved, resolver.candidateCredentialIds(context, resolved))
+
+            assertEquals(listOf(correctPath.components), projected.getValue("pid").single().disclosedClaims.map { it.path })
+        }
+
+    @Test
     fun walletStoreCandidateResolverExcludesMdocMissingAnyRequiredClaim() =
         runTest {
             val record =
@@ -1912,6 +1999,35 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun walletStoreSelectedResolverRefusesACredentialTheSessionNeverPreviewed() =
+        runTest {
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "pid-record",
+                        format = CredentialFormat.SD_JWT_VC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                        raw = "raw-pid",
+                    ),
+                )
+            val previewedOther =
+                WalletCredentialRequirement(
+                    id = "identity",
+                    candidateCredentialIds = listOf("pid-record", "other-record"),
+                    candidateDisclosures = listOf(WalletCandidateDisclosure(credentialId = "other-record")),
+                )
+
+            kotlin.test.assertFailsWith<Oid4vpDisclosurePreviewMismatchException> {
+                WalletStoreOid4vpCredentialResolver(store).resolveSelectedCredentials(
+                    context = walletContext(),
+                    state = credentialSelectionState(WalletCredentialSelectionRequest(listOf(previewedOther), satisfiable = true)),
+                    resolvedRequest = resolvedRequest(DcqlCredentialQuery(id = "identity", format = "dc+sd-jwt", meta = sdJwtVcMeta("urn:test:identity"))),
+                    selectedCredentialIdsByRequirement = mapOf("identity" to listOf("pid-record")),
+                )
+            }
+        }
+
+    @Test
     fun walletStoreSelectedResolverCarriesExplicitHolderIdentityForVcdmCredential() =
         runTest {
             val store =
@@ -2192,7 +2308,7 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
-    fun walletStoreBackedAdapterFactoryUsesMetadataCandidates() =
+    fun walletStoreBackedAdapterPreviewsMetadataMatchedCandidates() =
         runTest {
             val store =
                 RecordingWalletCredentialStore(
@@ -2200,6 +2316,10 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                         id = "pid-record",
                         format = CredentialFormat.SD_JWT_VC,
                         typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                        raw = sdJwtCredential(buildJsonObject {
+                            put("vct", JsonPrimitive("https://example.com/pid"))
+                            put("given_name", JsonPrimitive("Test"))
+                        }),
                     ),
                 )
             val adapter =
@@ -2229,14 +2349,62 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                 )
 
             assertEquals(WalletInteractionStatus.CredentialSelection, session.state.status)
-            assertEquals(
-                listOf("pid-record"),
-                session.state.credentialSelection
-                    ?.requirements
-                    ?.single()
-                    ?.candidateCredentialIds
-            )
-            assertEquals(emptyList(), store.credentialReads)
+            val requirement = assertNotNull(session.state.credentialSelection).requirements.single()
+            assertEquals(listOf("pid-record"), requirement.candidateCredentialIds)
+            val disclosure = requirement.candidateDisclosures.single()
+            assertEquals("pid-record", disclosure.credentialId)
+            assertTrue(disclosure.satisfiesFully)
+            assertEquals(listOf(claimsPathPointer("given_name").components), disclosure.disclosedClaims.map { it.path })
+            assertEquals(listOf("pid-record"), store.credentialReads)
+        }
+
+    @Test
+    fun walletStoreBackedAdapterLeavesACandidateWithoutAPreviewWhenItCannotBeOpened() =
+        runTest {
+            val pid = { id: String ->
+                walletCredentialRecord(
+                    id = id,
+                    format = CredentialFormat.SD_JWT_VC,
+                    typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                    raw = sdJwtCredential(buildJsonObject {
+                        put("vct", JsonPrimitive("https://example.com/pid"))
+                        put("given_name", JsonPrimitive("Test"))
+                    }),
+                )
+            }
+            val store = RecordingWalletCredentialStore(pid("pid-ok"), pid("pid-broken")).apply { failEnvelopeReads += "pid-broken" }
+            val adapter =
+                Oid4vpWalletInteractionProtocolAdapter.walletStoreBacked(
+                    sdJwtHolderBindingProvider = preparedOnlyHolderBindingProvider,
+                    holder =
+                        RecordingOid4vpHolderService(
+                            resolvedRequest =
+                                resolvedRequest(
+                                    DcqlCredentialQuery(
+                                        id = "identity",
+                                        format = "dc+sd-jwt",
+                                        meta =
+                                            buildJsonObject {
+                                                put("vct_values", JsonArray(listOf(JsonPrimitive("https://example.com/pid"))))
+                                            },
+                                    ),
+                                ),
+                        ),
+                    credentialStore = store,
+                )
+
+            val session =
+                adapter.start(
+                    context = walletContext(),
+                    entryPoint = WalletEntryPoint.rawQr("openid4vp://?client_id=verifier&response_type=vp_token"),
+                )
+
+            assertEquals(WalletInteractionStatus.CredentialSelection, session.state.status)
+            val disclosures = assertNotNull(session.state.credentialSelection).requirements.single().candidateDisclosures.associateBy { it.credentialId }
+            assertTrue(assertNotNull(disclosures["pid-ok"]).satisfiesFully)
+            val broken = assertNotNull(disclosures["pid-broken"])
+            assertFalse(broken.satisfiesFully)
+            assertTrue(broken.disclosedClaims.isEmpty())
         }
 
     @Test
@@ -2248,6 +2416,7 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                         id = "pid-record",
                         format = CredentialFormat.SD_JWT_VC,
                         typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                        raw = sdJwtCredential(buildJsonObject { put("vct", JsonPrimitive("https://example.com/pid")) }),
                     ),
                 )
             val adapter =
@@ -2313,6 +2482,53 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             assertEquals("wallet.sign", securityGate.lastRequest?.operationType)
             assertEquals("hash-1", securityGate.lastRequest?.operationHash)
             assertEquals("nonce-1", securityGate.lastRequest?.nonce)
+        }
+
+    @Test
+    fun presentationRefusesAsTerminalWhenTheSelectedCredentialWasNeverPreviewed() =
+        runTest {
+            val store =
+                RecordingWalletCredentialStore(
+                    walletCredentialRecord(
+                        id = "pid-record",
+                        format = CredentialFormat.SD_JWT_VC,
+                        typeRefs = setOf(credentialTypeRef(CredentialFormat.SD_JWT_VC, CredentialTypeRefKind.SD_JWT_VCT, "https://example.com/pid")),
+                    ),
+                )
+            val privateStore = RecordingPrivateSessionStore()
+            val context = walletContext(privateSessionStore = privateStore)
+            privateStore.put(
+                context.sessionId,
+                WalletInteractionPrivateSessionData(
+                    namespace = Oid4vpWalletInteractionProtocolAdapter.ADAPTER_ID,
+                    values =
+                        mapOf(
+                            "entry_point.raw" to "openid4vp://?client_id=verifier&response_type=vp_token",
+                            "selected_credential_ids_by_requirement" to
+                                Oid4vpWalletInteractionProtocolAdapter.json.encodeToString(mapOf("identity" to listOf("pid-record"))),
+                        ),
+                ),
+            )
+            val holder = RecordingOid4vpHolderService()
+            val executor = Oid4vpHolderPresentationExecutor(holder, WalletStoreOid4vpCredentialResolver(store), preparedOnlyHolderBindingProvider)
+            val previewedOther =
+                WalletCredentialRequirement(
+                    id = "identity",
+                    candidateCredentialIds = listOf("pid-record", "other-record"),
+                    candidateDisclosures = listOf(WalletCandidateDisclosure(credentialId = "other-record")),
+                )
+            val state = credentialSelectionState(WalletCredentialSelectionRequest(listOf(previewedOther), satisfiable = true))
+
+            val preparation = executor.preparePresentation(context, state)
+            assertTrue(preparation is Oid4vpPresentationPreparation.Failed)
+            assertEquals(WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH, preparation.code)
+            assertEquals(false, preparation.retryable)
+
+            val submission = executor.submitPresentation(context, state)
+            assertTrue(submission is Oid4vpPresentationExecutionResult.Failed)
+            assertEquals(WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH, submission.code)
+            assertEquals(false, submission.retryable)
+            assertEquals(0, holder.submitCalls)
         }
 
     @Test
@@ -3542,12 +3758,18 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
             return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }).asResult()
         }
 
+        /** Records whose envelope read fails, as an unavailable store would. */
+        val failEnvelopeReads: MutableSet<String> = mutableSetOf()
+
         /** Opens no body, so it is not a credential read. */
         override suspend fun getCredentialEnvelope(
             walletUnitId: String,
             credentialRecordId: String,
         ): IdkResult<CredentialRecord?, IdkError> {
             envelopeReads += credentialRecordId
+            if (credentialRecordId in failEnvelopeReads) {
+                return com.sphereon.core.api.Err(IdkError.fromString(message = "store unavailable", code = "STORE_UNAVAILABLE"))
+            }
             return Ok(records[credentialRecordId]?.takeIf { it.walletUnitId == walletUnitId }?.let { record -> record.copy(instances = record.instances.map { it.withoutRaw() }) }).asResult()
         }
 

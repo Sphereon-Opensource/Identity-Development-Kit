@@ -28,8 +28,12 @@ import com.sphereon.wallet.credential.IdentifierRef
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.WalletHolderIdentityResolver
 import com.sphereon.wallet.WalletHolderVerificationMethodResolver
+import com.sphereon.wallet.interaction.WalletCandidateDisclosure
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.WalletRequestedClaim
+import com.sphereon.wallet.interaction.toDiagnosticDetails
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -79,13 +83,47 @@ class WalletStoreOid4vpCredentialResolver(
             }
     }
 
+    override suspend fun candidateDisclosures(
+        context: WalletInteractionContext,
+        resolvedRequest: ResolvedOid4vpRequest,
+        candidateCredentialIds: Map<String, List<String>>,
+    ): Map<String, List<WalletCandidateDisclosure>> {
+        val operationMatcher = authorityMatcher?.forOperation()
+        val now = Clock.System.now()
+        return resolvedRequest.dcqlQuery?.credentials.orEmpty()
+            .filter { CredentialFormat.fromValueLenient(it.format)?.hasOid4vpDisclosurePreview() == true }
+            .associate { query ->
+                // Opened one after another: each open reads the credential store, which is not assumed to
+                // take concurrent reads from one interaction.
+                query.id to candidateCredentialIds[query.id].orEmpty().map { id ->
+                    // A candidate that cannot be opened or previewed gets no preview, which blocks approving
+                    // it, rather than failing the request that the other candidates may still answer.
+                    val paths =
+                        try {
+                            openSelectedInstance(context, resolvedRequest, query, id, now, operationMatcher, verified = false)
+                                ?.disclosedClaimPaths(resolvedRequest, query.id, credentialClaimValuesResolver)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            context.diagnostics.warn("oid4vp.candidate_disclosure_failed", context.sessionId, failure.toDiagnosticDetails())
+                            null
+                        }
+                    WalletCandidateDisclosure(
+                        credentialId = id,
+                        disclosedClaims = paths.orEmpty().map { WalletRequestedClaim(path = it) },
+                        satisfiesFully = paths != null,
+                    )
+                }
+            }
+    }
+
     override suspend fun resolveSelectedCredentials(
         context: WalletInteractionContext,
         state: WalletInteractionState,
         resolvedRequest: ResolvedOid4vpRequest,
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
     ): List<SelectedCredential> =
-        resolveSelection(context, resolvedRequest, selectedCredentialIdsByRequirement, verified = true)
+        resolveSelection(context, state, resolvedRequest, selectedCredentialIdsByRequirement, verified = true)
 
     override suspend fun resolveSelectedCredentialsForPreparation(
         context: WalletInteractionContext,
@@ -93,31 +131,46 @@ class WalletStoreOid4vpCredentialResolver(
         resolvedRequest: ResolvedOid4vpRequest,
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
     ): List<SelectedCredential> =
-        resolveSelection(context, resolvedRequest, selectedCredentialIdsByRequirement, verified = false)
+        resolveSelection(context, state, resolvedRequest, selectedCredentialIdsByRequirement, verified = false)
 
     private suspend fun resolveSelection(
         context: WalletInteractionContext,
+        state: WalletInteractionState,
         resolvedRequest: ResolvedOid4vpRequest,
         selectedCredentialIdsByRequirement: Map<String, List<String>>,
         verified: Boolean,
     ): List<SelectedCredential> {
         val operationMatcher = authorityMatcher?.forOperation()
         val queries = resolvedRequest.dcqlQuery?.credentials.orEmpty()
+        val approvedRequirements = state.credentialSelection?.requirements.orEmpty().associateBy { it.id }
         val selectedCredentials = mutableListOf<SelectedCredential>()
         val now = Clock.System.now()
 
         for (query in queries) {
             for (credentialRecordId in selectedCredentialIdsByRequirement[query.id].orEmpty().distinct()) {
-                // The envelope picks the copy. Submission performs the full store checks before using the selected copy.
-                val envelope = credentialStore.requireEnvelope(context.walletUnitId, credentialRecordId)
-                val candidateInstance =
-                    if (query.normalizedTrustedAuthorities == null) {
-                        envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified))
-                    } else {
-                        eligibleInstance(context, resolvedRequest, query, envelope, now, operationMatcher, verified)
+                val opened = openSelectedInstance(context, resolvedRequest, query, credentialRecordId, now, operationMatcher, verified)
+                    ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
+                val instance = opened.instance
+                val requirement = approvedRequirements[query.id]
+                val approved = requirement?.candidateDisclosures?.find { it.credentialId == credentialRecordId }
+                // Once the session recorded previews for a requirement, a credential is shared only against the
+                // preview the holder approved. One without a row was never shown, so it fails closed. A state
+                // that carries no selection for the query (a direct resolution, a nested request) has nothing to
+                // compare against and is resolved as before.
+                val previewRequired = CredentialFormat.fromValueLenient(query.format)?.hasOid4vpDisclosurePreview() == true
+                if (approved == null && previewRequired && requirement?.candidateDisclosures?.isNotEmpty() == true) {
+                    throw Oid4vpDisclosurePreviewMismatchException(
+                        "Credential record '$credentialRecordId' has no approved preview for query '${query.id}'",
+                    )
+                }
+                if (approved != null) {
+                    val current = opened.disclosedClaimPaths(resolvedRequest, query.id, credentialClaimValuesResolver)
+                    if (!approved.satisfiesFully || current != approved.disclosedClaims.map { it.path }) {
+                        throw Oid4vpDisclosurePreviewMismatchException(
+                            "Credential record '$credentialRecordId' no longer matches the preview for query '${query.id}'",
+                        )
                     }
-                val selectedInstance = candidateInstance ?: error("Credential record '$credentialRecordId' has no presentable instance of the requested type")
-                val instance = selectedInstance.instance
+                }
                 val holderVerificationMethod =
                     if (instance.format.isHolderBoundVcdm()) {
                         val resolver = holderVerificationMethodResolver
@@ -157,6 +210,23 @@ class WalletStoreOid4vpCredentialResolver(
         }
 
         return selectedCredentials
+    }
+
+    private suspend fun openSelectedInstance(
+        context: WalletInteractionContext,
+        request: ResolvedOid4vpRequest,
+        query: DcqlCredentialQuery,
+        credentialRecordId: String,
+        now: kotlin.time.Instant,
+        operationMatcher: Oid4vpCredentialAuthorityMatcher?,
+        verified: Boolean,
+    ): OpenedOid4vpInstance? {
+        val envelope = credentialStore.requireEnvelope(context.walletUnitId, credentialRecordId)
+        return if (query.normalizedTrustedAuthorities == null) {
+            envelope.openPresentableOid4vpInstance(now, query, opener(context.walletUnitId, envelope, verified))
+        } else {
+            eligibleInstance(context, request, query, envelope, now, operationMatcher, verified)
+        }
     }
 
     override suspend fun resolve(

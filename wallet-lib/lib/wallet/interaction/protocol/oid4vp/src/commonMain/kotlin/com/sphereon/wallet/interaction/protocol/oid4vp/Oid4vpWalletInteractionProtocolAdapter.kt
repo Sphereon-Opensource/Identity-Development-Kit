@@ -36,6 +36,7 @@ import com.sphereon.wallet.interaction.WalletCounterpartySummary
 import com.sphereon.wallet.interaction.counterpartyDetailFromDcrMetadata
 import com.sphereon.wallet.interaction.selfAssertedDisplayNameSource
 import com.sphereon.wallet.interaction.WalletCounterpartyTrustRequest
+import com.sphereon.wallet.interaction.WalletCandidateDisclosure
 import com.sphereon.wallet.interaction.WalletCredentialRequirement
 import com.sphereon.wallet.interaction.WalletCredentialSelectionRequest
 import com.sphereon.wallet.interaction.WalletCredentialSetOption
@@ -479,6 +480,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
             assessment?.takeIf { requirements.requirements.isNotEmpty() }?.decide(relyingPartyPolicy, clock.now())
                 ?: WalletRegistrationDecision.PROCEED
         var assessedRequirements = requirements
+        var presentationRequest = resolved
         if (assessment != null) {
             val subset = decision == WalletRegistrationDecision.DISCLOSE_REGISTERED_SUBSET
             assessedRequirements = requirements.withRegistration(assessment, relyingPartyPolicy.overAsking, registeredSubset = subset)
@@ -489,6 +491,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
                     decision = WalletRegistrationDecision.REJECT_OVER_ASKING
                 } else {
                     context.storePrivate(mapOf(REGISTERED_SUBSET_PRIVATE_KEY to encodeRegisteredSubset(registeredSubset)))
+                    presentationRequest = narrowed
                 }
             }
         }
@@ -532,6 +535,24 @@ class Oid4vpWalletInteractionProtocolAdapter(
                             ),
                     )
             return WalletInteractionSession(context.sessionId, state)
+        }
+        if (presentationRequest != null) {
+            val disclosures =
+                walletInteractionStage("oid4vp.candidate-disclosure") {
+                    candidateResolver.candidateDisclosures(
+                        context,
+                        presentationRequest,
+                        assessedRequirements.requirements.associate { it.id to it.candidateCredentialIds },
+                    )
+                }
+            assessedRequirements = assessedRequirements.copy(
+                requirements = assessedRequirements.requirements.map { requirement ->
+                    val labels = requirement.requestedClaims.associateBy { it.path }
+                    requirement.copy(candidateDisclosures = disclosures[requirement.id].orEmpty().map { disclosure ->
+                        disclosure.copy(disclosedClaims = disclosure.disclosedClaims.map { labels[it.path] ?: it })
+                    })
+                },
+            )
         }
         val registrationReview = decision == WalletRegistrationDecision.WARN_AND_APPROVE
         val assessedClaims =
@@ -1331,6 +1352,12 @@ interface Oid4vpCredentialCandidateResolver {
         context: WalletInteractionContext,
         resolvedRequest: ResolvedOid4vpRequest,
     ): Map<String, List<String>>
+
+    suspend fun candidateDisclosures(
+        context: WalletInteractionContext,
+        resolvedRequest: ResolvedOid4vpRequest,
+        candidateCredentialIds: Map<String, List<String>>,
+    ): Map<String, List<WalletCandidateDisclosure>> = emptyMap()
 
     companion object {
         val none: Oid4vpCredentialCandidateResolver =

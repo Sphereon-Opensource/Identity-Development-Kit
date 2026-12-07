@@ -138,6 +138,9 @@ object WalletInteractionFailureCodes {
     const val OID4VP_EXECUTION_NOT_CONFIGURED: String = "oid4vp.execution_not_configured"
     const val OID4VP_AUTHORIZATION_REQUEST_MISSING: String = "oid4vp.authorization_request_missing"
     const val OID4VP_CREDENTIAL_RESOLUTION_FAILED: String = "oid4vp.credential_resolution_failed"
+
+    /** The credential would release other claims than the preview the holder approved, or was never previewed. */
+    const val OID4VP_DISCLOSURE_PREVIEW_MISMATCH: String = "oid4vp.disclosure_preview_mismatch"
     const val OID4VP_RESPONSE_CREATION_FAILED: String = "oid4vp.response_creation_failed"
     const val OID4VP_RESPONSE_SUBMISSION_FAILED: String = "oid4vp.response_submission_failed"
 
@@ -295,6 +298,7 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.OID4VP_EXECUTION_NOT_CONFIGURED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_AUTHORIZATION_REQUEST_MISSING to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_CREDENTIAL_RESOLUTION_FAILED to WalletFailureDisposition.RESUMABLE,
+        WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_RESPONSE_CREATION_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_RESPONSE_SUBMISSION_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED to WalletFailureDisposition.TERMINAL,

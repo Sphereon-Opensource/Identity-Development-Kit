@@ -181,6 +181,9 @@ class Oid4vpHolderPresentationExecutor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (mismatch: Oid4vpDisclosurePreviewMismatchException) {
+                context.diagnostics.warn("oid4vp.disclosure_preview_mismatch", context.sessionId, mismatch.toDiagnosticDetails())
+                return prepareFailed(WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH, "wallet.interaction.error.oid4vp_disclosure_preview_mismatch", null)
             } catch (failure: Exception) {
                 context.diagnostics.warn("oid4vp.resolve_selected_credentials_failed", context.sessionId, failure.toDiagnosticDetails())
                 return prepareFailed(WalletInteractionFailureCodes.OID4VP_CREDENTIAL_RESOLUTION_FAILED, "wallet.interaction.error.oid4vp_credential_resolution_failed", null, retryable = true)
@@ -409,6 +412,12 @@ class Oid4vpHolderPresentationExecutor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (mismatch: Oid4vpDisclosurePreviewMismatchException) {
+                context.diagnostics.warn("oid4vp.disclosure_preview_mismatch", context.sessionId, mismatch.toDiagnosticDetails())
+                return failed(
+                    code = WalletInteractionFailureCodes.OID4VP_DISCLOSURE_PREVIEW_MISMATCH,
+                    messageKey = "wallet.interaction.error.oid4vp_disclosure_preview_mismatch",
+                )
             } catch (failure: Exception) {
                 context.diagnostics.warn("oid4vp.resolve_selected_credentials_failed", context.sessionId, failure.toDiagnosticDetails())
                 return failed(
