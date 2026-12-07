@@ -817,8 +817,8 @@ object SystemDefaults {
 
         // Button — secondary (outlined)
         color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND, "transparent")
-        color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND_HOVER, "{palette.brand.50}")
-        color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND_ACTIVE, "{palette.brand.100}")
+        color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND_HOVER, "{color.interactive.hover}")
+        color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BACKGROUND_ACTIVE, "{color.interactive.pressed}")
         color(TokenKeyConstants.COMP_BUTTON_SECONDARY_FOREGROUND, "{color.text.primary}")
         color(TokenKeyConstants.COMP_BUTTON_SECONDARY_BORDER, "{color.secondary}")
         dimension(TokenKeyConstants.COMP_BUTTON_SECONDARY_BORDER_WIDTH, "{borderWidth.thin}")
