@@ -2183,6 +2183,46 @@ class Oid4vciWalletInteractionProtocolAdapterTest {
         }
 
     @Test
+    fun holderKeyStepUpKeepsChallengeAndRedeemsOnceAfterConfirmation() =
+        runTest {
+            val holder = RecordingOid4vciHolderService(offer = txCodeOffer())
+            val provider = LazyHolderKeyOptionsProvider(provisioningFailure = com.sphereon.core.api.error.IdkErrorException(com.sphereon.core.api.service.StepUpChallenge.of("phr", 450L).toError()))
+            val adapter = lazyKeyAdapter(holder, provider)
+            val privateStore = RecordingPrivateSessionStore()
+            val context =
+                WalletInteractionContext(
+                    sessionId = WalletInteractionSessionId("key-provisioning-retry"),
+                    walletUnitId = "wallet",
+                    executionOwner = ProtocolExecutionOwner.WALLET_APP,
+                    privateSessionStore = privateStore,
+                )
+            val session = adapter.start(context, WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=secret-offer"))
+
+            val codeStep = adapter.handle(context, session.state, session.state.acceptOfferAction())
+            assertEquals(WalletInteractionStatus.TxCodeRequired, codeStep.status)
+            val failed = adapter.handle(context, codeStep, context.txCodeAction("123456"))
+
+            assertEquals(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_STEP_UP_REQUIRED, failed.error?.code)
+            assertEquals("123456", privateStore.oid4vciState(failed.sessionId).txCode)
+            assertEquals(mapOf("acr_values" to "phr", "max_age" to "450"), failed.error?.arguments)
+            assertNull(holder.exchangedTxCode)
+            assertFalse(failed.terminal)
+            assertEquals(0, holder.exchangedDpopProofJwtHistory.size, "the grant is not redeemed without holder keys")
+            assertEquals(null, privateStore.oid4vciState(failed.sessionId).tokens)
+
+            provider.provisioningFailure = null
+            val retried = adapter.handle(context, failed, WalletInteractionAction.continueFlow())
+
+            assertEquals(WalletInteractionStatus.Completed, retried.status)
+            assertEquals(1, holder.exchangedDpopProofJwtHistory.size, "the pre-authorized code is redeemed exactly once")
+            assertEquals("123456", holder.exchangedTxCode)
+            assertEquals(2, provider.holderKeyCalls)
+            assertEquals(listOf(listOf("lazy-key-2")), holder.requestedCredentialProofKeyIds)
+            assertEquals("access-token-secret", holder.requestedAccessToken)
+            assertNull(holder.receivedCredentialProofClientId, "resume must retain the anonymous token binding")
+        }
+
+    @Test
     fun retryAfterHolderKeyProvisioningFailureRedeemsTheStillUnspentGrantOnce() =
         runTest {
             val holder = RecordingOid4vciHolderService()

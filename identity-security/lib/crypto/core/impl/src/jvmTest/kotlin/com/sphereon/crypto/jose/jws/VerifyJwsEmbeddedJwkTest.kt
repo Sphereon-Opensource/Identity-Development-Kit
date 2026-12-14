@@ -25,6 +25,7 @@ import com.sphereon.crypto.resolution.IdentifierService
 import com.sphereon.crypto.resolution.extern.DIDDocument
 import com.sphereon.crypto.resolution.extern.DIDResolutionResult
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierDidOpts
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierOIDFEntityIdOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierResult
 import com.sphereon.crypto.resolution.extern.ParsedDID
 import com.sphereon.crypto.resolution.extern.VerificationMethod
@@ -76,6 +77,28 @@ class VerifyJwsEmbeddedJwkTest {
     private suspend fun verify(compact: String) = command.execute(VerifyJwsArgs(jws = JwsCompact(compact))).also {
         assertTrue(it.isOk, "the command reports the result")
     }.value
+
+    @Test
+    fun aResolvedFederationKeyRequiresTrustAndAValidSignatureWithoutManagedResolution() = runTest {
+        val anchor = "https://anchor.example"
+        val key = ResolvedKeyInfo<JwkType>(
+            key = Jwk.fromJsonObject(Json.parseToJsonElement(holder.toPublicJWK().toJSONString()).jsonObject),
+            keyVisibility = KeyVisibility.PUBLIC,
+        )
+        val resolved = ExternalIdentifierResult.OIDFEntityId(
+            identifierOpts = ExternalIdentifierOIDFEntityIdOpts(identifier = "https://verifier.example", trustAnchors = listOf(anchor)),
+            jwks = arrayOf(key), keyInfo = key, trustedAnchors = listOf(anchor), trustEstablished = true,
+        )
+        suspend fun checkSignature(signer: ECKey, trusted: Boolean) = command.execute(
+            VerifyJwsArgs(jws = JwsCompact(signed("""{"alg":"ES256"}""", signer)), identifier = resolved.copy(trustEstablished = trusted)),
+        ).value.isValid
+
+        assertTrue(checkSignature(holder, true))
+        assertFalse(checkSignature(holder, false))
+        assertFalse(checkSignature(ECKeyGenerator(Curve.P_256).generate(), true))
+        coVerify(exactly = 0) { identifiers.resolve(any()) }
+        coVerify(exactly = 0) { signatures.isValidRawSignature(any(), any(), any()) }
+    }
 
     @Test
     fun anEmbeddedJwkJwsVerifiesWithoutTheSignatureService() = runTest {

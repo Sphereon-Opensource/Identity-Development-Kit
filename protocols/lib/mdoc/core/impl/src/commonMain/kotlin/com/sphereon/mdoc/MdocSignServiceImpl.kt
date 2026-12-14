@@ -52,6 +52,7 @@ import com.sphereon.crypto.core.cose.CoseKeyTypeEnum
 import com.sphereon.crypto.core.cose.CoseSign1Input
 import com.sphereon.crypto.core.cose.CoseSign1
 import com.sphereon.crypto.core.cose.CoseHeaderCborCodecImpl
+import com.sphereon.crypto.core.generic.KeyOperations
 import com.sphereon.crypto.core.generic.KeyTypeMapping
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.crypto.core.defaultCreateMac0
@@ -384,6 +385,11 @@ class MdocSignServiceImpl(
             val preparedUnprotectedHeader = prepared.unprotectedHeaderCbor?.let { encoded ->
                 CoseHeaderCborCodecImpl().decode(encoded).getOrElse { return Err(it) }.value
             }
+            // ISO 18013-5 §9.1.2.4 MSO deviceKeyInfo.deviceKey represents the holder's device
+            // authentication public key; real-world issuers may populate key_ops with signing or
+            // MAC operations (e.g., [1] or [9, 10]) rather than COSE verify (2). Clear key_ops
+            // for internal self-verification of the freshly produced DeviceAuthentication signature.
+            val verificationPublicKey = preparedPublicKey.copy(key_ops = null, original = null)
             val verification =
                 coseCryptoService.verify1(
                     input =
@@ -395,7 +401,7 @@ class MdocSignServiceImpl(
                         ),
                     keyInfo =
                         KeyInfo<CoseKeyType>(
-                            key = preparedPublicKey,
+                            key = verificationPublicKey,
                             signatureAlgorithm = signatureAlgorithm,
                         ),
                     requireX5Chain = false,
@@ -426,9 +432,11 @@ class MdocSignServiceImpl(
             )
         } catch (e: CancellationException) {
             throw e
-        } catch (_: IllegalArgumentException) {
+        } catch (e: IllegalArgumentException) {
+            log.warn("Unable to complete mdoc DeviceAuthentication signing: ${e::class.simpleName}: ${e.message} (preparedKeyOps=${decodeCanonicalPublicDeviceKey(prepared.publicDeviceKeyCbor)?.key_ops?.value?.map { it.value }})")
             Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Unable to complete mdoc DeviceAuthentication signing"))
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log.warn("Unable to complete mdoc DeviceAuthentication signing: ${e::class.simpleName}: ${e.message}")
             Err(IdkError.UNKNOWN_ERROR(message = "Unable to complete mdoc DeviceAuthentication signing"))
         }
     }

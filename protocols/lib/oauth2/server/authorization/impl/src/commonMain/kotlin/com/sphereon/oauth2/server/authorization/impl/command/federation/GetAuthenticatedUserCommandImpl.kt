@@ -17,6 +17,7 @@
 package com.sphereon.oauth2.server.authorization.impl.command.federation
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.service.Amr
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
@@ -39,9 +40,9 @@ import kotlin.time.Clock
 import dev.zacsweers.metro.ExposeImplBinding
 /**
  * Resolves the [AuthenticatedUser] for a given local authorization session by reading the
- * completed pending-federation record and projecting upstream `acr` / `amr` plus the local user
- * id. Falls back to the current clock for `authenticatedAt` when the upstream timestamp is
- * absent, and to a fixed `["fed"]` `amr` when the upstream did not advertise one.
+ * completed pending-federation record and projecting the upstream `amr` ([federatedSessionAmr]) plus the local user
+ * id; the upstream `acr` counts only through the provider's per-IdP mapping, so it is not projected. Falls back to the current clock for `authenticatedAt`
+ * when the upstream timestamp is absent.
  *
  * Tenant binding comes from [SessionExecution]; the underlying
  * [FederationSessionStore.findCompletedPendingBySession] filters by tenant-bound session, so the
@@ -84,10 +85,17 @@ class GetAuthenticatedUserCommandImpl(
                         userId = userId,
                         authenticatedAt = pending.authenticatedAt ?: clock.now(),
                         authenticationMethod = AuthenticationMethod.OAUTH,
-                        acr = pending.upstreamAcr,
-                        amr = pending.upstreamAmr ?: listOf("fed"),
+                        // The provider's raw acr is never taken as one of ours, whatever it looks like (a level name,
+                        // `phr`/`phrh`, an eIDAS or SAML value, this server's own acr URI): it counts only through the
+                        // provider's per-IdP mapping, so the unmapped session has none (fail closed).
+                        acr = null,
+                        amr = federatedSessionAmr(pending.upstreamAmr),
                     ),
             ),
         )
     }
 }
+
+/** The session amr of a federated sign-in: only IANA-registered values; an unknown method adds none. */
+internal fun federatedSessionAmr(upstreamAmr: List<String>?): List<String> =
+    upstreamAmr.orEmpty().filter(Amr::isRegistered).distinct()

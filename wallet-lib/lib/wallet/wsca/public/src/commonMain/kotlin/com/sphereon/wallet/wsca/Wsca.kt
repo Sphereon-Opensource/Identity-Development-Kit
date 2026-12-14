@@ -62,6 +62,8 @@ data class WscaClientAttestationAuthRequest(
     val expiresAt: Instant? = null,
     val challenge: String? = null,
     val evidence: Map<String, String> = emptyMap(),
+    /** Optional previously-issued WIA JWT to reuse across PAR and Token Exchange in one issuance session. */
+    val existingClientAttestationJwt: String? = null,
 ) {
     init {
         require(operationBinding.isNotBlank()) { "wallet_wsca_client_attestation_operation_binding_blank" }

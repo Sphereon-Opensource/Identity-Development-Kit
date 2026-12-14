@@ -26,6 +26,7 @@ import com.sphereon.oauth2.common.model.TokenResponse
 import com.sphereon.oauth2.server.authorization.model.AuthorizationCodeData
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Instant
 
 // ============================================================================
 // ParseTokenRequestCommand
@@ -554,6 +555,8 @@ data class VerifiedRefreshTokenGrant(
     val federationClaims: String? = null,
     /** RFC 9396 authorization details granted to the chain, as a JSON array; null when none were granted. */
     val authorizationDetails: String? = null,
+    /** When the presented refresh token was issued, used for CAE revocation-watermark comparisons. */
+    val issuedAt: Instant? = null,
 )
 
 /**

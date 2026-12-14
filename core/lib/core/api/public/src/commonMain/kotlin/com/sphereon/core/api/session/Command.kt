@@ -596,14 +596,23 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
         suspend fun executeBody(): IdkResult<SuccessResult, ErrorResult> {
             val denial = firstDenial
             if (denial != null) {
+                val typedError = denial.error
                 val deniedResult: IdkResult<SuccessResult, ErrorResult> =
                     IdkResult.err(
-                        errorMapper.notAuthorizedByInterceptor(
-                            commandId = CommandId(id),
-                            reason = denial.reason,
-                            interceptorName = firstDenialInterceptor.orEmpty(),
-                            denialCode = denial.errorCode,
-                        ),
+                        if (typedError != null) {
+                            errorMapper.interceptorError(
+                                commandId = CommandId(id),
+                                error = typedError,
+                                interceptorName = firstDenialInterceptor.orEmpty(),
+                            )
+                        } else {
+                            errorMapper.notAuthorizedByInterceptor(
+                                commandId = CommandId(id),
+                                reason = denial.reason,
+                                interceptorName = firstDenialInterceptor.orEmpty(),
+                                denialCode = denial.errorCode,
+                            )
+                        },
                     )
                 commandResult = deniedResult
                 return deniedResult
@@ -696,7 +705,7 @@ abstract class CommandAdapter<Arg : Any, SuccessResult : Any, ErrorResult : IdkE
                     try {
                         verdict =
                             ownedStageScope.lifecycleStage(id, "before.", interceptor.name) {
-                                interceptor.beforeExecute(context, args)
+                                interceptor.beforeExecuteWithPriorDenial(context, args, firstDenial)
                             }
                     } catch (failure: Throwable) {
                         beforeFailure = failure

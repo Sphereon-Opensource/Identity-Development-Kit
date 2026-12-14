@@ -82,6 +82,12 @@ enum class StandardJwtArtifactContext {
 
     /** OIDC Back-Channel Logout Token claims and event requirements. */
     LOGOUT_TOKEN,
+
+    /**
+     * Security Event Token (RFC 8417) delivered under the OpenID Shared Signals Framework 1.0: `typ` must be
+     * `secevent+jwt`, `jti`, `iat` and a non-empty `events` object are required, and `sub` and `exp` are optional.
+     */
+    SECURITY_EVENT_TOKEN,
 }
 
 /**

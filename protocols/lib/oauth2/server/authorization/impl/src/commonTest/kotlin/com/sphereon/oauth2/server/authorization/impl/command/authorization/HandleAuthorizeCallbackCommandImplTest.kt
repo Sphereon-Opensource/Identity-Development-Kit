@@ -24,15 +24,23 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.service.StringResult
 import com.sphereon.oauth2.common.model.OAuth2ResponseMode
 import com.sphereon.oauth2.server.authorization.command.AuthorizationResponseData
+import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
+import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenCommand
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationCodeArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationCodeCommand
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationResponseArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationResponseCommand
+import com.sphereon.oauth2.server.authorization.command.CreateIdTokenArgs
+import com.sphereon.oauth2.server.authorization.command.CreateIdTokenCommand
 import com.sphereon.oauth2.server.authorization.command.authorization.HandleAuthorizeCallbackArgs
 import com.sphereon.oauth2.server.authorization.impl.command.orchestration.StubAuthorizationServerService
+import com.sphereon.oauth2.server.authorization.impl.command.token.grant.loginSessionHash
 import com.sphereon.oauth2.server.authorization.impl.storage.DefaultOidcLoginSessionIdProvider
+import com.sphereon.oauth2.server.authorization.impl.storage.memory.InMemoryAuthorizationCodeStorageImpl
+import com.sphereon.oauth2.server.authorization.impl.storage.memory.InMemoryOAuth2BackingStorageImpl
 import com.sphereon.oauth2.server.authorization.impl.storage.memory.InMemoryOidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.impl.testutil.OAuth2ServerTestContext
+import com.sphereon.oauth2.server.authorization.model.AuthorizationCodeData
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.provider.AuthenticatedUser
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
@@ -433,6 +441,148 @@ class HandleAuthorizeCallbackCommandImplTest {
 
             assertTrue(result.isErr)
             assertEquals("server_error", result.error.code)
+        }
+
+    @Test
+    fun hybridFrontChannelMintBindsAccessTokenToLoginSessionHash() =
+        runTest {
+            val now = Clock.System.now()
+            val codeStorage = InMemoryAuthorizationCodeStorageImpl(InMemoryOAuth2BackingStorageImpl())
+            val loginSessionId = "oidc-login-sid-hybrid-1"
+            assertTrue(
+                codeStorage.storeAuthorizationCode(
+                    "hybrid-code-1",
+                    AuthorizationCodeData(
+                        code = "hybrid-code-1",
+                        clientId = "client-hybrid",
+                        subject = "user-hybrid",
+                        redirectUri = "https://rp.example/callback",
+                        scope = "openid profile",
+                        issuedAt = now,
+                        expiresAt = now + 10.minutes,
+                        sessionId = loginSessionId,
+                    ),
+                ).isOk,
+            )
+
+            var capturedAccessTokenArgs: CreateAccessTokenArgs? = null
+            var capturedIdTokenArgs: CreateIdTokenArgs? = null
+            val hybridService =
+                object : StubAuthorizationServerService() {
+                    override val commands: AuthorizationServerService.Commands =
+                        object : AuthorizationServerService.Commands by TestCommands(
+                            stubCreateAuthorizationCode { error("unused") },
+                            stubCreateAuthorizationResponse { error("unused") },
+                        ) {
+                            override val createAccessToken: CreateAccessTokenCommand =
+                                object : CreateAccessTokenCommand {
+                                    override val inputTypeToken = typeToken<CreateAccessTokenArgs>()
+                                    override val outputTypeToken = typeToken<StringResult>()
+                                    override val isEnabled = true
+                                    override suspend fun execute(args: CreateAccessTokenArgs): IdkResult<StringResult, IdkError> {
+                                        capturedAccessTokenArgs = args
+                                        return Ok(StringResult("front-channel-at"))
+                                    }
+                                }
+                            override val createIdToken: CreateIdTokenCommand =
+                                object : CreateIdTokenCommand {
+                                    override val inputTypeToken = typeToken<CreateIdTokenArgs>()
+                                    override val outputTypeToken = typeToken<StringResult>()
+                                    override val isEnabled = true
+                                    override suspend fun execute(args: CreateIdTokenArgs): IdkResult<StringResult, IdkError> {
+                                        capturedIdTokenArgs = args
+                                        return Ok(StringResult("front-channel-idt"))
+                                    }
+                                }
+                        }
+                }
+
+            val hybridSession =
+                AuthorizationSession(
+                    sessionId = "pending-auth-sess-1",
+                    clientId = "client-hybrid",
+                    state = "st-1",
+                    responseType = "code id_token token",
+                    responseMode = OAuth2ResponseMode.FRAGMENT,
+                    redirectUri = "https://rp.example/callback",
+                    scope = "openid profile",
+                    createdAt = now,
+                    expiresAt = now + 10.minutes,
+                )
+
+            val minted =
+                mintFrontChannelTokens(
+                    service = hybridService,
+                    session = hybridSession,
+                    code = "hybrid-code-1",
+                    subject = "user-hybrid",
+                    authTime = now.epochSeconds,
+                    codeStorage = codeStorage,
+                    baseUrlOverride = null,
+                )
+
+            assertTrue(minted.isOk, "Expected Ok, got: $minted")
+            assertEquals("front-channel-at", minted.value.accessToken)
+            assertEquals("front-channel-idt", minted.value.idToken)
+            assertEquals(loginSessionHash(loginSessionId), capturedAccessTokenArgs?.loginSessionHash)
+            assertEquals(loginSessionId, capturedIdTokenArgs?.sessionId)
+        }
+
+    @Test
+    fun federatedCallbackIgnoresStaleOrForgedOidcLoginSidCookie() =
+        runTest {
+            var seenCodeArgs: CreateAuthorizationCodeArgs? = null
+            val service =
+                service(
+                    codeStub =
+                        stubCreateAuthorizationCode { args ->
+                            seenCodeArgs = args
+                            Ok(StringResult(value = "AC-FEDERATED"))
+                        },
+                    responseStub =
+                        stubCreateAuthorizationResponse { args ->
+                            Ok(
+                                AuthorizationResponseData(
+                                    redirectUri = "${args.redirectUri}?code=${args.code}",
+                                    code = args.code,
+                                    state = args.state,
+                                    responseMode = args.responseMode,
+                                ),
+                            )
+                        },
+                )
+            val pending = session("federated-auth-sess-P")
+            val pendingStore = FakePendingAuthorizationSessionStore(mapOf(pending.sessionId to pending))
+            val authProvider =
+                FakeUserAuthenticationProvider(
+                    authenticatedUser =
+                        AuthenticatedUser(
+                            userId = "user-fed-1",
+                            authenticatedAt = Clock.System.now(),
+                            authenticationMethod = AuthenticationMethod.OAUTH,
+                        ),
+                )
+            // Browser carries an arbitrary or stale `oidc_login_sid` cookie from an earlier session.
+            val loginSessionIdProvider = DefaultOidcLoginSessionIdProvider()
+            loginSessionIdProvider.setCurrentLoginSessionId("attacker-or-stale-cookie-L")
+            val command =
+                HandleAuthorizeCallbackCommandImpl(
+                    ctx.execution,
+                    service,
+                    pendingStore,
+                    authProvider,
+                    loginSessionIdProvider,
+                    InMemoryOidcLoginSessionStore(Clock.System),
+                )
+
+            val result = command.execute(HandleAuthorizeCallbackArgs(sessionId = pending.sessionId))
+
+            assertTrue(result.isOk)
+            assertEquals(
+                "federated-auth-sess-P",
+                seenCodeArgs?.loginSessionId,
+                "Federated callback must bind code/tokens to the federated session id, never an unvalidated oidc_login_sid cookie",
+            )
         }
 
     private fun session(

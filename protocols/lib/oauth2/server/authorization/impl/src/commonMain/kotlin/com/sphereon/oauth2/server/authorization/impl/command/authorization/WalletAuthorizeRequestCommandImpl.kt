@@ -37,10 +37,13 @@ import com.sphereon.oauth2.server.authorization.service.AuthorizationServerServi
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.provider.UnregisteredClientAdmissionRule
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceEvaluation
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceStepUpEvaluator
 import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 
 /**
@@ -61,6 +64,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
     userAuthProviderFactory: () -> UserAuthenticationProvider,
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
+    private val identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
 ) : TypedServiceCommandAdapter<HandleAuthorizeRequestArgs, AuthorizationRequestOutcome, IdkError>(
         commandId = COMMAND_ID,
         execution = execution,
@@ -68,6 +72,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
         outputTypeToken = typeToken<AuthorizationRequestOutcome>(),
     ),
     HandleAuthorizeRequestCommand {
+    internal var clock: Clock = Clock.System
     private val userAuthProvider: UserAuthenticationProvider by lazy(userAuthProviderFactory)
 
     /** Source-compatible constructor for callers that already own these dependencies. */
@@ -79,6 +84,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
         userAuthProvider: UserAuthenticationProvider,
         credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
         unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
+        identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
     ) : this(
         execution = execution,
         authorizationServerService = authorizationServerService,
@@ -87,6 +93,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
         userAuthProviderFactory = { userAuthProvider },
         credentialIssuerAudienceResolver = credentialIssuerAudienceResolver,
         unregisteredClientAdmissionRule = unregisteredClientAdmissionRule,
+        identityAssuranceStepUpEvaluator = identityAssuranceStepUpEvaluator,
     )
 
     override val commandId: String get() = COMMAND_ID
@@ -195,6 +202,60 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
                     ),
                 )
 
+        val requiredIdentityAssurance = session.requiredIdentityAssurance ?: verified.request.requiredIdentityAssurance
+        val effectiveIdvPurpose = session.idvPurpose ?: verified.request.idvPurpose
+        if (requiredIdentityAssurance != null && identityAssuranceStepUpEvaluator != null) {
+            val tenantId =
+                runCatching { execution.tenantId }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() && it != "anonymous" }
+            val evalOutcome =
+                try {
+                    identityAssuranceStepUpEvaluator.evaluate(
+                        tenantId = tenantId,
+                        subject = authenticatedUser.userId,
+                        requiredIdentityAssurance = requiredIdentityAssurance,
+                        idvPurpose = effectiveIdvPurpose,
+                        at = clock.now(),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    return Ok(
+                        AuthorizationRequestOutcome.PostRedirectError(
+                            error = "access_denied",
+                            errorDescription = "Identity assurance verification failed: ${failure::class.simpleName}",
+                            redirectUri = session.redirectUri,
+                            state = session.state,
+                            responseMode = session.responseMode,
+                        ),
+                    )
+                }
+            if (evalOutcome.isErr) {
+                return Ok(
+                    AuthorizationRequestOutcome.PostRedirectError(
+                        error = "access_denied",
+                        errorDescription = "Identity assurance verification failed: ${evalOutcome.error.message.defaultMessage}",
+                        redirectUri = session.redirectUri,
+                        state = session.state,
+                        responseMode = session.responseMode,
+                    ),
+                )
+            }
+            val evaluation = evalOutcome.value
+            if (evaluation is IdentityAssuranceEvaluation.Unsatisfied) {
+                return Ok(
+                    AuthorizationRequestOutcome.PostRedirectError(
+                        error = "access_denied",
+                        errorDescription = "Required identity assurance '$requiredIdentityAssurance' not satisfied: ${evaluation.reason}",
+                        redirectUri = session.redirectUri,
+                        state = session.state,
+                        responseMode = session.responseMode,
+                    ),
+                )
+            }
+        }
+
         // Pull the wallet claims so the issued authorization code can carry them downstream.
         val userClaims =
             userAuthProvider.getUserInfo(authenticatedUser.userId).let { result ->
@@ -234,6 +295,7 @@ class WalletAuthorizeRequestCommandImpl @Inject constructor(
                     acr = authenticatedUser.acr,
                     authenticationMethod = authenticatedUser.authenticationMethod,
                     amr = authenticatedUser.amr,
+                    loginSessionId = session.sessionId,
                 ),
             )
         if (codeResult.isErr) {

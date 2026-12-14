@@ -96,6 +96,7 @@ object WalletInteractionFailureCodes {
     const val OID4VCI_AUTHORIZATION_CODE_EXCHANGE_FAILED: String = "oid4vci.authorization_code_exchange_failed"
     const val OID4VCI_KEY_ATTESTATION_FAILED: String = "oid4vci.key_attestation_failed"
     const val OID4VCI_PROOF_CREATION_FAILED: String = "oid4vci.proof_creation_failed"
+    const val OID4VCI_HOLDER_KEY_STEP_UP_REQUIRED: String = "oid4vci.holder_key_step_up_required"
     const val OID4VCI_HOLDER_KEY_PROVISIONING_FAILED: String = "oid4vci.holder_key_provisioning_failed"
 
     /**
@@ -262,6 +263,7 @@ val DISPOSITIONS: Map<String, WalletFailureDisposition> =
         WalletInteractionFailureCodes.OID4VCI_KEY_ATTESTATION_FAILED to WalletFailureDisposition.TERMINAL,
         WalletInteractionFailureCodes.OID4VCI_PROOF_CREATION_FAILED to WalletFailureDisposition.TERMINAL,
         // Provisioned before the grant is redeemed: nothing was spent, so the same offer may be tried again.
+        WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_STEP_UP_REQUIRED to WalletFailureDisposition.RESUMABLE,
         WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED to WalletFailureDisposition.REPEATABLE,
         // The grant is spent; only this session, which keeps the issued token, can continue.
         WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION to WalletFailureDisposition.RESUMABLE,

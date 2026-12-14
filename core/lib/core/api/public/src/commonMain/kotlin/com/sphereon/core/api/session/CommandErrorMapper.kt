@@ -72,6 +72,17 @@ interface CommandErrorMapper<E : IdkErrorType> {
     ): E = notAuthorized(commandId, reason)
 
     /**
+     * Creates the error for an interceptor that stopped the command with its own typed [error] (see
+     * [InterceptorVerdict.Deny.error]). Mappers over [IdkError] return [error] unchanged; the default falls back to
+     * [notAuthorizedByInterceptor] with the error's message and code.
+     */
+    fun interceptorError(
+        commandId: CommandId,
+        error: IdkError,
+        interceptorName: String,
+    ): E = notAuthorizedByInterceptor(commandId, error.message.defaultMessage.orEmpty(), interceptorName, error.code)
+
+    /**
      * Creates an error for unknown/unexpected failures.
      */
     fun unknown(
@@ -123,6 +134,12 @@ object IdkErrorCommandErrorMapper : CommandErrorMapper<IdkError> {
         denialCode: String,
     ): IdkError = CommandErrors.notAuthorizedByInterceptor(commandId, reason, interceptorName, denialCode)
 
+    override fun interceptorError(
+        commandId: CommandId,
+        error: IdkError,
+        interceptorName: String,
+    ): IdkError = error
+
     override fun unknown(
         message: String,
         cause: Throwable?,
@@ -162,6 +179,12 @@ object IdkErrorTypeCommandErrorMapper : CommandErrorMapper<IdkErrorType> {
         interceptorName: String,
         denialCode: String,
     ): IdkErrorType = IdkErrorCommandErrorMapper.notAuthorizedByInterceptor(commandId, reason, interceptorName, denialCode)
+
+    override fun interceptorError(
+        commandId: CommandId,
+        error: IdkError,
+        interceptorName: String,
+    ): IdkErrorType = error
 
     override fun unknown(
         message: String,

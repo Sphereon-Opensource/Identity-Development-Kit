@@ -78,6 +78,8 @@ data class IdpConfig(
     val clockSkewSeconds: Long = 60,
     val jwksCacheTtlSeconds: Long = 3600,
     val requiredClaims: List<String> = emptyList(),
+    val tenantId: String? = null,
+    val trustedEidIssuer: Boolean = false,
 ) {
     /**
      * Get the effective discovery URI for OIDC metadata.
@@ -186,6 +188,7 @@ data class JwtValidationConfig(
     val tenantIdps: Map<String, IdpConfig> = emptyMap(),
     val anonymous: AnonymousAccessConfig = AnonymousAccessConfig(),
     val strictIssuerMatching: Boolean = true,
+    val additionalIdps: List<IdpConfig> = emptyList(),
 )
 
 /**

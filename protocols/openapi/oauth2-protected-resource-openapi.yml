@@ -1,0 +1,179 @@
+openapi: 3.0.4
+info:
+  title: OAuth 2.0 Protected Resource Metadata API
+  version: 0.1.0
+  description: |
+    Public metadata of the protected resources a host serves, as defined by RFC 9728 (OAuth 2.0 Protected Resource
+    Metadata). A client that receives a `401` with a `WWW-Authenticate` challenge reads the `resource_metadata`
+    parameter of that challenge and fetches the metadata from it. The metadata names the authorization servers that
+    issue access tokens for the resource, so the client knows where to obtain a token or a stronger one after a
+    step-up challenge (RFC 9470).
+
+    The metadata URL is formed as RFC 9728 section 3.1 describes. The well-known segment is inserted between the host
+    and the path of the resource identifier:
+
+    - `https://<host>/.well-known/oauth-protected-resource` describes the resource `https://<host>`.
+    - `https://<host>/.well-known/oauth-protected-resource/api/kms/v1` describes the resource
+      `https://<host>/api/kms/v1`.
+
+    The returned `resource` equals the identifier the URL was formed from (RFC 9728 section 3.3). The tenant is
+    resolved from the request host or tenant path, never from a credential; the endpoint takes no credentials.
+    `authorization_servers` lists the issuer identifiers of the tenant's authorization servers and is omitted when the
+    tenant has none configured.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: /
+    description: Host root. The metadata lives at the host's well-known location.
+
+security: []
+
+tags:
+  - name: ProtectedResource
+    description: RFC 9728 protected resource metadata.
+
+paths:
+  /.well-known/oauth-protected-resource:
+    get:
+      tags: [ProtectedResource]
+      operationId: getProtectedResourceMetadata
+      x-command-id: oauth2.resource.protected-resource-metadata-endpoint
+      security: []
+      summary: Get the metadata of the host's root protected resource.
+      description: Returns the metadata of the resource whose identifier is the request origin.
+      responses:
+        '200':
+          $ref: '#/components/responses/ProtectedResourceMetadata'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /.well-known/oauth-protected-resource/{resource}:
+    get:
+      tags: [ProtectedResource]
+      operationId: getProtectedResourceMetadataForPath
+      x-command-id: oauth2.resource.protected-resource-metadata-endpoint
+      security: []
+      summary: Get the metadata of a protected resource with a path.
+      description: |
+        Returns the metadata of the resource whose identifier is the request origin followed by `/` and `resource`.
+        `resource` is one or more slash-separated path segments, for example `api/kms/v1`. Segments may contain only
+        letters, digits, `-`, `_`, `.` and `~`, and may not be `.` or `..`.
+      parameters:
+        - name: resource
+          in: path
+          required: true
+          description: The path of the resource identifier, without the leading slash.
+          schema:
+            type: string
+          example: api/kms/v1
+      responses:
+        '200':
+          $ref: '#/components/responses/ProtectedResourceMetadata'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  responses:
+    ProtectedResourceMetadata:
+      description: The protected resource metadata. Cacheable for 300 seconds.
+      headers:
+        Cache-Control:
+          schema:
+            type: string
+          example: max-age=300
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ProtectedResourceMetadata'
+          example:
+            resource: https://acme.example.com/api/kms/v1
+            authorization_servers:
+              - https://acme.example.com/oauth2
+            bearer_methods_supported: [header]
+    BadRequest:
+      description: The request host is missing or not a valid authority.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OAuthError'
+    NotFound:
+      description: No tenant could be resolved from the request, or the resource path is not valid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OAuthError'
+
+  schemas:
+    ProtectedResourceMetadata:
+      type: object
+      description: RFC 9728 section 2 metadata. Members without a value are omitted.
+      required: [resource]
+      properties:
+        resource:
+          type: string
+          format: uri
+          description: The protected resource identifier. Equals the identifier the metadata URL was formed from.
+        authorization_servers:
+          type: array
+          description: Issuer identifiers of the authorization servers that issue access tokens for this resource.
+          items:
+            type: string
+            format: uri
+        jwks_uri:
+          type: string
+          format: uri
+          description: URL of the resource's JSON Web Key Set.
+        scopes_supported:
+          type: array
+          description: Scope values used in authorization requests for this resource.
+          items:
+            type: string
+        bearer_methods_supported:
+          type: array
+          description: Methods to send a bearer access token. Only `header` (RFC 6750 section 2.1) is supported.
+          items:
+            type: string
+            enum: [header, body, query]
+        resource_signing_alg_values_supported:
+          type: array
+          items:
+            type: string
+        resource_name:
+          type: string
+          description: Human-readable name of the resource.
+        resource_documentation:
+          type: string
+          format: uri
+        resource_policy_uri:
+          type: string
+          format: uri
+        resource_tos_uri:
+          type: string
+          format: uri
+        tls_client_certificate_bound_access_tokens:
+          type: boolean
+        authorization_details_types_supported:
+          type: array
+          items:
+            type: string
+        dpop_signing_alg_values_supported:
+          type: array
+          items:
+            type: string
+        dpop_bound_access_tokens_required:
+          type: boolean
+    OAuthError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: invalid_request
+        error_description:
+          type: string

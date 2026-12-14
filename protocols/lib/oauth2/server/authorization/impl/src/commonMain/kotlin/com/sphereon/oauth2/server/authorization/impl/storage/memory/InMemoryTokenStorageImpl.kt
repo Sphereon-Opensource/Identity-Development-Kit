@@ -364,6 +364,36 @@ class InMemoryTokenStorageImpl(
             )
         }
 
+    override suspend fun getSubjectRevocationWatermark(
+        subject: String,
+    ): IdkResult<kotlin.time.Instant?, AuthorizationServerError.StorageError> =
+        try {
+            val current = partition
+            Ok(synchronized(current) { current.subjectRevocationWatermarks[subject] })
+        } catch (expected: Exception) {
+            Err(
+                AuthorizationServerError.StorageError(
+                    operation = "getSubjectRevocationWatermark",
+                    details = expected.message ?: "Unknown error",
+                    exception = expected,
+                ),
+            )
+        }
+
+    /** Advances [subject]'s in-memory revocation watermark monotonically to [revokedAt] (primarily for tests). */
+    fun recordSubjectRevocationWatermark(
+        subject: String,
+        revokedAt: kotlin.time.Instant,
+    ) {
+        val current = partition
+        synchronized(current) {
+            val previous = current.subjectRevocationWatermarks[subject]
+            if (previous == null || revokedAt > previous) {
+                current.subjectRevocationWatermarks[subject] = revokedAt
+            }
+        }
+    }
+
     @ContributesTo(AppScope::class)
     interface Graph {
         val tokenStorage: TokenStorage

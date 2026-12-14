@@ -49,6 +49,7 @@ import com.sphereon.oauth2.server.authorization.model.ClientRegistration
 import com.sphereon.oauth2.server.authorization.storage.AttestationChallengeStorage
 import com.sphereon.oauth2.server.authorization.storage.AttestationPopJtiStorage
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
+import com.sphereon.oauth2.server.authorization.wallet.ClientAttestationTrustAnchorProvider
 import com.sphereon.oauth2.server.authorization.wallet.WalletInstanceAttestationEnforcementRequest
 import com.sphereon.oauth2.server.authorization.wallet.WalletInstanceAttestationEnforcer
 import com.sphereon.oauth2.server.authorization.wallet.WalletInstanceAttestationEvidence
@@ -124,6 +125,7 @@ class VerifyAttestationClientAuthCommandImpl(
     private val x509TrustAnchorLoader: X509TrustAnchorLoader,
     private val identifierService: IdentifierService,
     private val walletInstanceAttestationEnforcer: WalletInstanceAttestationEnforcer? = null,
+    private val clientAttestationTrustAnchorProvider: ClientAttestationTrustAnchorProvider? = null,
 ) : TypedServiceCommandAdapter<VerifyAttestationClientAuthArgs, VerifiedClientAuthentication, IdkError>(
         commandId = VerifyAttestationClientAuthCommand.COMMAND_ID,
         execution = execution,
@@ -205,7 +207,9 @@ class VerifyAttestationClientAuthCommandImpl(
         // instead of a per-client JWK pinning. Without trust anchors, the missing client_id is a
         // hard ClientNotFound — matches the strict draft -07/-08 default.
         val attestationX5c = readX5cFromHeader(attestationHeader)
-        val x509TrustedCerts = x509TrustAnchorLoader.loadTrustedCerts()
+        val x509TrustedCerts =
+            (x509TrustAnchorLoader.loadTrustedCerts() + clientAttestationTrustAnchorProvider?.loadTrustedCerts().orEmpty())
+                .distinct()
         val haipX5cTrustAvailable = attestationX5c != null && x509TrustedCerts.isNotEmpty()
 
         val client =
@@ -646,7 +650,7 @@ class VerifyAttestationClientAuthCommandImpl(
         ClientRegistration(
             clientId = clientId,
             tokenEndpointAuthMethod = ClientAuthenticationMethod.ATTEST_JWT_CLIENT_AUTH,
-            grantTypes = listOf(GrantType.AUTHORIZATION_CODE),
+            grantTypes = listOf(GrantType.AUTHORIZATION_CODE, GrantType.PRE_AUTHORIZED_CODE),
             trustedAttesterIssuers = null,
             trustedAttesterJwks = null,
         )

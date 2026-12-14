@@ -37,9 +37,13 @@ internal class TokenExchangeParameters(
     audiences: List<String>,
     val scope: String?,
     val requestedTokenType: String?,
+    extensionParameters: Map<String, String> = emptyMap(),
 ) {
     val resources: List<String> = resources.toList()
     val audiences: List<String> = audiences.toList()
+
+    /** Profile-declared extension parameters, single-valued and bounded. */
+    val extensionParameters: Map<String, String> = extensionParameters.toMap()
 }
 
 /** Sender-constraint facts established when the token endpoint authenticated the request. */

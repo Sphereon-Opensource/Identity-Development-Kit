@@ -41,6 +41,35 @@ class HttpErrorRendererTest {
     }
 
     @Test
+    fun renderAcceptedPendingAs202WithDetails() {
+        val error = IdkError(
+            code = "PENDING_WORK",
+            message = IdkError.Message(i18nKey = "test.pending", defaultMessage = "Waits for review"),
+            category = ErrorCategory.CONFLICT,
+            meta = mapOf(ACCEPTED_PENDING_META to "true", "requestId" to "r-1"),
+        )
+        assertTrue(isAcceptedPending(error))
+        assertEquals(202, errorHttpStatus(error))
+        val response = renderer.render(error)
+        assertEquals(202, response.statusCode)
+        val body = json.decodeFromString<RestAcceptedPendingBody>(response.body!!)
+        assertEquals("PENDING_WORK", body.code)
+        assertEquals("Waits for review", body.message)
+        assertEquals(mapOf("requestId" to "r-1"), body.details)
+    }
+
+    @Test
+    fun conflictWithoutPendingMarkerStays409() {
+        val error = IdkError(
+            code = "CONFLICT",
+            message = IdkError.Message(i18nKey = "test.conflict", defaultMessage = "Conflict"),
+            category = ErrorCategory.CONFLICT,
+            meta = mapOf(ACCEPTED_PENDING_META to "false"),
+        )
+        assertEquals(409, renderer.render(error).statusCode)
+    }
+
+    @Test
     fun renderValidationError() {
         val error = IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Invalid input")
         val response = renderer.render(error)
@@ -56,6 +85,24 @@ class HttpErrorRendererTest {
         assertEquals(401, response.statusCode)
         val body = json.decodeFromString<RestErrorBody>(response.body!!)
         assertEquals("UNAUTHORIZED", body.error.code)
+    }
+
+    @Test
+    fun renderStepUpUnauthorizedPreservesWwwAuthenticateHeader() {
+        val challenge = """Bearer error="insufficient_user_authentication", acr_values="aal2", max_age=300"""
+        val error =
+            IdkError(
+                code = "UNAUTHORIZED",
+                message = IdkError.Message(i18nKey = "step-up", defaultMessage = "Step-up authentication required"),
+                category = ErrorCategory.UNAUTHORIZED,
+                meta = mapOf("WWW-Authenticate" to challenge, "step_up" to true),
+            )
+        val response = renderer.render(error)
+        assertEquals(401, response.statusCode)
+        assertEquals(challenge, response.headers["WWW-Authenticate"])
+        val body = json.decodeFromString<RestErrorBody>(response.body!!)
+        assertEquals("UNAUTHORIZED", body.error.code)
+        assertEquals(ErrorCategory.UNAUTHORIZED, body.error.category)
     }
 
     @Test

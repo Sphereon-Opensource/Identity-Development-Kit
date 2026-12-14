@@ -42,6 +42,13 @@ import com.sphereon.oauth2.server.authorization.impl.config.TestSessionExecution
 import com.sphereon.oauth2.server.authorization.impl.config.TypeAwarePrincipalConfigService
 import com.sphereon.oauth2.server.authorization.impl.command.clientauth.toVerifiedClientAuthorization
 import com.sphereon.oauth2.server.authorization.impl.testutil.TestOAuth2ServersConfigProvider
+import com.sphereon.crypto.core.jose.JwkSet
+import com.sphereon.oauth2.server.authorization.model.ClientKeyCustodyEvidence
+import com.sphereon.oauth2.server.authorization.model.ClientKeyCustodySource
+import com.sphereon.oauth2.server.authorization.model.ClientKeyHardwareBinding
+import com.sphereon.oauth2.server.authorization.model.registeredKeyThumbprints
+import com.sphereon.oauth2.server.authorization.storage.ClientKeyCustodyVerification
+import com.sphereon.oauth2.server.authorization.storage.ClientKeyCustodyVerifier
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
 import com.sphereon.oauth2.server.authorization.model.ClientType
 import com.sphereon.oauth2.server.authorization.storage.ClientSecretHasher
@@ -133,6 +140,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
             }
 
@@ -344,6 +352,168 @@ class ConfigAwareClientRegistryTest {
         }
 
     @Test
+    fun configuredKeyCustodyIsRecordedOnlyWhenItsEvidenceVerifies() =
+        runTest {
+            val secrets = resolvingOpaqueSecrets(emptyMap())
+            val execution =
+                TestSessionExecution(
+                    TypeAwarePrincipalConfigService(
+                        properties =
+                            mapOf(
+                                "oauth2.clients.workload.client-id" to "workload-hsm",
+                                "oauth2.clients.workload.token-endpoint-auth-method" to "private_key_jwt",
+                                "oauth2.clients.workload.grant-types" to "client_credentials",
+                                "oauth2.clients.workload.jwks" to WORKLOAD_JWKS,
+                                "oauth2.clients.workload.key-custody-platform-managed-key" to "kms-ref-1",
+                                "oauth2.clients.claimed.client-id" to "workload-claimed",
+                                "oauth2.clients.claimed.token-endpoint-auth-method" to "private_key_jwt",
+                                "oauth2.clients.claimed.grant-types" to "client_credentials",
+                                "oauth2.clients.claimed.jwks" to WORKLOAD_JWKS,
+                                "oauth2.clients.claimed.key-custody-attestation" to "unverifiable.key.attestation",
+                                "oauth2.clients.plain.client-id" to "plain-client",
+                                "oauth2.clients.plain.client-type" to "public",
+                                "oauth2.clients.plain.token-endpoint-auth-method" to "none",
+                                "oauth2.clients.plain.grant-types" to "authorization_code",
+                            ),
+                        normalizeKeys = true,
+                    ),
+                )
+            val verifier = ScriptedClientKeyCustodyVerifier()
+            val registry = keyCustodyRegistry(execution, secrets, verifier)
+
+            val workload = assertNotNull(registry.getClient("workload-hsm").value)
+            assertEquals(ClientKeyCustodySource.PLATFORM_MANAGED_KEY, workload.keyHardwareBinding?.source)
+            assertEquals("kms-key-reference:kms-ref-1", workload.keyHardwareBinding?.evidenceReference)
+            assertTrue(workload.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+
+            val claimed = assertNotNull(registry.getClient("workload-claimed").value)
+            assertNull(claimed.keyHardwareBinding, "evidence that does not verify records nothing")
+            assertFalse(claimed.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+
+            val plain = assertNotNull(registry.getClient("plain-client").value)
+            assertNull(plain.keyHardwareBinding)
+            assertFalse(plain.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+            assertEquals(setOf("workload-hsm", "workload-claimed"), verifier.verifiedClientIds, "only clients with evidence are verified")
+        }
+
+    @Test
+    fun dynamicRegistrationRecordsOnlyVerifiedKeyCustodyAndAKeyRotationEndsIt() =
+        runTest {
+            val secrets = resolvingOpaqueSecrets(emptyMap())
+            val execution = TestSessionExecution(TypeAwarePrincipalConfigService(properties = emptyMap(), normalizeKeys = true))
+            val registry = keyCustodyRegistry(execution, secrets, ScriptedClientKeyCustodyVerifier())
+            val workloadKeys = JwkSet.fromJsonString(WORKLOAD_JWKS).keys.toList()
+            val base =
+                ClientRegistration(
+                    clientId = "dyn-workload",
+                    clientType = ClientType.CONFIDENTIAL,
+                    grantTypes = listOf(GrantType.CLIENT_CREDENTIALS),
+                    tokenEndpointAuthMethod = ClientAuthenticationMethod.PRIVATE_KEY_JWT,
+                    jwks = workloadKeys,
+                )
+
+            val selfStated =
+                base.copy(
+                    clientId = "dyn-self-stated",
+                    keyHardwareBinding =
+                        ClientKeyHardwareBinding(
+                            source = ClientKeyCustodySource.KEY_ATTESTATION,
+                            evidenceReference = "key-attestation:sha-256:00",
+                            keyThumbprints = base.registeredKeyThumbprints(),
+                            verifiedAt = 0,
+                        ),
+                )
+            assertTrue(registry.registerClient(selfStated).isOk)
+            val selfStatedStored = assertNotNull(registry.getClient("dyn-self-stated").value)
+            assertNull(selfStatedStored.keyHardwareBinding, "a registration cannot state its own hardware custody")
+            assertFalse(selfStatedStored.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+            val unproven = base.copy(keyCustodyEvidence = ClientKeyCustodyEvidence.KeyAttestation("unverifiable.key.attestation"))
+            assertTrue(registry.registerClient(unproven).isErr, "evidence that does not verify refuses the write")
+            assertNull(registry.getClient(base.clientId).value)
+
+            val proven = base.copy(keyCustodyEvidence = ClientKeyCustodyEvidence.PlatformManagedKey("kms-ref-1"))
+            assertTrue(registry.registerClient(proven).isOk)
+            val stored = assertNotNull(registry.getClient(base.clientId).value)
+            assertEquals("kms-key-reference:kms-ref-1", stored.keyHardwareBinding?.evidenceReference)
+            assertTrue(stored.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+
+            assertTrue(registry.updateClient(base.clientId, stored.copy(clientName = "renamed")).isOk)
+            val renamed = assertNotNull(registry.getClient(base.clientId).value)
+            assertTrue(renamed.toVerifiedClientAuthorization().registeredKeysHardwareBound, "an update that keeps the keys keeps the custody")
+
+            val rotatedKeys = JwkSet.fromJsonString(ROTATED_JWKS).keys.toList()
+            assertTrue(registry.updateClient(base.clientId, renamed.copy(jwks = rotatedKeys)).isOk)
+            val rotated = assertNotNull(registry.getClient(base.clientId).value)
+            assertNull(rotated.keyHardwareBinding, "a rotated key without new evidence ends the custody")
+            assertFalse(rotated.toVerifiedClientAuthorization().registeredKeysHardwareBound)
+        }
+
+    @Test
+    fun storedClientRetainsAttesterPinsAndCredentialRestrictions() =
+        runTest {
+            val execution = TestSessionExecution(TypeAwarePrincipalConfigService(properties = emptyMap(), normalizeKeys = true))
+            val registry = keyCustodyRegistry(execution, resolvingOpaqueSecrets(emptyMap()), ScriptedClientKeyCustodyVerifier())
+            val client = ClientRegistration(
+                clientId = "attested-wallet",
+                grantTypes = listOf(GrantType.AUTHORIZATION_CODE),
+                clientType = ClientType.PUBLIC,
+                tokenEndpointAuthMethod = ClientAuthenticationMethod.ATTEST_JWT_CLIENT_AUTH,
+                trustedAttesterIssuers = listOf("https://provider.example"),
+                trustedAttesterJwks = JwkSet.fromJsonString(WORKLOAD_JWKS).keys.toList(),
+                trustedAttesterJwksUris = listOf("https://provider.example/jwks"),
+                credentialConfigurationIds = setOf("ExampleCredential"),
+            )
+            assertTrue(registry.registerClient(client).isOk)
+            val stored = assertNotNull(registry.getClient(client.clientId).value)
+            assertEquals(client.trustedAttesterIssuers, stored.trustedAttesterIssuers)
+            assertEquals(client.trustedAttesterJwks, stored.trustedAttesterJwks)
+            assertEquals(client.trustedAttesterJwksUris, stored.trustedAttesterJwksUris)
+            assertEquals(client.credentialConfigurationIds, stored.credentialConfigurationIds)
+        }
+
+    private fun keyCustodyRegistry(
+        execution: TestSessionExecution,
+        secrets: OpaqueSecretResolver,
+        verifier: ClientKeyCustodyVerifier,
+    ): ConfigAwareClientRegistry =
+        ConfigAwareClientRegistry(
+            execution = execution,
+            backingStorage = InMemoryOAuth2BackingStorageImpl(),
+            configBinder = OAuth2ClientsConfigBinder(execution, secrets),
+            asInstanceIdProvider =
+                object : OAuth2ServerInstanceIdProvider {
+                    override fun currentAsInstanceId(): String? = null
+                },
+            serversConfigProvider = TestOAuth2ServersConfigProvider(OAuth2ServersConfig()),
+            opaqueInternalClientSecretVerifier = lazyOf(DefaultOpaqueInternalClientSecretVerifier(secrets)),
+            clientRegistrationStore = InMemoryClientRegistrationStore(),
+            clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
+            externalClientSources = lazyOf(emptySet()),
+            keyCustodyVerifier = verifier,
+        )
+
+    /** Verifies only the platform-managed key `kms-ref-1`; refuses every other evidence. */
+    private class ScriptedClientKeyCustodyVerifier : ClientKeyCustodyVerifier {
+        val verifiedClientIds = mutableSetOf<String>()
+
+        override suspend fun verify(registration: ClientRegistration): ClientKeyCustodyVerification {
+            verifiedClientIds += registration.clientId
+            if (registration.keyHardwareBinding != null) return ClientKeyCustodyVerification.Refused("a binding was presented")
+            return if (registration.keyCustodyEvidence == ClientKeyCustodyEvidence.PlatformManagedKey("kms-ref-1")) {
+                ClientKeyCustodyVerification.Verified(
+                    ClientKeyHardwareBinding(
+                        source = ClientKeyCustodySource.PLATFORM_MANAGED_KEY,
+                        evidenceReference = "kms-key-reference:kms-ref-1",
+                        keyThumbprints = registration.registeredKeyThumbprints(),
+                        verifiedAt = Clock.System.now().epochSeconds,
+                    ),
+                )
+            } else {
+                ClientKeyCustodyVerification.Refused("not proven")
+            }
+        }
+    }
+    @Test
     fun tokenExchangeAuthorityIsBoundOnlyFromServerConfigurationAndSurvivesLookup() =
         runTest {
             val secrets = resolvingOpaqueSecrets(emptyMap())
@@ -381,6 +551,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             val operator = assertNotNull(registry.getClient("operator-cli").value)
@@ -453,6 +624,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
             }
 
@@ -517,6 +689,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             val viewResult = registry.resolveClientRegistryRequestView()
@@ -567,6 +740,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             val clientId = "tenant-as-service:$tenantId"
@@ -634,6 +808,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             assertNotNull(registry.getClient("operator-client").value)
@@ -673,6 +848,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                     // A new inbound request receives a new SessionScope memoizer. This models a
                     // just-provisioned docs client whose invalidation event has not yet advanced
                     // the old request's property-source revision.
@@ -734,6 +910,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                     configuredClientSetMemoizer = memoizer,
                 )
             }
@@ -780,6 +957,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             assertTrue(registry.getClient("tenant-as-service:tenant-123").isErr)
@@ -824,6 +1002,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             assertTrue(registry.verifyClientCredentials("issuer-service", "initial-secret").value)
@@ -935,6 +1114,7 @@ class ConfigAwareClientRegistryTest {
                 clientRegistrationStore = InMemoryClientRegistrationStore(),
                 clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                 externalClientSources = lazyOf(emptySet()),
+                keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
             )
 
         val registration = assertNotNull(registry.getClient("platform-operator-cli").value)
@@ -988,6 +1168,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = InMemoryClientRegistrationStore(),
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
 
             val result = registry.getClient("tenant-as-service")
@@ -1055,6 +1236,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = store,
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
             val registration =
                 ClientRegistration(
@@ -1431,6 +1613,7 @@ class ConfigAwareClientRegistryTest {
             clientRegistrationStore = store,
             clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
             externalClientSources = lazyOf(externalClientSources),
+            keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
         )
     }
 
@@ -1480,6 +1663,7 @@ class ConfigAwareClientRegistryTest {
                     clientRegistrationStore = store,
                     clientSecretHasher = ClientSecretHasher(defaultSecureRandom()),
                     externalClientSources = lazyOf(emptySet()),
+                    keyCustodyVerifier = RefusingClientKeyCustodyVerifier,
                 )
             storeClient(store, clientName = "persisted", secret = "persisted-secret")
 
@@ -1522,6 +1706,20 @@ class ConfigAwareClientRegistryTest {
         const val INTERNAL_CLIENT_ID = "workload-client"
         const val INTERNAL_SECRET_ID = "sec_workload_internal_0001"
         const val INTERNAL_SECRET = "internal-secret"
+
+        /** RFC 7517 appendix A.1 EC public key. */
+        const val WORKLOAD_JWKS =
+            """{"keys":[{"kty":"EC","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}"""
+
+        /** RFC 7515 appendix A.3 EC public key, standing in for a rotated key. */
+        const val ROTATED_JWKS =
+            """{"keys":[{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}"""
+
+        /** Proves nothing: registries under test that do not exercise key custody record none. */
+        object RefusingClientKeyCustodyVerifier : ClientKeyCustodyVerifier {
+            override suspend fun verify(registration: ClientRegistration): ClientKeyCustodyVerification =
+                ClientKeyCustodyVerification.Refused("no key custody is proven in this test")
+        }
 
         val rejectingOpaqueSecrets =
             OpaqueSecretResolver {

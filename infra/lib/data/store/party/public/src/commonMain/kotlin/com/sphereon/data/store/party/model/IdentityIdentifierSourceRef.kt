@@ -55,6 +55,13 @@ enum class IdentityIdentifierSourceKind {
 
     @SerialName("externalAssertion")
     EXTERNAL_ASSERTION,
+
+    /**
+     * Attached after the person proved control of the identity in an identity verification run, for example when an
+     * external subject was linked to an existing identity. The source record is the run.
+     */
+    @SerialName("identityVerification")
+    IDENTITY_VERIFICATION,
 }
 
 @JsExportCompat

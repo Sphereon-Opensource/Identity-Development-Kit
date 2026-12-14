@@ -93,6 +93,45 @@ class VerifyJwtAccessTokenTypTest {
         }
 
     @Test
+    fun securityEventTokenRequiresSeceventTypJtiAndEvents() =
+        kotlinx.coroutines.test.runTest {
+            val setClaims = JsonObject(
+                artifactClaims(includeSubject = false) - "exp" + mapOf(
+                    "jti" to JsonPrimitive("set-1"),
+                    "sub_id" to buildJsonObject {
+                        put("format", "opaque")
+                        put("id", "user-1")
+                    },
+                    "events" to buildJsonObject {
+                        put("https://schemas.openid.net/secevent/caep/event-type/session-revoked", JsonObject(emptyMap()))
+                    },
+                ),
+            )
+            listOf("secevent+jwt", "application/secevent+jwt").forEach { typ ->
+                assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive(typ), setClaims)), StandardJwtArtifactContext.SECURITY_EVENT_TOKEN).isOk,
+                    "SET with typ $typ, no sub and no exp is valid")
+            }
+            listOf(null, JsonPrimitive("JWT"), JsonPrimitive("logout+jwt")).forEach { typ ->
+                assertTrue(command.verifyStandardArtifact(accessArgs(jwt(typ, setClaims)), StandardJwtArtifactContext.SECURITY_EVENT_TOKEN).isErr,
+                    "SET requires typ secevent+jwt, got $typ")
+            }
+            val invalid = listOf(
+                JsonObject(setClaims - "jti"),
+                JsonObject(setClaims - "events"),
+                JsonObject(setClaims + ("events" to JsonObject(emptyMap()))),
+                JsonObject(setClaims + ("events" to buildJsonObject { put("urn:x", JsonPrimitive("not-an-object")) })),
+                JsonObject(setClaims + ("nonce" to JsonPrimitive("forbidden"))),
+                JsonObject(setClaims + ("sub" to JsonPrimitive(" "))),
+            )
+            invalid.forEach { claims ->
+                assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("secevent+jwt"), claims)), StandardJwtArtifactContext.SECURITY_EVENT_TOKEN).isErr,
+                    "malformed SET claims must fail: $claims")
+            }
+            assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("secevent+jwt"), setClaims)), StandardJwtArtifactContext.LOGOUT_TOKEN).isErr,
+                "a SET is not a logout token")
+        }
+
+    @Test
     fun standardIdTokenVerificationUsesTypedContextAndKeepsIssuerAudienceChecks() =
         kotlinx.coroutines.test.runTest {
             val idClaims = artifactClaims()
@@ -120,6 +159,12 @@ class VerifyJwtAccessTokenTypTest {
             )
             assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("logout+jwt"), logoutClaims)), StandardJwtArtifactContext.LOGOUT_TOKEN).isOk,
                 "sid-only logout token with required event claims is valid")
+            val logoutClaimsWithoutExp = JsonObject(logoutClaims - "exp")
+            assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("logout+jwt"), logoutClaimsWithoutExp)), StandardJwtArtifactContext.LOGOUT_TOKEN).isOk,
+                "OIDC BCL 1.0 §2.4 allows logout_token without exp claim")
+            val idClaimsWithoutExp = JsonObject(idClaims - "exp")
+            assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("JWT"), idClaimsWithoutExp)), StandardJwtArtifactContext.ID_TOKEN).isErr,
+                "ID token without exp claim must still fail")
             assertTrue(command.verifyStandardArtifact(accessArgs(jwt(JsonPrimitive("JWT"), logoutClaims)), StandardJwtArtifactContext.LOGOUT_TOKEN).isOk,
                 "legacy generic logout typ remains accepted")
             val invalidLogoutClaims = listOf(

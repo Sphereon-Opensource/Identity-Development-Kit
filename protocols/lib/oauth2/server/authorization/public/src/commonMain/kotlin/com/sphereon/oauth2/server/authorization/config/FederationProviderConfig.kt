@@ -16,6 +16,8 @@
 
 package com.sphereon.oauth2.server.authorization.config
 
+import com.sphereon.core.api.service.OutgoingAcrMapping
+
 /**
  * State parameter encoding mode for the OIDC authorization request.
  *
@@ -54,4 +56,10 @@ data class FederationProviderConfig(
      * useful for non-spec-compliant upstreams or air-gapped deployments.
      */
     val discoveryEnabled: Boolean = true,
+    /**
+     * What to ask this IdP for when a sign-in demands an assurance row: its own `acr` values per row of the standard
+     * acr table, in order. The client's `acr_values` are never forwarded; a demand with no row here cannot be asked
+     * for, so the sign-in ends with `unmet_authentication_requirements`.
+     */
+    val outgoingAcr: List<OutgoingAcrMapping> = emptyList(),
 )

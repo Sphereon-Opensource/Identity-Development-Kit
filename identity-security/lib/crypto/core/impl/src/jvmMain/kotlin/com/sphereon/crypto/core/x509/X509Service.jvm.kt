@@ -164,7 +164,27 @@ class X509VerifyServiceJvmAdapter :
                     date = validationDate
                     sigProvider = bcProvider
                 }
-            val certPath = cf.generateCertPath(certificateChain.map { cf.generateCertificate(ByteArrayInputStream(it.der)) })
+            val chainCerts = certificateChain.map { cf.generateCertificate(ByteArrayInputStream(it.der)) as X509Certificate }
+            // RFC 5280 §6.1: a PKIX CertPath must exclude the trust anchor itself. When a chain
+            // includes an issuing/intermediate CA that is directly pinned as a TrustAnchor (such as
+            // an ETSI TS 119 602 WRPAC issuing CA), truncate the path before that anchor and check
+            // the matched anchor's validity period explicitly.
+            val matchedAnchorIndex =
+                if (!trustedCertsPemArray.isNullOrEmpty()) {
+                    chainCerts.indexOfFirst { cert ->
+                        anchors.any { it.trustedCert.encoded.contentEquals(cert.encoded) }
+                    }.takeIf { it > 0 }
+                } else {
+                    null
+                }
+            val pathCerts =
+                if (matchedAnchorIndex != null) {
+                    chainCerts[matchedAnchorIndex].checkValidity(validationDate)
+                    chainCerts.subList(0, matchedAnchorIndex)
+                } else {
+                    chainCerts
+                }
+            val certPath = cf.generateCertPath(pathCerts)
             val validator = CertPathValidator.getInstance("PKIX", bcProvider)
             validator.validate(certPath, params) as PKIXCertPathValidatorResult
 

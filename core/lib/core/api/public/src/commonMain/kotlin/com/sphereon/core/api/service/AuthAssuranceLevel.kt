@@ -7,28 +7,23 @@ import kotlinx.serialization.Serializable
 /**
  * Authentication assurance levels per NIST SP 800-63B.
  *
- * Maps 1:1 to eIDAS LoA:
- * - AAL1 → eIDAS Low
- * - AAL2 → eIDAS Substantial
- * - AAL3 → eIDAS High
- *
- * This is the canonical definition. Copies in idv-public and authzen-api
- * should be replaced with imports from this location.
+ * An AAL says how strongly a login was authenticated. It is not an eIDAS level of assurance, which also covers
+ * identity proofing; see [EidasAssuranceLevel] and [AcrTable] for the acr values of each.
  */
 @JsExportCompat
 @Serializable
 enum class AuthAssuranceLevel(
     val acr: String,
 ) {
-    /** Single-factor authentication. eIDAS Low. */
+    /** Single-factor authentication. */
     @SerialName("aal1")
     AAL1("urn:nist:sp:800-63:aal1"),
 
-    /** Multi-factor authentication. eIDAS Substantial. */
+    /** Multi-factor authentication. */
     @SerialName("aal2")
     AAL2("urn:nist:sp:800-63:aal2"),
 
-    /** Hardware-bound + phishing-resistant MFA. eIDAS High. */
+    /** Hardware-bound, phishing-resistant multi-factor authentication. */
     @SerialName("aal3")
     AAL3("urn:nist:sp:800-63:aal3"),
     ;
@@ -38,18 +33,51 @@ enum class AuthAssuranceLevel(
 }
 
 /**
- * RFC 8176 Authentication Method Reference (amr) values.
+ * Authentication Method Reference (`amr`) values registered in the IANA "Authentication Method Reference Values"
+ * registry (RFC 8176 §2, plus `pop` from OpenID Connect EAP ACR Values 1.0). Only these are emitted. Phishing
+ * resistance is an `acr` (`phr`, `phrh`), never an amr value.
  */
 object Amr {
-    const val MFA = "mfa"
-    const val OTP = "otp"
-    const val WEBAUTHN = "webauthn"
-    const val HWK = "hwk"
-    const val SWK = "swk"
-    const val PWD = "pwd"
-    const val PIN = "pin"
     const val FACE = "face"
     const val FPT = "fpt"
-    const val SMS = "sms"
+    const val GEO = "geo"
+    const val HWK = "hwk"
+    const val IRIS = "iris"
     const val KBA = "kba"
+    const val MCA = "mca"
+    const val MFA = "mfa"
+    const val OTP = "otp"
+    const val PIN = "pin"
+    const val POP = "pop"
+    const val PWD = "pwd"
+    const val RBA = "rba"
+    const val RETINA = "retina"
+    const val SC = "sc"
+    const val SMS = "sms"
+    const val SWK = "swk"
+    const val TEL = "tel"
+    const val USER = "user"
+    const val VBM = "vbm"
+    const val WIA = "wia"
+
+    /** Every registered value. */
+    val REGISTERED: Set<String> = setOf(
+        FACE, FPT, GEO, HWK, IRIS, KBA, MCA, MFA, OTP, PIN, POP, PWD, RBA, RETINA, SC, SMS, SWK, TEL, USER, VBM, WIA,
+    )
+
+    /** True when [value] is a registered amr value. */
+    fun isRegistered(value: String): Boolean = value in REGISTERED
+
+    /**
+     * The amr of a passkey sign-in: `hwk` only when the key is proven hardware-bound and not synced (verified
+     * attestation and backup flags), `swk` otherwise; `user` and `mfa` only with verified user verification.
+     */
+    fun passkey(hardwareBound: Boolean, userVerified: Boolean): List<String> =
+        buildList {
+            add(if (hardwareBound) HWK else SWK)
+            if (userVerified) {
+                add(USER)
+                add(MFA)
+            }
+        }
 }

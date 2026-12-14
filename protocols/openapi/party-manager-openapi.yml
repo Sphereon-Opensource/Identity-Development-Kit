@@ -49,7 +49,11 @@ tags:
   - name: Organizations
     description: Create, read, update, soft-delete, and list `organization` parties.
   - name: OrganizationUnits
-    description: Create, read, update, soft-delete, and list `organization_unit` parties, and walk their children and members.
+    description: >-
+      Create, read, update, move, soft-delete, and list `organization_unit` parties, and walk the unit
+      tree. One tenant has one tree with a single root that stands for the tenant's organization.
+      Units carry contact details like any party. Persons, services, wallets and accounts are bound to
+      a unit through their home unit, and resources that are not parties are bound through a binding.
   - name: Services
     description: Create, read, update, soft-delete, and list `service` parties, and configure their login surface.
   - name: Groups
@@ -460,8 +464,21 @@ paths:
       operationId: listOrganizationUnits
       tags: [OrganizationUnits]
       summary: List organization units
-      description: Returns a page of `organization_unit` parties in the caller's tenant.
+      description: |
+        Returns a page of `organization_unit` parties in the caller's tenant. With
+        `include=specializations` every unit carries its specializations and their stored attribute
+        values keyed by dotted attribute path.
+
+        For lazy tree loading, `parentId` returns the direct children of one unit and `q` searches unit names
+        (case-insensitive substring). The page carries the total number of matching units.
       parameters:
+        - name: parentId
+          in: query
+          required: false
+          description: Only the direct child units of this unit.
+          schema:
+            type: string
+            format: uuid
         - $ref: '#/components/parameters/OrganizationUnitFilter'
         - $ref: '#/components/parameters/PartySubtypeFilter'
         - $ref: '#/components/parameters/OriginFilter'
@@ -490,6 +507,27 @@ paths:
       operationId: createOrganizationUnit
       tags: [OrganizationUnits]
       summary: Create an organization unit
+      description: |
+        Creates a unit below the unit named by `parentOuId`. `parentOuId` is required for every unit
+        except the first one of a tenant: when the tenant has no root unit yet, omitting it creates
+        the root. `code` is generated from the name when omitted.
+
+        A request that breaks a hierarchy rule is refused with 409, or with 400 where noted, and one of
+        these violation codes as the `code` of the error body:
+
+        - `PARENT_NOT_FOUND`: the parent unit does not exist in the tenant or is deleted.
+        - `ROOT_ALREADY_EXISTS`: the tenant already has a root unit and no parent was given.
+        - `TOO_DEEP`: the new unit would sit deeper than 32 levels.
+        - `CODE_INVALID`: `code` does not match `^[a-z0-9][a-z0-9-]{0,62}$` (answered with 400).
+        - `CODE_TAKEN`: another live unit in the tenant already uses the code.
+        - `UNKNOWN_INHERITANCE_POLICY`: `ouInheritancePolicy` is not `READ_ONLY_ANCESTOR` or `NONE` (answered with 400).
+
+        `specializations` binds model-backed properties: a specialization with a `profileId` from
+        `GET /ou/profiles` carries that profile role's attribute values under their dotted paths. Its
+        `subtype` defaults to the profile's `roleId`. Values that do not fit the role are refused with
+        400, `details.reason` `SPECIALIZATION_ATTRIBUTES_INVALID` and `details.attributeProblems`, a
+        JSON array of `SpecializationAttributeProblem` objects. A profile, version or attributes
+        without the `semantic-modeling.v1` licence is refused with 403.
       requestBody:
         required: true
         content:
@@ -507,6 +545,115 @@ paths:
           $ref: './common-components.yml#/components/responses/ValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+        '500':
+          $ref: './common-components.yml#/components/responses/Error'
+
+  /ou/tree:
+    get:
+      operationId: getOrganizationUnitTree
+      tags: [OrganizationUnits]
+      summary: Get the organization unit tree
+      description: >-
+        Returns the tenant's whole unit tree in one call, with the number of child units, the member
+        parties by party type and the bound resources by resource type for each unit. Units are
+        ordered parent before child, and siblings by name. `rootId` is null when the tenant has no
+        root unit yet.
+      responses:
+        '200':
+          description: The unit tree.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitTree'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '500':
+          $ref: './common-components.yml#/components/responses/Error'
+
+  /ou/root:
+    get:
+      operationId: getOrganizationUnitRoot
+      tags: [OrganizationUnits]
+      summary: Get the root organization unit
+      description: Returns the tenant's root unit, which stands for the tenant's organization. Responds with 404 when the tenant has no root unit yet.
+      responses:
+        '200':
+          description: The root organization unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnit'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/names:
+    get:
+      operationId: lookupOrganizationUnitNames
+      x-command-id: party-rest.organizationunit.lookup-names
+      tags: [OrganizationUnits]
+      summary: Look up the names and paths of organization units
+      description: >-
+        Resolves up to 200 unit ids of the caller's tenant to each unit's name and path (the names of the units
+        above it, from the root down), for showing units next to ids without loading the whole tree. Ids that do
+        not exist or that the caller cannot see are left out of the result, so it does not show whether they exist.
+      parameters:
+        - name: ids
+          in: query
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 200
+            items:
+              type: string
+              format: uuid
+          description: Comma-separated unit ids, at most 200.
+      responses:
+        '200':
+          description: The units found, in the order they were asked for.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitNameList'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '500':
+          $ref: './common-components.yml#/components/responses/Error'
+
+  /ou/profiles:
+    get:
+      operationId: listOrganizationUnitProfiles
+      tags: [OrganizationUnits]
+      summary: List the model profiles that apply to organization units
+      description: |
+        Returns the published model profiles that have a role for party type `organization_unit`, one
+        entry per such role, with the role's attributes: dotted path, labels and help texts per
+        language, value type, mandatory or optional, cardinality, format, allowed values or code table
+        reference, unit, sensitivity and widget hint. A unit form uses an entry's `profileId`,
+        `profileVersion` and `roleId` as a specialization's `profileId`, `profileVersion` and `subtype`.
+        A profile whose published version cannot be resolved is left out.
+
+        A tenant without the `semantic-modeling.v1` licence feature gets `modelingLicensed: false` and
+        no profiles; that is not an error, and the unit keeps only its built-in properties.
+      responses:
+        '200':
+          description: The profiles for organization units.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartyProfileList'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
         '500':
           $ref: './common-components.yml#/components/responses/Error'
 
@@ -517,6 +664,9 @@ paths:
       operationId: getOrganizationUnit
       tags: [OrganizationUnits]
       summary: Get an organization unit
+      description: |
+        Returns the unit. With `include=specializations` it carries its specializations, each with the
+        bound profile, the pinned version and the stored attribute values keyed by dotted attribute path.
       parameters:
         - $ref: '#/components/parameters/IncludeParam'
       responses:
@@ -534,6 +684,30 @@ paths:
       operationId: updateOrganizationUnit
       tags: [OrganizationUnits]
       summary: Update an organization unit
+      description: |
+        Replaces the unit's descriptive properties. `name`, `code` and `ouInheritancePolicy` keep their
+        value when omitted. Every other descriptive property is replaced by the request, so omitting
+        or nulling it clears it. The parent is not changed here; use the move operation.
+
+        A request that breaks a hierarchy rule is refused with 409, or with 400 where noted, and one of
+        these violation codes as the `code` of the error body:
+
+        - `CODE_INVALID`: `code` does not match `^[a-z0-9][a-z0-9-]{0,62}$` (answered with 400).
+        - `CODE_TAKEN`: another live unit in the tenant already uses the code.
+        - `UNKNOWN_INHERITANCE_POLICY`: `ouInheritancePolicy` is not `READ_ONLY_ANCESTOR` or `NONE` (answered with 400).
+
+        The unit's own `organizationUnitId` (the home unit of a party) is ignored for units, because a
+        unit's place in the tree is its parent alone.
+
+        `specializations` replaces the unit's stored specializations: a new subtype is created, an
+        existing subtype is updated in place with its profile, version and attribute values replaced
+        (switching the profile drops the former profile's values), and a stored subtype the list leaves
+        out is removed with its values. Omit the field to leave them untouched; an empty list removes
+        them all. A missing `subtype` defaults to the profile's `roleId`. Values that do not fit the
+        profile role for `organization_unit` are refused with 400, `details.reason`
+        `SPECIALIZATION_ATTRIBUTES_INVALID` and `details.attributeProblems`, a JSON array of
+        `SpecializationAttributeProblem` objects; the stored specializations stay as they were. A profile, version or
+        attributes without the `semantic-modeling.v1` licence is refused with 403.
       requestBody:
         required: true
         content:
@@ -551,12 +725,26 @@ paths:
           $ref: './common-components.yml#/components/responses/ValidationError'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
     delete:
       operationId: deleteOrganizationUnit
       tags: [OrganizationUnits]
       summary: Soft-delete an organization unit
+      description: |
+        Soft-deletes the unit and its party row. The delete is refused while the unit has child units,
+        member parties or bound resources, so the caller moves or reassigns them first. The root unit
+        cannot be deleted. A refused delete returns 409 with one of these violation codes as the
+        `code` of the error body:
+
+        - `ROOT_IMMUTABLE`: the unit is the root unit.
+        - `HAS_CHILDREN`: the unit still has child units.
+        - `HAS_MEMBERS`: parties still have this unit as their home unit.
+        - `HAS_RESOURCES`: resources are still bound to the unit.
       responses:
         '204':
           description: Organization unit soft-deleted.
@@ -564,6 +752,113 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /ou/{id}/move:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    post:
+      operationId: moveOrganizationUnit
+      tags: [OrganizationUnits]
+      summary: Move an organization unit
+      description: |
+        Moves the unit, with everything below it, under another parent unit. Moving is separate from
+        update. A refused move returns 409 with one of these violation codes as the `code` of the error body:
+
+        - `ROOT_IMMUTABLE`: the root unit cannot be moved.
+        - `CYCLE`: the new parent is the unit itself or one of its descendants.
+        - `TOO_DEEP`: the move would put a unit deeper than 32 levels.
+        - `PARENT_NOT_FOUND`: the new parent does not exist in the tenant or is deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationUnitMoveRequest'
+      responses:
+        '200':
+          description: The moved organization unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnit'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+
+  /ou/{id}/move/preview:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    post:
+      operationId: previewMoveOrganizationUnit
+      x-command-id: party-rest.organizationunit.preview-move
+      tags: [OrganizationUnits]
+      summary: Preview moving an organization unit (dry run)
+      description: Computes impacted subtree units, parties, groups, and any authorization or tree-rule blockers before executing a move.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationUnitMoveRequest'
+      responses:
+        '200':
+          description: Dry-run impact summary for the proposed OU move.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreviewMoveOrganizationUnitResult'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/merge:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    post:
+      operationId: mergeOrganizationUnits
+      x-command-id: party-rest.organizationunit.merge
+      tags: [OrganizationUnits]
+      summary: Merge an organization unit into a target unit
+      description: Preflights child-move and delete authorization hooks, reparents direct children, re-homes member parties and resource bindings onto the target unit, and optionally soft-deletes the source unit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetUnitId]
+              properties:
+                targetUnitId: {type: string, format: uuid}
+                deleteSourceAfterMerge: {type: boolean, default: true}
+      responses:
+        '200':
+          description: Merge summary including moved children, parties, and resource counts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeOrganizationUnitsResult'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
 
   /ou/{id}/children:
     parameters:
@@ -572,7 +867,7 @@ paths:
       operationId: listOrganizationUnitChildren
       tags: [OrganizationUnits]
       summary: List an organization unit's child units
-      description: Returns a page of the organization units whose `parentOuId` is this unit.
+      description: Returns a page of the organization units whose `parentOuId` is this unit. Only direct children are returned; use the tree operation for the whole hierarchy.
       parameters:
         - $ref: './common-components.yml#/components/parameters/Limit'
         - $ref: './common-components.yml#/components/parameters/Offset'
@@ -592,6 +887,28 @@ paths:
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
 
+  /ou/{id}/ancestors:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    get:
+      operationId: listOrganizationUnitAncestors
+      tags: [OrganizationUnits]
+      summary: List an organization unit's ancestors
+      description: >-
+        Returns the units above this unit, ordered from the root down to the unit's parent. The list is
+        empty for the root unit. It is not paged because depth is capped at 32.
+      responses:
+        '200':
+          description: The ancestor units, root first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitList'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
   /ou/{id}/members:
     parameters:
       - $ref: '#/components/parameters/PartyId'
@@ -601,9 +918,26 @@ paths:
       summary: List an organization unit's members
       description: >-
         Returns a page of the parties whose home organization unit is this unit. Members may be of any
-        type, so each item is a polymorphic [PartyEntity].
+        type, so each item is a polymorphic [PartyEntity]. Set `includeDescendants` to also return the
+        parties of the units below this one. Use `q` to search the members by display name; the page
+        total then counts the matches.
       parameters:
         - $ref: '#/components/parameters/PartyTypeFilter'
+        - name: includeDescendants
+          in: query
+          description: When true, also returns the parties whose home unit is any unit below this one.
+          schema:
+            type: boolean
+            default: false
+            example: false
+        - name: q
+          in: query
+          required: false
+          description: Case-insensitive text that the member's display name contains.
+          schema:
+            type: string
+            maxLength: 256
+            example: anna
         - $ref: './common-components.yml#/components/parameters/Limit'
         - $ref: './common-components.yml#/components/parameters/Offset'
         - $ref: './common-components.yml#/components/parameters/Page'
@@ -617,6 +951,206 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PartyEntityPage'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/members/{memberId}:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+      - name: memberId
+        in: path
+        required: true
+        description: Identifier of the party that has, or is to get, this unit as its home unit.
+        schema:
+          type: string
+          format: uuid
+          example: "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+    put:
+      operationId: assignOrganizationUnitMember
+      tags: [OrganizationUnits]
+      summary: Assign a party to an organization unit
+      description: >-
+        Makes this unit the home unit of the party and returns the updated party. Idempotent. Responds
+        with 404 when the unit or the party is unknown, and with 409 and the error code
+        `PARTY_IS_ORGANIZATION_UNIT` when the party is itself an organization unit, because units are
+        placed with the move operation.
+      responses:
+        '200':
+          description: The party, now with this unit as its home unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartyEntity'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+        '409':
+          $ref: './common-components.yml#/components/responses/Conflict'
+    delete:
+      operationId: removeOrganizationUnitMember
+      tags: [OrganizationUnits]
+      summary: Remove a party from an organization unit
+      description: >-
+        Clears the party's home unit when it is this unit, which places the party at the root level.
+        Nothing changes when the party has a different home unit.
+      responses:
+        '204':
+          description: The party no longer has this unit as its home unit.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/resources:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    get:
+      operationId: listOrganizationUnitResources
+      tags: [OrganizationUnits]
+      summary: List the resources bound to an organization unit
+      description: >-
+        Returns the bindings of resources that are not parties, such as KMS resources, to this unit.
+        Set `includeDescendants` to also return the resources bound to the units below this one that
+        the caller can see; on the root unit with a `resourceType` this lists every resource of that
+        type in the caller's scope, which is what an access check picks its item from. Use `q` to
+        search by resource id. A plain request returns the unit's full list. With `q`,
+        `includeDescendants`, `limit`, `offset`, `page` or `size` one page is returned, ordered by
+        resource type and id, with `pagination` holding the total.
+      parameters:
+        - name: resourceType
+          in: query
+          required: false
+          description: Filter to bindings of one resource type, for example `kms_resource`.
+          schema:
+            type: string
+            example: kms_resource
+        - name: includeDescendants
+          in: query
+          description: When true, also returns the resources bound to the units below this one that the caller can see.
+          schema:
+            type: boolean
+            default: false
+            example: true
+        - name: q
+          in: query
+          required: false
+          description: Case-insensitive text that the resource id contains.
+          schema:
+            type: string
+            maxLength: 256
+            example: signing
+        - $ref: './common-components.yml#/components/parameters/Limit'
+        - $ref: './common-components.yml#/components/parameters/Offset'
+        - $ref: './common-components.yml#/components/parameters/Page'
+        - $ref: './common-components.yml#/components/parameters/Size'
+      responses:
+        '200':
+          description: The resource bindings of the unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitResourceBindingList'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/resources/{resourceType}/{resourceId}:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+      - name: resourceType
+        in: path
+        required: true
+        description: The kind of resource, for example `kms_resource`.
+        schema:
+          type: string
+          example: kms_resource
+      - name: resourceId
+        in: path
+        required: true
+        description: Identifier of the resource within its type.
+        schema:
+          type: string
+          example: kms-signing-nordics
+    put:
+      operationId: bindOrganizationUnitResource
+      tags: [OrganizationUnits]
+      summary: Bind a resource to an organization unit
+      description: >-
+        Binds the resource to this unit, or re-binds it when it is bound to another unit. A resource is
+        bound to at most one unit.
+      responses:
+        '200':
+          description: The binding of the resource to this unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitResourceBinding'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+    delete:
+      operationId: unbindOrganizationUnitResource
+      tags: [OrganizationUnits]
+      summary: Unbind a resource from an organization unit
+      description: Removes the binding of the resource to this unit.
+      responses:
+        '204':
+          description: The resource is no longer bound to this unit.
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/details/effective:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    get:
+      operationId: getOrganizationUnitEffectiveDetails
+      tags: [OrganizationUnits]
+      summary: Get the effective details of an organization unit
+      description: |
+        Returns the unit's public details with inheritance resolved, and for each value the unit it
+        came from. `name` always comes from the unit itself. Every other value comes from the unit, or
+        from the nearest ancestor that has one when the unit has none. Electronic addresses resolve
+        per address type (EMAIL, PHONE and so on), and physical addresses resolve as a whole.
+        Resolution ignores `ouInheritancePolicy`, which governs access and not public details.
+        `informationUri` is the party `uri`.
+      responses:
+        '200':
+          description: The resolved details of the unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitEffectiveDetails'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /ou/{id}/dependencies:
+    parameters:
+      - $ref: '#/components/parameters/PartyId'
+    get:
+      operationId: listOrganizationUnitDependencies
+      tags: [OrganizationUnits]
+      summary: List the cross-unit dependencies of an organization unit
+      description: |
+        Lists the "uses" links that cross the boundary of the unit's visible set, in both directions:
+        services of this unit that use resources outside the units it can see, and services elsewhere
+        that use this unit's resources without being able to see the unit. The links are contributed by
+        the owners of each service kind. They are legal and keep working; nothing is removed.
+      responses:
+        '200':
+          description: The cross-unit dependencies of the unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationUnitDependencies'
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '404':
@@ -801,6 +1335,11 @@ paths:
           description: The party is a member of the group.
         '401':
           $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          description: >-
+            Adding the party is refused: outside the caller's delegation, self-escalation, or the group (with its
+            ancestor groups) hands out permissions the caller does not hold at that scope. The last has code
+            GRANT_EXCEEDS_HOLDER and the user-manager GrantExceedsHolderError shape.
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
     delete:
@@ -1425,7 +1964,8 @@ components:
         Comma-separated association keys to hydrate into the response (default none). Each requested
         association is populated inline on the returned party; unrequested associations are left
         absent. Valid keys depend on the resource:
-          - `specializations`: the party's specializations (person, organization, service, organization unit).
+          - `specializations`: the party's specializations (person, organization, service, organization unit),
+            each with its stored `attributes` keyed by dotted attribute path.
           - `members`: the member parties (group, organization unit).
           - `children`: the child organization units (organization unit).
           - `electronicAddresses`: the electronic addresses anchored at the party (any type).
@@ -1455,6 +1995,14 @@ components:
       $ref: './party-manager-components.yml#/components/schemas/PartyOrigin'
     PartySpecialization:
       $ref: './party-manager-components.yml#/components/schemas/PartySpecialization'
+    PartyProfileList:
+      $ref: './party-manager-components.yml#/components/schemas/PartyProfileList'
+    PartyProfile:
+      $ref: './party-manager-components.yml#/components/schemas/PartyProfile'
+    PartyProfileAttribute:
+      $ref: './party-manager-components.yml#/components/schemas/PartyProfileAttribute'
+    SpecializationAttributeProblem:
+      $ref: './party-manager-components.yml#/components/schemas/SpecializationAttributeProblem'
     PartyEntity:
       $ref: './party-manager-components.yml#/components/schemas/PartyEntity'
     Person:
@@ -1511,6 +2059,34 @@ components:
       $ref: './party-manager-components.yml#/components/schemas/OrganizationPage'
     OrganizationUnitPage:
       $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitPage'
+    OrganizationUnitList:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitList'
+    OrganizationUnitNameList:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitNameList'
+    OrganizationUnitMoveRequest:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitMoveRequest'
+    PreviewMoveOrganizationUnitResult:
+      $ref: './party-manager-components.yml#/components/schemas/PreviewMoveOrganizationUnitResult'
+    MergeOrganizationUnitsResult:
+      $ref: './party-manager-components.yml#/components/schemas/MergeOrganizationUnitsResult'
+    OrganizationUnitTree:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitTree'
+    OrganizationUnitTreeEntry:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitTreeEntry'
+    OrganizationUnitResourceBinding:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitResourceBinding'
+    OrganizationUnitResourceBindingList:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitResourceBindingList'
+    OrganizationUnitEffectiveValue:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitEffectiveValue'
+    OrganizationUnitEffectiveElectronicAddress:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitEffectiveElectronicAddress'
+    OrganizationUnitEffectivePhysicalAddress:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitEffectivePhysicalAddress'
+    OrganizationUnitEffectiveDetails:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitEffectiveDetails'
+    OrganizationUnitDependencies:
+      $ref: './party-manager-components.yml#/components/schemas/OrganizationUnitDependencies'
     ServicePage:
       $ref: './party-manager-components.yml#/components/schemas/ServicePage'
     GroupPage:

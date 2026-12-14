@@ -34,6 +34,7 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.random.SecureRandom
 import com.sphereon.core.api.service.AuthAssuranceLevel
+import com.sphereon.core.api.service.SignInAcr
 import com.sphereon.core.api.service.StringResult
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.di.session.SessionScope
@@ -135,7 +136,16 @@ class CreateAuthorizationCodeCommandImpl(
         applyDuring: (CreateAuthorizationCodeArgs) -> CreateAuthorizationCodeArgs,
     ): IdkResult<StringResult, IdkError> {
         val applied = applyDuring(args)
-        return executeInternal(applied.session, applied.userId, applied.consent, applied.userClaims, applied.acr, applied.amr, applied.authenticationMethod).map { StringResult(it) }.mapError { IdkError.fromDTO(it) }
+        return executeInternal(
+            session = applied.session,
+            userId = applied.userId,
+            consent = applied.consent,
+            userClaims = applied.userClaims,
+            acr = applied.acr,
+            amr = applied.amr,
+            authenticationMethod = applied.authenticationMethod,
+            explicitLoginSessionId = applied.loginSessionId,
+        ).map { StringResult(it) }.mapError { IdkError.fromDTO(it) }
     }
 
     private suspend fun executeInternal(
@@ -146,6 +156,7 @@ class CreateAuthorizationCodeCommandImpl(
         acr: String? = null,
         amr: List<String>? = null,
         authenticationMethod: com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod? = null,
+        explicitLoginSessionId: String? = null,
     ): IdkResult<String, AuthorizationServerError> {
         val now = artifactClock.now()
         val effectiveLifetime = configProvider.serverConfig.authorizationCodeLifetimeSeconds
@@ -191,7 +202,8 @@ class CreateAuthorizationCodeCommandImpl(
         // demands step-up. EDK deployments with a real authenticator can rebind
         // [OAuth2AcrEnforcer] to use [AuthenticatedUser.aal] directly.
         val vocabulary = configProvider.serverConfig.acrVocabulary
-        val achievedAal = acr?.let(vocabulary::requestedLevel) ?: inferAalFromAcr(acr) ?: AuthAssuranceLevel.AAL1
+        // The session acr is a value a sign-in records ([SignInAcr]); the server's own token URIs are not read here.
+        val achievedAal = SignInAcr.levelOf(acr) ?: inferAalFromAcr(acr) ?: AuthAssuranceLevel.AAL1
         val achievedAmr = amr?.toSet().orEmpty()
         val enforcement =
             acrEnforcer.enforce(
@@ -203,7 +215,6 @@ class CreateAuthorizationCodeCommandImpl(
                 maxAge = session.maxAge,
                 nowEpochSeconds = now.epochSeconds,
                 vocabulary = vocabulary,
-                passkeyAuthenticated = authenticationMethod == com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod.WEBAUTHN,
             )
         val effectiveAcr: String? =
             when (enforcement) {
@@ -331,14 +342,16 @@ class CreateAuthorizationCodeCommandImpl(
                 amr = amr,
                 userClaims = userClaims,
                 additionalData = codeAdditionalData,
-                // Prefer the cookie-keyed OIDC login session id over the pending-authorization
-                // session id so the redeemed code propagates the same `sid` value the AS will
-                // emit on the id_token (and use as the [OidcLoginSession] lookup key when the
-                // OIDC RP-Initiated Logout end-session request later arrives carrying that
-                // id_token as `id_token_hint`). When no cookie was on the request (federated
-                // grants that don't write the AS-side cookie) we fall back to the pending id
-                // so older flows keep functioning.
-                sessionId = loginSessionIdProvider.currentLoginSessionId() ?: session.sessionId,
+                // Prefer the caller-resolved authoritative session id (the federated
+                // authentication session id or a store-validated OidcLoginSession id) so an
+                // arbitrary or stale `oidc_login_sid` cookie can never hijack token/ID-token
+                // session binding away from the actual session that authenticated the user.
+                // Fall back to the cookie-derived id or pending session id only for legacy
+                // callers that do not supply [explicitLoginSessionId].
+                sessionId =
+                    explicitLoginSessionId?.takeIf(String::isNotBlank)
+                        ?: loginSessionIdProvider.currentLoginSessionId()
+                        ?: session.sessionId,
             )
 
         // Store authorization code

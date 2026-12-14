@@ -50,7 +50,9 @@ internal data class Oid4vpPreparedJwtPresentation(
         require(integrity == checksum()) { "Prepared JWT presentation is corrupt" }
         require(context.executionOwner == ProtocolExecutionOwner.WALLET_BACKEND &&
             sessionId == context.sessionId && walletUnitId == context.walletUnitId &&
-            operationBinding == binding && resolvedRequest == request && selectedIds == ids &&
+            operationBinding == binding &&
+            resolvedRequest.copy(accessCertificate = null) == request.copy(accessCertificate = null) &&
+            selectedIds == ids &&
             selection == selectionFingerprint(credentials)) { "Prepared JWT presentation context changed" }
         require(now < expiresAt && issuedAt <= now && expiresAt <= issuedAt + 120) { "Prepared JWT presentation expired" }
         val dataIntegrityProofs = dataIntegritySigning.flatMap { it.proofs }

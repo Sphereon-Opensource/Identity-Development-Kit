@@ -391,6 +391,14 @@ class ParsePushedAuthorizationRequestCommandImpl(
                     return Err(AuthorizationServerError.InvalidRequest(details = "Malformed claims JSON: ${expected.message}"))
                 }
             }
+        val requiredIdentityAssurance =
+            com.sphereon.oauth2.server.authorization.impl.command.authorization
+                .parseStepUpTokenParameter("required_identity_assurance", single("required_identity_assurance"))
+                .getOrElse { return Err(it) }
+        val idvPurpose =
+            com.sphereon.oauth2.server.authorization.impl.command.authorization
+                .parseStepUpTokenParameter("idv_purpose", single("idv_purpose"))
+                .getOrElse { return Err(it) }
 
         // Extract additional parameters for extensibility (use first value of each)
         val additionalParameters = requestBody.mapValues { (_, values) -> values.first() }
@@ -421,6 +429,8 @@ class ParsePushedAuthorizationRequestCommandImpl(
                 claims = claims,
                 requestUri = null, // Not applicable for PAR requests
                 additionalParameters = additionalParameters,
+                requiredIdentityAssurance = requiredIdentityAssurance,
+                idvPurpose = idvPurpose,
             ),
         )
     }

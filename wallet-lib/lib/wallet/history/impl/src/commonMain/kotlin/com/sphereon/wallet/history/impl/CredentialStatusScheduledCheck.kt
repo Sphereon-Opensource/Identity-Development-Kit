@@ -11,8 +11,10 @@ import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.wallet.credential.CredentialLifecycleState
+import com.sphereon.wallet.credential.CredentialStatusSnapshot
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.history.WalletCredentialLifecycleRecorder
+import com.sphereon.wallet.history.WalletCredentialStatusObservation
 import com.sphereon.wallet.history.WalletCredentialStatusResolver
 import com.sphereon.wallet.history.WalletCredentialStatusValue
 import com.sphereon.wallet.history.WalletInteractionRecordKind
@@ -57,6 +59,7 @@ class CredentialStatusScheduledCheck(
 
                 val observed = statusResolver.resolve(envelope, representative).getOrElse { throw IllegalStateException(it.code) }
                 if (observed != null && observed.status != WalletCredentialStatusValue.UNKNOWN) {
+                    syncCredentialStoreStatus(credentialStore, walletUnitId, envelope.id, current.map { it.id }.toSet(), observed, now)
                     val known = lastRecordedStatus(walletUnitId, envelope.id)
                     if (observed.status != known) {
                         recorder
@@ -151,4 +154,48 @@ class CredentialStatusScheduledCheck(
         const val CHECK_ID: String = "credential-status"
         const val DEFAULT_INTERVAL_SECONDS: Long = 6 * 60 * 60
     }
+}
+
+internal suspend fun syncCredentialStoreStatus(
+    credentialStore: WalletCredentialStore?,
+    walletUnitId: String,
+    credentialRecordId: String,
+    instanceIds: Set<String>,
+    observed: WalletCredentialStatusObservation,
+    observedAt: kotlin.time.Instant,
+) {
+    val store = credentialStore ?: return
+    val envelope = store.getCredentialEnvelope(walletUnitId, credentialRecordId).getOrNull() ?: return
+    var changed = false
+    val updatedInstances =
+        envelope.instances.map { instance ->
+            if (instance.id !in instanceIds) return@map instance
+            val nextLifecycle =
+                when (observed.status) {
+                    WalletCredentialStatusValue.REVOKED -> CredentialLifecycleState.REVOKED
+                    WalletCredentialStatusValue.SUSPENDED ->
+                        if (instance.lifecycleState == CredentialLifecycleState.REVOKED) CredentialLifecycleState.REVOKED else CredentialLifecycleState.SUSPENDED
+                    WalletCredentialStatusValue.VALID ->
+                        if (instance.lifecycleState == CredentialLifecycleState.SUSPENDED) CredentialLifecycleState.ACTIVE else instance.lifecycleState
+                    WalletCredentialStatusValue.UNKNOWN -> instance.lifecycleState
+                }
+            val nextSnapshot =
+                CredentialStatusSnapshot(
+                    status = observed.status.name,
+                    checkedAt = observedAt,
+                    source = observed.statusReference,
+                )
+            if (instance.lifecycleState == nextLifecycle && instance.status?.status == nextSnapshot.status && instance.status?.source == nextSnapshot.source) {
+                instance
+            } else {
+                changed = true
+                instance.copy(
+                    lifecycleState = nextLifecycle,
+                    status = nextSnapshot,
+                    updatedAt = observedAt,
+                )
+            }
+        }
+    if (!changed) return
+    store.putCredential(walletUnitId, envelope.copy(instances = updatedInstances, updatedAt = observedAt))
 }

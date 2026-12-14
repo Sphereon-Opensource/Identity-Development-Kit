@@ -769,17 +769,38 @@ data class CredentialRecord(
         )
     }
 
-    private fun lifecycleSummaryState(): CredentialLifecycleState =
-        when {
-            syncState.tombstone || deletedAt != null -> CredentialLifecycleState.DELETED
-            instances.any { it.lifecycleState == CredentialLifecycleState.ACTIVE } -> CredentialLifecycleState.ACTIVE
-            instances.any { it.lifecycleState == CredentialLifecycleState.PENDING } -> CredentialLifecycleState.PENDING
-            instances.any { it.lifecycleState == CredentialLifecycleState.SUSPENDED } -> CredentialLifecycleState.SUSPENDED
-            instances.any { it.lifecycleState == CredentialLifecycleState.REVOKED } -> CredentialLifecycleState.REVOKED
-            instances.any { it.lifecycleState == CredentialLifecycleState.EXPIRED } -> CredentialLifecycleState.EXPIRED
-            instances.any { it.lifecycleState == CredentialLifecycleState.SUPERSEDED } -> CredentialLifecycleState.SUPERSEDED
+    private fun lifecycleSummaryState(): CredentialLifecycleState {
+        if (syncState.tombstone || deletedAt != null) return CredentialLifecycleState.DELETED
+        val current = currentVersionInstances()
+        return when {
+            current.any { it.lifecycleState == CredentialLifecycleState.ACTIVE } -> CredentialLifecycleState.ACTIVE
+            current.any { it.lifecycleState == CredentialLifecycleState.PENDING } -> CredentialLifecycleState.PENDING
+            current.any { it.lifecycleState == CredentialLifecycleState.SUSPENDED } -> CredentialLifecycleState.SUSPENDED
+            current.any { it.lifecycleState == CredentialLifecycleState.REVOKED } -> CredentialLifecycleState.REVOKED
+            current.any { it.lifecycleState == CredentialLifecycleState.EXPIRED } -> CredentialLifecycleState.EXPIRED
+            current.any { it.lifecycleState == CredentialLifecycleState.SUPERSEDED } -> CredentialLifecycleState.SUPERSEDED
             else -> CredentialLifecycleState.PENDING
         }
+    }
+
+    /**
+     * The instances belonging to the credential's current (most recent) issuance version.
+     * Older non-superseded versions from earlier issuances must not mask a revoked/suspended
+     * current version in list/card summaries.
+     */
+    private fun currentVersionInstances(): List<CredentialInstance> {
+        if (instances.size <= 1) return instances
+        val nonSuperseded =
+            instances.filter {
+                it.lifecycleState != CredentialLifecycleState.SUPERSEDED &&
+                    it.lifecycleState != CredentialLifecycleState.DELETED
+            }
+        val candidates = nonSuperseded.ifEmpty { instances }
+        val latest = candidates.maxByOrNull { it.updatedAt } ?: return candidates
+        val latestSessionId = latest.issuanceSessionId?.takeIf(String::isNotBlank) ?: return candidates
+        val latestBatch = candidates.filter { it.issuanceSessionId == latestSessionId }
+        return latestBatch.ifEmpty { candidates }
+    }
 
     private fun validityStateAt(now: Instant): CredentialValidityState {
         val instanceStates = instances.map { it.validity.stateAt(now) }

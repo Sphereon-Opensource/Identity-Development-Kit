@@ -87,6 +87,11 @@ data class IdvAssuranceProfile(
     val factors: Set<IdvFactorKind> = emptySet(),
     val authenticatorType: IdvAuthenticatorType? = null,
     val phishingResistant: Boolean = false,
+    /**
+     * True when every authentication of the method proves a device-bound, non-exportable key by attestation (a passkey
+     * method whose policy covers the model); separate from [maxAuthenticationAssurance], never derived from it.
+     */
+    val hardwareBound: Boolean = false,
     val selfAsserted: Boolean = false,
     @JsExportIgnoreCompat
     val evidenceProduced: List<IdvEvidenceProduction> = emptyList(),
@@ -163,6 +168,10 @@ data class OidcMethodDefinition(
     val authorizationEndpointOverride: String? = null,
     val additionalParams: Map<String, String> = emptyMap(),
     val opaqueProviderSettings: JsonObject? = null,
+    /** Optional space-separated `acr_values` sent on the outbound OIDC authorization redirect. */
+    val acrValues: List<String> = emptyList(),
+    /** Optional OIDC4IDA `claims` JSON object (e.g. `verified_claims`) sent on the outbound redirect. */
+    val claimsRequest: JsonObject? = null,
 ) : IdvMethodDefinition
 
 /**

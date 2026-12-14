@@ -28,6 +28,7 @@ import com.sphereon.core.api.http.command.HttpEndpointCommandAdapter
 import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
 import com.sphereon.oauth2.server.authorization.command.federation.FederationAuthorizeHttpEndpointCommand
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationArgs
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationCommand
@@ -44,7 +45,9 @@ import dev.zacsweers.metro.binding
 /**
  * HTTP shell over [InitiateProviderAuthenticationCommand] for the federation login entry point.
  * Parses the `provider` (and optional `login_hint`) query params, resolves the base URL through
- * [FederationBaseUrlResolver], generates a local session id, and renders the upstream redirect.
+ * [FederationBaseUrlResolver], generates a local session id, and renders the upstream redirect. When the upstream
+ * sign-in cannot be started, the authorization ends at the client's validated redirect URI with `error`,
+ * `error_description` and `state`.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -57,6 +60,7 @@ class FederationAuthorizeHttpEndpointCommandImpl(
     private val baseUrlResolver: FederationBaseUrlResolver,
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
     private val authenticationRoutePlanner: AuthenticationRoutePlanner,
+    private val createAuthorizationErrorResponseCommand: CreateAuthorizationErrorResponseCommand,
 ) : HttpEndpointCommandAdapter(
         id = FederationAuthorizeHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -107,7 +111,8 @@ class FederationAuthorizeHttpEndpointCommandImpl(
                     returnUrl = returnUrl,
                     providerId = providerId,
                     hint = hint,
-                    acrValues = request.queryParameters["acr_values"]?.splitToNonEmpty().orEmpty(),
+                    // The transaction's own demand wins over the query, so a link without acr_values cannot drop it
+                    acrValues = pending.acrValues ?: request.queryParameters["acr_values"]?.splitToNonEmpty().orEmpty(),
                     forceReauth = request.queryParameters["force_reauth"].toBoolean(),
                     applicationId = pending.applicationId,
                 ),
@@ -121,7 +126,8 @@ class FederationAuthorizeHttpEndpointCommandImpl(
                 ),
             )
         } else {
-            Err(IdkError.fromDTO(result.error))
+            // The pending transaction holds the validated client redirect: the failure goes back to the client
+            redirectFederatedSignInFailure(pending, result.error, createAuthorizationErrorResponseCommand)
         }
     }
 }

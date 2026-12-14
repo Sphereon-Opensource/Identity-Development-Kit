@@ -184,14 +184,24 @@ components:
         role rather than to the person, each specialization carries its own `organizationUnitId`; the
         party itself needs no synthetic home unit. When typed, the role is bound to a semantic profile
         (`profileId`) pinned to a version (`profileVersion`), and its `attributes` are validated against
-        that profile (licensed feature). A party holds at most one specialization per `subtype`. An
-        untyped declaration (null `profileId`) is just a `subtype` label with no profile binding.
-      required:
-        - subtype
+        that profile (licensed feature `semantic-modeling.v1`). Only the profile role whose party type
+        is the party's own type applies; a profile without such a role is refused. A party holds at most
+        one specialization per `subtype`. An untyped declaration (null `profileId`) is just a `subtype`
+        label with no profile binding.
+
+        On a write, a `specializations` list replaces the party's stored specializations: a new subtype
+        is created, an existing subtype is updated in place (profile, version, unit scope and values),
+        and a stored subtype the list leaves out is removed with its values. Omitting the list on an
+        update leaves the stored specializations untouched; an empty list removes them all.
       properties:
         subtype:
           type: string
-          description: The role this party plays. For an organization, values like `supplier`, `customer`, or `partner`; for a person, values like `employee`, `student`, or `contractor`.
+          description: |
+            The role this party plays. For an organization, values like `supplier`, `customer`, or
+            `partner`; for a person, values like `employee`, `student`, or `contractor`. Always set on a
+            read. On a write it may be omitted when `profileId` is set; it then defaults to the `roleId`
+            of the profile role for the party's type, and the request is refused when the profile has
+            several such roles. When it names one of those roles, that role's attributes apply.
           example: supplier
         profileId:
           type: string
@@ -213,12 +223,182 @@ components:
           type: object
           nullable: true
           additionalProperties: true
-          description: The captured values for this role, validated against the bound profile. Populated only with the semantic license.
+          description: |
+            The captured values for this role, keyed by dotted attribute path (the `path` of a
+            `PartyProfileAttribute`), validated against the bound profile. Populated only with the
+            semantic license and returned when the read asks for `include=specializations`. A null
+            value counts as absent. On a write, the stored values of the profile are replaced by these;
+            a profile-bound specialization without `attributes` keeps no values.
       example:
         subtype: supplier
-        profileId: profile.supplier
+        profileId: "8e1f3c52-6a4d-4b9e-9f20-3d7c5a1b2e40"
         profileVersion: "2"
         organizationUnitId: "5c1a9d80-7e3b-4f21-9c44-0b2e6f8a1d3c"
+        attributes:
+          supplierNumber: "S-1042"
+          address.city: "Gothenburg"
+
+    PartyProfileList:
+      type: object
+      description: |
+        The model profiles a party type can be specialized with. `modelingLicensed` is false when the
+        tenant does not hold the `semantic-modeling.v1` licence feature; `profiles` is empty then and a
+        client offers only the built-in properties.
+      required: [modelingLicensed, profiles]
+      properties:
+        modelingLicensed:
+          type: boolean
+        profiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartyProfile'
+
+    PartyProfile:
+      type: object
+      description: |
+        One published model profile seen through the role that applies to the party type. A profile with
+        several roles for the type appears once per role. Use `profileId`, `profileVersion` and `roleId`
+        as the `profileId`, `profileVersion` and `subtype` of a specialization.
+      required: [profileId, profileVersion, name, roleId, roleName, partyType, attributes]
+      properties:
+        profileId:
+          type: string
+          format: uuid
+        profileVersion:
+          type: string
+          description: The published version a specialization pins.
+          example: "3"
+        name:
+          type: string
+          example: "Company structure"
+        description:
+          type: string
+          nullable: true
+        roleId:
+          type: string
+          description: The role id; the default subtype of a specialization with this profile.
+          example: department
+        roleName:
+          type: string
+          example: Department
+        partyType:
+          $ref: '#/components/schemas/PartyType'
+        attributes:
+          type: array
+          description: The attributes of the role, in model order.
+          items:
+            $ref: '#/components/schemas/PartyProfileAttribute'
+
+    PartyProfileAttribute:
+      type: object
+      description: One attribute of a profile role; a specialization carries its value under `path`.
+      required: [path, pathSegments, valueType, mandatory, sensitive, i18n]
+      properties:
+        path:
+          type: string
+          description: The dotted attribute path, the key in a specialization's `attributes`.
+          example: address.city
+        pathSegments:
+          type: array
+          items:
+            type: string
+          example: [address, city]
+        valueType:
+          type: string
+          description: |
+            The OCA value type: `Text`, `Numeric`, `Boolean`, `Binary`, `DateTime` or `Reference`, in
+            brackets for a list (`[Text]`). Text and binary values are JSON strings, numeric values JSON
+            numbers, boolean values JSON booleans and date-time values ISO 8601 date, time or date-time
+            strings.
+          example: Text
+        mandatory:
+          type: boolean
+        cardinality:
+          $ref: '#/components/schemas/PartyProfileAttributeCardinality'
+        format:
+          type: string
+          nullable: true
+          description: |
+            A regular expression for text values when it starts with `^` or ends with `$` (values are
+            checked against it), otherwise a convention such as an ISO 8601 pattern for date and time
+            precision.
+          example: '^[A-Z]{2}$'
+        allowedValues:
+          type: array
+          nullable: true
+          items:
+            type: string
+          description: The codes a value must be one of.
+        codeTableRef:
+          type: string
+          nullable: true
+          description: A reference to an external code table that holds the allowed values; not checked on a write.
+        unit:
+          type: string
+          nullable: true
+          description: The measurement unit of the value.
+        sensitive:
+          type: boolean
+        widgetHint:
+          type: string
+          nullable: true
+          description: The preferred capture widget, such as `TEXT_INPUT`, `TEXT_AREA`, `PICKLIST`, `CHECKBOX` or `DATE_PICKER`.
+        i18n:
+          type: object
+          description: Texts per BCP 47 language tag.
+          additionalProperties:
+            $ref: '#/components/schemas/PartyProfileAttributeText'
+
+    PartyProfileAttributeCardinality:
+      type: object
+      nullable: true
+      description: The number of values allowed. A null bound is open; an absent cardinality means one value.
+      properties:
+        min:
+          type: integer
+          nullable: true
+        max:
+          type: integer
+          nullable: true
+
+    PartyProfileAttributeText:
+      type: object
+      properties:
+        label:
+          type: string
+          nullable: true
+        information:
+          type: string
+          nullable: true
+          description: Help text that explains the attribute.
+        entries:
+          type: object
+          description: Labels of the allowed codes, keyed by code.
+          additionalProperties:
+            type: string
+
+    SpecializationAttributeProblem:
+      type: object
+      description: |
+        One problem with one attribute value of a refused specialization. A refused write answers 400
+        with `details.reason` `SPECIALIZATION_ATTRIBUTES_INVALID`, `details.subtype`, `details.profileId`
+        and `details.attributeProblems`, a JSON array of these objects encoded as a string.
+      required: [path, code, message]
+      properties:
+        path:
+          type: string
+          example: address.city
+        code:
+          type: string
+          enum: [unknown, missing, type, format, not_allowed, cardinality]
+          description: |
+            `unknown`: not an attribute of the role for the party's type. `missing`: a mandatory
+            attribute without a value. `type`: the value does not have the value type, or is a list where
+            one value is expected or the other way round. `format`: a text value does not match the
+            format pattern. `not_allowed`: the value is not one of `allowedValues`. `cardinality`: the
+            number of values is outside the cardinality.
+        message:
+          type: string
 
     # --- Party base and concrete types --------------------------
 
@@ -275,10 +455,14 @@ components:
           type: string
           format: uuid
           nullable: true
-          description: The single home organization unit; null means the tenant root.
+          description: The party's home organization unit. A party without one belongs to the root unit.
         specializations:
           type: array
-          description: The specializations (roles) this party bears; multi-typing allows several.
+          description: |
+            The specializations (roles) this party bears; multi-typing allows several. Present only when
+            the read asks for `include=specializations`; then an empty list means the party bears none.
+            Absent otherwise, so a client that saves a read body without it keeps the stored
+            specializations. A group never carries the field.
           items:
             $ref: '#/components/schemas/PartySpecialization'
         createdAt:
@@ -444,23 +628,74 @@ components:
     OrganizationUnit:
       description: |
         A unit within an organization (department, division, sub-tenant scope). A party object with
-        `partyType` `organization_unit`.
+        `partyType` `organization_unit`. A tenant has one tree of units with a single root unit that
+        stands for the tenant's organization.
       allOf:
         - $ref: '#/components/schemas/PartyBase'
         - type: object
           required:
             - name
+            - code
+            - root
           properties:
             parentOuId:
               type: string
               format: uuid
               nullable: true
-              description: The organization unit this unit sits under. Null marks the tenant root unit, which has no parent.
+              description: The organization unit this unit sits under. Null only on the tenant's single root unit, which stands for the tenant's organization. Every other unit has a parent.
               example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+            root:
+              type: boolean
+              readOnly: true
+              description: True for the tenant's root unit. Set by the server and never accepted on create or update.
+              example: false
             name:
               type: string
               description: The unit name shown in administration views and used when scoping roles to a unit.
               example: "Controls Engineering"
+            code:
+              type: string
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+              description: Short handle that is unique in the tenant. It is used in unit paths and tokens. Generated from the name when omitted on create.
+              example: "controls-engineering"
+            kind:
+              type: string
+              nullable: true
+              description: Free label for what the unit is, such as department, branch, legal entity, location or team. Behaviour never depends on it.
+              example: "department"
+            description:
+              type: string
+              nullable: true
+              description: Free text describing the unit and its purpose.
+              example: "Designs and tunes the motion controllers used in Voltaic Robotics arms."
+            costCentre:
+              type: string
+              nullable: true
+              description: Cost centre code that finance uses for this unit.
+              example: "CC-4120"
+            legalName:
+              type: string
+              nullable: true
+              description: Registered legal name. Set when the unit is a legal entity, such as a subsidiary.
+              example: "Voltaic Robotics Nordics AB"
+            websiteUrl:
+              type: string
+              format: uri
+              nullable: true
+              description: Public website of the unit.
+              example: "https://nordics.voltaic-robotics.example"
+            privacyPolicyUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Privacy policy document that applies to parties acting within this unit.
+              example: "https://voltaic-robotics.example/legal/privacy"
+            logoUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Logo image of the unit.
+              example: "https://voltaic-robotics.example/assets/controls-engineering.svg"
             tosUri:
               type: string
               format: uri
@@ -474,7 +709,11 @@ components:
               description: Logo, colours, and display strings applied to flows scoped to this unit. Null when the unit inherits branding from an ancestor.
             ouInheritancePolicy:
               type: string
-              description: How a child unit treats configuration coming from its ancestors. READ_ONLY_ANCESTOR lets the unit read inherited values but not change them, which keeps tenant-wide settings under central control. Pick this unless the unit must override ancestor configuration on its own.
+              enum: [READ_ONLY_ANCESTOR, NONE]
+              description: |
+                How the unit relates to what its parent unit can see. READ_ONLY_ANCESTOR means members and
+                resources of the unit can see and use what the parent unit can see but cannot change it.
+                NONE means the unit stands alone and sees only its own resources.
               default: READ_ONLY_ANCESTOR
               example: READ_ONLY_ANCESTOR
             childUnits:
@@ -496,9 +735,13 @@ components:
         origin: managed
         displayName: "Controls Engineering"
         name: "Controls Engineering"
+        code: "controls-engineering"
+        kind: "department"
+        description: "Designs and tunes the motion controllers used in Voltaic Robotics arms."
+        costCentre: "CC-4120"
         parentOuId: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        root: false
         ouInheritancePolicy: READ_ONLY_ANCESTOR
-        specializations: []
         createdAt: "2026-01-15T09:30:00Z"
         updatedAt: "2026-01-15T09:30:00Z"
 
@@ -536,7 +779,6 @@ components:
         serviceType: "oid4vci_issuer"
         endpointUri: "https://issuer.voltaic-robotics.example"
         oauthClientId: "voltaic-issuer"
-        specializations: []
         createdAt: "2026-01-15T09:30:00Z"
         updatedAt: "2026-01-15T09:30:00Z"
 
@@ -567,7 +809,6 @@ components:
         origin: managed
         displayName: "EU Compliance Reviewers"
         name: "EU Compliance Reviewers"
-        specializations: []
         createdAt: "2026-01-15T09:30:00Z"
         updatedAt: "2026-01-15T09:30:00Z"
 
@@ -606,7 +847,6 @@ components:
         softwareKind: "SERVER"
         displayVersion: "11.2"
         vendorId: "7f3b9c10-2d4e-4a61-8b52-1c0d9e8f7a66"
-        specializations: []
         createdAt: "2026-01-15T09:30:00Z"
         updatedAt: "2026-01-15T09:30:00Z"
 
@@ -625,7 +865,6 @@ components:
         partyType: asset
         origin: external
         displayName: "Employee Registry"
-        specializations: []
         createdAt: "2026-01-15T09:30:00Z"
         updatedAt: "2026-01-15T09:30:00Z"
 
@@ -683,9 +922,16 @@ components:
           type: string
           format: uuid
           nullable: true
-          description: The single home organization unit; null means the tenant root. Leave null when the party's units are carried by its specializations instead.
+          description: The party's home organization unit. A party without one belongs to the root unit. Leave null when the party's units are carried by its specializations instead.
         specializations:
           type: array
+          description: |
+            The party's specializations. The list replaces the stored set: new subtypes are created,
+            existing subtypes updated in place with their values replaced, and stored subtypes the list
+            leaves out removed with their values. On an update, omit the field to leave the stored set
+            untouched; an empty list removes every specialization. A profile, version or attributes
+            without the `semantic-modeling.v1` licence is refused with 403, and attribute values that do
+            not fit the profile with 400 and a `SpecializationAttributeProblem` list.
           items:
             $ref: '#/components/schemas/PartySpecialization'
 
@@ -766,6 +1012,12 @@ components:
       description: Update an `organization` party. Omitted fields are left unchanged.
       allOf:
         - $ref: '#/components/schemas/OrganizationCreateRequest'
+        - type: object
+          properties:
+            clearContactEmail:
+              type: boolean
+              default: false
+              description: Clear the stored primary contact email. Cannot be combined with a non-null contactEmail replacement.
 
     OrganizationUnitCreateRequest:
       type: object
@@ -781,12 +1033,55 @@ components:
               type: string
               format: uuid
               nullable: true
-              description: The organization unit this new unit sits under. Null places it at the tenant root.
+              description: The organization unit this new unit sits under. Required for every unit except the first one of a tenant. Only when the tenant has no root unit yet may it be omitted or null, and the new unit then becomes the root.
               example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
             name:
               type: string
               description: The unit name shown in administration views and used when scoping roles to a unit.
               example: "Controls Engineering"
+            code:
+              type: string
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+              description: Short handle that is unique in the tenant, used in unit paths and tokens. Generated from the name when omitted.
+              example: "controls-engineering"
+            kind:
+              type: string
+              nullable: true
+              description: Free label for what the unit is, such as department, branch, legal entity, location or team. Behaviour never depends on it.
+              example: "department"
+            description:
+              type: string
+              nullable: true
+              description: Free text describing the unit and its purpose.
+              example: "Designs and tunes the motion controllers used in Voltaic Robotics arms."
+            costCentre:
+              type: string
+              nullable: true
+              description: Cost centre code that finance uses for this unit.
+              example: "CC-4120"
+            legalName:
+              type: string
+              nullable: true
+              description: Registered legal name. Set when the unit is a legal entity, such as a subsidiary.
+              example: "Voltaic Robotics Nordics AB"
+            websiteUrl:
+              type: string
+              format: uri
+              nullable: true
+              description: Public website of the unit.
+              example: "https://nordics.voltaic-robotics.example"
+            privacyPolicyUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Privacy policy document that applies to parties acting within this unit.
+              example: "https://voltaic-robotics.example/legal/privacy"
+            logoUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Logo image of the unit.
+              example: "https://voltaic-robotics.example/assets/controls-engineering.svg"
             tosUri:
               type: string
               format: uri
@@ -800,15 +1095,185 @@ components:
               description: Logo, colours, and display strings applied to flows scoped to this unit. Null to inherit branding from an ancestor.
             ouInheritancePolicy:
               type: string
-              description: How the unit treats configuration coming from its ancestors. READ_ONLY_ANCESTOR lets the unit read inherited values without changing them. Send this unless the unit must override ancestor configuration.
+              enum: [READ_ONLY_ANCESTOR, NONE]
+              description: |
+                How the unit relates to what its parent unit can see. READ_ONLY_ANCESTOR means members and
+                resources of the unit can see and use what the parent unit can see but cannot change it.
+                NONE means the unit stands alone and sees only its own resources.
               default: READ_ONLY_ANCESTOR
               example: READ_ONLY_ANCESTOR
 
     OrganizationUnitUpdateRequest:
       type: object
-      description: Update an `organization_unit` party. Omitted fields are left unchanged.
+      description: |
+        Update an `organization_unit` party. The request has PUT semantics. `name`, `code` and
+        `ouInheritancePolicy` keep their value when omitted. Every other descriptive property is
+        replaced by the request, so omitting or nulling it clears it. The parent is not part of the
+        update; use the move operation to place the unit under another parent.
       allOf:
-        - $ref: '#/components/schemas/OrganizationUnitCreateRequest'
+        - $ref: '#/components/schemas/PartyWritableBase'
+        - type: object
+          properties:
+            name:
+              type: string
+              description: The unit name. Keeps its value when omitted.
+              example: "Controls Engineering"
+            code:
+              type: string
+              pattern: '^[a-z0-9][a-z0-9-]{0,62}$'
+              description: Short handle that is unique in the tenant. Keeps its value when omitted.
+              example: "controls-engineering"
+            kind:
+              type: string
+              nullable: true
+              description: Free label for what the unit is, such as department, branch, legal entity, location or team. Omitting or nulling it clears it.
+              example: "department"
+            description:
+              type: string
+              nullable: true
+              description: Free text describing the unit. Omitting or nulling it clears it.
+              example: "Designs and tunes the motion controllers used in Voltaic Robotics arms."
+            costCentre:
+              type: string
+              nullable: true
+              description: Cost centre code that finance uses for this unit. Omitting or nulling it clears it.
+              example: "CC-4120"
+            legalName:
+              type: string
+              nullable: true
+              description: Registered legal name when the unit is a legal entity. Omitting or nulling it clears it.
+              example: "Voltaic Robotics Nordics AB"
+            websiteUrl:
+              type: string
+              format: uri
+              nullable: true
+              description: Public website of the unit. Omitting or nulling it clears it.
+              example: "https://nordics.voltaic-robotics.example"
+            privacyPolicyUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Privacy policy document that applies to the unit. Omitting or nulling it clears it.
+              example: "https://voltaic-robotics.example/legal/privacy"
+            logoUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Logo image of the unit. Omitting or nulling it clears it.
+              example: "https://voltaic-robotics.example/assets/controls-engineering.svg"
+            tosUri:
+              type: string
+              format: uri
+              nullable: true
+              description: Terms of service document that applies to the unit. Omitting or nulling it clears it, and the unit then relies on the terms set higher in the tree.
+              example: "https://voltaic-robotics.example/legal/academy-terms"
+            branding:
+              type: object
+              nullable: true
+              additionalProperties: true
+              description: Logo, colours, and display strings applied to flows scoped to this unit. Omitting or nulling it clears it.
+            ouInheritancePolicy:
+              type: string
+              enum: [READ_ONLY_ANCESTOR, NONE]
+              description: |
+                How the unit relates to what its parent unit can see. READ_ONLY_ANCESTOR means members and
+                resources of the unit can see and use what the parent unit can see but cannot change it.
+                NONE means the unit stands alone and sees only its own resources. Keeps its value when omitted.
+              example: READ_ONLY_ANCESTOR
+
+    OrganizationUnitMoveRequest:
+      type: object
+      description: Move an organization unit, with everything below it, under another parent unit.
+      required:
+        - parentOuId
+      properties:
+        parentOuId:
+          type: string
+          format: uuid
+          description: The unit that becomes the new parent. It must exist in the tenant, must not be the moved unit or one of its descendants, and the resulting depth may not exceed 32.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+
+    PreviewMoveOrganizationUnitResult:
+      type: object
+      description: Dry-run impact summary for a proposed organization unit move.
+      required:
+        - unitId
+        - targetParentOuId
+        - allowed
+        - blockingReasons
+        - affectedUnitCount
+        - affectedPartyCount
+        - affectedGroupCount
+      properties:
+        unitId:
+          type: string
+          format: uuid
+          description: The organization unit proposed to be moved.
+        targetParentOuId:
+          type: string
+          format: uuid
+          description: The proposed new parent organization unit.
+        allowed:
+          type: boolean
+          description: Whether the move is permitted under tree and authorization rules.
+        blockingReasons:
+          type: array
+          items:
+            type: string
+          description: Reasons preventing the move when `allowed` is false.
+        affectedUnitCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of units in the moved subtree (including the unit itself).
+        affectedPartyCount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of parties affiliated with units in the moved subtree.
+        affectedGroupCount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of groups owned by units in the moved subtree.
+
+    MergeOrganizationUnitsResult:
+      type: object
+      description: Summary of an organization unit merge / bulk re-home operation.
+      required:
+        - sourceUnitId
+        - targetUnitId
+        - movedChildUnitsCount
+        - movedPartiesCount
+        - movedResourcesCount
+        - deletedSource
+      properties:
+        sourceUnitId:
+          type: string
+          format: uuid
+          description: The organization unit merged from.
+        targetUnitId:
+          type: string
+          format: uuid
+          description: The destination organization unit merged into.
+        movedChildUnitsCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of direct child units reparented to the target unit.
+        movedPartiesCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of member parties re-homed to the target unit.
+        movedResourcesCount:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Number of resource bindings moved to the target unit.
+        deletedSource:
+          type: boolean
+          description: Whether the source unit was soft-deleted after merging.
 
     ServiceCreateRequest:
       type: object
@@ -1846,6 +2311,401 @@ components:
             $ref: '#/components/schemas/OrganizationUnit'
         pagination:
           $ref: './common-components.yml#/components/schemas/PageMeta'
+
+    OrganizationUnitList:
+      type: object
+      description: A list of organization units, such as the ancestors of a unit. The underlying service returns the full list, unpaginated.
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnit'
+
+    OrganizationUnitPathItem:
+      type: object
+      description: A unit above another unit, by id and name.
+      required: [id, name]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+
+    OrganizationUnitName:
+      type: object
+      description: >-
+        A unit's name and path: the units above it that the caller can see, from the root down to its parent. The
+        path is empty for the root.
+      required: [id, name, path]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        path:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnitPathItem'
+
+    OrganizationUnitNameList:
+      type: object
+      description: The units found by a name lookup, in the order they were asked for.
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnitName'
+
+    OrganizationUnitTreeEntry:
+      type: object
+      description: One unit in the tenant's unit tree, with the counts of what is bound directly to it.
+      required:
+        - id
+        - name
+        - code
+        - ouInheritancePolicy
+        - depth
+        - childCount
+        - memberCounts
+        - resourceCounts
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identifier of the organization unit.
+          example: "5c1a9d80-7e3b-4f21-9c44-0b2e6f8a1d3c"
+        parentOuId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The parent unit. Null only for the root unit.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        name:
+          type: string
+          description: The unit name.
+          example: "Controls Engineering"
+        code:
+          type: string
+          description: The unit's short handle, unique in the tenant.
+          example: "controls-engineering"
+        kind:
+          type: string
+          nullable: true
+          description: Free label for what the unit is, such as department or branch.
+          example: "department"
+        description:
+          type: string
+          nullable: true
+          description: Free text describing the unit.
+          example: "Designs and tunes the motion controllers used in Voltaic Robotics arms."
+        costCentre:
+          type: string
+          nullable: true
+          description: Cost centre code that finance uses for this unit.
+          example: "CC-4120"
+        ouInheritancePolicy:
+          type: string
+          enum: [READ_ONLY_ANCESTOR, NONE]
+          description: How the unit relates to what its parent unit can see. READ_ONLY_ANCESTOR lets it see and use what the parent sees without changing it. NONE means it sees only its own resources.
+          example: READ_ONLY_ANCESTOR
+        depth:
+          type: integer
+          minimum: 0
+          description: Distance from the root unit. The root is 0.
+          example: 2
+        childCount:
+          type: integer
+          minimum: 0
+          description: Number of direct child units.
+          example: 3
+        memberCounts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+          description: Number of parties whose home unit is this unit, keyed by party type. Types with no members are absent.
+          example:
+            natural_person: 14
+            service: 2
+            software: 1
+            group: 3
+        resourceCounts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+          description: Number of resources bound directly to this unit, keyed by resource type (`kms_resource`, `oauth_client`, ...). Resource types with no bindings are absent.
+          example:
+            kms_resource: 4
+        serviceCounts:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+          description: |
+            Number of services whose home unit is this unit, keyed by service kind
+            (`authorization_server`, `issuer`, `verifier`, `wallet`). Kinds without services are
+            absent. Services without a home unit count at the root.
+          example:
+            issuer: 2
+            verifier: 1
+
+    OrganizationUnitDependencyEndpoint:
+      type: object
+      description: |
+        One side of a "uses" link between services or resources. A used resource the caller cannot read
+        is redacted: the endpoint then carries only `kind` and `outsideUnit` (true), without `id`,
+        `displayName` or `organizationUnitId`.
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          description: One of `authorization_server`, `issuer`, `verifier`, `wallet`, `kms_resource`, `oauth_client`.
+        id:
+          type: string
+          nullable: true
+          description: Absent on a redacted endpoint, present otherwise.
+        displayName:
+          type: string
+          nullable: true
+        organizationUnitId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Null means the root unit (or, with `outsideUnit` and no `id`, a redacted endpoint).
+        outsideUnit:
+          type: boolean
+          default: false
+          description: True on a redacted endpoint, which lies outside what the caller can read.
+
+    OrganizationUnitDependencyLink:
+      type: object
+      required: [source, target]
+      properties:
+        source:
+          $ref: '#/components/schemas/OrganizationUnitDependencyEndpoint'
+        target:
+          $ref: '#/components/schemas/OrganizationUnitDependencyEndpoint'
+
+    OrganizationUnitDependencies:
+      type: object
+      description: |
+        The dependencies that cross the boundary of a unit's visible set. `outgoing`: something in this
+        unit uses a resource outside the units it can see. `incoming`: something in a unit that cannot see
+        this unit uses a resource of this unit. Such links are legal and keep working at runtime; they are
+        reported so an administrator knows about them. For a caller bound to a unit, an `outgoing` link
+        whose target it cannot read keeps its source and carries a redacted target (see
+        `OrganizationUnitDependencyEndpoint`); an `incoming` link whose source it cannot read is left out
+        and counted in `incomingHiddenCount`. Unrestricted callers get every link in full.
+      required: [organizationUnitId]
+      properties:
+        organizationUnitId:
+          type: string
+          format: uuid
+        outgoing:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnitDependencyLink'
+        incoming:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnitDependencyLink'
+        incomingHiddenCount:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Number of incoming links left out because the caller cannot read their source.
+
+    OrganizationUnitTree:
+      type: object
+      description: |
+        The tenant's whole unit tree in one response. Units are ordered parent before child, and
+        siblings by name, so a client can build the tree in a single pass.
+      required: [units]
+      properties:
+        rootId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Identifier of the root unit. Null when the tenant has no root unit yet.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        units:
+          type: array
+          description: Every live unit in the tenant.
+          items:
+            $ref: '#/components/schemas/OrganizationUnitTreeEntry'
+        unitCount:
+          type: integer
+          minimum: 0
+          description: Number of live units, the root included.
+        scopingLicensed:
+          type: boolean
+          description: Whether the tenant holds the `organization-units.scoping.v1` licence feature.
+        inUse:
+          type: boolean
+          description: |
+            True when units matter in the tenant: scoping is licensed and the tenant has at least one
+            unit besides the root. The console shows unit fields on services and accounts only then.
+
+    OrganizationUnitResourceBinding:
+      type: object
+      description: |
+        The binding of a resource that is not a party, such as a KMS resource, to an organization
+        unit. A resource is bound to at most one unit.
+      required:
+        - resourceType
+        - resourceId
+        - organizationUnitId
+        - createdAt
+      properties:
+        resourceType:
+          type: string
+          description: The kind of resource that is bound.
+          example: "kms_resource"
+        resourceId:
+          type: string
+          description: Identifier of the bound resource within its type.
+          example: "kms-signing-nordics"
+        organizationUnitId:
+          type: string
+          format: uuid
+          description: The unit the resource is bound to.
+          example: "5c1a9d80-7e3b-4f21-9c44-0b2e6f8a1d3c"
+        createdAt:
+          type: string
+          format: date-time
+          description: When the binding was created or last re-bound.
+          example: "2026-01-15T09:30:00Z"
+        createdById:
+          type: string
+          format: uuid
+          nullable: true
+          description: The party that created the binding. Null when it was created by the system.
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+
+    OrganizationUnitResourceBindingList:
+      type: object
+      description: >-
+        The resources bound to an organization unit. The full list for a plain request; one page,
+        with `pagination` holding the total, for a search, a subtree or a paged request.
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationUnitResourceBinding'
+        pagination:
+          $ref: './common-components.yml#/components/schemas/PageMeta'
+
+    OrganizationUnitEffectiveValue:
+      type: object
+      description: A single detail value together with the unit it was resolved from.
+      required: [inherited]
+      properties:
+        value:
+          type: string
+          nullable: true
+          description: The resolved value. Null when neither the unit nor any ancestor has one.
+          example: "https://voltaic-robotics.example/legal/privacy"
+        sourceUnitId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The unit the value comes from, either the unit itself or its nearest ancestor that has one. Null when there is no value.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        inherited:
+          type: boolean
+          description: True when the value comes from an ancestor and not from the unit itself.
+          example: true
+
+    OrganizationUnitEffectiveElectronicAddress:
+      type: object
+      description: An electronic address that applies to a unit, with the unit it was resolved from.
+      required: [address, inherited]
+      properties:
+        address:
+          $ref: '#/components/schemas/ElectronicAddress'
+        sourceUnitId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The unit the address is anchored at.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        inherited:
+          type: boolean
+          description: True when the address comes from an ancestor and not from the unit itself.
+          example: true
+
+    OrganizationUnitEffectivePhysicalAddress:
+      type: object
+      description: A physical address that applies to a unit, with the unit it was resolved from.
+      required: [address, inherited]
+      properties:
+        address:
+          $ref: '#/components/schemas/PhysicalAddress'
+        sourceUnitId:
+          type: string
+          format: uuid
+          nullable: true
+          description: The unit the address is anchored at.
+          example: "2c4e6a80-3b5d-4f70-9a12-8c0d1e2f3a4b"
+        inherited:
+          type: boolean
+          description: True when the address comes from an ancestor and not from the unit itself.
+          example: true
+
+    OrganizationUnitEffectiveDetails:
+      type: object
+      description: |
+        The unit's public details with inheritance resolved. `name` always comes from the unit
+        itself. Every other value comes from the unit, or from the nearest ancestor that has one when
+        the unit has none. Electronic addresses resolve per address type (EMAIL, PHONE and so on),
+        and physical addresses resolve as a whole. Resolution ignores `ouInheritancePolicy`, which
+        governs access and not public details.
+      required:
+        - organizationUnitId
+        - name
+        - legalName
+        - description
+        - websiteUrl
+        - privacyPolicyUri
+        - tosUri
+        - logoUri
+        - informationUri
+        - electronicAddresses
+        - physicalAddresses
+      properties:
+        organizationUnitId:
+          type: string
+          format: uuid
+          description: The unit the details were resolved for.
+          example: "5c1a9d80-7e3b-4f21-9c44-0b2e6f8a1d3c"
+        name:
+          type: string
+          description: The unit's own name. It is never inherited.
+          example: "Controls Engineering"
+        legalName:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        description:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        websiteUrl:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        privacyPolicyUri:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        tosUri:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        logoUri:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        informationUri:
+          $ref: '#/components/schemas/OrganizationUnitEffectiveValue'
+        electronicAddresses:
+          type: array
+          description: The electronic addresses that apply to the unit, one per address type.
+          items:
+            $ref: '#/components/schemas/OrganizationUnitEffectiveElectronicAddress'
+        physicalAddresses:
+          type: array
+          description: The physical addresses that apply to the unit, taken as a whole from the unit or its nearest ancestor that has any.
+          items:
+            $ref: '#/components/schemas/OrganizationUnitEffectivePhysicalAddress'
 
     ServicePage:
       type: object

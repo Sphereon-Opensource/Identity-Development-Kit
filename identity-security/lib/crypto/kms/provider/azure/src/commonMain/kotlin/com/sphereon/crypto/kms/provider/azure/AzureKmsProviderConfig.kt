@@ -217,6 +217,7 @@ interface AzureKmsProviderConfigType : KmsProviderConfigBase {
     val tenantId: String
     val credentialOpts: CredentialOpts
     val hsmType: HSMType
+    val hardwareProtectedKeys: Boolean
     val headers: List<Header>?
     val exponentialBackoffRetryOpts: ExponentialBackoffRetryOpts?
 }
@@ -264,6 +265,9 @@ data class AzureKmsProviderConfig(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
     @SerialName("hsmType")
     override val hsmType: HSMType,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("hardwareProtectedKeys")
+    override val hardwareProtectedKeys: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     override val headers: List<Header>? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)

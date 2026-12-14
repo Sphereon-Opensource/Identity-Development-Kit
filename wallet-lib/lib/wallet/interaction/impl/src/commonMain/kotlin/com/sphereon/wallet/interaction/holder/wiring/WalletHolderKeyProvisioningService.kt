@@ -124,6 +124,9 @@ class WalletHolderKeyProvisioningServiceImpl(
                     usage = SecureComponentUsage.WALLET_CREDENTIAL_PROOF,
                     algorithm = signingAlgorithm,
                 ).getOrElse { error ->
+                    if (error.code == "UNAUTHORIZED" && error.meta["step_up"].toString() == "true") {
+                        throw com.sphereon.core.api.error.IdkErrorException(error)
+                    }
                     throw failure(STAGE_CREATE_KEY, walletUnitId, "Wallet unit could not provision the holder proof key: ${error.code}", error.toDiagnosticDetails("error"))
                 }
             }

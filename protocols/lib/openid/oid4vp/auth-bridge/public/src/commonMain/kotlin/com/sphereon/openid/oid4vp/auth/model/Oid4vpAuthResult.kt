@@ -17,6 +17,7 @@
 
 package com.sphereon.openid.oid4vp.auth.model
 
+import com.sphereon.core.api.service.Amr
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.core.compat.JsExportIgnoreCompat
 import kotlinx.serialization.SerialName
@@ -45,7 +46,7 @@ import kotlin.time.Instant
  *               Defaults to "urn:sphereon:oid4vp:vp" for wallet-only flows.
  * @property amr Authentication Methods References. When claims come from a reconciled
  *               binding with assurance metadata, this reflects the OIDC provider's AMR.
- *               Defaults to ["vp"] for wallet-only flows.
+ *               Defaults to ["pop"].
  * @property claimSource Indicates whether claims originate from a canonical binding or wallet-only mapping.
  */
 @Serializable
@@ -73,9 +74,12 @@ data class Oid4vpAuthResult(
         const val DEFAULT_ACR = "urn:sphereon:oid4vp:vp"
 
         /**
-         * Default Authentication Methods References for OID4VP.
+         * Authentication Methods References for OID4VP: the holder proved possession of the credential's bound key
+         * (IANA `pop`). Whether that key is hardware- or software-secured is not proven here, so neither `hwk` nor
+         * `swk` is claimed. The kind of session (wallet only, reconciled, existing binding) is in the `acr`, never
+         * in an amr value.
          */
-        val DEFAULT_AMR = listOf("vp")
+        val DEFAULT_AMR = listOf(Amr.POP)
 
         /**
          * Authentication Context Class Reference for reconciled (IDV) sessions —
@@ -83,10 +87,8 @@ data class Oid4vpAuthResult(
          */
         const val RECONCILED_ACR = "urn:sphereon:oid4vp:vp+idv"
 
-        /**
-         * Authentication Methods References for reconciled (IDV) sessions.
-         */
-        val RECONCILED_AMR = listOf("vp", "idv")
+        /** Authentication Methods References for reconciled (IDV) sessions; see [DEFAULT_AMR]. */
+        val RECONCILED_AMR = listOf(Amr.POP)
 
         /**
          * Authentication Context Class Reference for existing binding —
@@ -94,10 +96,8 @@ data class Oid4vpAuthResult(
          */
         const val BINDING_ACR = "urn:sphereon:oid4vp:vp+binding"
 
-        /**
-         * Authentication Methods References for existing binding.
-         */
-        val BINDING_AMR = listOf("vp", "binding")
+        /** Authentication Methods References for existing binding; see [DEFAULT_AMR]. */
+        val BINDING_AMR = listOf(Amr.POP)
     }
 }
 

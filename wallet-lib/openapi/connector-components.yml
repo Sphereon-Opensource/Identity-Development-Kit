@@ -7275,6 +7275,78 @@ components:
           total: 1
           totalPages: 1
           hasMore: false
+    ConnectorUsageEntry:
+      type: object
+      description: Run counts for one connector instance, endpoint or caller.
+      required: [key, runCount, succeededCount, failedCount, writeCount]
+      properties:
+        key:
+          type: string
+          description: The connector instance id, the endpoint id or the caller id.
+        runCount:
+          type: integer
+          format: int64
+        succeededCount:
+          type: integer
+          format: int64
+        failedCount:
+          type: integer
+          format: int64
+          description: Runs that failed or partially failed.
+        writeCount:
+          type: integer
+          format: int64
+          description: Runs of a write-kind operation, such as write, update, delete, upsert or import.
+        lastRunAt:
+          type: string
+          format: date-time
+    ConnectorUsageSummary:
+      type: object
+      description: Usage counted from the run records, in total and per connector instance, endpoint and caller.
+      required: [runCount, truncated, byConnector, byEndpoint, byCaller]
+      properties:
+        runCount:
+          type: integer
+          format: int64
+        truncated:
+          type: boolean
+          description: True when the tenant holds more runs than one summary reads; the counts then cover only the runs read.
+        byConnector:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorUsageEntry'
+        byEndpoint:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorUsageEntry'
+        byCaller:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConnectorUsageEntry'
+      example:
+        runCount: 3
+        truncated: false
+        byConnector:
+          - key: 6b0d5f5e-2b1e-4a51-9a7e-1d1a0c4f2b10
+            runCount: 3
+            succeededCount: 2
+            failedCount: 1
+            writeCount: 1
+            lastRunAt: '2026-06-18T10:21:00Z'
+        byEndpoint:
+          - key: 6b0d5f5e-2b1e-4a51-9a7e-1d1a0c4f2b10/customers
+            runCount: 3
+            succeededCount: 2
+            failedCount: 1
+            writeCount: 1
+            lastRunAt: '2026-06-18T10:21:00Z'
+        byCaller:
+          - key: user-42
+            runCount: 3
+            succeededCount: 2
+            failedCount: 1
+            writeCount: 1
+            lastRunAt: '2026-06-18T10:21:00Z'
 
     Page:
       type: object

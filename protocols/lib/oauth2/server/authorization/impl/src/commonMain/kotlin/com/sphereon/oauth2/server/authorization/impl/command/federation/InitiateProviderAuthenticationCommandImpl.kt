@@ -24,9 +24,14 @@ import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.random.SecureRandom
+import com.sphereon.core.api.service.AcrAalVocabulary
+import com.sphereon.core.api.service.OutgoingAcrRefusal
+import com.sphereon.core.api.service.OutgoingAcrValues
 import com.sphereon.core.api.service.TypedServiceCommandAdapter
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.client.client.OAuth2Client
+import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.common.config.acrVocabulary
 import com.sphereon.oauth2.common.model.AuthorizationServerMetadata
 import com.sphereon.oauth2.server.authorization.command.federation.AuthorizationUrl
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationArgs
@@ -72,6 +77,7 @@ class InitiateProviderAuthenticationCommandImpl(
     private val flowConfig: FederationFlowConfig,
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
     private val clock: Clock,
+    private val serversConfigProvider: OAuth2ServersConfigProvider,
 ) : TypedServiceCommandAdapter<InitiateProviderAuthenticationArgs, AuthorizationUrl, AuthenticationError>(
         commandId = InitiateProviderAuthenticationCommand.COMMAND_ID,
         execution = sessionExecution,
@@ -115,6 +121,12 @@ class InitiateProviderAuthenticationCommandImpl(
         federationMetadataPinMismatch(providerConfig, metadata)?.let {
             return Err(AuthenticationError.Generic(description = it))
         }
+        val upstreamAcrValues = upstreamAcrValues(
+            requested = federationDemand(downstreamSession.acrValues, applied.acrValues),
+            providerConfig = providerConfig,
+            vocabulary = serversConfigProvider.serverConfig.acrVocabulary,
+            requiredIdentityAssurance = downstreamSession.requiredIdentityAssurance,
+        ).getOrElse { return Err(it) }
 
         val state = secureRandom.newToken(lengthBytes = RANDOM_TOKEN_BYTES, encoding = Encoding.HEX)
         val nonce = secureRandom.newToken(lengthBytes = RANDOM_TOKEN_BYTES, encoding = Encoding.HEX)
@@ -152,7 +164,7 @@ class InitiateProviderAuthenticationCommandImpl(
                     scope = providerConfig.scopes.joinToString(" "),
                     state = state,
                     clientAuthentication = clientAuth,
-                    additionalParameters = federationAuthorizationParameters(applied, nonce),
+                    additionalParameters = federationAuthorizationParameters(applied, nonce, upstreamAcrValues),
                 ).getOrElse {
                     return Err(
                         AuthenticationError.Generic(
@@ -244,13 +256,53 @@ internal fun pinFederationRouteBinding(
     )
 }
 
+/**
+ * The `acr_values` to send upstream for the client's [requested] values: the IdP's own values for the row the demand
+ * comes down to, from [FederationProviderConfig.outgoingAcr]. No demand sends nothing; a demand the IdP has no row for
+ * (or one the server does not know) fails closed instead of sending a weaker request or the server's own vocabulary.
+ */
+internal fun upstreamAcrValues(
+    requested: List<String>,
+    providerConfig: FederationProviderConfig,
+    vocabulary: AcrAalVocabulary,
+    requiredIdentityAssurance: String? = null,
+): IdkResult<List<String>, AuthenticationError> =
+    when (
+        val outgoing = OutgoingAcrValues.resolve(
+            requested = requested,
+            mappings = providerConfig.outgoingAcr,
+            meaningOf = vocabulary::meaningOf,
+            requiredIdentity = OutgoingAcrValues.identityLevelOf(requiredIdentityAssurance),
+        )
+    ) {
+        is OutgoingAcrValues.Send -> Ok(outgoing.values)
+        is OutgoingAcrValues.Unreachable -> Err(
+            AuthenticationError.UnmetAuthenticationRequirements(
+                requestedAcrValues = requested,
+                description = when (outgoing.reason) {
+                    OutgoingAcrRefusal.UNKNOWN_DEMAND -> "The requested acr_values are not known to this authorization server"
+                    OutgoingAcrRefusal.UNMAPPED_DEMAND -> "The identity provider '${providerConfig.name}' cannot be asked for the requested authentication"
+                },
+            ),
+        )
+    }
+
+/**
+ * The demand of a federated sign-in: the authorization transaction's own `acr_values`, which the request that started
+ * the federation cannot drop or replace; only a transaction without any falls back to [argsAcrValues].
+ */
+internal fun federationDemand(transactionAcrValues: List<String>?, argsAcrValues: List<String>): List<String> =
+    transactionAcrValues ?: argsAcrValues
+
+/** The extra upstream authorization parameters. [upstreamAcrValues] are the IdP's values, never the client's. */
 internal fun federationAuthorizationParameters(
     args: InitiateProviderAuthenticationArgs,
     nonce: String,
+    upstreamAcrValues: List<String>,
 ): Map<String, String> =
     buildMap {
         put("nonce", nonce)
         args.hint?.loginHint?.let { put("login_hint", it) }
-        args.acrValues.takeIf { it.isNotEmpty() }?.let { put("acr_values", it.joinToString(" ")) }
+        upstreamAcrValues.takeIf { it.isNotEmpty() }?.let { put("acr_values", it.joinToString(" ")) }
         if (args.forceReauth) put("prompt", "login")
     }

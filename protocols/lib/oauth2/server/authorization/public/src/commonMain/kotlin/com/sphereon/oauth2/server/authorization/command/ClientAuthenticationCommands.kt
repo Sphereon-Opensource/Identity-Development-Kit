@@ -65,7 +65,48 @@ data class VerifiedClientAuthorization(
     val tenantId: String? = null,
     /** Registration-controlled token-exchange authority; interpreted only by the exchange profile. */
     val tokenExchangeAuthority: Map<String, String> = emptyMap(),
-)
+    /**
+     * Registration fact: the registry verified, from key attestation or platform KMS custody, that
+     * every registered key of this client is hardware held, and that verification still covers the
+     * keys registered now. Never set from a claim the client or an operator makes.
+     */
+    val registeredKeysHardwareBound: Boolean = false,
+    /**
+     * How the client authenticated on this request. Set only by client authentication itself; a
+     * registration looked up without authenticating leaves it `null`, and then no client
+     * authentication fact is stated.
+     */
+    val authenticationMethod: ClientAuthenticationMethod? = null,
+) {
+    /**
+     * RFC 8176 `amr` values for how this client proved itself at the token endpoint:
+     * - `private_key_jwt` (RFC 7523), `tls_client_auth` and `self_signed_tls_client_auth`
+     *   (RFC 8705) prove possession of a key: `pop`;
+     * - `private_key_jwt` and `self_signed_tls_client_auth` prove a key from the registered JWKS,
+     *   so they add `hwk` when [registeredKeysHardwareBound]. `tls_client_auth` proves a key from
+     *   any certificate the CA issued for the subject, which no registration covers, so it never does;
+     * - a shared secret (`client_secret_*`), `none`, attestation-based client authentication or an
+     *   unknown method states nothing.
+     */
+    fun authenticationAmr(): List<String> =
+        when (authenticationMethod) {
+            ClientAuthenticationMethod.PRIVATE_KEY_JWT,
+            ClientAuthenticationMethod.SELF_SIGNED_TLS_CLIENT_AUTH,
+            -> if (registeredKeysHardwareBound) listOf(AMR_POP, AMR_HWK) else listOf(AMR_POP)
+
+            ClientAuthenticationMethod.TLS_CLIENT_AUTH -> listOf(AMR_POP)
+
+            else -> emptyList()
+        }
+
+    companion object {
+        /** RFC 8176 section 2: proof of possession of a key. */
+        const val AMR_POP: String = "pop"
+
+        /** RFC 8176 section 2: proof of possession of a hardware-secured key. */
+        const val AMR_HWK: String = "hwk"
+    }
+}
 
 /**
  * Result of successful client authentication verification.

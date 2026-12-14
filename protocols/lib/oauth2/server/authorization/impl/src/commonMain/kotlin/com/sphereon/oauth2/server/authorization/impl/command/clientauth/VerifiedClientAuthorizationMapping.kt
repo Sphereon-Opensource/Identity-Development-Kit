@@ -18,8 +18,10 @@ package com.sphereon.oauth2.server.authorization.impl.command.clientauth
 
 import com.sphereon.oauth2.server.authorization.command.VerifiedClientAuthorization
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
+import com.sphereon.oauth2.server.authorization.model.hasVerifiedHardwareKeys
+import kotlin.time.Clock
 
-internal fun ClientRegistration.toVerifiedClientAuthorization(): VerifiedClientAuthorization =
+internal fun ClientRegistration.toVerifiedClientAuthorization(nowEpochSeconds: Long = Clock.System.now().epochSeconds): VerifiedClientAuthorization =
     VerifiedClientAuthorization(
         clientId = clientId,
         grantTypes = grantTypes,
@@ -31,6 +33,9 @@ internal fun ClientRegistration.toVerifiedClientAuthorization(): VerifiedClientA
         tlsClientCertificateBoundAccessTokens = tlsClientCertificateBoundAccessTokens,
         tenantId = additionalMetadata[TENANT_ID_CLAIM] as? String,
         tokenExchangeAuthority = tokenExchangeAuthority,
+        // A binding counts only while it still covers every key registered now: a rotated key or
+        // expired attestation ends it, and the registry alone ever sets it.
+        registeredKeysHardwareBound = hasVerifiedHardwareKeys(nowEpochSeconds),
     )
 
 private const val TENANT_ID_CLAIM = "tenant_id"

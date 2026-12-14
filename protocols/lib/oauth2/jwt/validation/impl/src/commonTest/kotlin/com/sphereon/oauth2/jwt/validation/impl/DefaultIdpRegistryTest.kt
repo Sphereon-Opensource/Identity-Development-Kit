@@ -377,4 +377,51 @@ class DefaultIdpRegistryTest {
         }
         assertTrue(registry.isTrustedIssuer(dynamicIssuer))
     }
+
+    @Test
+    fun testGetTenantIdByIssuerFallsBackToDefaultIdpTenantId() {
+        val defaultWithTenant = defaultIdp.copy(tenantId = "default-tenant")
+        val config = JwtValidationConfig(
+            enabled = true,
+            defaultIdp = defaultWithTenant,
+            tenantIdps = mapOf("tenant-a" to tenantAIdp),
+        )
+        val registry = DefaultIdpRegistry(config)
+
+        assertEquals("tenant-a", registry.getTenantIdByIssuer(tenantAIdp.issuer))
+        assertEquals("default-tenant", registry.getTenantIdByIssuer(defaultWithTenant.issuer))
+        assertEquals("default-tenant", registry.getTenantIdByIssuer(defaultWithTenant.issuer + "/"))
+        assertEquals(null, registry.getTenantIdByIssuer("https://unknown.example"))
+
+        val defaultWithoutTenant = JwtValidationConfig(enabled = true, defaultIdp = defaultIdp)
+        assertEquals(null, DefaultIdpRegistry(defaultWithoutTenant).getTenantIdByIssuer(defaultIdp.issuer))
+    }
+
+    @Test
+    fun testGetTenantIdsByIssuerPreservesMultiTenantOwnersAndAdditionalIdps() {
+        val sharedIssuer = "https://shared-idp.example.com"
+        val sharedA = IdpConfig.oidc(id = "shared-a", issuer = sharedIssuer, audience = "aud-a").copy(tenantId = "tenant-a")
+        val sharedB = IdpConfig.oidc(id = "shared-b", issuer = "$sharedIssuer/", audience = "aud-b").copy(tenantId = "tenant-b")
+        val secondaryEidA = IdpConfig.oidc(
+            id = "eid-a-secondary",
+            issuer = "https://eid-a.gov.example",
+            audience = "eid-aud-a",
+        ).copy(tenantId = "tenant-a", trustedEidIssuer = true)
+
+        val config = JwtValidationConfig(
+            enabled = true,
+            tenantIdps = mapOf(
+                "tenant-a" to sharedA,
+                "tenant-b" to sharedB,
+            ),
+            additionalIdps = listOf(secondaryEidA),
+        )
+        val registry = DefaultIdpRegistry(config)
+
+        assertEquals(setOf("tenant-a", "tenant-b"), registry.getTenantIdsByIssuer(sharedIssuer))
+        assertEquals(null, registry.getTenantIdByIssuer(sharedIssuer), "Ambiguous multi-tenant issuer must return null from getTenantIdByIssuer")
+        assertEquals(setOf("tenant-a"), registry.getTenantIdsByIssuer("https://eid-a.gov.example"))
+        assertEquals("tenant-a", registry.getTenantIdByIssuer("https://eid-a.gov.example"))
+        assertTrue(registry.getIdpById("eid-a-secondary").isOk)
+    }
 }

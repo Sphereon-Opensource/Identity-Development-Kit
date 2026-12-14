@@ -87,6 +87,13 @@ data class LinkFederatedSessionRequest(
      * do not apply to it.
      */
     val upstreamOwnsIdentity: Boolean = false,
+    /**
+     * Origin/base URL of the hosted authorization server handling the federation callback (e.g.
+     * derived from `PendingFederation.callbackRedirectUri`), used so post-JIT hosted IDV pages
+     * are built on the hosted origin rather than the relying party's origin.
+     */
+    val hostedBaseUrl: String? = null,
+    val federationBindingId: String? = null,
 )
 
 /** Output of a successful link. */

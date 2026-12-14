@@ -77,6 +77,8 @@ interface WalletHistoryBindings {
         records: WalletInteractionRecordStore,
         snapshotter: WalletRecordCredentialSnapshotter,
         partySources: WalletPartySourceStore,
+        statusResolver: WalletCredentialStatusResolver,
+        credentialStore: WalletCredentialStore,
         log: SessionLogService,
     ): DefaultWalletInteractionRecordWriter =
         DefaultWalletInteractionRecordWriter(
@@ -84,6 +86,8 @@ interface WalletHistoryBindings {
             snapshotter = snapshotter,
             partySources = partySources,
             diagnostics = HistoryLogDiagnostics(log),
+            statusResolver = statusResolver,
+            credentialStore = credentialStore,
         )
 
     @Provides

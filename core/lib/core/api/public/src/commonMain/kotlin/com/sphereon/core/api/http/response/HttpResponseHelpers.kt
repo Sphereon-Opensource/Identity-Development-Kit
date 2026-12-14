@@ -20,7 +20,9 @@ package com.sphereon.core.api.http.response
 import com.sphereon.core.api.error.IdkErrorException
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.core.api.http.GenericHttpResponse
+import com.sphereon.core.api.http.error.DefaultRestErrorRenderer
 import com.sphereon.core.api.http.error.categoryToHttpStatus
+import com.sphereon.core.api.http.error.isAcceptedPending
 
 /**
  * Top-level helpers to create HTTP responses with less boilerplate.
@@ -67,6 +69,8 @@ fun jsonResponse(
  */
 fun errorResponse(error: Throwable): GenericHttpResponse {
     if (error is IdkErrorException) {
+        // An accepted, pending action answers 202 with how to follow it.
+        if (isAcceptedPending(error.error)) return DefaultRestErrorRenderer().render(error.error)
         return ResponseBuilder.error(
             statusCode = categoryToHttpStatus(error.error.category),
             code = error.error.code,

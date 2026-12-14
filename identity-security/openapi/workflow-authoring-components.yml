@@ -39,6 +39,16 @@ components:
         type: integer
         minimum: 1
 
+    ParticipantPrincipalId:
+      name: principalId
+      in: path
+      required: true
+      description: Principal id of the workload to register, as its verified token resolves it. Not blank and at most 128 characters.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+
     # -------------------------------------------------------------------------
     # Step Type path/query parameters
     # -------------------------------------------------------------------------
@@ -79,7 +89,6 @@ components:
         type: string
 
   schemas:
-
     # -------------------------------------------------------------------------
     # Enums
     # -------------------------------------------------------------------------
@@ -122,10 +131,24 @@ components:
       description: Lifecycle status of a workflow definition version.
       enum: [DRAFT, PUBLISHED, ARCHIVED]
 
+    WorkflowActingPrincipal:
+      type: string
+      description: Whose authority a step's command runs under, the principal that started the workflow or the workflow worker.
+      enum: [STARTER, WORKER]
+
     WorkflowDecisionKind:
       type: string
       description: The kind of decision a decision node performs — BRANCH (binary) or MATCH (multi-way).
       enum: [BRANCH, MATCH]
+
+    WorkflowHumanCompletionMode:
+      type: string
+      description: |
+        What a form-backed human wait is completed from. `SUBMITTED_FORM` completes it from a form
+        session that has been submitted. `COLLECTED_FIELDS` completes it from the validated field
+        values an open session holds, so the wait can come before a form action the platform drives
+        for the visitor, an action that has to be satisfied before the session can be submitted.
+      enum: [SUBMITTED_FORM, COLLECTED_FIELDS]
 
     # -------------------------------------------------------------------------
     # Cross-spec $ref aliases
@@ -475,7 +498,33 @@ components:
         - Every step node's (stepTypeId, descriptorVersion) must resolve to a registered descriptor and
           be compatible.
         - Every condition expression must parse.
+        - Each subWorkflows entry must have a non-blank definitionKey and a version of 1 or greater
+          (SUB_WORKFLOW_INVALID, reported on every validation path; a malformed entry is never
+          resolved) and must name a distinct definitionKey (SUB_WORKFLOW_DUPLICATE). At publish, each
+          must resolve to a definition at that version (SUBFLOW_NOT_FOUND otherwise), that definition
+          must be PUBLISHED (SUBFLOW_NOT_PUBLISHED) and must not be the publishing definition itself
+          (SUBFLOW_CYCLE). Tenant-scope
+          rule: a declared sub-workflow must be a definition of the publishing tenant; a
+          platform-global definition is refused with SUB_WORKFLOW_NOT_TENANT_SCOPED, so a global
+          publication cannot declare sub-workflows. Another tenant's definition is not visible to the
+          lookup and reports SUBFLOW_NOT_FOUND.
       properties:
+        subWorkflows:
+          type: array
+          description: |
+            Sub-workflows this workflow declares. A declaration only; it starts nothing. It admits these exact
+            published revisions as sub-workflows of cases whose template pins this definition, through the
+            template closure.
+          items: { $ref: '#/components/schemas/SubWorkflowDeclaration' }
+        startInputs:
+          type: array
+          description: |
+            Top-level variable names a start may seed. When present, the start command refuses any other input key
+            before anything durable is written; absent keeps every key startable. Independent of this list, a key that
+            overlaps a variable a human task publishes (its variablePrefix, else its submissionFields) is refused,
+            except a leaf that task's own correlation key expression reads, which seeds its first round.
+          items: { type: string, minLength: 1 }
+          uniqueItems: true
         recoveryEntries:
           type: object
           description: Failed executable task id to an explicitly published recovery input port; a retry creates a new execution.
@@ -490,6 +539,17 @@ components:
           allOf:
             - $ref: '#/components/schemas/GraphUi'
           description: Designer canvas metadata (persisted viewport).
+
+    SubWorkflowDeclaration:
+      type: object
+      required: [definitionKey, version]
+      description: |
+        A sub-workflow declared by a workflow graph. A declaration only; it starts nothing. It admits this exact
+        published revision as a sub-workflow of cases whose template pins the declaring definition, through the
+        template closure. The version is immutable per published revision of the declaring workflow.
+      properties:
+        definitionKey: { type: string, minLength: 1, pattern: '\S' }
+        version: { type: integer, minimum: 1 }
 
     WorkflowStepNode:
       type: object
@@ -529,6 +589,10 @@ components:
             Structured authored configuration for this step, shaped like the step type's input type (see
             AuthoredConfig) — nested objects stay nested, no dotted attribute-path keys. Each value
             position is a literal or an `{ "$expr": … }` expression tag.
+        actingPrincipal:
+          allOf:
+            - $ref: '#/components/schemas/WorkflowActingPrincipal'
+          default: STARTER
         publishToVars:
           type: object
           additionalProperties:
@@ -855,6 +919,14 @@ components:
             flat-merged into the workflow variable scope (VDX-141 per-field variable-binding feature).
             Compiled onto the engine Human task and consumed by the interpreter at runtime (VDX-156);
             with it enabled, a non-object submitted signal fails the workflow non-retryably.
+        publishToVars:
+          type: object
+          additionalProperties: { type: string }
+          description: |
+            Maps target variable paths to expressions over the submitted completion. Requires
+            publishAllSubmittedFields to be explicitly false. An empty map publishes no values
+            when publish-all is disabled. The submissionFields allow-list independently filters
+            form values before the completion enters durable history.
         variablePrefix:
           type: string
           nullable: true
@@ -885,6 +957,40 @@ components:
             `uniqueItems` because the compiled form is a set; a repeated path is an authoring mistake,
             not a way to publish a field twice.
           example: [ "applicant.fullName" ]
+        inputFields:
+          type: array
+          nullable: true
+          uniqueItems: true
+          items: { type: string, minLength: 1, pattern: '\S' }
+          description: |
+            Allow-list of workflow variable paths a form opened for this wait may be filled with
+            (VDX-321). The values come from earlier steps of the same execution, human or not: a
+            submission an earlier HUMAN step published, or a value a SYSTEM step computed. A path
+            names the variable as it sits in the variable scope, for example
+            `request.employee.name` for the field `employee.name` of a human submission published
+            under the prefix `request`; a human submission keeps dotted field names as literal keys.
+
+            **Authored here, on the definition, and nowhere else**, for the same reason as
+            `submissionFields`: what a form may show is a property of the published workflow, not of
+            the caller. Absent or empty exposes nothing, and there is no wildcard.
+
+            To let a form see which earlier values came from a verified credential, list ALL THREE
+            published paths of the earlier form under its variable prefix: `<prefix>.fieldProvenance`,
+            `<prefix>.credentialVerifications` and `<prefix>.formSessionId` (the form connector always
+            publishes the session id, so it only has to be declared here), for example `request.fieldProvenance`
+            for a human step publishing under `request`. The session id only names the earlier form
+            session: the verified mark is taken from that persisted session after it is proven, in the
+            bind store, to belong to this execution and tenant, and after the verifier confirms the same
+            claim. Listing only some of the paths, or listing them under a different prefix than the
+            value, leaves the value a plain system value that is never marked verified.
+
+            **Warning:** a path names a variable, and a variable that is an object is exposed with every
+            key under it. Declaring the prefix itself (`request`) instead of its fields publishes every
+            field of that step, including the reserved `fieldProvenance` and `credentialVerifications`
+            entries. Declare individual field paths unless the whole object is meant to be shown.
+
+            `uniqueItems` because the compiled form is a set; a path cannot be blank.
+          example: [ "request.employee.name", "computed.score" ]
         submissionDefaults:
           type: object
           nullable: true
@@ -916,6 +1022,23 @@ components:
             so a wait the hook already settled replays that acknowledgement rather than evaluating a
             later caller's assertions.
           example: false
+        completionMode:
+          allOf:
+            - $ref: '#/components/schemas/WorkflowHumanCompletionMode'
+          type: string
+          nullable: true
+          description: |
+            What this wait is completed from when it is backed by a form. Absent compiles to
+            `SUBMITTED_FORM`.
+
+            `COLLECTED_FIELDS` completes the wait from the field values the bound form session holds
+            while it is still open, once those fields pass the form's own validation. The session stays
+            open afterwards, so a form action the platform drives for the visitor can still run, and the
+            later final submission does not touch this wait again. It requires `completeOnSubmit` to be
+            explicitly `false`, and the platform completes such a wait itself: the workflow-execution
+            API's completion operation does not. A collection never publishes `completedAt`, because
+            the form has not been submitted.
+          example: COLLECTED_FIELDS
         label: { type: string, nullable: true, description: "Optional human-readable label shown on the block." }
         outputs:
           type: array
@@ -1060,19 +1183,29 @@ components:
             publish-time error rather than a node that silently expires on its first run. The two
             data-driven sources are not checkable at publish time and keep taking the `expired` route
             at runtime.
-        interrupt:
-          allOf:
-            - $ref: '#/components/schemas/WorkflowTimerInterrupt'
-          description: |
-            Optional governed-signal early exit. When set, a matching signal delivery while the
-            timer is parked ends the wait early through the `interrupted` port instead of waiting
-            out `success` or `expired`. Absent means the timer has no early exit: only `success` and
-            `expired` can fire.
         label: { type: string, nullable: true, description: "Optional human-readable label shown on the block." }
         ui:
           allOf:
             - $ref: '#/components/schemas/NodeUi'
           description: Designer canvas metadata (position, size).
+        interrupt:
+          allOf:
+            - $ref: '#/components/schemas/WorkflowTimerInterrupt'
+          type: object
+          nullable: true
+          description: |
+            Configuration block for an interruptible timer. When non-null, the timer can be interrupted
+            by a governed signal before it fires, routing through `interrupted`. The signal must have
+            the configured `signalName` and any required `requiredPayloadFields`. The delivery is
+            published under `resultVariable` into the workflow variable scope.
+
+            If absent or null, the timer behaves like a plain VDX-177 timer: only `success` and
+            `expired` are valid exit ports.
+
+            If non-null, the timer can also emit `interrupted` when a matching signal arrives before
+            the deadline. Wiring an `interrupted` edge is optional - if no edge names it and a signal
+            arrives, the execution fails non-retryably.
+
 
     WorkflowTimerInterrupt:
       type: object
@@ -1298,6 +1431,128 @@ components:
             details:
               $ref: '#/components/schemas/WorkflowValidationReport'
 
+    WorkflowRelationshipTemplate:
+      description: >-
+        STANDALONE_STARTER matches the authenticated starter of this exact standalone execution.
+        CASE_REQUESTER and CASE_ASSIGNED_REVIEWER require a current Organization capability on the exact
+        case that owns the launch. The governed capability namespace is urn:vdx:workflow:case-relationship
+        with action requester or assigned-reviewer respectively.
+      type: string
+        INBOX_CLAIMANT matches the person who currently holds the Inbox checkout for the exact parked step.
+      enum: [STANDALONE_STARTER, CASE_REQUESTER, CASE_ASSIGNED_REVIEWER, INBOX_CLAIMANT]
+
+    WorkflowStepRequirement:
+      type: object
+      additionalProperties: false
+      description: >-
+        Authorization requirement for a human step action. At least one of `template` or `roleId`
+        must be provided. When `template` is omitted or null, callers holding `roleId` are authorized
+        for the step (with Inbox queue placement narrowing visibility). When `template` is set, both
+        the relationship template and `roleId` (if set) must match.
+        For `mustDifferFrom`, the case authority must attest a single active requester and a
+        different canonical party for the actor.
+      properties:
+        template:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/WorkflowRelationshipTemplate'
+        roleId: { type: string, minLength: 1, nullable: true }
+        mustDifferFrom: { type: string, nullable: true, enum: [CASE_REQUESTER, null] }
+
+    WorkflowHumanStepRequirements:
+      type: object
+      additionalProperties: false
+      properties:
+        bindForm: { $ref: '#/components/schemas/WorkflowStepRequirement' }
+        complete: { $ref: '#/components/schemas/WorkflowStepRequirement' }
+
+    WorkflowAccessRequirements:
+      type: object
+      additionalProperties: false
+      description: Version-pinned role and optional relationship requirements. An empty `startRoleIds` list admits no starter.
+      properties:
+        startRoleIds:
+          type: array
+          maxItems: 200
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+        humanSteps:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/WorkflowHumanStepRequirements' }
+
+    WorkflowStepRequirementPatch:
+      type: object
+      nullable: true
+      additionalProperties: false
+      properties:
+        template:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/WorkflowRelationshipTemplate'
+        roleId: { type: string, minLength: 1, nullable: true }
+        mustDifferFrom: { type: string, nullable: true, enum: [CASE_REQUESTER, null] }
+
+    WorkflowHumanStepRequirementsPatch:
+      type: object
+      nullable: true
+      additionalProperties: false
+      properties:
+        bindForm: { $ref: '#/components/schemas/WorkflowStepRequirementPatch' }
+        complete: { $ref: '#/components/schemas/WorkflowStepRequirementPatch' }
+
+    WorkflowAccessRequirementsPatch:
+      type: object
+      nullable: true
+      additionalProperties: false
+      properties:
+        startRoleIds:
+          type: array
+          nullable: true
+          maxItems: 200
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+        humanSteps:
+          type: object
+          nullable: true
+          additionalProperties: { $ref: '#/components/schemas/WorkflowHumanStepRequirementsPatch' }
+
+    WorkflowEmployeeSelections:
+      type: object
+      additionalProperties: false
+      description: Version-pinned role-based access requirements on this workflow version. Managed workload participants are stored independently.
+      properties:
+        accessRequirements: { $ref: '#/components/schemas/WorkflowAccessRequirements' }
+
+    WorkflowEmployeeSelectionPatch:
+      type: object
+      nullable: true
+      additionalProperties: false
+      description: Omitted members retain saved access requirements. Null clears author-selected requirements at that location.
+      properties:
+        accessRequirements: { $ref: '#/components/schemas/WorkflowAccessRequirementsPatch' }
+
+    WorkflowStartParticipant:
+      type: object
+      additionalProperties: false
+      required: [definitionKey, principalId, operation, allVersions]
+      description: A workload a tenant administrator registered as one that may start every version of a definition family.
+      properties:
+        definitionKey:
+          type: string
+          description: Key of the definition family in the caller's tenant.
+        principalId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Principal id of the workload, as its verified token resolves it.
+        operation:
+          type: string
+          enum: [START]
+          description: What the participant may do. Registration covers starting only.
+        allVersions:
+          type: boolean
+          description: Always true. The registration covers every version of the family, the ones published later included.
+
     WorkflowDefinition:
       type: object
       required: [definitionKey, version, status, name, tags, graph, signature, createdAt, updatedAt]
@@ -1305,6 +1560,12 @@ components:
         Full workflow definition including the graph. The optimistic-lock token is exposed
         via the ETag response header only — never as a body field.
       properties:
+        validationReport:
+          allOf:
+            - $ref: '#/components/schemas/WorkflowValidationReport'
+          description: Validation findings recorded at publication, including nonblocking warnings. Returned on publish and its replay. Earlier receipts omit this member.
+        participants:
+          $ref: '#/components/schemas/WorkflowEmployeeSelections'
         definitionKey:
           type: string
           description: >-
@@ -1419,6 +1680,8 @@ components:
       additionalProperties: false
       description: Input for creating a new workflow definition family (creates version 1 as a DRAFT).
       properties:
+        participants:
+          $ref: '#/components/schemas/WorkflowEmployeeSelections'
         name:
           type: string
           minLength: 1
@@ -1458,6 +1721,8 @@ components:
         that appears to succeed while changing nothing.
       additionalProperties: false
       properties:
+        participants:
+          $ref: '#/components/schemas/WorkflowEmployeeSelectionPatch'
         name:
           type: string
           description: New name. Omit to leave unchanged.
@@ -1475,12 +1740,26 @@ components:
             - $ref: '#/components/schemas/WorkflowGraph'
           description: Replace the entire graph. Omit to leave it unchanged (merge-patch); cannot be set to null.
 
+    SavedWorkflowDraft:
+      type: object
+      required: [definitionKey, version]
+      additionalProperties: false
+      properties:
+        definitionKey: { type: string, minLength: 1, pattern: '\S' }
+        version: { type: integer, minimum: 1 }
+
     ValidateWorkflowDefinitionInput:
       type: object
       required: [graph]
       additionalProperties: false
       description: Input for the validate-without-persist endpoint.
       properties:
+        participants:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/WorkflowEmployeeSelections'
+          description: The candidate version-pinned role and relationship access requirements. Omit or send null to check the saved ones.
         name:
           type: string
           nullable: true
@@ -1489,6 +1768,23 @@ components:
           allOf:
             - $ref: '#/components/schemas/WorkflowGraph'
           description: The candidate graph to validate.
+        savedDraft:
+          type: object
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/SavedWorkflowDraft'
+          description: The tenant-owned draft being edited. Omit when creating a definition.
+
+    PublishedFormPinResponse:
+      type: object
+      required: [formId, version, name, familyStatus, latestPublishedVersion]
+      properties:
+        formId: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        name: { type: string }
+        familyStatus:
+          $ref: './forms-components.yml#/components/schemas/FormStatus'
+        latestPublishedVersion: { type: integer, minimum: 1 }
 
     # -------------------------------------------------------------------------
     # Step Types palette + property editor
@@ -1555,12 +1851,20 @@ components:
       description: A single selectable option from a dynamic option source.
       properties:
         scheme: { type: string, nullable: true }
+        conceptUri: { type: string, nullable: true, description: Stable identity of the selected vocabulary concept. }
+        code:
+          type: string
+          description: The concept's notation, absent when it has none. A selection stores it as FieldValueCode.code next to conceptUri, whatever value encodes.
         value:
           type: string
           description: The stored/submitted value.
         label:
           type: string
           description: The human-readable display label.
+        deprecated:
+          type: boolean
+          default: false
+          description: The source retired this concept in the pinned revision. It stays selectable and valid there; show it as retired.
 
     DynamicOptionPage:
       type: object

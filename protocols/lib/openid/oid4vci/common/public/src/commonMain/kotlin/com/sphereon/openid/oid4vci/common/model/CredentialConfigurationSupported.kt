@@ -18,6 +18,7 @@ package com.sphereon.openid.oid4vci.common.model
 
 import com.sphereon.core.compat.JsExportCompat
 import com.sphereon.openid.oid4vc.common.DisplayProperties
+import com.sphereon.openid.oid4vc.common.vcdm.VcdmCredentialSchema
 import com.sphereon.openid.oid4vci.common.serializer.CredentialConfigurationSupportedSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -57,6 +58,8 @@ data class CredentialConfigurationSupported(
     @SerialName("credential_response_encryption") val credentialResponseEncryption: CredentialResponseEncryption? = null,
     @SerialName("credential_metadata") val credentialMetadata: CredentialMetadata? = null,
     val additionalParameters: Map<String, JsonElement> = emptyMap(),
+    /** Issuer-side schema declaration. It is not part of the OID4VCI metadata document. */
+    val issuanceCredentialSchema: VcdmCredentialSchema? = null,
 )
 
 @JsExportCompat

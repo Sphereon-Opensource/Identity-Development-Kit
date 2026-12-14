@@ -24,6 +24,7 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.oauth2.common.model.ResponseType
 import com.sphereon.oauth2.server.authorization.command.CreateAccessTokenArgs
 import com.sphereon.oauth2.server.authorization.command.CreateIdTokenArgs
+import com.sphereon.oauth2.server.authorization.impl.command.token.grant.loginSessionHash
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.service.AuthorizationServerService
 
@@ -97,6 +98,8 @@ internal suspend fun mintFrontChannelTokens(
     val grant = codeStorage?.findAuthorizationCode(code)?.getOrElse { return Err(IdkError.fromDTO(it)) }
         ?: return Err(IdkError.INVALID_STATE(message = "The issued authorization grant is unavailable"))
 
+    val effectiveSessionId = grant.sessionId?.takeIf(String::isNotBlank) ?: session.sessionId
+
     // Mint the access token first when needed — its value is required for `at_hash` on the
     // id_token (when both are requested). Lifetime is the standard access-token lifetime;
     // CreateAccessTokenArgs.expiresInSeconds defaults to 3600.
@@ -113,6 +116,7 @@ internal suspend fun mintFrontChannelTokens(
                         authTime = authTime,
                         acr = grant.acr,
                         amr = grant.amr,
+                        loginSessionHash = loginSessionHash(effectiveSessionId),
                         baseUrlOverride = baseUrlOverride,
                     ),
                 ).getOrElse { return Err(it) }
@@ -137,7 +141,7 @@ internal suspend fun mintFrontChannelTokens(
                         authorizationCode = code,
                         // at_hash binding to the access token (OIDC §3.3.2.10) when present.
                         accessToken = accessToken,
-                        sessionId = session.sessionId,
+                        sessionId = effectiveSessionId,
                         baseUrlOverride = baseUrlOverride,
                     ),
                 ).getOrElse { return Err(it) }

@@ -1,0 +1,592 @@
+openapi: 3.0.4
+info:
+  title: Access API (AuthZEN)
+  version: 0.1.0
+  description: |
+    Policy decision point of a VDX tenant, conforming to OpenID AuthZEN Authorization API 1.0. It answers whether a
+    subject may perform an action on a resource, in one call or in a batch, and which subjects, resources or actions
+    match a query.
+
+    The decision endpoints live under `/api/access/v1`. Discovery is the public PDP metadata document at
+    `/.well-known/authzen-configuration` on the same host. It lists the real endpoint URLs below, so a PEP should read
+    them from the metadata rather than assume the AuthZEN default paths (`/access/v1/...`).
+
+    A denial is HTTP 200 with `"decision": false`. HTTP errors mean the request itself failed: it was malformed, the
+    caller is not authenticated, or the caller may not evaluate access for that subject.
+
+    The tenant is taken from the validated bearer token, never from the request body. `context.tenant_id` is
+    informational only. The caller must be a tenant administrator or a delegated OU administrator for the subject.
+
+    Decision context members:
+    - `decision_id` and `entitlement_revision` identify the decision for audit.
+    - `reason_admin` carries the reason `code` and a short `message`. `APPROVAL_REQUIRED` means the permission is held
+      but the action needs approval first.
+    - `step_up` is present when stronger authentication or identity assurance is required. `acr_values` and `max_age`
+      are the OpenID Connect parameters a PEP sends to the authorization server.
+    - `obligations` lists what the PEP must do before acting. The `approval` obligation names the `approval_profile`
+      whose approval the action needs; the decision is then `false` until that approval is granted.
+    - `vdx:explanation` is returned only when the request context sets `"vdx:explain": true`. It explains the decision
+      with the matched roles and assignments, the decision trace and the grant paths.
+
+    Every response echoes the `X-Request-ID` request header.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: http://localhost:8091
+    description: Local user-manager service
+
+security:
+  - bearer: []
+
+tags:
+  - name: Access
+    description: AuthZEN access evaluation, search and PDP metadata.
+
+paths:
+  /.well-known/authzen-configuration:
+    get:
+      tags: [Access]
+      x-command-id: user.rest-authorization.get-authzen-configuration
+      operationId: getAuthZenConfiguration
+      summary: Get the AuthZEN PDP metadata
+      description: >-
+        Public PDP metadata (AuthZEN 1.0 section 9). The endpoint URLs are built from the request host, so they point
+        at the host the PEP called.
+      security: []
+      responses:
+        '200':
+          description: The PDP metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthZenConfiguration'
+              example:
+                policy_decision_point: https://tenant.example.com
+                access_evaluation_endpoint: https://tenant.example.com/api/access/v1/evaluation
+                access_evaluations_endpoint: https://tenant.example.com/api/access/v1/evaluations
+                search_subject_endpoint: https://tenant.example.com/api/access/v1/search/subject
+                search_resource_endpoint: https://tenant.example.com/api/access/v1/search/resource
+                search_action_endpoint: https://tenant.example.com/api/access/v1/search/action
+        '400':
+          description: The request has no usable host.
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+
+  /api/access/v1/evaluation:
+    post:
+      tags: [Access]
+      x-command-id: user.rest-authorization.access-evaluation
+      operationId: evaluateAccess
+      summary: Evaluate one access request
+      description: Access Evaluation API (AuthZEN 1.0 section 6). A denial is 200 with `decision` false.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessEvaluationRequest'
+            example:
+              subject: {type: user, id: 7d3c5f1e-2a8b-4c6d-9e0f-1a2b3c4d5e6f}
+              action: {name: organization.case.read}
+              resource: {type: organization-case, id: case-1}
+              context: {"vdx:explain": true}
+      responses:
+        '200':
+          description: The decision.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessEvaluationResponse'
+              example:
+                decision: false
+                context:
+                  decision_id: dec-01
+                  entitlement_revision: 12
+                  reason_admin: {code: NO_MATCHING_PERMISSION, message: No assignment grants the permission}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /api/access/v1/evaluations:
+    post:
+      tags: [Access]
+      x-command-id: user.rest-authorization.access-evaluations
+      operationId: evaluateAccessBatch
+      summary: Evaluate several access requests
+      description: >-
+        Access Evaluations API (AuthZEN 1.0 section 7). Top-level `subject`, `action`, `resource` and `context` are
+        defaults for each item. `options.evaluations_semantic` is `execute_all` (default), `deny_on_first_deny` or
+        `permit_on_first_permit`; the short-circuit semantics stop after the deciding item. At most 100 items. An item
+        that cannot be evaluated answers `decision` false with `context.error`.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessEvaluationsRequest'
+            example:
+              subject: {type: user, id: 7d3c5f1e-2a8b-4c6d-9e0f-1a2b3c4d5e6f}
+              action: {name: organization.case.read}
+              options: {evaluations_semantic: deny_on_first_deny}
+              evaluations:
+                - resource: {type: organization-case, id: case-1}
+                - resource: {type: organization-case, id: case-2}
+      responses:
+        '200':
+          description: One decision per evaluated item, in request order.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessEvaluationsResponse'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /api/access/v1/search/subject:
+    post:
+      tags: [Access]
+      x-command-id: user.rest-authorization.search-subjects
+      operationId: searchAccessSubjects
+      summary: Find the subjects that may perform an action on a resource
+      description: >-
+        Subject Search API (AuthZEN 1.0 section 8.4). Only `subject.type` is used. Results are paged; repeat the
+        request unchanged with `page.token` set to the previous `next_token`. An empty `next_token` ends the search.
+        For tenant administrators, `context.vdx:include_protection_holders` also includes people whose current access
+        is blocked only by an assurance or approval requirement. This mode requires subject type `user` and uses
+        persisted resource facts. It is an impact preview and cannot grant permission.
+
+        To find eligible reviewers of an existing approval request, send subject type `user`, action name
+        `user.approval.decide`, and resource type `approval-request` with the approval request ID. This search is
+        reserved for tenant administrators. It uses persisted request and reviewer facts and excludes the requester,
+        delegated requester actors and people who already decided. Omit subject, action and resource properties and
+        the protection impact flag for this search. The tenant comes from authentication. A closed or expired request
+        returns no results. A page may contain fewer results than its limit while `next_token` is nonempty because it
+        scans at most that many accounts. A token belongs to the tenant, request, request revision and page limit.
+        If the approval request changes, start again with no token.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubjectSearchRequest'
+            example:
+              subject: {type: user}
+              action: {name: organization.case.read}
+              resource: {type: organization-case, id: case-1}
+              page: {limit: 50}
+      responses:
+        '200':
+          description: One page of matching subjects.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubjectSearchResponse'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404':
+          description: The approval request was not found in the caller's tenant.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: './common-components.yml#/components/schemas/ErrorResponse'
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /api/access/v1/search/resource:
+    post:
+      tags: [Access]
+      x-command-id: user.rest-authorization.search-resources
+      operationId: searchAccessResources
+      summary: Find the resources a subject may perform an action on
+      description: >-
+        Resource Search API (AuthZEN 1.0 section 8.5). Only `resource.type` is used. Candidates include resources
+        registered to a tenant organizational unit, named in an active assignment, or found in stored resource relationships. The evaluator checks direct grants, group membership and party-relation rules for each result.
+        Results use live authorization and are paged like Subject Search.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResourceSearchRequest'
+      responses:
+        '200':
+          description: One page of matching resources.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceSearchResponse'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /api/access/v1/search/action:
+    post:
+      tags: [Access]
+      x-command-id: user.rest-authorization.search-actions
+      operationId: searchAccessActions
+      summary: Find the actions a subject may perform on a resource
+      description: >-
+        Action Search API (AuthZEN 1.0 section 8.6). Candidates are the registered permissions and operations of the
+        resource type, sorted by name. Paged like Subject Search.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActionSearchRequest'
+      responses:
+        '200':
+          description: One page of permitted actions.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActionSearchResponse'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+components:
+  securitySchemes:
+    bearer:
+      $ref: './common-components.yml#/components/securitySchemes/bearer'
+
+  parameters:
+    RequestId:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Correlation id. Printable ASCII, at most 255 characters. Echoed in the response.
+      schema: {type: string, maxLength: 255}
+
+  headers:
+    RequestId:
+      description: The X-Request-ID of the request.
+      schema: {type: string}
+
+  responses:
+    BadRequest:
+      description: The request is malformed, a required member is missing, or a page token does not match the request.
+      content:
+        application/json:
+          schema:
+            $ref: './common-components.yml#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Authentication required.
+      content:
+        application/json:
+          schema:
+            $ref: './common-components.yml#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: The caller may not evaluate access for this subject.
+      content:
+        application/json:
+          schema:
+            $ref: './common-components.yml#/components/schemas/ErrorResponse'
+    Unavailable:
+      description: Authorization authority unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: './common-components.yml#/components/schemas/ErrorResponse'
+
+  schemas:
+    Subject:
+      type: object
+      required: [type, id]
+      properties:
+        type:
+          type: string
+          description: '`user` or `workload`. Other types are answered with `decision` false and code UNSUPPORTED_SUBJECT_TYPE.'
+        id:
+          type: string
+          minLength: 1
+          description: Party id of the subject.
+        properties:
+          type: object
+          additionalProperties: true
+          description: >-
+            `login_id` selects the subject's login. `act.sub` names a registered workload acting on behalf of the
+            subject (tenant administrators only); the result is the intersection of both.
+    SubjectFilter:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string}
+        id: {type: string, description: Ignored.}
+        properties: {type: object, additionalProperties: true}
+    Action:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, description: Permission id or operation name.}
+        properties: {type: object, additionalProperties: true}
+    Resource:
+      type: object
+      required: [type, id]
+      properties:
+        type: {type: string, minLength: 1}
+        id: {type: string, minLength: 1}
+        properties:
+          type: object
+          additionalProperties: true
+          description: Resource attributes as the owning domain supplies them, for attribute conditions and assurance policies.
+    ResourceFilter:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, minLength: 1}
+        id: {type: string, description: Ignored.}
+        properties: {type: object, additionalProperties: true}
+    RequestContext:
+      type: object
+      additionalProperties: true
+      description: Free-form request context. Set `vdx:explain` to true to receive `vdx:explanation`.
+      properties:
+        'vdx:explain': {type: boolean}
+        tenant_id: {type: string, description: Informational. The tenant comes from the bearer token.}
+
+    AccessEvaluationRequest:
+      type: object
+      required: [subject, action, resource]
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        action: {$ref: '#/components/schemas/Action'}
+        resource: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+    AccessEvaluationResponse:
+      type: object
+      required: [decision]
+      properties:
+        decision: {type: boolean}
+        context: {$ref: '#/components/schemas/DecisionContext'}
+    DecisionContext:
+      type: object
+      additionalProperties: true
+      properties:
+        decision_id: {type: string}
+        entitlement_revision: {type: integer, format: int64}
+        reason_admin: {$ref: '#/components/schemas/DecisionReason'}
+        step_up: {$ref: '#/components/schemas/StepUp'}
+        obligations:
+          type: array
+          items: {$ref: '#/components/schemas/Obligation'}
+        'vdx:explanation': {$ref: '#/components/schemas/AccessExplanation'}
+        error:
+          type: object
+          description: Set on a batch item that could not be evaluated.
+          properties:
+            status: {type: integer}
+            message: {type: string}
+    DecisionReason:
+      type: object
+      required: [code]
+      properties:
+        code: {type: string, description: 'Machine-readable reason, for example NO_MATCHING_PERMISSION, UNKNOWN_ACTION or APPROVAL_REQUIRED.'}
+        message: {type: string}
+    StepUp:
+      type: object
+      required: [open]
+      properties:
+        profile: {type: string, description: Assurance profile id that requires the step-up.}
+        acr_values: {type: string, description: OpenID Connect acr_values to request.}
+        max_age: {type: integer, format: int64, minimum: 0, description: OpenID Connect max_age in seconds.}
+        identity_assurance: {type: string, description: Required identity assurance level.}
+        idv_purpose: {type: string, description: Identity verification purpose to start when identity assurance is missing.}
+        open:
+          type: array
+          items: {type: string}
+          description: The requirements that are not met yet.
+    Obligation:
+      type: object
+      required: [id]
+      properties:
+        id: {type: string, enum: [approval]}
+        approval_profile: {type: string, description: The approval profile whose approval the action needs.}
+        pending_request_id: {type: string, description: An approval request already pending for this action.}
+    AccessExplanation:
+      type: object
+      description: Why the decision was made. Returned only on request.
+      properties:
+        decision: {type: string, enum: [ALLOW, DENY]}
+        reason_code: {type: string}
+        resource_ou_id: {type: string}
+        on_behalf_of_actor_party_id: {type: string}
+        matched_role_ids:
+          type: array
+          items: {type: string}
+        matched_assignment_ids:
+          type: array
+          items: {type: string}
+        effective_permissions:
+          type: array
+          items: {type: string}
+        decision_trace:
+          type: array
+          items: {$ref: './user-manager-components.yml#/components/schemas/AuthorizationDecisionTraceEntry'}
+        grant_chains:
+          type: array
+          items: {$ref: './user-manager-components.yml#/components/schemas/PermissionGrantChain'}
+        grant_tree:
+          type: array
+          items: {$ref: './user-manager-components.yml#/components/schemas/PermissionGrantNode'}
+        resource_relations:
+          type: array
+          items: {$ref: './user-manager-components.yml#/components/schemas/ResourceRelationGrant'}
+
+    EvaluationsSemantic:
+      type: string
+      enum: [execute_all, deny_on_first_deny, permit_on_first_permit]
+      default: execute_all
+    EvaluationItem:
+      type: object
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        action: {$ref: '#/components/schemas/Action'}
+        resource: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+    AccessEvaluationsRequest:
+      type: object
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        action: {$ref: '#/components/schemas/Action'}
+        resource: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+        options:
+          type: object
+          properties:
+            evaluations_semantic: {$ref: '#/components/schemas/EvaluationsSemantic'}
+        evaluations:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/EvaluationItem'}
+    AccessEvaluationsResponse:
+      type: object
+      required: [evaluations]
+      properties:
+        evaluations:
+          type: array
+          items: {$ref: '#/components/schemas/AccessEvaluationResponse'}
+
+    PageRequest:
+      type: object
+      properties:
+        token: {type: string, description: The next_token of the previous page.}
+        limit: {type: integer, minimum: 1, maximum: 200, default: 50}
+        properties: {type: object, additionalProperties: true}
+    PageResponse:
+      type: object
+      required: [next_token]
+      properties:
+        next_token: {type: string, description: Empty when there are no more results.}
+        count: {type: integer}
+        total: {type: integer}
+        properties: {type: object, additionalProperties: true}
+    SearchContext:
+      type: object
+      additionalProperties: true
+      properties:
+        'vdx:candidates_truncated': {type: boolean, description: Set when the candidate list was cut at its upper bound.}
+    SubjectSearchRequest:
+      type: object
+      required: [subject, action, resource]
+      properties:
+        subject: {$ref: '#/components/schemas/SubjectFilter'}
+        action: {$ref: '#/components/schemas/Action'}
+        resource: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+        page: {$ref: '#/components/schemas/PageRequest'}
+    SubjectSearchResponse:
+      type: object
+      required: [results]
+      properties:
+        page: {$ref: '#/components/schemas/PageResponse'}
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/Subject'}
+        context: {$ref: '#/components/schemas/SearchContext'}
+    ResourceSearchRequest:
+      type: object
+      required: [subject, action, resource]
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        action: {$ref: '#/components/schemas/Action'}
+        resource: {$ref: '#/components/schemas/ResourceFilter'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+        page: {$ref: '#/components/schemas/PageRequest'}
+    ResourceSearchResponse:
+      type: object
+      required: [results]
+      properties:
+        page: {$ref: '#/components/schemas/PageResponse'}
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/SearchContext'}
+    ActionSearchRequest:
+      type: object
+      required: [subject, resource]
+      properties:
+        subject: {$ref: '#/components/schemas/Subject'}
+        resource: {$ref: '#/components/schemas/Resource'}
+        context: {$ref: '#/components/schemas/RequestContext'}
+        page: {$ref: '#/components/schemas/PageRequest'}
+    ActionSearchResponse:
+      type: object
+      required: [results]
+      properties:
+        page: {$ref: '#/components/schemas/PageResponse'}
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/Action'}
+        context: {$ref: '#/components/schemas/SearchContext'}
+
+    AuthZenConfiguration:
+      type: object
+      required: [policy_decision_point, access_evaluation_endpoint]
+      properties:
+        policy_decision_point: {type: string, format: uri}
+        access_evaluation_endpoint: {type: string, format: uri}
+        access_evaluations_endpoint: {type: string, format: uri}
+        search_subject_endpoint: {type: string, format: uri}
+        search_resource_endpoint: {type: string, format: uri}
+        search_action_endpoint: {type: string, format: uri}
+        capabilities:
+          type: array
+          items: {type: string}
+        signed_metadata: {type: string}

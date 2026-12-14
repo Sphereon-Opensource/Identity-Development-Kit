@@ -62,7 +62,8 @@ data class AuthenticationRouteBinding(
         require(upstreamIssuer.isNotBlank()) { "Upstream issuer is required" }
         require(bindingRevision >= 0 && upstreamResourceRevision >= 0) { "Federation route revisions cannot be negative" }
         require(claimsMapping.all { (source, target) -> source.isNotBlank() && target.isNotBlank() }) { "Claim mappings cannot contain blanks" }
-        require(claimsMapping.values.toSet().size == claimsMapping.size) {
+        val governedMappings = claimsMapping.filterKeys { !it.startsWith("vdx.external.") }
+        require(governedMappings.values.toSet().size == governedMappings.size) {
             "Claim mappings cannot contain duplicate governed targets"
         }
     }

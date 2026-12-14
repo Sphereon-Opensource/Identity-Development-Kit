@@ -9,7 +9,9 @@ import com.sphereon.crypto.core.jose.JwaCurve
 import com.sphereon.crypto.core.jose.JwaKeyType
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class AzureKeyVaultMapperTest {
     @Test
@@ -50,15 +52,35 @@ class AzureKeyVaultMapperTest {
         }
     }
 
-    private fun fixtureKey(keyType: String, curve: String? = null): KeyVaultKey {
+    @Test
+    fun custodyRequiresAnEnabledNonExportableHsmKeyAtTheExactVersion() {
+        val keyId = "https://vault.example/keys/test/version-1"
+        assertTrue(fixtureKey("EC-HSM", "P-256").provesHardwareSigningCustody(keyId))
+        assertTrue(fixtureKey("RSA-HSM").provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("EC", "P-256").provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("RSA").provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("RSA-HSM", enabled = false).provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("RSA-HSM", exportable = true).provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("RSA-HSM", keyOperations = "\"verify\"").provesHardwareSigningCustody(keyId))
+        assertFalse(fixtureKey("RSA-HSM").provesHardwareSigningCustody("https://vault.example/keys/test/version-2"))
+    }
+
+    private fun fixtureKey(
+        keyType: String,
+        curve: String? = null,
+        enabled: Boolean = true,
+        exportable: Boolean = false,
+        keyOperations: String = "\"sign\",\"verify\"",
+    ): KeyVaultKey {
         val keyFields =
             buildString {
                 append("\"kty\":\"").append(keyType).append("\"")
                 append(",\"kid\":\"https://vault.example/keys/test/version-1\",\"d\":\"Aw\"")
                 curve?.let { append(",\"crv\":\"").append(it).append("\",\"x\":\"AQ\",\"y\":\"Ag\"") }
                 if (curve == null) append(",\"n\":\"AQID\",\"e\":\"AQ\"")
-                append(",\"key_ops\":[\"sign\",\"verify\"]")
+                append(",\"key_ops\":[").append(keyOperations).append("]")
             }
-        return JsonProviders.createReader("{\"key\":{$keyFields}}").use(KeyVaultKey::fromJson)
+        return JsonProviders.createReader("""{"key":{$keyFields},"attributes":{"enabled":$enabled,"exportable":$exportable}}""")
+            .use(KeyVaultKey::fromJson)
     }
 }

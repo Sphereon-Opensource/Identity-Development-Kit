@@ -314,11 +314,12 @@ class TokenExchangeJourneyVerificationTest {
         suspend fun evaluate(request: AuthorizeTokenExchangeInput): IdkResult<PolicyDecision, AuthorizationServerError>
     }
 
-    private fun TestPolicy.asProfile(): TokenExchangeProfile {
+    private fun TestPolicy.asProfile(acceptedParameters: Set<String>): TokenExchangeProfile {
         val policy = this
         var decision: PolicyDecision? = null
         return object : TokenExchangeProfile {
             override val id: String = "test.tokenexchange.policy"
+            override val extensionParameterNames: Set<String> = acceptedParameters
             override val authorize =
                 object : AuthorizeTokenExchangeCommand {
                     override suspend fun execute(args: AuthorizeTokenExchangeInput): IdkResult<TokenExchangeAuthorization, AuthorizationServerError> =
@@ -366,10 +367,11 @@ class TokenExchangeJourneyVerificationTest {
         signingKeyPublicJwkResolver: AsSigningKeyPublicJwkResolver? = null,
         serversConfigProvider: TestOAuth2ServersConfigProvider = configProvider,
         subjectTokenIssuerTrust: SubjectTokenIssuerTrust = testForeignIssuerTrust,
+        extensionParameterNames: Set<String> = emptySet(),
     ): JourneyHarness =
         JourneyHarness(
             clientRegistry = clientRegistry,
-            profile = policy?.asProfile() ?: StandardTokenExchangeProfile(),
+            profile = policy?.asProfile(extensionParameterNames) ?: StandardTokenExchangeProfile(),
             jwtService = jwtService,
             signingKeyStore = signingKeyStore,
             signingKeyPublicJwkResolver = signingKeyPublicJwkResolver,
@@ -388,6 +390,7 @@ class TokenExchangeJourneyVerificationTest {
         val scope: String? = null,
         val requestedTokenType: String? = null,
         val clientId: String,
+        val requestExtensions: Map<String, List<String>> = emptyMap(),
     )
 
     /** What the journey minted, plus the request resources it bounded. */
@@ -497,7 +500,7 @@ class TokenExchangeJourneyVerificationTest {
                         },
                     signingKeyPublicJwkResolver = signingKeyPublicJwkResolver,
                 )
-            val result = journey.execute(HandleTokenRequestArgs(requestBody = emptyMap(), requestHeaders = emptyMap(), httpUrl = TOKEN_ENDPOINT))
+            val result = journey.execute(HandleTokenRequestArgs(requestBody = exchange.requestExtensions, requestHeaders = emptyMap(), httpUrl = TOKEN_ENDPOINT))
             if (result.isErr) return Err(result.error).asResult()
             val mint = checkNotNull(minted) { "A successful exchange must mint" }
             val actor = mint.additionalClaims["act"] as? ActorClaim
@@ -1740,8 +1743,11 @@ class TokenExchangeJourneyVerificationTest {
                 ),
             )
             val policy = object : TestPolicy {
-                override suspend fun evaluate(request: AuthorizeTokenExchangeInput): IdkResult<PolicyDecision, AuthorizationServerError> =
-                    Ok(
+                override suspend fun evaluate(request: AuthorizeTokenExchangeInput): IdkResult<PolicyDecision, AuthorizationServerError> {
+                    val reason = request.extensionParameters["operator_reason"]
+                        ?: return Err(AuthorizationServerError.InvalidRequest(details = "Operator reason is required"))
+                    assertEquals(setOf("operator_reason", "ticket_id"), request.extensionParameters.keys)
+                    return Ok(
                         PolicyDecision(
                             allowed = true,
                             isDelegation = true,
@@ -1749,16 +1755,34 @@ class TokenExchangeJourneyVerificationTest {
                             grantedAudience = listOf("enterprise-platform"),
                             actorClaimExtensions = mapOf(
                                 "actor_context" to JsonPrimitive("organization-a"),
-                                "purpose" to JsonPrimitive("support"),
+                                "operator_reason" to JsonPrimitive(reason),
+                                "ticket_id" to JsonPrimitive(request.extensionParameters.getValue("ticket_id")),
                                 "sub" to JsonPrimitive("untrusted-override"),
                                 "iss" to JsonPrimitive("https://untrusted.example.test"),
                                 "client_id" to JsonPrimitive("untrusted-client"),
                             ),
                         ),
                     )
+                }
             }
 
-            val result = createCommand(registry, policy).execute(exchangeArgs(subject))
+            val journey = createCommand(registry, policy, extensionParameterNames = setOf("operator_reason", "ticket_id"))
+            val exchange = exchangeArgs(subject)
+            val missing = journey.execute(exchange)
+            assertTrue(missing.isErr)
+            assertEquals("invalid_request", missing.error.code)
+            val repeated = journey.execute(exchange.copy(requestExtensions = mapOf("operator_reason" to listOf("first", "second"))))
+            assertTrue(repeated.isErr)
+            assertEquals("invalid_request", repeated.error.code)
+            val result = journey.execute(
+                exchange.copy(
+                    requestExtensions = mapOf(
+                        "operator_reason" to listOf("Tenant support request"),
+                        "ticket_id" to listOf("INC-42"),
+                        "undeclared" to listOf("ignored"),
+                    ),
+                ),
+            )
 
             assertTrue(result.isOk)
             val actor = result.value.actorClaim!!
@@ -1766,7 +1790,10 @@ class TokenExchangeJourneyVerificationTest {
             assertEquals(testForeignIssuer, actor.additionalClaims["iss"]?.let { (it as JsonPrimitive).content })
             assertEquals(tokenExchangeClient.clientId, actor.additionalClaims["client_id"]?.let { (it as JsonPrimitive).content })
             assertEquals("organization-a", actor.additionalClaims["actor_context"]?.let { (it as JsonPrimitive).content })
-            assertEquals("support", actor.additionalClaims["purpose"]?.let { (it as JsonPrimitive).content })
+            assertEquals("Tenant support request", actor.additionalClaims["operator_reason"]?.jsonPrimitive?.content)
+            assertEquals("INC-42", actor.additionalClaims["ticket_id"]?.jsonPrimitive?.content)
+            assertFalse("operator_reason" in result.value.additionalClaims)
+            assertFalse("ticket_id" in result.value.additionalClaims)
             assertEquals("earlier-actor", actor.act?.sub)
         }
 

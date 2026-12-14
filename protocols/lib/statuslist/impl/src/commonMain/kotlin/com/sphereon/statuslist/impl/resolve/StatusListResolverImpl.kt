@@ -43,9 +43,14 @@ import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.JwsUtils
 import com.sphereon.crypto.jose.jws.JwtService
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
+import com.sphereon.crypto.core.interop.getPublicKeyJwk
+import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.x509.X509VerificationProfile
 import com.sphereon.crypto.core.x509.X509VerificationRequest
 import com.sphereon.crypto.core.x509.X509VerifyService
+import com.sphereon.crypto.core.x509.certificateFromPem
+import com.sphereon.crypto.core.x509.x509DerOrPemToPem
 import com.sphereon.di.session.SessionScope
 import com.sphereon.ktor.http.client.provider.HttpClientFactory
 import com.sphereon.ktor.http.client.provider.HttpClientOptions
@@ -73,6 +78,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
@@ -90,6 +96,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.datetime.Instant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -441,7 +448,7 @@ class StatusListResolverImpl(
                 }
                 when (val outcome =
                     try {
-                        val response = withTimeout(HTTP_FETCH_TIMEOUT_MS) { fetchStatusList(canonicalUri) }
+                        val response = withTimeout(HTTP_FETCH_TIMEOUT_MS) { fetchStatusList(canonicalUri, args.expectedSpec, args.expectedFormat) }
                         FetchOutcome.Fetched(response)
                     } catch (timeout: TimeoutCancellationException) {
                         FetchOutcome.Failure(
@@ -561,11 +568,43 @@ class StatusListResolverImpl(
 
         val token = body.decodeToString().trim()
         val spec = args.expectedSpec ?: inferSpec(contentType)
+        val header = decodeJwtHeader(token)
+        val x5cChain =
+            (header?.get("x5c") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+                ?.takeIf { it.isNotEmpty() }
+        val trustedAnchors = args.trustedCerts?.filter(String::isNotBlank)?.takeIf { it.isNotEmpty() }
+        val pinnedTrustedJwks =
+            if (x5cChain != null && trustedAnchors != null) {
+                resolveDirectlyTrustedLeafJwks(
+                    leafX5c = x5cChain.first(),
+                    trustedAnchors = trustedAnchors,
+                    atEpochSeconds = args.atTime?.epochSeconds ?: kotlinx.datetime.Clock.System.now().epochSeconds,
+                ).getOrElse { return ValidatedFetch(Err(StatusListErrors.verificationFailed(args.uri, it))) }
+            } else {
+                null
+            }
+        val verifyIdentifier =
+            if (pinnedTrustedJwks == null && x5cChain != null && trustedAnchors != null) {
+                ExternalIdentifierX5cOpts(
+                    identifier = x5cChain,
+                    verify = true,
+                    trustAnchors = trustedAnchors,
+                )
+            } else {
+                null
+            }
+        execution.log.info("STATUS_LIST_JWT_VERIFY uri=${args.uri} hasX5c=${x5cChain != null} anchors=${trustedAnchors?.size ?: 0} pinnedLeaf=${pinnedTrustedJwks != null}")
         val valid =
             (try {
                 jwtService
-                    .verifyJws(VerifyJwsArgs(jws = JwsCompact(token)))
-                    .getOrElse { return ValidatedFetch(Err(it)) }
+                    .verifyJws(
+                        VerifyJwsArgs(
+                            jws = JwsCompact(token),
+                            identifier = verifyIdentifier,
+                            trustedJwks = pinnedTrustedJwks,
+                        ),
+                    ).getOrElse { return ValidatedFetch(Err(it)) }
             } catch (e: Exception) {
                 return ValidatedFetch(Err(StatusListErrors.verificationFailed(args.uri, "malformed status-list JWT: ${e.message}", e)))
             }).isValid
@@ -639,6 +678,40 @@ class StatusListResolverImpl(
         }
     }
 
+    /**
+     * ETSI TS 119 602 Trusted Lists (LoTE) may publish a service's end-entity signing certificate
+     * directly (without `BasicConstraints CA=true` / `keyCertSign`). When the status-list JWT's
+     * leaf `x5c[0]` matches a caller-authorized trusted certificate byte-for-byte and is within its
+     * validity window, verify the JWS against that leaf's public key directly.
+     */
+    private fun resolveDirectlyTrustedLeafJwks(
+        leafX5c: String,
+        trustedAnchors: List<String>,
+        atEpochSeconds: Long,
+    ): IdkResult<JsonObject?, String> {
+        val normalizedLeaf = normalizeCertDerBase64(leafX5c)
+        val matched = trustedAnchors.any { anchor -> normalizeCertDerBase64(anchor) == normalizedLeaf }
+        if (!matched) return Ok(null)
+        val cert =
+            try {
+                certificateFromPem(x509DerOrPemToPem(normalizedLeaf))
+            } catch (e: Exception) {
+                return Err("directly trusted status-list leaf certificate could not be parsed: ${e.message}")
+            }
+        val atInstant = kotlin.time.Instant.fromEpochSeconds(atEpochSeconds)
+        if (atInstant < cert.notBefore || atInstant > cert.notAfter) {
+            return Err("directly trusted status-list leaf certificate is outside its validity period")
+        }
+        val jwkJson = Jwk.from(cert.getPublicKeyJwk()).toJsonObject()
+        return Ok(JsonObject(mapOf("keys" to JsonArray(listOf(jwkJson)))))
+    }
+
+    private fun normalizeCertDerBase64(cert: String): String =
+        cert
+            .replace("-----BEGIN CERTIFICATE-----", "")
+            .replace("-----END CERTIFICATE-----", "")
+            .replace(Regex("\\s+"), "")
+
     private fun inferSpec(contentType: String): StatusListSpec =
         when {
             contentType.contains(StatusListContentTypes.VC_JWT, ignoreCase = true) ||
@@ -647,12 +720,19 @@ class StatusListResolverImpl(
             else -> StatusListSpec.TOKEN_STATUS_LIST
         }
 
-    private suspend fun fetchStatusList(uri: String): HttpFetchResult {
+    private suspend fun fetchStatusList(
+        uri: String,
+        expectedSpec: StatusListSpec? = null,
+        expectedFormat: StatusProofFormat? = null,
+    ): HttpFetchResult {
         var currentUri = validateUrl(uri)
         var redirects = 0
         val client = if (isCounterpartyEgress()) holderClient else serverClient
+        val acceptHeader = acceptHeaderFor(expectedSpec, expectedFormat)
         while (true) {
-            val response = client.get(currentUri)
+            val response = client.get(currentUri) {
+                header(HttpHeaders.Accept, acceptHeader)
+            }
             if (response.status.value in 300..399) {
                 if (redirects >= MAX_REDIRECTS) {
                     discard(response)
@@ -678,6 +758,17 @@ class StatusListResolverImpl(
             )
         }
     }
+
+    private fun acceptHeaderFor(
+        expectedSpec: StatusListSpec?,
+        expectedFormat: StatusProofFormat?,
+    ): String =
+        when {
+            expectedFormat == StatusProofFormat.CWT -> StatusListContentTypes.STATUSLIST_CWT
+            expectedSpec == StatusListSpec.TOKEN_STATUS_LIST -> StatusListContentTypes.STATUSLIST_JWT
+            expectedSpec == StatusListSpec.BITSTRING_STATUS_LIST -> "${StatusListContentTypes.VC_JWT}, application/vc+ld+json, application/json"
+            else -> "${StatusListContentTypes.STATUSLIST_JWT}, ${StatusListContentTypes.STATUSLIST_CWT}, ${StatusListContentTypes.VC_JWT}, */*"
+        }
 
     private suspend fun readCached(
         canonicalUri: String,

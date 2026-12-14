@@ -29,6 +29,7 @@ import com.sphereon.core.api.http.command.HttpEndpointCommand
 import com.sphereon.core.api.random.SecureRandom
 import com.sphereon.di.session.SessionScope
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationArgs
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationCommand
 import com.sphereon.oauth2.server.authorization.command.federation.ReconciliationAuthorizeHttpEndpointCommand
@@ -47,7 +48,8 @@ import kotlin.time.Clock
  * HTTP shell over [InitiateProviderAuthenticationCommand] for the reconciliation (IDV) entry
  * point. Requires a verified pending OAuth `session_id`, `oid4vp_session` and `provider`,
  * and stamps [FlowContext] with `flow="reconciliation"` so the callback dispatcher routes the
- * outcome to the auth-bridge rather than issuing a local authorization code.
+ * outcome to the auth-bridge rather than issuing a local authorization code. When the upstream sign-in cannot be
+ * started, the authorization ends at the client's validated redirect URI with `error`, `error_description` and `state`.
  */
 @Inject
 @SingleIn(SessionScope::class)
@@ -61,6 +63,7 @@ class ReconciliationAuthorizeHttpEndpointCommandImpl(
     private val baseUrlResolver: FederationBaseUrlResolver,
     private val pendingAuthorizationSessionStore: PendingAuthorizationSessionStore,
     private val authenticationRoutePlanner: AuthenticationRoutePlanner,
+    private val createAuthorizationErrorResponseCommand: CreateAuthorizationErrorResponseCommand,
 ) : HttpEndpointCommandAdapter(
         id = ReconciliationAuthorizeHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -113,7 +116,8 @@ class ReconciliationAuthorizeHttpEndpointCommandImpl(
                             flow = "reconciliation",
                             oid4vpSessionId = oid4vpSessionId,
                         ),
-                    acrValues = request.queryParameters["acr_values"]?.splitToNonEmpty().orEmpty(),
+                    // The transaction's own demand wins over the query, so a link without acr_values cannot drop it
+                    acrValues = pending.acrValues ?: request.queryParameters["acr_values"]?.splitToNonEmpty().orEmpty(),
                 ),
             )
         return if (result.isOk) {
@@ -125,7 +129,8 @@ class ReconciliationAuthorizeHttpEndpointCommandImpl(
                 ),
             )
         } else {
-            Err(IdkError.fromDTO(result.error))
+            // The pending transaction holds the validated client redirect: the failure goes back to the client
+            redirectFederatedSignInFailure(pending, result.error, createAuthorizationErrorResponseCommand)
         }
     }
 }

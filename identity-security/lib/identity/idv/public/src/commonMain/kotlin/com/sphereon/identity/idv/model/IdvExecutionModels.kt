@@ -172,7 +172,8 @@ data class IdvTargetPolicy(
 )
 
 /**
- * What a run of a use case must reach and how long it may take.
+ * How a run of a use case is proofed and how long it may take. What a run must reach is its target
+ * ([IdvExecution.target]), resolved from assurance profiles when it starts, not part of the use case.
  *
  * - [etsiUseCase]: the ETSI TS 119 461 identity proofing use case the flow is tagged with, for example
  *   `9.2.4`; null for an untagged flow. Only a tagged run records a level of identity proofing.
@@ -182,10 +183,6 @@ data class IdvTargetPolicy(
 @JsExportCompat
 @Serializable
 data class IdvExecutionPolicy(
-    /** Identity assurance a completed run must reach; null when the use case proves no identity. */
-    val minimumIdentityAssurance: EidasAssuranceLevel?,
-    /** Authentication assurance a completed run must reach; null for no floor. */
-    val minimumAuthenticationAssurance: AuthAssuranceLevel?,
     val sessionTtlSeconds: Int = 3600,
     val allowPartialCompletion: Boolean = false,
     val rateLimitPolicy: RateLimitPolicy? = null,
@@ -195,6 +192,61 @@ data class IdvExecutionPolicy(
     /** Who a run proves; the proofing rules use it (an eID use case proves a natural person). */
     val applicant: IdvApplicantKind? = null,
     val territoryId: String? = null,
+    /** Assurance a historical saved flow already demanded before its purpose used a profile. */
+    val legacyAssuranceFloor: IdvAssuranceTarget? = null,
+)
+
+/**
+ * The assurance requirement a run must meet, resolved from one or more assurance profiles by the
+ * caller. The engine offers only the paths that can meet it, refuses a start when none can, and checks
+ * it when the run completes.
+ *
+ * - [profileIds]: the profiles the target was made from; [primaryProfileId] is the strictest one.
+ * - [identityAssurance]: the lowest identity assurance; [proofingLevel] the lowest level of identity
+ *   proofing of an ETSI TS 119 461 use case the run meets; [useCases] the use cases (clause numbers)
+ *   that count, empty for any. [useCasesConflict] is true when the profiles allowed no common use case.
+ * - [authenticationAssurance]: the lowest authentication assurance; `aal3` needs a hardware-bound,
+ *   phishing-resistant authenticator. [phishingResistant] asks for phishing-resistant authentication,
+ *   [requiredAmr] for authentication method references (RFC 8176) the completed steps must produce.
+ * - [applicantKind]: who the run must prove; [applicantKindConflict] is true when the profiles asked
+ *   for different applicants.
+ *
+ * Age limits are not part of a target: a run meets them at the moment it completes.
+ */
+@JsExportCompat
+@Serializable
+data class IdvAssuranceTarget(
+    @JsExportIgnoreCompat
+    val profileIds: List<String> = emptyList(),
+    val primaryProfileId: String? = null,
+    val identityAssurance: EidasAssuranceLevel? = null,
+    val authenticationAssurance: AuthAssuranceLevel? = null,
+    val phishingResistant: Boolean = false,
+    /** The authentication must use a device-bound, non-exportable key proven by attestation; separate from [authenticationAssurance]. */
+    val hardwareBound: Boolean = false,
+    @JsExportIgnoreCompat
+    val requiredAmr: Set<String> = emptySet(),
+    val proofingLevel: IdvLoip? = null,
+    @JsExportIgnoreCompat
+    val useCases: Set<String> = emptySet(),
+    val useCasesConflict: Boolean = false,
+    val applicantKind: IdvApplicantKind? = null,
+    val applicantKindConflict: Boolean = false,
+) {
+    /** True when the target asks nothing. */
+    val isEmpty: Boolean
+        get() = identityAssurance == null && authenticationAssurance == null && !phishingResistant && !hardwareBound && requiredAmr.isEmpty() &&
+            proofingLevel == null && useCases.isEmpty() && !useCasesConflict && applicantKind == null && !applicantKindConflict
+}
+
+/** A tenant profile resolved by the engine before the run began. */
+@JsExportCompat
+@Serializable
+data class IdvNamedAssuranceTarget(
+    val profileId: String,
+    val target: IdvAssuranceTarget,
+    val maxAuthAgeSeconds: Long? = null,
+    val maxProofingAgeSeconds: Long? = null,
 )
 
 @JsExportCompat
@@ -298,15 +350,16 @@ data class IdvExecution(
     val achievedAuthenticationAssurance: AuthAssuranceLevel? = null,
     /** Whether the authentication the completed steps reached resists phishing; set when the run completes. */
     val achievedPhishingResistant: Boolean? = null,
-    /** Whether the achieved levels meet the use case minimums; set when the run completes. */
-    val meetsUseCaseRequirements: Boolean? = null,
     /**
-     * Identity assurance the run must reach: the higher of the use case minimum and the minimum the
-     * run was started with. Null for no minimum. The run offers only the paths that can reach it.
+     * The assurance the run must meet, as its caller resolved it from assurance profiles; null for none.
+     * The run offers only the paths that can meet it.
      */
-    val minimumIdentityAssurance: EidasAssuranceLevel? = null,
-    /** Authentication assurance the run must reach, as [minimumIdentityAssurance]. */
-    val minimumAuthenticationAssurance: AuthAssuranceLevel? = null,
+    val target: IdvAssuranceTarget? = null,
+    /**
+     * Whether the completed run met [target] (true when it has none); set when the run completes, null
+     * before. A run that completes below its target fails.
+     */
+    val targetMet: Boolean? = null,
     /**
      * Level of identity proofing the completed run reached in its tagged use case; set when the run
      * completes, null for an untagged flow or when the use case was not met.
@@ -320,6 +373,14 @@ data class IdvExecution(
     val redressUri: String? = null,
     /** When the run reached a terminal status (completed, failed, expired or cancelled); null while it is open. */
     val completedAt: Instant? = null,
+    @JsExportIgnoreCompat
+    val namedAssuranceTargets: List<IdvNamedAssuranceTarget> = emptyList(),
+    @JsExportIgnoreCompat
+    val satisfiedAssuranceProfileIds: List<String> = emptyList(),
+    /** Earliest completed step contributing to the authentication facts credited at settlement. */
+    val authenticationAchievedAt: Instant? = null,
+    /** Earliest completed step contributing to the identity proofing facts credited at settlement. */
+    val identityProofedAt: Instant? = null,
 )
 
 /**
@@ -340,7 +401,8 @@ data class NodePendingAction(
  * What one completed step produced. [identityAssurance] is the standalone identity assurance the step
  * reached (only bound eID evidence has one) and [authenticationAssurance] the authentication assurance;
  * each is null when the step reached none (a contact check is no identity evidence, a form is no
- * authenticator). [phishingResistant] is true when the step's authentication resisted phishing.
+ * authenticator). [phishingResistant] is true when the step's authentication resisted phishing, [hardwareBound] when
+ * its authenticator was proven hardware-bound.
  *
  * [evidence] holds the identity evidence the step collected and validated, and [bindings] how evidence
  * (of this step or an earlier one, named by its id) was bound to the applicant. The levels of identity
@@ -357,6 +419,11 @@ data class IdvNodeResult(
     val identityAssurance: EidasAssuranceLevel?,
     val authenticationAssurance: AuthAssuranceLevel?,
     val phishingResistant: Boolean = false,
+    /**
+     * True only when the step's authenticator was proven hardware-bound: a trusted attestation of a model the policy
+     * covers, never synced. A fact of its own, never inferred from [authenticationAssurance].
+     */
+    val hardwareBound: Boolean = false,
     @JsExportIgnoreCompat
     val amr: Set<AuthMethodReference>,
     val audit: IdvStepAudit,
@@ -423,7 +490,8 @@ data class IdvExecutionResult(
     val combinedAmr: Set<AuthMethodReference>,
     val allIdentifiers: List<ResolvedIdentifier>,
     val allAttributes: AttributeBag,
-    val meetsUseCaseRequirements: Boolean,
+    /** True when the run completed and met its target (or has none). */
+    val targetMet: Boolean = false,
     val errors: List<IdvError>,
     val materializationStatus: IdvMaterializationResult? = null,
     /** Level of identity proofing reached in the flow's tagged use case; null when untagged or not met. */
@@ -434,6 +502,8 @@ data class IdvExecutionResult(
     val failureReason: IdvFailureReason? = null,
     /** Where the applicant can contest a failed proofing, from the proofing context. */
     val redressUri: String? = null,
+    @JsExportIgnoreCompat
+    val satisfiedAssuranceProfileIds: List<String> = emptyList(),
 )
 
 @JsExportCompat

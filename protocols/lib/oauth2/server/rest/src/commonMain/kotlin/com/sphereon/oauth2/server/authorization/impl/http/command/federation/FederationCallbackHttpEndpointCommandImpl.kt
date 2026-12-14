@@ -33,6 +33,7 @@ import com.sphereon.oauth2.server.authorization.command.federation.HandleFederat
 import com.sphereon.oauth2.server.authorization.command.federation.HandleFederationCallbackCommand
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseArgs
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
+import com.sphereon.oauth2.server.authorization.provider.AuthenticationError
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
 import com.sphereon.oauth2.common.config.OAuth2ServersConfigProvider
 import com.sphereon.oauth2.server.authorization.impl.http.command.authorization.renderAuthorizationDeliveryResponse
@@ -99,7 +100,27 @@ class FederationCallbackHttpEndpointCommandImpl(
                     errorDescription = request.queryParameters["error_description"],
                 ),
             )
-        if (result.isErr) return Err(IdkError.fromDTO(result.error))
+        if (result.isErr) {
+            val error = result.error
+            if (error is AuthenticationError.InteractiveVerificationRequired) {
+                val launchUrl = error.launchUrl?.trim()
+                if (
+                    !launchUrl.isNullOrEmpty() &&
+                    (launchUrl.startsWith("https://") || launchUrl.startsWith("http://") || launchUrl.startsWith("/")) &&
+                    !launchUrl.contains('\r') &&
+                    !launchUrl.contains('\n')
+                ) {
+                    return Ok(
+                        GenericHttpResponse(
+                            statusCode = 302,
+                            headers = mapOf("Location" to launchUrl, "Cache-Control" to "no-store"),
+                            body = "",
+                        ),
+                    )
+                }
+            }
+            return Err(IdkError.fromDTO(error))
+        }
 
         val outcome = result.value
         val location =

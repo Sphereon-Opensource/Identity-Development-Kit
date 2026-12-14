@@ -78,6 +78,7 @@ data class OAuth2StoragePartition(
     // Token storage
     val accessTokens: MutableMap<String, AccessTokenData> = mutableMapOf(),
     val refreshTokens: MutableMap<String, RefreshTokenData> = mutableMapOf(),
+    val subjectRevocationWatermarks: MutableMap<String, Instant> = mutableMapOf(),
     // Authorization code storage
     val authorizationCodes: MutableMap<String, AuthorizationCodeData> = mutableMapOf(),
     // Client registry

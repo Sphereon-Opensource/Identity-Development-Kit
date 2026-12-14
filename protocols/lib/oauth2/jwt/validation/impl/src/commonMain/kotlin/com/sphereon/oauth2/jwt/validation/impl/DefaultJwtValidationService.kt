@@ -308,6 +308,83 @@ class DefaultJwtValidationService(
         )
     }
 
+    override suspend fun validateLogoutToken(
+        token: String,
+        options: IdTokenValidationOptions,
+    ): IdkResult<ValidatedIdToken, JwtValidationError> =
+        validateEventArtifact(token, options, StandardJwtArtifactContext.LOGOUT_TOKEN, "Logout token")
+
+    override suspend fun validateSecurityEventToken(
+        token: String,
+        options: IdTokenValidationOptions,
+    ): IdkResult<ValidatedIdToken, JwtValidationError> =
+        validateEventArtifact(token, options, StandardJwtArtifactContext.SECURITY_EVENT_TOKEN, "Security Event Token")
+
+    /** Logout tokens and SETs share the checks: provider keys, issuer, audience, optional `sub` and `exp`. */
+    private suspend fun validateEventArtifact(
+        token: String,
+        options: IdTokenValidationOptions,
+        context: StandardJwtArtifactContext,
+        label: String,
+    ): IdkResult<ValidatedIdToken, JwtValidationError> {
+        val idpConfig = resolveIdTokenIdpConfig(token, options).getOrElse { return Err(it) }
+        val jwksResult = resolveJwksUri(idpConfig)
+        if (jwksResult is Err) {
+            return Err(jwksResult.error)
+        }
+        val jwksUri = jwksResult.value
+        val expectedAudience = options.expectedAudience?.takeIf(String::isNotBlank)
+            ?: idpConfig.audience?.takeIf(String::isNotBlank)
+            ?: return Err(
+                JwtValidationError.idpConfigurationError(
+                    "$label validation requires an expected audience on IdP '${idpConfig.id}' or validation options",
+                ),
+            )
+        val verifyResult =
+            verifyJwtCommand.verifyStandardArtifact(
+                VerifyJwtArgs(
+                    jwt = token,
+                    authorizationServer = idpConfig.issuer,
+                    expectedAudience = expectedAudience,
+                    jwksUri = jwksUri,
+                ),
+                context,
+            )
+        return verifyResult.fold(
+            success = { jwtPayload ->
+                val issuer = readString(jwtPayload, "iss")
+                    ?: return Err(JwtValidationError.missingClaim("iss"))
+                val issuedAt = readLong(jwtPayload, "iat")
+                    ?: return Err(JwtValidationError.missingClaim("iat"))
+                // OIDC BCL 1.0 §2.4: `sub` is optional when `sid` is present; `exp` is optional.
+                // Default missing `exp` to `iat + 600s` to match the 600s `iat` acceptance window.
+                val subject = readString(jwtPayload, "sub").orEmpty()
+                val expiresAt = readLong(jwtPayload, "exp") ?: (issuedAt + 600L)
+                Ok(
+                    ValidatedIdToken(
+                        subject = subject,
+                        issuer = issuer,
+                        audiences = readAudiences(jwtPayload),
+                        expiresAt = expiresAt,
+                        issuedAt = issuedAt,
+                        authTime = jwtPayload["auth_time"].asString()?.toDoubleOrNull()?.toLong(),
+                        nonce = jwtPayload["nonce"].asString(),
+                        name = jwtPayload["name"].asString(),
+                        email = jwtPayload["email"].asString(),
+                        emailVerified = jwtPayload["email_verified"].asString()?.toBooleanStrictOrNull(),
+                        preferredUsername = jwtPayload["preferred_username"].asString(),
+                        givenName = jwtPayload["given_name"].asString(),
+                        familyName = jwtPayload["family_name"].asString(),
+                        rawToken = token,
+                        claims = jwtPayload.toMap(),
+                        idpId = idpConfig.id,
+                    ),
+                )
+            },
+            failure = { error -> Err(mapVerifyJwtError(error, idpConfig, expectedAudience)) },
+        )
+    }
+
     override suspend fun validateIdToken(
         token: String,
         options: IdTokenValidationOptions,
@@ -318,19 +395,8 @@ class DefaultJwtValidationService(
             return Err(JwtValidationError.invalidFormat("JWT must have 3 parts, got ${parts.size}"))
         }
 
-        // Find the IdP configuration to use
-        val accessOptions =
-            AccessTokenValidationOptions(
-                expectedAudience = options.expectedAudience,
-                idpId = options.idpId,
-                tenantHint = options.tenantHint,
-            )
-        val idpResult = resolveIdpConfig(token, accessOptions)
-        if (idpResult is Err) {
-            return Err(idpResult.error)
-        }
-
-        val idpConfig = idpResult.value
+        // Find the IdP configuration to use (per-call ephemeral config bypasses shared IdpRegistry)
+        val idpConfig = resolveIdTokenIdpConfig(token, options).getOrElse { return Err(it) }
 
         val jwksResult = resolveJwksUri(idpConfig)
         if (jwksResult is Err) {
@@ -338,13 +404,15 @@ class DefaultJwtValidationService(
         }
         val jwksUri = jwksResult.value
 
+        val expectedAudience = options.expectedAudience ?: idpConfig.audience
+
         // Verify the JWT
         val verifyResult =
             verifyJwtCommand.verifyStandardArtifact(
                 VerifyJwtArgs(
                     jwt = token,
                     authorizationServer = idpConfig.issuer,
-                    expectedAudience = options.expectedAudience ?: idpConfig.audience,
+                    expectedAudience = expectedAudience,
                     jwksUri = jwksUri,
                 ),
                 StandardJwtArtifactContext.ID_TOKEN,
@@ -360,6 +428,23 @@ class DefaultJwtValidationService(
                     ?: return Err(JwtValidationError.missingClaim("exp"))
                 val issuedAt = readLong(jwtPayload, "iat")
                     ?: return Err(JwtValidationError.missingClaim("iat"))
+                val audiences = readAudiences(jwtPayload)
+                // OIDC Core §3.1.3.7 rules 4 & 5: multi-audience ID tokens MUST carry `azp`
+                // matching the expected client audience, and whenever `azp` is present it MUST
+                // match the expected client audience.
+                if (expectedAudience != null) {
+                    val azp = readString(jwtPayload, "azp")?.takeIf(String::isNotBlank)
+                    if (audiences.size > 1 && azp == null) {
+                        return Err(JwtValidationError.missingClaim("azp"))
+                    }
+                    if (azp != null && azp != expectedAudience) {
+                        return Err(
+                            JwtValidationError.validationError(
+                                "Authorized party (azp) mismatch: expected $expectedAudience, got $azp",
+                            ),
+                        )
+                    }
+                }
                 // Validate nonce if required
                 if (options.expectedNonce != null) {
                     val tokenNonce = jwtPayload["nonce"].asString()
@@ -378,7 +463,7 @@ class DefaultJwtValidationService(
                     ValidatedIdToken(
                         subject = subject,
                         issuer = issuer,
-                        audiences = readAudiences(jwtPayload),
+                        audiences = audiences,
                         expiresAt = expiresAt,
                         issuedAt = issuedAt,
                         authTime =
@@ -451,6 +536,37 @@ class DefaultJwtValidationService(
                 issuedAt = readLong(payload, "iat"),
             ),
         )
+    }
+
+    private suspend fun resolveIdTokenIdpConfig(
+        token: String,
+        options: IdTokenValidationOptions,
+    ): IdkResult<IdpConfig, JwtValidationError> {
+        val ephemeral = options.ephemeralIdpConfig
+        if (ephemeral != null) {
+            if (options.idpId != null || options.tenantHint != null) {
+                return Err(
+                    JwtValidationError.idpConfigurationError(
+                        "Per-call ephemeralIdpConfig cannot be combined with idpId or tenantHint",
+                    ),
+                )
+            }
+            if (ephemeral.issuer.isBlank()) {
+                return Err(
+                    JwtValidationError.idpConfigurationError(
+                        "Per-call ephemeralIdpConfig must specify a non-blank issuer",
+                    ),
+                )
+            }
+            return Ok(ephemeral)
+        }
+        val accessOptions =
+            AccessTokenValidationOptions(
+                expectedAudience = options.expectedAudience,
+                idpId = options.idpId,
+                tenantHint = options.tenantHint,
+            )
+        return resolveIdpConfig(token, accessOptions)
     }
 
     private suspend fun resolveIdpConfig(

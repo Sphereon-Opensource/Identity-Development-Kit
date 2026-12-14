@@ -107,6 +107,10 @@ val AuthoritativePrincipalTypeAttribute: AttributeKey<com.sphereon.di.context.Pr
 val ValidatedServiceAudienceAttribute: AttributeKey<String> =
     AttributeKey("sphereon.auth.validatedServiceAudience")
 
+/** Receiver matched during token validation. This is evidence only and grants no service authority. */
+val ValidatedReceiverAudienceAttribute: AttributeKey<String> =
+    AttributeKey("sphereon.auth.validatedReceiverAudience")
+
 /** Marks Ktor routes whose method/path must be selected from the AppScope HTTP catalog. */
 val UniversalHttpAdapterRouteAttribute: AttributeKey<Boolean> =
     AttributeKey("sphereon.http.universalAdapterRoute")

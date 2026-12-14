@@ -136,8 +136,27 @@ class HandleFederationOutcomeCommandImpl(
                         upstreamSid = exchange.upstreamSid,
                         applicationId = pending.applicationId,
                         upstreamOwnsIdentity = pending.federationBindingId.isNotBlank(),
+                        hostedBaseUrl = originOfUrl(pending.callbackRedirectUri),
+                        federationBindingId = pending.federationBindingId.takeIf(String::isNotBlank),
                     ),
                 ).getOrElse {
+                    if (it.code == PENDING_IDV_ERROR_CODE) {
+                        val launchUrl = (it.meta["idvLaunchUrl"] ?: it.meta["onboardingRedirectUrl"] ?: it.meta["hostedUrl"])
+                            ?.toString()
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty)
+                        val purpose = it.meta["onboardingIdvPurpose"]
+                            ?.toString()
+                            ?.trim()
+                            ?.takeIf(String::isNotEmpty)
+                            ?: DEFAULT_ONBOARDING_IDV_PURPOSE
+                        return Err(
+                            AuthenticationError.InteractiveVerificationRequired(
+                                launchUrl = launchUrl,
+                                purpose = purpose,
+                            ),
+                        )
+                    }
                     return Err(
                         AuthenticationError.Generic(
                             exception = it.exception,
@@ -147,7 +166,11 @@ class HandleFederationOutcomeCommandImpl(
                 }
         val userId: String = linked.localIdentityId
 
-        val claimsAsJson: Map<String, JsonElement> = mergedClaims.mapValues { (_, v) -> v.toJsonElement() }
+        // The linker consumes upstream entitlement inputs. Only the local directory may
+        // contribute authority to tokens, cached UserInfo and downstream sessions.
+        val claimsAsJson: Map<String, JsonElement> = mergedClaims
+            .filterKeys { !isAuthorityClaim(it) }
+            .mapValues { (_, v) -> v.toJsonElement() }
 
         // Synthetic upstream-identity claims injected so they flow through
         // CreateAccessTokenCommandImpl.additionalClaims into the minted access token and are
@@ -167,14 +190,16 @@ class HandleFederationOutcomeCommandImpl(
                 cachedAt = clock.now(),
             )
         val selectedRouteBinding = pending.authenticationRoute.eligibleBindings.single { it.bindingId == pending.federationBindingId }
-        if (selectedRouteBinding.claimsMapping.values.toSet().size != selectedRouteBinding.claimsMapping.size) {
+        val governedClaimMappings = selectedRouteBinding.claimsMapping.filterKeys { !it.startsWith(EXTERNAL_PROVISIONING_KEY_PREFIX) }
+        if (governedClaimMappings.values.toSet().size != governedClaimMappings.size) {
             return Err(
                 AuthenticationError.Generic(
                     description = "Federation claim mapping contains duplicate governed targets",
                 ),
             )
         }
-        val governedClaims = selectedRouteBinding.claimsMapping.mapNotNull { (source, target) ->
+        val governedClaims = governedClaimMappings.mapNotNull { (source, target) ->
+            if (isAuthorityClaim(source) || isAuthorityClaim(target)) return@mapNotNull null
             rawClaims[source]?.let { value ->
                 target to ProvenancedAuthenticationClaim(
                     value = value.toJsonElement(),
@@ -221,6 +246,27 @@ class HandleFederationOutcomeCommandImpl(
         return Ok(FederationCompleteOutcome(sessionId = pending.sessionId))
     }
 
+    private companion object {
+        private val authorityClaims = setOf("roles", "groups", "realm_access", "resource_access")
+        private fun isAuthorityClaim(name: String): Boolean = name.substringBefore('.') in authorityClaims
+
+        const val EXTERNAL_PROVISIONING_KEY_PREFIX: String = "vdx.external."
+        const val PENDING_IDV_ERROR_CODE: String = "AUTH_EXTERNAL_PROVISIONING_PENDING_IDV"
+        const val DEFAULT_ONBOARDING_IDV_PURPOSE: String = "account.onboarding"
+
+        fun originOfUrl(url: String?): String? {
+            val trimmed = url?.trim()?.takeIf(String::isNotEmpty) ?: return null
+            val schemeEnd = trimmed.indexOf("://")
+            if (schemeEnd <= 0) return null
+            val scheme = trimmed.substring(0, schemeEnd).lowercase()
+            if (scheme != "https" && scheme != "http") return null
+            val authorityEnd = trimmed.indexOfAny(charArrayOf('/', '?', '#'), schemeEnd + 3)
+                .let { if (it < 0) trimmed.length else it }
+            val authority = trimmed.substring(schemeEnd + 3, authorityEnd)
+            if (authority.isEmpty() || '@' in authority) return null
+            return "$scheme://${authority.lowercase()}"
+        }
+    }
 }
 
 private fun Any?.toJsonElement(): JsonElement =

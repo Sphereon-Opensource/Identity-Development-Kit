@@ -328,7 +328,7 @@ class LocalWsca
                     put("iss", issuer)
                     put("sub", request.clientId)
                     put("iat", now.epochSeconds)
-                    put("nbf", now.epochSeconds)
+                    put("nbf", (now.epochSeconds - 30L).coerceAtLeast(0L))
                     put("exp", expiresAt.epochSeconds)
                     put("jti", Uuid.v4String())
                     put("wallet_name", request.walletName)
@@ -342,14 +342,15 @@ class LocalWsca
                     )
                 }
             val attestationJwt =
-                signWalletProviderCompactJwt(
-                    walletUnitId = request.walletUnitId,
-                    signerRef = request.signer,
-                    protectedHeader = attestationHeader,
-                    payload = attestationPayload,
-                    operationBinding = request.operationBinding,
-                    audience = request.audience,
-                ).getOrElse { return Err(it) }
+                request.existingClientAttestationJwt?.takeIf(String::isNotBlank)
+                    ?: signWalletProviderCompactJwt(
+                        walletUnitId = request.walletUnitId,
+                        signerRef = request.signer,
+                        protectedHeader = attestationHeader,
+                        payload = attestationPayload,
+                        operationBinding = request.operationBinding,
+                        audience = request.audience,
+                    ).getOrElse { return Err(it) }
 
             val popHeader =
                 buildJsonObject {

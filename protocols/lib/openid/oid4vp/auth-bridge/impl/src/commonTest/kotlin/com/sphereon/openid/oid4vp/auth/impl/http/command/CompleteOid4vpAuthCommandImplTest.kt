@@ -132,7 +132,7 @@ class CompleteOid4vpAuthCommandImplTest {
                 isNewUser = true,
                 authenticatedAt = now.toEpochMilliseconds(),
                 acr = "urn:sphereon:oid4vp:vp",
-                amr = listOf("vp"),
+                amr = listOf("pop"),
             )
 
         val json = HttpJson.restApi.encodeToString(CompleteOid4vpAuthResponse.serializer(), response)

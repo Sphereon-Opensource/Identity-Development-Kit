@@ -188,13 +188,12 @@ class CreateIdTokenCommandImpl(
         }
 
         // OIDC Back-Channel Logout 1.0 §4.1: emit `sid` so RPs can correlate logout_token.sid
-        // back to a local session. We prefer the cookie-derived OIDC login session id (the
-        // value the end-session orchestrator looks up when the RP later passes id_token_hint),
-        // falling back to args.sessionId (the pending-authorization session id) when the
-        // cookie isn't on the request (e.g. federated grants that don't write the AS-side
-        // cookie). The same value is later handed to [sessionParticipationRecorder] so the
-        // RP-binding map keys match the `sid` the RP saw in its id_token.
-        val sidClaim: String? = loginSessionIdProvider.currentLoginSessionId() ?: args.sessionId
+        // back to a local session. Prefer the explicit grant-bound `args.sessionId` (propagated
+        // from the validated authorization code, refresh token, or front-channel grant) so an
+        // arbitrary or stale `oidc_login_sid` browser cookie cannot cause the ID token's `sid`
+        // (and recorded RP participation) to diverge from the actual authenticated session.
+        // Fall back to the cookie-derived id only when no explicit grant session id was provided.
+        val sidClaim: String? = args.sessionId?.takeIf(String::isNotBlank) ?: loginSessionIdProvider.currentLoginSessionId()
 
         val payload =
             buildJsonObject {

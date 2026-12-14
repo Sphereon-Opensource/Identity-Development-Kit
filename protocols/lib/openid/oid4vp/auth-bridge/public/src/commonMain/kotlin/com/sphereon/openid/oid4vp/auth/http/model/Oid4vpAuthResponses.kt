@@ -158,7 +158,7 @@ data class CompleteOid4vpAuthResponse(
     val isNewUser: Boolean,
     val authenticatedAt: Long,
     val acr: String = "urn:sphereon:oid4vp:vp",
-    val amr: List<String> = listOf("vp"),
+    val amr: List<String> = Oid4vpAuthResult.DEFAULT_AMR,
 ) {
     companion object {
         /**

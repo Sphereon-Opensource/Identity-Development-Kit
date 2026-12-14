@@ -21,6 +21,12 @@ class DefaultIdentifierProtectionKeyAccess(
     private val execution: SessionExecution,
     private val commands: SessionScopedCommandRegistry,
 ) : IdentifierProtectionKeyAccess {
+    override suspend fun generateKey(tenantId: String, args: GenerateKeyArgs): IdkResult<GenerateKeyResult, IdkError> {
+        if (tenantId.isBlank() || tenantId != execution.tenantId) return refused("generation-tenant")
+        val command = commands.get(GenerateKeyCommand.COMMAND_ID) as? GenerateKeyCommand ?: return refused("generation-command")
+        return command.execute(args)
+    }
+
     override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
         if (tenantId.isBlank() || tenantId != execution.tenantId) return refused("lookup-tenant")
         val command = commands.get(ListKeysCommand.COMMAND_ID) as? ListKeysCommand ?: return refused("lookup-command")

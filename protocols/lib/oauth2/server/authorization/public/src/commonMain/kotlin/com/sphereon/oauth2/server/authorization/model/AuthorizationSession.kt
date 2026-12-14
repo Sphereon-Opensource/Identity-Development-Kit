@@ -141,6 +141,16 @@ data class AuthorizationSession(
     /** Admission context for an unregistered OID4VCI wallet. */
     val admittedClient: ClientRegistration? = null,
     val admittedAudiences: List<String>? = null,
+    /**
+     * Optional required identity assurance level (`required_identity_assurance`) from the
+     * `/authorize` request, persisted for login / IDV step-up and callback verification.
+     */
+    val requiredIdentityAssurance: String? = null,
+    /**
+     * Optional identity verification purpose (`idv_purpose`) from the `/authorize` request,
+     * persisted for login / IDV step-up propagation.
+     */
+    val idvPurpose: String? = null,
 )
 
 /**

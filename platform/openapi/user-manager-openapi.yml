@@ -8,6 +8,10 @@ info:
 
     The API covers user and group lifecycle, role assignment, membership changes, and profile
     information used by operational user-management screens.
+
+    An action that a protection rule holds for approval answers 202 Accepted with an ApprovalPendingResponse: the
+    pending request id, the approval profile id, the status and links to read the status back and to the approvers'
+    Inbox item. Repeating the identical call while that request is pending answers with the same request.
 servers:
   - url: http://localhost:8091/api/users/v1
 
@@ -21,19 +25,2974 @@ tags:
     description: Group lifecycle, member management, and role assignment.
   - name: Roles
     description: Role lifecycle management.
+  - name: Authorization
+    description: Scoped permissions, role assignments, group authorization rules and OU populations. Access decisions are served by the Access API (AuthZEN) under /api/access/v1.
   - name: Tenants
     description: Tenant lifecycle management.
+  - name: Directories
+    description: People and groups an external directory connector (SCIM) provisioned and linked to local parties.
 
 paths:
+  /permissions:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-permissions
+      operationId: listAuthorizationPermissions
+      summary: List registered authorization permissions
+      description: >-
+        Returns the registered resource authorization permission catalog, including allowed scopes, delegability, tier,
+        risk and implied permissions. With include=commands it also lists the commands this service runs and the
+        permission, rollout domain and exposure each declares.
+      security:
+        - bearer: []
+      parameters:
+        - name: include
+          in: query
+          required: false
+          description: Set to `commands` to add the service's command manifest.
+          schema: {type: string, enum: [commands]}
+      responses:
+        '200':
+          description: Registered authorization permissions.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AuthorizationPermissionCatalogResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+  /capabilities:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-capabilities
+      operationId: getCapabilities
+      summary: List the console areas and actions the caller may use
+      description: >-
+        For the signed-in caller, returns each console area with its actions, whether the caller may use each one,
+        the permissions it needs including those its page loads, the ones the caller lacks, and where an allowed
+        action applies. A tenant administrator may use every action tenant-wide. The answer is generated from the
+        permission catalog and a declared list of console areas. It decides nothing: every API still authorizes each
+        request on its own. Areas whose permissions this deployment does not declare are left out.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Capabilities at the current entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/CapabilitiesResponse'
+        '401': {description: Authentication required}
+        '403':
+          description: >-
+            Refused. When the tenant does not enforce resource authorization the error code is
+            AUTHORIZATION_NOT_ENFORCED; the console then shows every area without capability gating. Any other 403,
+            such as a caller without an active party binding, is a refusal.
+        '503': {description: Authorization authority unavailable}
+  /role-assignments:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-role-assignments
+      operationId: listRoleAssignments
+      summary: List scoped role assignments
+      description: Cursor-paged list of scoped role assignments for the authenticated tenant, filterable by subject, role, and scope.
+      security:
+        - bearer: []
+      parameters:
+        - name: subjectKind
+          in: query
+          schema: {type: string, enum: [PARTY, GROUP, DIRECT_OU_AFFILIATION, EFFECTIVE_OU_AFFILIATION]}
+        - name: subjectId
+          in: query
+          schema: {type: string}
+        - name: roleId
+          in: query
+          schema: {type: string}
+        - name: scopeKind
+          in: query
+          schema: {type: string, enum: [TENANT, OU_EXACT, OU_SUBTREE, RESOURCE, RESOURCE_TAG]}
+        - name: scopeId
+          in: query
+          schema: {type: string}
+        - name: resourceType
+          in: query
+          schema: {type: string}
+        - name: principalId
+          in: query
+          schema: {type: string}
+          description: >-
+            Only assignments that reach this person: assignments to the person's party and to the groups the person
+            belongs to.
+        - name: sourceProviderId
+          in: query
+          schema: {type: string}
+          description: Only assignments created by this directory connector or external identity provider.
+        - name: sourceRuleId
+          in: query
+          schema: {type: string}
+          description: Only assignments created by this mapping rule.
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 256}
+          description: >-
+            Case-insensitive text search over the principal's display name or group name and the role name. An exact
+            principal id or role id also matches.
+        - name: lastAuthorizedBefore
+          in: query
+          schema: {type: string, format: date-time}
+          description: >-
+            Tenant administrators only. Include current standing ALLOW assignments whose most recent recorded
+            resource authorization precedes this date, including assignments without a recorded use.
+        - name: cursor
+          in: query
+          schema: {type: string}
+          description: Stable opaque pagination cursor returned by a previous page.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: Paged scoped role assignments.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleAssignmentPageResponse'
+        '400': {description: Invalid filter or cursor}
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-role-assignment
+      operationId: createRoleAssignment
+      summary: Create a scoped role assignment
+      description: Creates a scoped role assignment atomically using expectedRevision and a retry-safe Idempotency-Key.
+      security:
+        - bearer: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: {type: string, minLength: 1}
+          description: Retry-safe idempotency key (required in header or body idempotencyKey).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateRoleAssignmentRequest'
+      responses:
+        '200':
+          description: Replayed idempotent creation result.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleAssignmentMutationResponse'
+        '201':
+          description: Role assignment created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleAssignmentMutationResponse'
+        '400': {description: Invalid assignment or missing idempotency key}
+        '401': {description: Step-up authentication required}
+        '403':
+          description: Outside delegation, escalation refused, or the assignment hands out permissions the caller does not hold (GRANT_EXCEEDS_HOLDER).
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/GrantExceedsHolderError'
+        '409': {description: Revision conflict or idempotency payload conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /role-assignments/{assignmentId}:
+    parameters:
+      - name: assignmentId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-role-assignment
+      operationId: getRoleAssignment
+      summary: Get a scoped role assignment
+      description: >-
+        Returns one scoped role assignment of the authenticated tenant, so an assignment detail can be reopened from
+        its URL. An assignment outside what the caller may view is reported as not found. The ETag carries the
+        entitlement revision to send as expectedRevision when patching or deleting it.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The role assignment.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleAssignmentResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '404': {description: Assignment not found}
+        '503': {description: Authorization authority unavailable}
+    patch:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.patch-role-assignment
+      operationId: patchRoleAssignment
+      summary: Patch a scoped role assignment
+      description: Updates scope, validity window, effect, assurance floor, recurring schedule, or JIT eligibility atomically under optimistic concurrency.
+      security:
+        - bearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+          description: Optional revision ETag (e.g. `"rev-42"`) echoing the `expectedRevision` supplied in the request body for optimistic concurrency.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/PatchRoleAssignmentRequest'
+      responses:
+        '200':
+          description: Role assignment updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleAssignmentMutationResponse'
+        '400': {description: Invalid role assignment patch}
+        '401': {description: Step-up authentication required}
+        '403':
+          description: Outside delegation, self-escalation denied, or the change hands out permissions the caller does not hold (GRANT_EXCEEDS_HOLDER).
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/GrantExceedsHolderError'
+        '404': {description: Assignment not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-role-assignment
+      operationId: deleteRoleAssignment
+      summary: Delete a scoped role assignment
+      description: Removes a scoped role assignment atomically using expectedRevision query parameter or If-Match header.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Role assignment deleted.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/DeleteRoleAssignmentResponse'
+        '400': {description: Missing or invalid expected revision}
+        '401': {description: Step-up authentication required}
+        '403': {description: Outside delegation or administration denied}
+        '404': {description: Assignment not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /permissions/bundles:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-permission-bundles
+      operationId: listPermissionBundles
+      summary: List permission bundles
+      description: Lists the built-in bundles and the tenant's own bundles, each with its included bundles resolved.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Permission bundles catalog.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/PermissionBundlesResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Administration denied}
+        '503': {description: Authorization authority unavailable}
+  /permissions/bundles/{bundleId}:
+    parameters:
+      - name: bundleId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 129}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.upsert-permission-bundle
+      operationId: upsertPermissionBundle
+      summary: Create or replace a tenant permission bundle
+      description: Stores a tenant bundle with its own permissions and the bundles it includes. Built-in bundle ids, unknown includes and include cycles are refused.
+      security:
+        - bearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+          description: Optional revision ETag echoing the `expectedRevision` in the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertPermissionBundleRequest'
+      responses:
+        '200':
+          description: Permission bundle stored.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/PermissionBundleMutationResponse'
+        '400': {description: Invalid bundle, unknown include or include cycle}
+        '401': {description: Step-up authentication required}
+        '403': {description: Administration denied}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-permission-bundle
+      operationId: deletePermissionBundle
+      summary: Delete a tenant permission bundle
+      description: Removes a tenant bundle that no role subscribes to and no other bundle includes, using the expectedRevision query parameter or the If-Match header.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Permission bundle deleted.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/PermissionBundleMutationResponse'
+        '400': {description: Missing revision, or the bundle is still in use}
+        '401': {description: Step-up authentication required}
+        '403': {description: Administration denied}
+        '404': {description: Bundle not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/revisions:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-revisions
+      operationId: listAuthorizationRevisions
+      summary: List authorization entitlement revision history
+      security:
+        - bearer: []
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: beforeRevision, in: query, schema: {type: integer, format: int64, minimum: 1}}
+        - name: q
+          in: query
+          description: Matches the actor identifier by substring or an exact revision number.
+          schema: {type: string, maxLength: 256}
+        - {name: changedBy, in: query, schema: {type: string, maxLength: 255}}
+        - name: fromDate
+          in: query
+          description: First UTC calendar day to include.
+          schema: {type: string, format: date}
+        - name: toDate
+          in: query
+          description: Last UTC calendar day to include.
+          schema: {type: string, format: date}
+        - name: kind
+          in: query
+          description: Includes revisions that added, removed or modified an entry of this kind.
+          schema:
+            type: string
+            enum: [permission, assignment, groupRule, groupSource, delegation, hierarchy, bundle, sod, proxy, admin, jit, campaign, protectionRule, partyRelationAccessRule, assuranceProfile, assuranceException]
+      responses:
+        '200':
+          description: Paginated revision summaries with a filtered total across all pages.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AuthorizationRevisionListResponse'
+        '400': {description: Invalid pagination or filter parameter}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '503': {description: Authorization authority unavailable}
+  /authorization/revisions/{revision}/diff:
+    parameters:
+      - {name: revision, in: path, required: true, schema: {type: integer, format: int64, minimum: 1}}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.diff-revision
+      operationId: diffAuthorizationRevision
+      summary: Diff an authorization revision against its predecessor
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Structured diff of permissions, assignments, rules, delegations, hierarchy, bundles, SoD policies, and Wave 5 governance collections.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ScopedEntitlementRevisionDiff'
+        '400': {description: Invalid revision parameter}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Revision not found}
+        '503': {description: Authorization authority unavailable}
+  /authorization/expiries:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-expiries
+      operationId: listAuthorizationExpiries
+      summary: List upcoming entitlement, delegation, proxy, and JIT expiries
+      description: Pass limit or offset to retrieve a page. Requests without either parameter return the full list.
+      security:
+        - bearer: []
+      parameters:
+        - {name: thresholdsDays, in: query, schema: {type: string, example: '14,7,1'}}
+        - {name: offset, in: query, schema: {type: integer, format: int32, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, format: int32, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Upcoming expiry notices ordered by expiry time.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AuthorizationExpiriesResponse'
+        '400': {description: Invalid thresholdsDays, offset, or limit}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '503': {description: Authorization authority unavailable}
+  /authorization/policy/composition:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-policy-composition
+      operationId: getPolicyComposition
+      summary: Read role hierarchy, permission bundle subscriptions, and SoD policies
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Current policy composition state.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/PolicyCompositionResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+  /authorization/roles/hierarchy:
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.replace-role-hierarchy
+      operationId: replaceRoleHierarchy
+      summary: Replace the roles each tenant role includes
+      description: A role includes permissions, bundles and other roles. Includes resolve transitively; a cycle or a chain deeper than 8 includes, across roles and bundles together, is refused with 400.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ReplaceRoleHierarchyRequest'
+      responses:
+        '200':
+          description: Role hierarchy updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleHierarchyResponse'
+        '400': {description: Invalid role hierarchy or cycle detected}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/roles/{roleId}/activation:
+    parameters:
+      - {name: roleId, in: path, required: true, schema: {type: string, minLength: 1}}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-role-activation
+      operationId: getRoleActivation
+      summary: Read the activation terms of a role
+      description: The assurance, approval profile and longest activation that every eligible assignment of the role needs. The policy is null when the role has none.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The role's activation terms.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleActivationResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.set-role-activation
+      operationId: setRoleActivation
+      summary: Set the activation terms of a role
+      description: Sets the assurance profile, approval profile and longest activation for every eligible assignment of the role. Sending all three as null removes the terms.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/SetRoleActivationRequest'
+      responses:
+        '200':
+          description: Activation terms updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleActivationResponse'
+        '400': {description: 'Unknown role, unknown profile or duration out of range'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/roles/bundles:
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.replace-role-bundles
+      operationId: replaceRoleBundles
+      summary: Replace role permission bundle subscriptions
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ReplaceRoleBundlesRequest'
+      responses:
+        '200':
+          description: Role bundle subscriptions updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RoleBundlesResponse'
+        '400': {description: Invalid role bundle subscriptions}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/sod/policies:
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.replace-sod-policies
+      operationId: replaceSodPolicies
+      summary: Replace static and dynamic Separation of Duties policies
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ReplaceSodPoliciesRequest'
+      responses:
+        '200':
+          description: SoD policies updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/SodPoliciesResponse'
+        '400': {description: Invalid SoD policies or static SoD conflict}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/delegations/proxy:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-proxy-delegations
+      operationId: listProxyDelegations
+      summary: List user-to-user acting-as proxy delegations
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Proxy delegations list.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProxyDelegationListResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-proxy-delegation
+      operationId: createProxyDelegation
+      summary: Create a bounded user-to-user proxy delegation
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateProxyDelegationRequest'
+      responses:
+        '201':
+          description: Proxy delegation created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProxyDelegationMutationResponse'
+        '400': {description: Invalid proxy delegation request}
+        '401': {description: Step-up authentication required}
+        '403': {description: Only tenant administrators or the delegator party may create a proxy delegation}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/delegations/proxy/role-options:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-proxy-role-options
+      operationId: listProxyRoleOptions
+      summary: List standing roles the party can include in a proxy delegation
+      description: Tenant administrators can inspect a tenant party. Other authenticated callers can only inspect their own options.
+      security:
+        - bearer: []
+      parameters:
+        - {name: partyId, in: query, required: true, schema: {type: string, format: uuid}}
+        - {name: q, in: query, schema: {type: string, maxLength: 256}, description: Search role names.}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 20}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+      responses:
+        '200':
+          description: Matching role options and their total.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProxyRoleOptionsPage'
+        '400': {description: Invalid party or paging parameters}
+        '401': {description: Authentication required}
+        '403': {description: Caller cannot inspect this party}
+        '404': {description: Party is inactive or is missing from this tenant}
+        '503': {description: Authorization authority unavailable}
+  /authorization/delegations/proxy/{proxyId}/accept:
+    parameters:
+      - {name: proxyId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.accept-proxy-delegation
+      operationId: acceptProxyDelegation
+      summary: Accept a pending proxy delegation
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ExpectedRevisionRequest'
+      responses:
+        '200':
+          description: Proxy delegation activated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProxyDelegationMutationResponse'
+        '400': {description: Invalid request or proxy delegation not pending acceptance}
+        '401': {description: Step-up authentication required}
+        '403': {description: Only the designated delegate or a tenant administrator may accept a proxy delegation}
+        '404': {description: Proxy delegation not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/delegations/proxy/{proxyId}:
+    parameters:
+      - {name: proxyId, in: path, required: true, schema: {type: string}}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.revoke-proxy-delegation
+      operationId: revokeProxyDelegation
+      summary: Revoke a proxy delegation
+      security:
+        - bearer: []
+      parameters:
+        - {name: expectedRevision, in: query, required: false, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Proxy delegation revoked.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RevokeProxyDelegationResponse'
+        '400': {description: Missing or invalid expected revision}
+        '401': {description: Step-up authentication required}
+        '403': {description: 'Only the delegator, delegate, or a tenant administrator may revoke a proxy delegation'}
+        '404': {description: Proxy delegation not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/administrators:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-tenant-administrators
+      operationId: listTenantAdministrators
+      summary: List DB-backed tenant administrators and break-glass elevations
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Tenant administrators list.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/TenantAdministratorListResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.upsert-tenant-administrator
+      operationId: upsertTenantAdministrator
+      summary: Add or update a standing or dual-custody break-glass tenant administrator
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertTenantAdministratorRequest'
+      responses:
+        '200':
+          description: Tenant administrator updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/TenantAdministratorMutationResponse'
+        '400': {description: Invalid tenant administrator or break-glass governance violation}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/administrators/{partyId}/approve:
+    parameters:
+      - {name: partyId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.approve-tenant-administrator
+      operationId: approveTenantAdministrator
+      summary: Approve a pending break-glass tenant administrator elevation (distinct standing admin required)
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ExpectedRevisionRequest'
+      responses:
+        '200':
+          description: Break-glass tenant administrator approved and activated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/TenantAdministratorMutationResponse'
+        '400': {description: 'Invalid request, elevation not pending approval, expired, or self-approval refused'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Active standing tenant administration required}
+        '404': {description: Tenant administrator not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/administrators/{partyId}:
+    parameters:
+      - {name: partyId, in: path, required: true, schema: {type: string}}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-tenant-administrator
+      operationId: deleteTenantAdministrator
+      summary: Remove a tenant administrator (enforces minimum-2 standing admin floor)
+      security:
+        - bearer: []
+      parameters:
+        - {name: expectedRevision, in: query, required: false, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Tenant administrator removed.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/DeleteTenantAdministratorResponse'
+        '400': {description: Missing expected revision or minimum-2 standing admin governance violation}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Tenant administrator not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/jit/activations:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-jit-activations
+      operationId: listJitActivations
+      summary: List Just-in-Time role activation requests and active sessions
+      security:
+        - bearer: []
+      parameters:
+        - in: query
+          name: partyId
+          description: Limit results to this party within the caller's existing visibility.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: JIT activations list.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/JitActivationListResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-jit-activation
+      operationId: createJitActivation
+      summary: Request a time-limited JIT activation for an ELIGIBLE role assignment
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateJitActivationRequest'
+      responses:
+        '201':
+          description: JIT activation created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/JitActivationMutationResponse'
+        '400': {description: Invalid JIT activation request}
+        '401': {description: Step-up authentication required}
+        '403': {description: Callers may only request JIT activation for their own party}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/jit/activations/{activationId}/approve:
+    parameters:
+      - {name: activationId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.approve-jit-activation
+      operationId: approveJitActivation
+      summary: Approve a pending JIT activation (distinct operator required)
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ExpectedRevisionRequest'
+      responses:
+        '200':
+          description: JIT activation approved.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/JitActivationMutationResponse'
+        '400': {description: 'Invalid request, activation not pending approval, or self-approval refused'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: JIT activation not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/jit/activations/{activationId}:
+    parameters:
+      - {name: activationId, in: path, required: true, schema: {type: string}}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.revoke-jit-activation
+      operationId: revokeJitActivation
+      summary: Revoke an active or pending JIT activation
+      security:
+        - bearer: []
+      parameters:
+        - {name: expectedRevision, in: query, required: false, schema: {type: integer, format: int64, minimum: 1}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: JIT activation revoked.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RevokeJitActivationResponse'
+        '400': {description: Missing or invalid expected revision}
+        '401': {description: Step-up authentication required}
+        '403': {description: Only the activated party or a tenant administrator may revoke a JIT activation}
+        '404': {description: JIT activation not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/recertification/campaigns:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-recertification-campaigns
+      operationId: listRecertificationCampaigns
+      summary: List access recertification campaigns
+      description: Returns campaigns visible to the caller. A reviewer outside the campaign's administration scope sees only their assigned items and counts. Pass includeItems=false for campaign summaries, or use campaignId and the item parameters to page and filter a single campaign's items.
+      security:
+        - bearer: []
+      parameters:
+        - {name: campaignId, in: query, schema: {type: string}, description: Exact campaign ID.}
+        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Case-insensitive match of the campaign name or ID.}
+        - {name: includeItems, in: query, schema: {type: boolean, default: true}}
+        - {name: itemOffset, in: query, schema: {type: integer, format: int32, minimum: 0, default: 0}}
+        - {name: itemLimit, in: query, schema: {type: integer, format: int32, minimum: 1, maximum: 200}}
+        - {name: itemQ, in: query, schema: {type: string, maxLength: 200}, description: Case-insensitive match of the assignment or reviewer party ID.}
+        - {name: itemStatus, in: query, schema: {$ref: './user-manager-components.yml#/components/schemas/RecertificationDecisionStatusEnum'}}
+        - {name: offset, in: query, schema: {type: integer, format: int32, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, format: int32, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Recertification campaigns list.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RecertificationCampaignListResponse'
+        '400': {description: Invalid paging or search parameters}
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-recertification-campaign
+      operationId: createRecertificationCampaign
+      summary: Create an access recertification campaign
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateRecertificationCampaignRequest'
+      responses:
+        '201':
+          description: Recertification campaign created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RecertificationCampaignMutationResponse'
+        '400': {description: Invalid recertification campaign request}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/recertification/campaigns/{campaignId}/attest:
+    parameters:
+      - {name: campaignId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.attest-recertification-item
+      operationId: attestRecertificationItem
+      summary: Attest or revoke a single assignment item inside a recertification campaign
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/AttestRecertificationItemRequest'
+      responses:
+        '200':
+          description: Item decision recorded.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RecertificationCampaignMutationResponse'
+        '400': {description: Invalid attestation status or campaign already finalized}
+        '401': {description: Step-up authentication required}
+        '403': {description: Only the assigned reviewer or a tenant administrator may attest this item}
+        '404': {description: Recertification campaign or item not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/recertification/campaigns/{campaignId}/finalize:
+    parameters:
+      - {name: campaignId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.finalize-recertification-campaign
+      operationId: finalizeRecertificationCampaign
+      summary: Finalize a past-due recertification campaign and revoke non-attested/revoked assignments
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ExpectedRevisionRequest'
+      responses:
+        '200':
+          description: Recertification campaign finalized.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/RecertificationCampaignMutationResponse'
+        '400': {description: Campaign is not past due or already finalized}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Recertification campaign not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/workloads:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-workloads
+      operationId: listWorkloadGovernance
+      summary: List the governance of every registered software party (workloads, connectors and automation agents)
+      description: >-
+        Without `limit` and `cursor` every matching workload is returned. With either, one page in software party
+        id order; `nextCursor` continues it. `total` counts every workload that matches `q`.
+      security:
+        - bearer: []
+      parameters:
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 256}
+          description: Case-insensitive text search over display name, OAuth client id, workload kind and software party id.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200}
+          description: Page size. Defaults to 50 when only `cursor` is given.
+        - name: cursor
+          in: query
+          schema: {type: string}
+          description: Opaque cursor from a previous page's `nextCursor`.
+      responses:
+        '200':
+          description: Workload governance list.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernanceListResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.register-workload
+      operationId: registerWorkload
+      summary: Register a software party with disabled workload governance
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/RegisterWorkload'
+      responses:
+        '200':
+          description: The matching registration already exists.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '201':
+          description: The software party and its disabled workload governance were created.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '400': {description: Invalid registration or an inactive owner or home unit}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: The registration ID belongs to a different workload}
+        '503': {description: Authorization authority unavailable}
+  /authorization/workloads/{softwarePartyId}:
+    parameters:
+      - {name: softwarePartyId, in: path, required: true, schema: {type: string, format: uuid}}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-workload
+      operationId: getWorkloadGovernance
+      summary: Read the governance of one software party
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Workload governance.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '400': {description: Invalid software party id}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Software party has no workload governance}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.upsert-workload
+      operationId: upsertWorkloadGovernance
+      summary: Register (expectedVersion omitted) or update (expectedVersion = current version) the governance of a software party
+      description: >-
+        The party must be a software party of the tenant. ownerPartyId is required and must be a natural person of
+        the tenant. homeOrganizationUnitId is required except for SERVICE_WORKLOAD and SCIM_PROVISIONER workloads.
+        The OAuth client id is unique per tenant. OBO ceilings never include tenant or entitlement administration
+        authority. Setting enabled to false acts as the kill switch.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertWorkloadGovernance'
+      responses:
+        '200':
+          description: Workload governance updated.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '201':
+          description: Workload governance registered.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '400': {description: Invalid workload governance}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: 'Software party not found, or no governance to update'}
+        '409': {description: 'Version conflict, already registered, or OAuth client id bound to another software party'}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/workloads/{softwarePartyId}/disable:
+    parameters:
+      - {name: softwarePartyId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.disable-workload
+      operationId: disableWorkload
+      summary: Kill switch. Disable the workload, drop cached authorization snapshots and revoke the tokens of its OAuth client
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Workload disabled. tokenRevocation reports what happened to the client tokens.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '400': {description: Invalid software party id}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Software party has no workload governance}
+        '409': {description: Version conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/workloads/{softwarePartyId}/enable:
+    parameters:
+      - {name: softwarePartyId, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.enable-workload
+      operationId: enableWorkload
+      summary: Enable a disabled workload again
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Workload enabled.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/WorkloadGovernance'
+        '400': {description: 'Invalid software party id, or the owner or home organization unit is no longer valid'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Software party has no workload governance}
+        '409': {description: Version conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/resources/rules:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-resource-access-rules
+      operationId: getResourceAccessRules
+      summary: Read the tenant's resource access rules
+      description: >-
+        Returns the separation of duties rules on resource relationships and the party relationship rules that pass a
+        resource relationship on. Assurance keyed on resource attributes is a protection rule with conditions.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Resource access rules at the current entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ResourceAccessRules'
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.replace-resource-access-rules
+      operationId: replaceResourceAccessRules
+      summary: Replace the tenant's resource access rules
+      description: Replaces both rule lists in one revision. A list left out of the body is cleared.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ReplaceResourceAccessRulesRequest'
+      responses:
+        '200':
+          description: Resource access rules updated.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ResourceAccessRules'
+        '400': {description: Invalid rule or unknown organization unit}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /authorization/people/{partyId}/account-links:
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.start-person-account-link
+      operationId: startPersonAccountLink
+      summary: Require account-link verification for a person's next matching external sign-in
+      description: Prepares a one-use request for an existing active account and configured provider. The recipient signs in normally at the provider. The verified sign-in must match the selected existing identity and the recipient must then complete its account-link proof.
+      security:
+        - bearer: []
+      parameters:
+        - name: partyId
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [providerId]
+              properties:
+                providerId: {type: string, minLength: 1, maxLength: 200}
+      responses:
+        '202':
+          description: The request is ready for the recipient to sign in.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expiresAt]
+                properties:
+                  expiresAt: {type: string, format: date-time}
+        '400': {description: Invalid request}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Person or provider unavailable}
+        '409': {description: Person has no active sign-in identity or a concurrent change occurred}
+        '503': {description: Account-link request storage unavailable}
+  /authorization/access-simulations:
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.simulate-access
+      operationId: simulateAccess
+      summary: Simulate access with a standing role on one resource
+      description: Evaluates a hypothetical role assignment scoped to the requested party and resource. The result is a diagnostic and assignments are never persisted. Resource types routed to an external decision engine are unsupported.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roleId, question]
+              properties:
+                roleId: {type: string}
+                question:
+                  $ref: './access-openapi.yml#/components/schemas/AccessEvaluationRequest'
+      responses:
+        '200':
+          description: The diagnostic evaluation for the specified role.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [roleId, evaluation]
+                properties:
+                  roleId: {type: string}
+                  evaluation:
+                    $ref: './access-openapi.yml#/components/schemas/AccessEvaluationResponse'
+        '400': {description: Invalid simulation or resource type routed to an external engine}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '503': {description: Authorization authority unavailable}
+  /authorization/assurance/profiles:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-assurance-profiles
+      operationId: listAssuranceProfiles
+      summary: List assurance profiles
+      description: Lists the built-in profiles (read-only) first, then the tenant's own.
+      security:
+        - bearer: []
+      parameters:
+        - {name: q, in: query, description: Case-insensitive substring search, schema: {type: string, maxLength: 256}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Assurance profiles at the current entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfilesResponse'
+        '400': {description: Invalid search or pagination}
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-assurance-profile
+      operationId: createAssuranceProfile
+      summary: Create a tenant assurance profile
+      description: Stores a new tenant profile. Built-in profile ids and ids already in use are refused.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertAssuranceProfileRequest'
+      responses:
+        '200':
+          description: Assurance profile created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileMutationResponse'
+        '400': {description: Invalid profile, built-in id or id already in use}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/assurance/profiles/{profileId}:
+    parameters:
+      - name: profileId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 64}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-assurance-profile
+      operationId: getAssuranceProfile
+      summary: Read an assurance profile
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: >-
+            The profile as it applies to the tenant. For a built-in profile, the tenant's stricter override when it has
+            one, with overridden and the platform default.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileView'
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '404': {description: Unknown assurance profile}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.update-assurance-profile
+      operationId: updateAssuranceProfile
+      summary: Replace a tenant assurance profile
+      description: >-
+        Replaces an existing tenant profile. Built-in profiles cannot be replaced here; make one stricter through its
+        override.
+      security:
+        - bearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+          description: Optional revision ETag echoing the `expectedRevision` in the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertAssuranceProfileRequest'
+      responses:
+        '200':
+          description: Assurance profile replaced.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileMutationResponse'
+        '400': {description: Invalid profile, built-in profile or id mismatch}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown assurance profile}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-assurance-profile
+      operationId: deleteAssuranceProfile
+      summary: Delete a tenant assurance profile
+      description: >-
+        Removes a tenant profile no grant or protection rule references, using the expectedRevision query parameter or
+        the If-Match header. Built-in profiles cannot be deleted.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Assurance profile deleted.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileMutationResponse'
+        '400': {description: Missing revision, built-in profile, or the profile is still in use}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown assurance profile}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/assurance/profiles/{profileId}/preview:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.preview-assurance-profile
+      operationId: previewAssuranceProfile
+      summary: Check a tenant person's available evidence against an assurance profile
+      description: Only the caller's own verified current sign-in can satisfy sign-in requirements. Other people are checked using their persisted identity proofing.
+      security:
+        - bearer: []
+      parameters:
+        - {name: profileId, in: path, required: true, schema: {type: string}}
+        - {name: partyId, in: query, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: The preview result and requirements still open.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfilePreview'
+        '400': {description: Invalid profile or party identifier}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: The person or profile is unavailable in this tenant}
+        '503': {description: Authorization authority unavailable}
+  /authorization/assurance/profiles/{profileId}/override:
+    parameters:
+      - name: profileId
+        in: path
+        required: true
+        description: The id of a built-in profile (standard, strong, sensitive or verified-identity).
+        schema: {type: string, minLength: 1, maxLength: 64}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.set-assurance-profile-override
+      operationId: setAssuranceProfileOverride
+      summary: Make a built-in assurance profile stricter for this tenant
+      description: >-
+        Stores the tenant's version of a built-in profile under the same id, so every protection rule and permission
+        default that names it asks for the stricter version. Any requirement may be set, including the identity and
+        workload parts, but no field may be weaker than the platform default: levels no lower, required facts kept,
+        maximum ages no longer. A weaker field is refused with a 400 that names it. This is an administration change
+        of kind `assurance-level-override`: it needs the assurance that protects access-control changes, and an
+        approval rule can hold it.
+      security:
+        - bearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+          description: Optional revision ETag echoing the `expectedRevision` in the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertAssuranceProfileRequest'
+      responses:
+        '200':
+          description: Override stored; the response holds the effective profile.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileMutationResponse'
+        '202': {description: The change is held for approval}
+        '400': {description: Not a built-in profile, id mismatch, or a field weaker than the platform default (named in the message)}
+        '401': {description: Authentication required, or a step-up challenge (RFC 9470) when the caller's sign-in does not meet the assurance protecting this change}
+        '403': {description: Tenant administration required, or a workload caller whose client authentication does not meet the required assurance}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-assurance-profile-override
+      operationId: deleteAssuranceProfileOverride
+      summary: Reset a built-in assurance profile to the platform default
+      description: >-
+        Removes the tenant's override, using the expectedRevision query parameter or the If-Match header. Protected
+        like setting it.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Override removed; the response holds the platform default.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceProfileMutationResponse'
+        '202': {description: The change is held for approval}
+        '400': {description: Missing revision or not a built-in profile}
+        '401': {description: Authentication required, or a step-up challenge (RFC 9470) when the caller's sign-in does not meet the assurance protecting this change}
+        '403': {description: Tenant administration required, or a workload caller whose client authentication does not meet the required assurance}
+        '404': {description: The profile has no override}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/approvalprofiles:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-approval-profiles
+      operationId: listApprovalProfiles
+      summary: List approval profiles
+      description: Lists the built-in profiles (read-only, such as Four eyes) first, then the tenant's own.
+      security:
+        - bearer: []
+      parameters:
+        - {name: q, in: query, description: Case-insensitive substring search, schema: {type: string, maxLength: 256}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Approval profiles.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalProfilesResponse'
+        '400': {description: Invalid search or pagination}
+        '401': {description: Authentication required}
+        '503': {description: Approvals unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-approval-profile
+      operationId: createApprovalProfile
+      summary: Create a tenant approval profile
+      description: Stores a new tenant profile. Built-in profile ids and ids already in use are refused.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertApprovalProfileRequest'
+      responses:
+        '201':
+          description: Approval profile created.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalProfile'
+        '400': {description: 'Invalid profile, unknown permission, unknown approver assurance profile or missing id'}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Built-in id or id already in use}
+        '503': {description: Approvals unavailable}
+  /authorization/approvalprofiles/{profileId}/reviewer-health:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-approval-reviewer-health
+      operationId: getApprovalReviewerHealth
+      summary: Check configured reviewer coverage in an organization unit
+      description: >
+        Evaluates active people against the profile's role or explicit permission in the selected unit.
+        For a rule that requires a concrete resource, assess the live reviewer roster of an open request.
+        A bounded scan can return INCOMPLETE. The count is a lower bound when the scan stops at the required number or scan limit.
+      security:
+        - bearer: []
+      parameters:
+        - name: profileId
+          in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 64}
+        - name: unitId
+          in: query
+          required: true
+          schema: {type: string, format: uuid}
+        - name: resourceType
+          in: query
+          description: The resource type being assessed for a role rule. An explicit permission supplies its own type.
+          schema: {type: string, minLength: 1}
+      responses:
+        '200':
+          description: The reviewer coverage assessment.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, requiredApprovals, eligibleReviewers]
+                properties:
+                  status: {type: string, enum: [SUFFICIENT, INSUFFICIENT, INCOMPLETE, RESOURCE_REQUIRED]}
+                  requiredApprovals: {type: integer, minimum: 1}
+                  eligibleReviewers: {type: integer, minimum: 0}
+        '400': {description: Invalid unit reference}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown approval profile or organization unit}
+        '503': {description: Reviewer coverage unavailable}
+  /authorization/approvalprofiles/{profileId}:
+    parameters:
+      - name: profileId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 64}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-approval-profile
+      operationId: getApprovalProfile
+      summary: Read an approval profile
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The built-in or tenant approval profile.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalProfile'
+        '401': {description: Authentication required}
+        '404': {description: Unknown approval profile}
+        '503': {description: Approvals unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.update-approval-profile
+      operationId: updateApprovalProfile
+      summary: Replace a tenant approval profile
+      description: >-
+        Replaces a tenant profile at expectedVersion. Built-in profiles cannot be changed. Requests already made keep the
+        profile as it was when they were made.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertApprovalProfileRequest'
+      responses:
+        '200':
+          description: Approval profile replaced.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalProfile'
+        '400': {description: 'Invalid profile, unknown permission, unknown approver assurance profile, id mismatch or missing expectedVersion'}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown approval profile}
+        '409': {description: Built-in profile or version conflict}
+        '503': {description: Approvals unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-approval-profile
+      operationId: deleteApprovalProfile
+      summary: Delete a tenant approval profile
+      description: Removes a tenant profile. Built-in profiles cannot be deleted.
+      security:
+        - bearer: []
+      responses:
+        '204': {description: Approval profile deleted}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown approval profile}
+        '409':
+          description: Built-in profile, or rules or permissions still use the profile.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalProfileInUseError'
+        '503': {description: Approvals unavailable}
+  /authorization/approvalrequests:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-my-approval-requests
+      operationId: listMyApprovalRequests
+      summary: List my approval requests
+      description: >-
+        Lists the requests the caller made from any linked account, newest first.
+        Requests waiting for the caller's decision arrive as Inbox tasks.
+      security:
+        - bearer: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 500, default: 100}
+        - name: offset
+          in: query
+          schema: {type: integer, format: int32, minimum: 0, default: 0}
+        - name: q
+          in: query
+          description: Case-insensitive search of request ID, command, permission, resource, requester, profile and reason.
+          schema: {type: string, maxLength: 256}
+        - name: status
+          in: query
+          schema: {$ref: './user-manager-components.yml#/components/schemas/ApprovalRequestStatusEnum'}
+      responses:
+        '200':
+          description: The caller's approval requests.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequestsResponse'
+        '400': {description: Invalid paging or search parameters}
+        '401': {description: Authentication required}
+        '503': {description: Approvals unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-approval-request
+      operationId: createApprovalRequest
+      summary: Ask for access or for an activation
+      description: >-
+        Opens an ACCESS request for a role on a scope, or an ACTIVATION request for one of the caller's eligible
+        assignments. Once approved by someone else, the worker grants it, checked again at that moment: access as a
+        time-bound assignment, an activation capped at the assignment's maximum. A repeated identical request while one
+        is pending returns that request.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateApprovalRequestRequest'
+      responses:
+        '201':
+          description: The pending request.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequest'
+        '400': {description: Invalid request, unknown role or scope, or no approval profile configured for this kind}
+        '401': {description: Authentication required}
+        '403': {description: The eligible assignment is not the caller's}
+        '409': {description: The role conflicts with a separation-of-duties rule}
+        '503': {description: Approvals unavailable}
+  /authorization/approvalrequests/{requestId}:
+    parameters:
+      - name: requestId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 64}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-approval-request
+      operationId: getApprovalRequest
+      summary: Read an approval request
+      description: Visible to the requester, to people the profile lets decide and to tenant administrators.
+      parameters:
+        - in: query
+          name: reviewerOffset
+          description: For tenant administrators, include one page of reviewers eligible under the live request policy. The offset counts inspected accounts.
+          schema: {type: integer, format: int32, minimum: 0}
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The approval request.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequest'
+        '401': {description: Authentication required}
+        '403': {description: Requesting the reviewer roster requires tenant administration}
+        '404': {description: Unknown approval request}
+        '503': {description: Approvals unavailable}
+    patch:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.explain-approval-request
+      operationId: explainApprovalRequest
+      summary: Give the reason for a pending request
+      description: The requester adds or replaces the reason while the request is pending.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ExplainApprovalRequestRequest'
+      responses:
+        '200':
+          description: The updated request.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequest'
+        '400': {description: Invalid reason}
+        '401': {description: Authentication required}
+        '403': {description: Only the requester gives the reason}
+        '404': {description: Unknown approval request}
+        '409': {description: The request is no longer pending}
+        '503': {description: Approvals unavailable}
+  /authorization/approvalrequests/{requestId}/cancellation:
+    parameters:
+      - name: requestId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 64}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.cancel-approval-request
+      operationId: cancelApprovalRequest
+      summary: Cancel a pending request
+      description: The requester withdraws a request that is still pending. The command does not run.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The cancelled request.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequest'
+        '401': {description: Authentication required}
+        '403': {description: Only the requester cancels}
+        '404': {description: Unknown approval request}
+        '409': {description: The request is no longer pending}
+        '503': {description: Approvals unavailable}
+  /authorization/approvalrequests/{requestId}/decisions:
+    parameters:
+      - name: requestId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 64}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.decide-approval-request
+      operationId: decideApprovalRequest
+      summary: Approve or reject a pending request
+      description: >-
+        Records the caller's decision. The requester can never decide their own request, and the profile's approver
+        rule and forbidden relations apply. When the profile names an approverAssuranceProfileId, approving needs a
+        sign-in that meets it; a weaker one gets the standard step-up challenge and no decision is recorded. Rejecting
+        never needs it. Once enough approvals arrived, the command runs as the requester with authorization checked
+        again; one rejection ends the request.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/DecideApprovalRequestRequest'
+      responses:
+        '200':
+          description: The request after the decision.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequest'
+        '400': {description: Invalid decision or missing reason}
+        '401':
+          description: Authentication required, or the approver's sign-in is too weak for the profile (step-up)
+          headers:
+            WWW-Authenticate:
+              description: RFC 9470 step-up authentication challenge naming the sign-in the approval profile requires.
+              schema: {type: string}
+        '403': {description: The caller may not decide this request, for example because they made it}
+        '404': {description: Unknown approval request}
+        '409': {description: The request is no longer pending or the caller already decided}
+        '503': {description: Approvals unavailable}
+  /authorization/pendingapprovals:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-pending-approval-requests
+      operationId: listPendingApprovalRequests
+      summary: List the tenant's pending approval requests
+      description: >-
+        For tenant administrators: the requests across the tenant that wait for a decision and have not expired,
+        oldest first. Filter by approval profile and search with q over the request id, command, permission, resource,
+        requester, profile and reason. Command arguments are never searched.
+      security:
+        - bearer: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - name: profileId
+          in: query
+          required: false
+          description: Only requests governed by this approval profile.
+          schema: {type: string, minLength: 1, maxLength: 64}
+        - name: standingAssignment
+          in: query
+          description: Include only proposals to create a standing role grant.
+          schema: {type: boolean, default: false}
+        - name: offset
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 0, default: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: One page of pending requests and the total that match.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalRequestPageResponse'
+        '400': {description: Invalid paging or search parameters}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration authority required}
+        '503': {description: Approvals unavailable}
+  /authorization/pendingapprovals/counts:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.count-pending-approval-requests
+      operationId: countPendingApprovalRequests
+      summary: Count pending approval requests per approval profile
+      description: >-
+        For tenant administrators: how many requests wait for a decision under each approval profile. Profiles with
+        none are absent.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Pending requests per approval profile.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ApprovalPendingCountsResponse'
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration authority required}
+        '503': {description: Approvals unavailable}
+  /authorization/protections/rules:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-protection-rules
+      operationId: listProtectionRules
+      summary: List protection rules
+      description: Lists the built-in rules (read-only) first, then the tenant's own.
+      security:
+        - bearer: []
+      parameters:
+        - {name: q, in: query, description: Case-insensitive substring search, schema: {type: string, maxLength: 256}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+        - {name: source, in: query, description: Includes action defaults in the shared page window when all or default is selected. Omit for rule-only results., schema: {type: string, enum: [all, platform, default, tenant]}}
+      responses:
+        '200':
+          description: Protection rules at the current entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProtectionRulesResponse'
+        '400': {description: Invalid search or pagination}
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-protection-rule
+      operationId: createProtectionRule
+      summary: Create a tenant protection rule
+      description: Stores a new tenant rule. Ids with the built-in prefix, ids already in use and unknown profiles are refused.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertProtectionRuleRequest'
+      responses:
+        '200':
+          description: Protection rule created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProtectionRuleMutationResponse'
+        '400': {description: Invalid rule, built-in id, id already in use or unknown profile}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/protections/rules/{ruleId}:
+    parameters:
+      - name: ruleId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 128}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-protection-rule
+      operationId: getProtectionRule
+      summary: Read a protection rule
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The built-in or tenant protection rule.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProtectionRule'
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '404': {description: Unknown protection rule}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.update-protection-rule
+      operationId: updateProtectionRule
+      summary: Replace a tenant protection rule
+      description: Replaces an existing tenant rule. Built-in rules cannot be changed.
+      security:
+        - bearer: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+          description: Optional revision ETag echoing the `expectedRevision` in the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertProtectionRuleRequest'
+      responses:
+        '200':
+          description: Protection rule replaced.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProtectionRuleMutationResponse'
+        '400': {description: Invalid rule, built-in rule, id mismatch or unknown profile}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown protection rule}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-protection-rule
+      operationId: deleteProtectionRule
+      summary: Delete a tenant protection rule
+      description: >-
+        Removes a tenant rule, using the expectedRevision query parameter or the If-Match header. Built-in rules cannot
+        be deleted.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Protection rule deleted.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ProtectionRuleMutationResponse'
+        '400': {description: Missing revision or built-in rule}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown protection rule}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/protections/permissions:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-permission-protections
+      operationId: listPermissionProtections
+      summary: List the protection of every permission
+      description: >-
+        For every catalog permission, returns its default assurance profile, the strictest profile that always applies
+        (floor, default and unconditional rules), the approval profile, and the rules that target it.
+      security:
+        - bearer: []
+      parameters:
+        - {name: q, in: query, description: Case-insensitive substring search, schema: {type: string, maxLength: 256}}
+        - {name: offset, in: query, schema: {type: integer, minimum: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        '200':
+          description: Permission protections at the current entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/PermissionProtectionsResponse'
+        '400': {description: Invalid search or pagination}
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '503': {description: Authorization authority unavailable}
+  /authorization/protections/exceptions:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-assurance-exceptions
+      operationId: listAssuranceExceptions
+      summary: List assurance exceptions
+      description: >-
+        Lists the named exceptions that let one workload through a protected action or an assurance level, sorted by id.
+        Exceptions never apply to people and never lift the platform minimum.
+      security:
+        - bearer: []
+      parameters:
+        - name: offset
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 0, default: 0}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, format: int32, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: A page of assurance exceptions with the total count.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceExceptionPageResponse'
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.create-assurance-exception
+      operationId: createAssuranceException
+      summary: Create an assurance exception for a workload
+      description: >-
+        Exempts one workload, named by its party id, from either one protected action or one assurance profile, within
+        an optional organization unit and until an optional expiry. The caller needs the assurance that protects
+        administration changes; a protection rule on the change kind `assurance-exception` can hold it for approval.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/CreateAssuranceExceptionRequest'
+      responses:
+        '200':
+          description: Assurance exception created.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceExceptionMutationResponse'
+        '202': {description: The change is held for approval}
+        '400': {description: Invalid exception, id already in use, unknown profile or unit, past expiry, or the party is not a workload}
+        '401': {description: Authentication required, or a step-up challenge (RFC 9470) when the caller's sign-in does not meet the assurance protecting this change}
+        '403': {description: Tenant administration required, or a workload caller whose client authentication does not meet the required assurance}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/protections/exceptions/{exceptionId}:
+    parameters:
+      - name: exceptionId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1, maxLength: 128}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.get-assurance-exception
+      operationId: getAssuranceException
+      summary: Read an assurance exception
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The assurance exception.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceException'
+        '401': {description: Authentication required}
+        '403': {description: Authorization administration required}
+        '404': {description: Unknown assurance exception}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-assurance-exception
+      operationId: deleteAssuranceException
+      summary: Delete an assurance exception
+      description: Removes an exception, using the expectedRevision query parameter or the If-Match header.
+      security:
+        - bearer: []
+      parameters:
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Assurance exception deleted.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/AssuranceExceptionMutationResponse'
+        '202': {description: The change is held for approval}
+        '400': {description: Missing revision}
+        '401': {description: Authentication required}
+        '403': {description: Tenant administration required}
+        '404': {description: Unknown assurance exception}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /authorization/resources/{resourceType}/{resourceId}/relationships:
+    parameters:
+      - $ref: '#/components/parameters/RelationshipResourceType'
+      - $ref: '#/components/parameters/RelationshipResourceId'
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-resource-relationships
+      operationId: listResourceRelationships
+      summary: List the relationships of a resource instance
+      description: >-
+        Lists who holds which relation on one resource instance. Entitlement administrators (tenant administrators and
+        OU delegates whose delegation covers the resource's unit) see every row; other parties that hold an active
+        relation on the resource see the active rows. The response also lists the relations the caller may grant.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The resource's relationships.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ResourceRelationshipList'
+        '400': {description: 'Invalid resource reference, or the resource type does not support relationships'}
+        '401': {description: Step-up authentication required}
+        '403': {description: The caller is neither an administrator nor holds a relation on the resource}
+        '503': {description: Authorization authority unavailable}
+    post:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.share-resource
+      operationId: shareResource
+      summary: Share a resource instance with a party
+      description: >-
+        Grants a relation on the resource to a party of the tenant (a person, software party, group or organization).
+        Entitlement administrators may grant any relation the resource type supports. A resource owner may grant a
+        relation other than OWNER whose actions it holds itself on the resource, and must set validUntil.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ShareResourceRequest'
+      responses:
+        '201':
+          description: The stored relationship.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ResourceRelationship'
+        '400': {description: 'Invalid request, unsupported relation, or missing or past validUntil'}
+        '401': {description: Step-up authentication required}
+        '403': {description: The caller may not grant this relation on the resource}
+        '404': {description: The subject party does not exist in the tenant}
+        '409': {description: The subject already holds the relation from the owning domain}
+        '503': {description: Authorization authority unavailable}
+  /authorization/resources/{resourceType}/{resourceId}/relationships/{subjectPartyId}/{relation}:
+    parameters:
+      - $ref: '#/components/parameters/RelationshipResourceType'
+      - $ref: '#/components/parameters/RelationshipResourceId'
+      - {name: subjectPartyId, in: path, required: true, schema: {type: string, format: uuid}}
+      - name: relation
+        in: path
+        required: true
+        schema:
+          $ref: './user-manager-components.yml#/components/schemas/ResourceRelation'
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.revoke-resource-share
+      operationId: revokeResourceShare
+      summary: Revoke a relation on a resource instance
+      description: >-
+        Revokes the subject's unrevoked relation on the resource. Entitlement administrators may revoke any relation;
+        a resource owner may revoke shared relations other than OWNER whose actions it holds on the resource.
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: The revoked relationship.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ResourceRelationship'
+        '400': {description: Invalid resource reference or relation}
+        '401': {description: Step-up authentication required}
+        '403': {description: The caller may not revoke this relation}
+        '404': {description: The subject holds no unrevoked relation of this kind}
+        '503': {description: Authorization authority unavailable}
+  /groups/{groupId}/authorization:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      tags: [Groups, Authorization]
+      x-command-id: user.rest-groups.get-authorization
+      operationId: getGroupAuthorization
+      summary: Get group authorization rules and inclusion sources
+      security:
+        - bearer: []
+      responses:
+        '200':
+          description: Group authorization rules and typed sources.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/GroupAuthorizationResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '404': {description: Group not found}
+        '503': {description: Authorization authority unavailable}
+    patch:
+      tags: [Groups, Authorization]
+      x-command-id: user.rest-groups.update-authorization
+      operationId: updateGroupAuthorization
+      summary: Update group ownership, eligibility, target scope, and subgroup/OU sources
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpdateGroupAuthorizationRequest'
+      responses:
+        '200':
+          description: Updated group authorization configuration.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/GroupAuthorizationResponse'
+        '400': {description: 'Invalid containment, cycle, or group rule'}
+        '401': {description: Step-up authentication required}
+        '403':
+          description: Outside delegation, privileged group edit refused, or the new members would get permissions the caller does not hold (GRANT_EXCEEDS_HOLDER).
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/GrantExceedsHolderError'
+        '404': {description: Group not found}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+  /units/{unitId}/populations/{kind}/members:
+    parameters:
+      - name: unitId
+        in: path
+        required: true
+        schema: {type: string, minLength: 1}
+      - name: kind
+        in: path
+        required: true
+        schema: {type: string, enum: [DIRECT_OU_AFFILIATION, EFFECTIVE_OU_AFFILIATION]}
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-unit-population-members
+      operationId: listUnitPopulationMembers
+      summary: List live Party members of a computed OU population
+      security:
+        - bearer: []
+      parameters:
+        - name: cursor
+          in: query
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: Cursor-paged Party IDs in the computed OU population.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/UnitPopulationMembersResponse'
+        '400': {description: Invalid population kind or cursor}
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+  /ou-delegations:
+    get:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.list-ou-delegations
+      operationId: listOuRoleDelegations
+      summary: List OU role delegations
+      description: Lists active OU role delegations visible to the caller (all delegations for tenant administrators, or the caller's authorized delegations).
+      security:
+        - bearer: []
+      parameters:
+        - name: unitId
+          in: query
+          required: false
+          schema: {type: string}
+        - name: partyId
+          in: query
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Current OU role delegations and entitlement revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/OuRoleDelegationListResponse'
+        '401': {description: Step-up authentication required}
+        '403': {description: Authorization administration denied}
+        '503': {description: Authorization authority unavailable}
+    put:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.upsert-ou-delegation
+      operationId: upsertOuRoleDelegation
+      summary: Create or update an OU role delegation or sub-delegation
+      description: Atomically creates or replaces the delegated role ceiling for a (unitId, partyId) pair under tenant administration or active sub-delegation (canSubDelegate = true) authority.
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/UpsertOuRoleDelegationRequest'
+      responses:
+        '200':
+          description: Updated OU role delegation and revision.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/OuRoleDelegationMutationResponse'
+        '400': {description: 'Invalid OU, inactive delegate party, or role IDs'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration or active sub-delegation (canSubDelegate = true) authority required}
+        '409': {description: Revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization authority unavailable}
+    delete:
+      tags: [Authorization]
+      x-command-id: user.rest-authorization.delete-ou-delegation
+      operationId: deleteOuRoleDelegation
+      summary: Revoke an OU role delegation or sub-delegation
+      description: Atomically removes the OU role delegation for a (unitId, partyId) pair under tenant administration or active sub-delegation (canSubDelegate = true) authority.
+      security:
+        - bearer: []
+      parameters:
+        - name: unitId
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+        - name: partyId
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+        - name: expectedRevision
+          in: query
+          required: false
+          schema: {type: integer, format: int64, minimum: 1}
+        - name: If-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: OU role delegation revoked.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/DeleteOuRoleDelegationResponse'
+        '400': {description: 'Missing unitId, partyId, or expected revision'}
+        '401': {description: Step-up authentication required}
+        '403': {description: Tenant administration or active sub-delegation (canSubDelegate = true) authority required}
+        '404': {description: Delegation not found}
+        '409': {description: Revision conflict}
+        '503': {description: Authorization authority unavailable}
+  /roles/authorization/units/{unitId}/assignments:
+    parameters:
+      - {name: unitId, in: path, required: true, schema: {type: string}}
+    get:
+      tags: [Roles]
+      x-command-id: user.rest-roles.get-ou-assignments
+      operationId: getDelegatedOuAssignments
+      summary: List the assignments a delegated administrator can edit in a unit
+      description: Cursor-paged, sorted by assignment id, with the same paging as `/role-assignments`.
+      parameters:
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 256}
+          description: >-
+            Case-insensitive text search over the principal's display name or group name and the role name. An exact
+            principal id or role id also matches.
+        - name: roleId
+          in: query
+          schema: {type: string}
+          description: Only assignments of this role.
+        - name: includeDescendants
+          in: query
+          schema: {type: boolean, default: true}
+          description: >-
+            When false, only assignments scoped to this unit itself; when true, also those scoped to its descendant
+            units within the delegation.
+        - name: cursor
+          in: query
+          schema: {type: string}
+          description: Stable opaque pagination cursor returned by a previous page.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      responses:
+        '200':
+          description: One page of the scoped result for the delegated OU.
+          headers:
+            ETag:
+              $ref: './user-manager-components.yml#/components/headers/RevisionETag'
+          content:
+            application/json:
+              schema: {$ref: './user-manager-components.yml#/components/schemas/OuAssignmentView'}
+        '403': {description: Outside the delegation}
+        '409': {description: Revision conflict}
+        '400': {description: Invalid filter, limit or cursor}
+        '503': {description: Authority unavailable}
+    put:
+      tags: [Roles]
+      x-command-id: user.rest-roles.apply-ou-assignments
+      operationId: applyDelegatedOuAssignments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './user-manager-components.yml#/components/schemas/ReviewedOuAssignmentEdit'}
+      responses:
+        '200':
+          description: Scoped result for the delegated OU.
+          content:
+            application/json:
+              schema: {$ref: './user-manager-components.yml#/components/schemas/OuAssignmentImpact'}
+        '403': {description: Outside the delegation}
+        '409': {description: Revision conflict}
+        '400': {description: Invalid edit}
+        '413': {description: Payload Too Large}
+        '503': {description: Authority unavailable}
+  /roles/authorization/units/{unitId}/assignments/preview:
+    parameters:
+      - {name: unitId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Roles]
+      x-command-id: user.rest-roles.preview-ou-assignments
+      operationId: previewDelegatedOuAssignments
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './user-manager-components.yml#/components/schemas/OuAssignmentEdit'}
+      responses:
+        '200':
+          description: Scoped result for the delegated OU.
+          content:
+            application/json:
+              schema: {$ref: './user-manager-components.yml#/components/schemas/OuAssignmentImpact'}
+        '403': {description: Outside the delegation}
+        '409': {description: Revision conflict}
+        '400': {description: Invalid edit}
+        '413': {description: Payload Too Large}
+        '503': {description: Authority unavailable}
+  /roles/authorization/entitlements:
+    get:
+      x-command-id: user.rest-roles.get-entitlements
+      operationId: getScopedEntitlements
+      tags: [Roles]
+      summary: Read the current tenant entitlement revision
+      description: Requires the configured tenant authorization administrator. Revision zero means no stored definition exists.
+      responses:
+        '200':
+          description: Current definition and revision.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ScopedEntitlementRevision'
+        '403':
+          description: Tenant authorization administration denied.
+        '503':
+          description: Authorization or directory unavailable.
+    put:
+      x-command-id: user.rest-roles.replace-entitlements
+      operationId: replaceScopedEntitlements
+      tags: [Roles]
+      summary: Replace the current tenant entitlement definition
+      description: Requires the configured tenant authorization administrator. Send the last observed revision. An empty definition revokes all managed grants.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './user-manager-components.yml#/components/schemas/ScopedEntitlementRevision'
+      responses:
+        '200':
+          description: Stored definition and new revision.
+          content:
+            application/json:
+              schema:
+                $ref: './user-manager-components.yml#/components/schemas/ScopedEntitlementRevision'
+        '400':
+          description: Invalid definition.
+        '403':
+          description: Tenant authorization administration denied.
+        '409':
+          description: Revision conflict. Reload before editing.
+        '413':
+          description: Payload Too Large.
+        '503':
+          description: Authorization or directory unavailable.
   # ============================================
   # USERS
   # ============================================
+  /directories/{providerId}/links:
+    get:
+      tags: [Directories]
+      x-command-id: user.rest-directories.list-links
+      operationId: listDirectoryLinks
+      summary: List the people and groups linked to a directory connector
+      description: >-
+        Lists the links of one directory connector of the caller's tenant: for each person the account party and for
+        each group the group party, with the external id the source asserted. Requires tenant administration
+        authority. `search` matches the external id and the group name or display name as a case-insensitive
+        substring, and a person's username or email only as an exact value under the tenant's identifier protection
+        policy; identifier types the policy does not make searchable match nothing. A person's identifier is masked
+        unless `valueMode` is `revealed`, and a revealed value is only returned where the protection policy keeps it
+        readable.
+      parameters:
+        - name: providerId
+          in: path
+          required: true
+          description: The directory connector (SCIM provider) id.
+          schema: {type: string, minLength: 1, maxLength: 191}
+        - name: resourceType
+          in: query
+          required: false
+          description: Only people (`USER`) or only groups (`GROUP`).
+          schema:
+            $ref: '#/components/schemas/DirectoryLinkResourceType'
+        - name: search
+          in: query
+          required: false
+          schema: {type: string, maxLength: 256}
+        - name: valueMode
+          in: query
+          required: false
+          description: How a person's identifier is shown.
+          schema:
+            type: string
+            enum: [masked, revealed]
+            default: masked
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+      responses:
+        '200':
+          description: One page of directory links with the total count.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryLinkListResponse'
+        '400': {description: Invalid resource type, value mode or search}
+        '401': {description: Authentication required}
+        '403': {description: Directory administration denied}
+        '503': {description: Directory administration unavailable}
+
   /users:
     get:
       tags: [Users]
       operationId: listUsers
       summary: List users
+      description: >-
+        Paged list of the people in the session tenant. `q` searches the display name (case-insensitive substring) and
+        the person's identifiers (case-insensitive prefix on plaintext identifiers, exact match on protected ones under
+        the tenant's identifier protection policy). `page.total` is the number of matching people across all pages.
       parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 256
+          description: Search text matched against the display name and the person's identifiers.
+        - name: providerId
+          in: query
+          schema:
+            type: string
+          description: Only people linked to this directory connector or external identity provider.
+        - name: organizationUnitId
+          in: query
+          schema:
+            type: string
+          description: Only people placed in this organization unit.
+        - name: managedBy
+          in: query
+          schema:
+            $ref: '#/components/schemas/DirectoryManagedByEnum'
+          description: >-
+            Only people managed by this source. `LOCAL` matches people without an externally managed directory link.
+        - name: activationState
+          in: query
+          schema:
+            $ref: '#/components/schemas/ExternalDirectoryActivationStateEnum'
+          description: >-
+            Only people in this activation state. `ACTIVE` also matches people without a directory link; the other
+            states match people whose directory link is in that state.
         - name: username
           in: query
           schema:
@@ -58,6 +3017,23 @@ paths:
             type: boolean
             default: false
           description: Include soft-deleted users in results.
+        - name: include
+          in: query
+          schema:
+            type: string
+          description: Comma-separated associations to include (roles, groups, tenants, naturalPerson, party, full).
+        - name: includeGroups
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: Whether to include group memberships (`groupIds`) in returned users.
+        - name: includeParty
+          in: query
+          schema:
+            type: boolean
+            default: true
+          description: Whether to load backing party metadata (`organizationUnitId`) for returned users.
         - name: page
           in: query
           schema:
@@ -99,6 +3075,39 @@ paths:
           $ref: './common-components.yml#/components/responses/ValidationError'
         '409':
           $ref: './common-components.yml#/components/responses/Conflict'
+
+  /names:
+    get:
+      tags: [Users]
+      x-command-id: user.rest-names.lookup
+      operationId: lookupPartyNames
+      summary: Look up display names of people and groups
+      description: >-
+        Resolves up to 100 party ids of the session tenant to their display name and primary identifier, for showing
+        names next to ids in lists and pickers. Ids that do not exist in the tenant are left out of the result.
+      parameters:
+        - name: partyIds
+          in: query
+          required: true
+          style: form
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items:
+              type: string
+              format: uuid
+          description: Comma-separated party ids, at most 100.
+      responses:
+        '200':
+          description: The names of the parties that exist in the tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartyNameListResponse'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
 
   /users/{userId}:
     parameters:
@@ -307,7 +3316,27 @@ paths:
       tags: [Groups]
       operationId: listGroups
       summary: List groups
+      description: >-
+        Paged list of the groups in the session tenant. `q` searches the group name and display name
+        (case-insensitive substring). `page.total` is the number of matching groups across all pages.
       parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 256
+          description: Search text matched against the group name and display name.
+        - name: providerId
+          in: query
+          schema:
+            type: string
+          description: Only groups linked to this directory connector or external identity provider.
+        - name: managedBy
+          in: query
+          schema:
+            $ref: '#/components/schemas/DirectoryManagedByEnum'
+          description: >-
+            Only groups managed by this source. `LOCAL` matches groups without an externally managed directory link.
         - name: name
           in: query
           schema:
@@ -447,6 +3476,49 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserListResponse'
+        '404':
+          $ref: './common-components.yml#/components/responses/NotFound'
+
+  /groups/{groupId}/memberships:
+    parameters:
+      - $ref: '#/components/parameters/GroupId'
+    get:
+      tags: [Groups]
+      operationId: listGroupMembers
+      summary: List group members (paged)
+      description: >-
+        Paged list of the people with an active membership of the group, ordered by display name. `q` searches the
+        display name and the person's identifiers the same way `listUsers` does. `page.total` is the number of
+        matching members across all pages.
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 256
+          description: Search text matched against the member's display name and identifiers.
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+      responses:
+        '200':
+          description: Paged list of group members.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GroupMemberListResponse'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
 
@@ -743,6 +3815,12 @@ paths:
       tags: [Roles]
       operationId: updateRole
       summary: Partial update role
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional entitlement revision guard (e.g. `"4"` or `4`) when updating role permissions.
+          schema: {type: string}
       requestBody:
         required: true
         content:
@@ -752,12 +3830,27 @@ paths:
       responses:
         '200':
           description: Updated role.
+          headers:
+            ETag:
+              description: Updated entitlement revision tag when role permissions were changed.
+              schema: {type: string}
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Role'
+        '400': {description: Invalid role update or missing revision guard}
+        '401':
+          description: Authentication or step-up authentication required
+          headers:
+            WWW-Authenticate:
+              description: RFC 9470 step-up authentication challenge when stronger authentication or identity assurance is required.
+              schema: {type: string}
+        '403': {description: Updating role permissions denied}
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
+        '409': {description: Entitlement revision conflict}
+        '413': {description: Payload Too Large}
+        '503': {description: Authorization administration unavailable}
     delete:
       tags: [Roles]
       operationId: deleteRole
@@ -772,6 +3865,13 @@ components:
   securitySchemes:
     bearer:
       $ref: './common-components.yml#/components/securitySchemes/bearer'
+  responses:
+    ApprovalPending:
+      description: The action needs approval and waits as a pending approval request; it did not run yet.
+      content:
+        application/json:
+          schema:
+            $ref: './user-manager-components.yml#/components/schemas/ApprovalPendingResponse'
   parameters:
     # -- Re-exported path parameters from user-manager-components.yml --
     UserId:
@@ -784,6 +3884,17 @@ components:
       $ref: './user-manager-components.yml#/components/parameters/TargetTenantId'
     TenantPathId:
       $ref: './user-manager-components.yml#/components/parameters/TenantPathId'
+    RelationshipResourceType:
+      name: resourceType
+      in: path
+      required: true
+      description: A resource type with a relation profile, such as organization-case, form-definition or workflow-definition.
+      schema: {type: string, minLength: 1, maxLength: 255}
+    RelationshipResourceId:
+      name: resourceId
+      in: path
+      required: true
+      schema: {type: string, minLength: 1, maxLength: 255}
 
   schemas:
     # -- Re-exported entity schemas and enums from user-manager-components.yml --
@@ -791,6 +3902,12 @@ components:
       $ref: './user-manager-components.yml#/components/schemas/UserType'
     TenantUserStatus:
       $ref: './user-manager-components.yml#/components/schemas/TenantUserStatus'
+    DirectoryManagedByEnum:
+      $ref: './user-manager-components.yml#/components/schemas/DirectoryManagedByEnum'
+    DirectorySyncLockModeEnum:
+      $ref: './user-manager-components.yml#/components/schemas/DirectorySyncLockModeEnum'
+    ExternalDirectoryActivationStateEnum:
+      $ref: './user-manager-components.yml#/components/schemas/ExternalDirectoryActivationStateEnum'
     User:
       $ref: './user-manager-components.yml#/components/schemas/User'
     UserDetail:
@@ -871,7 +3988,140 @@ components:
           items:
             $ref: '#/components/schemas/User'
         page:
-          $ref: './common-components.yml#/components/schemas/PagingMeta'
+          $ref: '#/components/schemas/TotalPagingMeta'
+
+    TotalPagingMeta:
+      type: object
+      description: >-
+        Page/size paging metadata with the total number of matching items. `total` and `totalElements` carry the same
+        count; `totalElements` stays for existing clients.
+      required: [page, size, total, totalElements, totalPages]
+      properties:
+        page:
+          type: integer
+          minimum: 0
+          description: Zero-based page index.
+        size:
+          type: integer
+          minimum: 1
+          description: Page size.
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of items matching the query across all pages.
+        totalElements:
+          type: integer
+          format: int64
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 0
+
+    GroupMemberListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/User'
+        page:
+          $ref: '#/components/schemas/TotalPagingMeta'
+
+    PartyNameKind:
+      type: string
+      enum: [USER, GROUP, OTHER]
+
+    PartyName:
+      type: object
+      required: [id, kind]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The party id that was asked for.
+        kind:
+          $ref: '#/components/schemas/PartyNameKind'
+        displayName:
+          type: string
+          nullable: true
+          description: The display name of the person or group.
+        primaryIdentifier:
+          type: string
+          nullable: true
+          description: >-
+            A person's username, or else email, as far as the tenant's identifier protection policy keeps it
+            readable; a group's name. Null when no readable value is available.
+        primaryIdentifierType:
+          $ref: '#/components/schemas/PartyPrimaryIdentifierType'
+
+    PartyPrimaryIdentifierType:
+      type: string
+      description: What the primary identifier is. Absent when there is no primary identifier.
+      enum: [username, email, groupName]
+
+    PartyNameListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartyName'
+
+    # Directory link schemas
+    DirectoryLinkResourceType:
+      type: string
+      enum: [USER, GROUP]
+    DirectoryLink:
+      type: object
+      description: A person or group a directory connector linked to a local party.
+      required: [localPartyId, externalId, resourceType, displayValueMasked, managedBy, activationState, lastSyncedAt]
+      properties:
+        localPartyId:
+          type: string
+          format: uuid
+          description: The account party of a person or the group party of a group.
+        externalId:
+          type: string
+          description: The id the source directory asserted for this person or group.
+        resourceType:
+          $ref: '#/components/schemas/DirectoryLinkResourceType'
+        displayValue:
+          type: string
+          nullable: true
+          description: >-
+            A person's username, or else email, masked unless revealed; a group's display name. Null when nothing
+            readable is available, for example an identifier the protection policy keeps only as a blind index.
+        displayValueMasked:
+          type: boolean
+          description: True when `displayValue` is masked.
+        managedBy:
+          type: string
+          enum: [LOCAL, SCIM, OIDC_JIT]
+          description: Which source currently manages the linked party.
+        activationState:
+          type: string
+          enum: [ACTIVE, PENDING_IDV_ONBOARDING, DISABLED, ADMIN_DISABLED]
+        lastSyncedAt:
+          type: string
+          format: date-time
+          description: When the source last synchronised this link.
+        enabled:
+          type: boolean
+          nullable: true
+          description: Whether the person's account is enabled. Absent for groups.
+    DirectoryLinkListResponse:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DirectoryLink'
+        pagination:
+          $ref: './common-components.yml#/components/schemas/PageMeta'
 
     # Group schemas
     Group:
@@ -890,6 +4140,10 @@ components:
           maxLength: 255
         description:
           type: string
+        organizationUnitId:
+          type: string
+          format: uuid
+          description: Optional existing organization unit in this tenant. Requires entitlement management authority.
 
     GroupUpdateRequest:
       type: object
@@ -926,7 +4180,7 @@ components:
           items:
             $ref: '#/components/schemas/Group'
         page:
-          $ref: './common-components.yml#/components/schemas/PagingMeta'
+          $ref: '#/components/schemas/TotalPagingMeta'
 
     # Role schemas
     Role:
@@ -954,6 +4208,17 @@ components:
           maxLength: 255
         description:
           type: string
+        permissions:
+          type: array
+          nullable: true
+          description: Optional replacement permission set for this role in the tenant's scoped entitlements.
+          items:
+            $ref: './user-manager-components.yml#/components/schemas/RolePermissionInput'
+        expectedRevision:
+          type: integer
+          format: int64
+          nullable: true
+          description: Required when updating permissions (or provide If-Match header).
 
     RoleFullUpdateRequest:
       type: object

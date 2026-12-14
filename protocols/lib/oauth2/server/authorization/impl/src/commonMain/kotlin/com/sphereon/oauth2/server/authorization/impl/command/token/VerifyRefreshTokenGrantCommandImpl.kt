@@ -36,10 +36,12 @@ import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.native.ObjCName
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 import dev.zacsweers.metro.ExposeImplBinding
 @Inject
@@ -132,6 +134,35 @@ class VerifyRefreshTokenGrantCommandImpl(
             return Err(
                 AuthorizationServerError.InvalidGrant(
                     details = "Refresh token has expired",
+                ),
+            )
+        }
+
+        // Continuous Access Evaluation (CAE): reject refresh tokens invalidated by the hosted
+        // authorization server's subject revocation watermark BEFORE checking the rotation retry
+        // grace period so a recently-rotated token cannot slip through after subject revocation.
+        val subjectRevokedAt =
+            tokenStorage
+                .getSubjectRevocationWatermark(tokenData.subject)
+                .mapError { error ->
+                    AuthorizationServerError.ServerError(
+                        details = "Failed to check subject revocation watermark: $error",
+                        exception = null,
+                    )
+                }.getOrElse { return Err(it) }
+        if (subjectRevokedAt != null && isRefreshTokenRevokedByWatermark(tokenData.issuedAt, tokenData.authTime, subjectRevokedAt)) {
+            if (!tokenData.revoked) {
+                try {
+                    tokenStorage.revokeRefreshToken(tokenData.refreshToken)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Best-effort revocation; the grant is rejected regardless.
+                }
+            }
+            return Err(
+                AuthorizationServerError.InvalidGrant(
+                    details = "Refresh token has been revoked by subject revocation watermark",
                 ),
             )
         }
@@ -244,6 +275,7 @@ class VerifyRefreshTokenGrantCommandImpl(
                 loginSessionId = tokenData.loginSessionId,
                 federationClaims = tokenData.federationClaims,
                 authorizationDetails = tokenData.authorizationDetails,
+                issuedAt = tokenData.issuedAt,
             ),
         )
     }
@@ -263,5 +295,20 @@ class VerifyRefreshTokenGrantCommandImpl(
 
 private fun isSecureResourceIndicator(value: String): Boolean =
     SECURE_RESOURCE_URI.matches(value)
+
+/**
+ * Returns true when a refresh token issued at [issuedAt] (and/or descending from an original
+ * authentication at [authTime] epoch seconds) is invalidated by a revocation watermark at
+ * [watermark]. Fails closed (returns true) when neither timestamp is present.
+ */
+internal fun isRefreshTokenRevokedByWatermark(
+    issuedAt: Instant?,
+    authTime: Long?,
+    watermark: Instant,
+): Boolean {
+    if (issuedAt != null && issuedAt <= watermark) return true
+    if (authTime != null && Instant.fromEpochSeconds(authTime) <= watermark) return true
+    return issuedAt == null && authTime == null
+}
 
 private val SECURE_RESOURCE_URI = Regex("^https://[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[^#\\s]*)?$", RegexOption.IGNORE_CASE)

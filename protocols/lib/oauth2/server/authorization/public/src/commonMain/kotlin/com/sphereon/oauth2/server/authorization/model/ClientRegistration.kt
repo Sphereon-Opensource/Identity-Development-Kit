@@ -17,10 +17,12 @@
 package com.sphereon.oauth2.server.authorization.model
 
 import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.crypto.core.jose.tryGenerateJwkThumbprint
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.ResponseType
 import kotlinx.serialization.Contextual
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
@@ -322,10 +324,111 @@ data class ClientRegistration(
      * configuration, are never accepted from dynamic registration and are never minted as claims.
      */
     val tokenExchangeAuthority: Map<String, String> = emptyMap(),
+    /**
+     * Evidence that the client's registered [jwks] are held in hardware. It is only a claim: the
+     * client registry verifies it when the client is registered or its keys change, and records the
+     * result in [keyHardwareBinding]. The evidence itself grants nothing.
+     */
+    val keyCustodyEvidence: ClientKeyCustodyEvidence? = null,
+    /**
+     * The verified hardware custody of the registered [jwks], set only by the client registry after
+     * it verified [keyCustodyEvidence]. A value presented with a registration write is never trusted.
+     */
+    val keyHardwareBinding: ClientKeyHardwareBinding? = null,
     /** Process-owned external-source policy; never client metadata or durable registration authority. */
     @kotlinx.serialization.Transient
     val authorizationRequestProofPolicy: AuthorizationRequestProofPolicy = AuthorizationRequestProofPolicy.NONE,
 )
+
+/**
+ * Evidence a client registration presents for hardware custody of its registered keys.
+ */
+@Serializable
+sealed interface ClientKeyCustodyEvidence {
+    /**
+     * A key attestation in the OpenID for Verifiable Credential Issuance 1.0 key attestation format
+     * (`typ` `key-attestation+jwt`): an `x5c` signed JWT whose `attested_keys` list the client's
+     * keys and whose `key_storage` states how they are held. Its chain must end at one of the
+     * tenant's client key attestation roots.
+     */
+    @Serializable
+    @SerialName("key_attestation")
+    data class KeyAttestation(
+        val keyAttestationJwt: String,
+    ) : ClientKeyCustodyEvidence
+
+    /**
+     * A key the platform itself created in a non-exportable KMS or HSM key of this tenant,
+     * identified by its key reference id.
+     */
+    @Serializable
+    @SerialName("platform_managed_key")
+    data class PlatformManagedKey(
+        val keyReferenceId: String,
+    ) : ClientKeyCustodyEvidence
+}
+
+/**
+ * RFC 7638 thumbprints of the inline registered [ClientRegistration.jwks]. Empty when the client has
+ * no inline keys, when it also names a `jwks_uri` (whose keys can change without a registration), or
+ * when a thumbprint cannot be computed, so no hardware custody can then be established or honoured.
+ */
+fun ClientRegistration.registeredKeyThumbprints(): Set<String> {
+    if (jwksUri != null) return emptySet()
+    val keys = jwks.orEmpty()
+    if (keys.isEmpty()) return emptySet()
+    val thumbprints = keys.map { key -> tryGenerateJwkThumbprint(key).getOrNull() ?: return emptySet() }
+    return thumbprints.toSet()
+}
+
+/**
+ * True when [ClientRegistration.keyHardwareBinding] is present and still covers every registered key.
+ */
+fun ClientRegistration.hasVerifiedHardwareKeys(nowEpochSeconds: Long): Boolean =
+    keyHardwareBinding?.covers(registeredKeyThumbprints(), nowEpochSeconds) == true
+
+/** How the hardware custody of a client key was proven. */
+@Serializable
+enum class ClientKeyCustodySource {
+    /** A key attestation chained to one of the tenant's client key attestation roots. */
+    KEY_ATTESTATION,
+
+    /** A non-exportable KMS or HSM key that the platform created and manages for this tenant. */
+    PLATFORM_MANAGED_KEY,
+}
+
+/**
+ * Verified hardware custody of a client's registered keys. A key-based client authentication with a
+ * key it covers is reported as RFC 8176 `hwk`.
+ *
+ * @property evidenceReference What the verification rests on: `key-attestation:sha-256:<hex>` of the
+ *   attestation JWT, or `kms-key-reference:<id>` for a platform-managed key.
+ * @property keyThumbprints RFC 7638 SHA-256 thumbprints of the keys the evidence covers.
+ * @property verifiedAt Epoch seconds of the verification.
+ * @property expiresAt Epoch seconds after which the evidence no longer holds, or null.
+ * @property keyStorage The attested `key_storage` values, empty for a platform-managed key.
+ */
+@Serializable
+data class ClientKeyHardwareBinding(
+    val source: ClientKeyCustodySource,
+    val evidenceReference: String,
+    val keyThumbprints: Set<String>,
+    val verifiedAt: Long,
+    val expiresAt: Long? = null,
+    val keyStorage: List<String> = emptyList(),
+) {
+    /**
+     * True when this binding still covers every key in [registeredKeyThumbprints] at
+     * [nowEpochSeconds]. An empty key set is never covered, so a rotated or removed key ends it.
+     */
+    fun covers(
+        registeredKeyThumbprints: Set<String>,
+        nowEpochSeconds: Long,
+    ): Boolean =
+        registeredKeyThumbprints.isNotEmpty() &&
+            keyThumbprints.containsAll(registeredKeyThumbprints) &&
+            (expiresAt == null || expiresAt > nowEpochSeconds)
+}
 
 /**
  * Client type

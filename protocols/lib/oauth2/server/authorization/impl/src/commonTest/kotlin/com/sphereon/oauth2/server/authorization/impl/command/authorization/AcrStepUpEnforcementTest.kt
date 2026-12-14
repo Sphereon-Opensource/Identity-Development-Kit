@@ -53,18 +53,57 @@ class AcrStepUpEnforcementTest {
     @Test
     fun tenantVocabularyAndPhishingResistanceAreCheckedAgainstTheAuthenticatedSession() {
         val vocabulary = com.sphereon.core.api.service.HttpsAcrAalVocabulary("https://tenant.example/acr")
-        fun grant(request: List<String>?, level: AuthAssuranceLevel, passkey: Boolean = false) =
-            DefaultOAuth2AcrEnforcer().enforce(request, level.acr, level, setOf("mfa"), 10L, null, 10L, vocabulary, passkey)
+        // The session acr is the acr of the sign-in path: a NIST name for a plain level, `phr`/`phrh` otherwise.
+        fun grant(request: List<String>?, level: AuthAssuranceLevel, pathAcr: String = level.acr) =
+            DefaultOAuth2AcrEnforcer().enforce(request, pathAcr, level, setOf("mfa"), 10L, null, 10L, vocabulary)
 
         val aal2 = AuthAssuranceLevel.AAL2
         val aal3 = AuthAssuranceLevel.AAL3
-        val accepted = com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Sufficient("https://tenant.example/acr/aal/2")
+        val sufficient = com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult::Sufficient
+        val accepted = sufficient("https://tenant.example/acr/aal/2")
         assertEquals(accepted, grant(null, aal2))
         assertEquals(accepted, grant(listOf(vocabulary.acrFor(aal3), vocabulary.acrFor(aal2)), aal2))
         assertTrue(grant(listOf(aal2.acr), aal2) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        // Password and TOTP (plain AAL2) is not phishing resistant.
         assertTrue(grant(listOf("phr"), aal2) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
-        assertTrue(grant(listOf("phrh"), aal2, true) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
-        assertEquals(com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Sufficient("phrh"), grant(listOf("phrh"), aal3, true))
+        // A synced passkey (phr) never meets phrh.
+        assertTrue(grant(listOf("phrh"), aal2, "phr") is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        // Password and TOTP at AAL2 is not hardware bound either.
+        assertTrue(grant(listOf("phrh"), aal2) is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        assertEquals(sufficient("phr"), grant(listOf("phr"), aal2, "phr"))
+        // A hardware-bound key proven at AAL2 meets phrh, whose floor is AAL2.
+        assertEquals(sufficient("phrh"), grant(listOf("phrh"), aal2, "phrh"))
+        // The long registered form is read through the table too.
+        assertEquals(sufficient("phrh"), grant(listOf("phrh"), aal2, com.sphereon.core.api.service.AcrTable.PHRH_URI))
+        // The own aal3 value states phishing resistance and hardware binding (NIST SP 800-63B-4), so it meets phrh.
+        assertEquals(sufficient("phrh"), grant(listOf("phrh"), aal3))
+        // A sensitive demand is the single own aal3 value: phrh at AAL2 never meets it, an aal3 sign-in does.
+        val tenantAal3 = vocabulary.acrFor(aal3)
+        assertTrue(grant(listOf(tenantAal3), aal2, "phrh") is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+        assertEquals(sufficient(tenantAal3), grant(listOf(tenantAal3), aal3))
+        // A value the table does not know proves nothing: it never matches phr.
+        assertTrue(grant(listOf("phr"), aal3, "https://evil.example/phr") is com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult.Insufficient)
+    }
+
+    @Test
+    fun withoutAcrValuesTheTokenCarriesTheAcrOfThePathUsed() {
+        val vocabulary = com.sphereon.core.api.service.HttpsAcrAalVocabulary("https://tenant.example/acr")
+        fun issued(level: AuthAssuranceLevel, pathAcr: String?) =
+            DefaultOAuth2AcrEnforcer().enforce(null, pathAcr, level, emptySet(), 10L, null, 10L, vocabulary)
+        val sufficient = com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult::Sufficient
+        // Password only.
+        assertEquals(sufficient("https://tenant.example/acr/aal/1"), issued(AuthAssuranceLevel.AAL1, AuthAssuranceLevel.AAL1.acr))
+        // Password and TOTP.
+        assertEquals(sufficient("https://tenant.example/acr/aal/2"), issued(AuthAssuranceLevel.AAL2, AuthAssuranceLevel.AAL2.acr))
+        // Synced passkey.
+        assertEquals(sufficient("phr"), issued(AuthAssuranceLevel.AAL2, "phr"))
+        // Hardware-bound attested passkey under a model policy (AAL2).
+        assertEquals(sufficient("phrh"), issued(AuthAssuranceLevel.AAL2, "phrh"))
+        // Hardware-bound attested passkey under the AAL3 profile: the own aal3 value, which states phrh.
+        assertEquals(sufficient("https://tenant.example/acr/aal/3"), issued(AuthAssuranceLevel.AAL3, AuthAssuranceLevel.AAL3.acr))
+        // An unknown value gets the plain level the caller established, never its own string.
+        assertEquals(sufficient("https://tenant.example/acr/aal/1"), issued(AuthAssuranceLevel.AAL1, "urn:example:unknown"))
+        assertEquals(sufficient(null), issued(AuthAssuranceLevel.AAL1, null))
     }
 
     @Test

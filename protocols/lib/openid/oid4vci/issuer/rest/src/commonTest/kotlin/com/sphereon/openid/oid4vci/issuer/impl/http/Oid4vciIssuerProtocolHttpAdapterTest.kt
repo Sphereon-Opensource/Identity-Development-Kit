@@ -428,7 +428,25 @@ class Oid4vciIssuerProtocolHttpAdapterTest {
             credentialResponseEncryptor,
             fakeConfigProvider,
         )
-    private val notificationCommand = HandleNotificationEndpointCommandImpl(execution, fakeHandleNotification, fakeConfigProvider)
+    private val notificationCommand =
+        HandleNotificationEndpointCommandImpl(
+            execution,
+            fakeHandleNotification,
+            fakeConfigProvider,
+            fakeRestConfigProvider,
+            object : com.sphereon.openid.oid4vci.issuer.impl.http.command.Oid4vciIssuerPublicUrlResolver {
+                override suspend fun resolve(
+                    request: GenericHttpRequest,
+                    issuerConfigProvider: com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider,
+                    restConfigProvider: com.sphereon.openid.oid4vci.rest.Oid4vciRestConfigProvider,
+                ) = Ok(
+                    com.sphereon.openid.oid4vci.issuer.impl.http.command.Oid4vciIssuerPublicUrls(
+                        issuerIdentifier = "https://issuer.example/tenant",
+                        endpointBaseUrl = "https://issuer.example/tenant/oid4vci",
+                    ),
+                )
+            },
+        )
     private val metadataRegistry = TestHttpEndpointCommandRegistry(metadataCommand)
     private val protocolRegistry =
         TestHttpEndpointCommandRegistry(
@@ -1446,6 +1464,7 @@ class Oid4vciIssuerProtocolHttpAdapterTest {
             assertNotNull(fakeHandleNotification.lastArgs)
             assertEquals("test-token", fakeHandleNotification.lastArgs!!.accessToken)
             assertEquals("notif-1", fakeHandleNotification.lastArgs!!.notification.notificationId)
+            assertEquals("https://issuer.example/tenant/oid4vci/notification", fakeHandleNotification.lastArgs!!.httpUrl)
             assertEquals(CredentialNotificationEvent.CREDENTIAL_ACCEPTED, fakeHandleNotification.lastArgs!!.notification.event)
         }
 

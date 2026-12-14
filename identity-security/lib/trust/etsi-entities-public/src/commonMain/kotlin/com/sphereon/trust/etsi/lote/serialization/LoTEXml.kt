@@ -749,7 +749,13 @@ object LoTEXml {
 
             if (reader.eventType == EventType.START_ELEMENT) {
                 when (reader.localName) {
-                    "X509Certificate" -> x509Certificates.add(PkiObject(reader.readSimpleElement().trim()))
+                    "DigitalId" -> {
+                        val nested = parseServiceDigitalIdentity(reader)
+                        x509Certificates.addAll(nested.x509Certificates)
+                        x509SubjectNames.addAll(nested.x509SubjectNames)
+                        x509SKIs.addAll(nested.x509SKIs)
+                    }
+                    "X509Certificate" -> x509Certificates.add(PkiObject(reader.readSimpleElement().filterNot(Char::isWhitespace)))
                     "X509SubjectName" -> x509SubjectNames.add(reader.readSimpleElement().trim())
                     "X509SKI" -> x509SKIs.add(reader.readSimpleElement().trim())
                     else -> reader.skipElement()

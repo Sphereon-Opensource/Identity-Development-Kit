@@ -52,6 +52,8 @@ import com.sphereon.oauth2.server.authorization.impl.authzdetails.issueForToken
 import com.sphereon.oauth2.server.authorization.impl.claims.TokenClaimContributions
 import com.sphereon.oauth2.server.authorization.impl.claims.putContributedAccessTokenClaims
 import com.sphereon.oauth2.server.authorization.impl.command.token.VerifyRefreshTokenGrantCommandImpl
+import com.sphereon.oauth2.server.authorization.impl.command.token.isRefreshTokenRevokedByWatermark
+import com.sphereon.oauth2.server.authorization.storage.SubjectRevocationWatermarkProvider
 import com.sphereon.oauth2.server.authorization.storage.TokenStorage
 import com.sphereon.oauth2.server.authorization.model.FederationTokenMetadata
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
@@ -60,6 +62,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.StringKey
 import dev.zacsweers.metro.binding
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * RFC 6749 §6 / RFC 6819 §5.2.2.3 / OIDC Core 1.0 §12 refresh-token grant handler.
@@ -85,6 +88,7 @@ class RefreshTokenGrantHandlerImpl(
     private val credentialIssuerAudienceResolver: CredentialIssuerAudienceResolver,
     private val tokenClaims: TokenClaimContributions = TokenClaimContributions.standalone(),
     private val authorizationDetailsProcessor: AuthorizationDetailsProcessor = AuthorizationDetailsProcessor.standalone(),
+    private val accountRevocationWatermarkProvider: SubjectRevocationWatermarkProvider? = null,
 ) : GrantHandler {
     override val grantType: String = GrantHandlerKeys.REFRESH_TOKEN
 
@@ -156,6 +160,61 @@ class RefreshTokenGrantHandlerImpl(
             return Err(error)
         }
         val verified = verifyResult.value
+
+        // Continuous Access Evaluation (CAE): enforce BOTH the hosted AS subject revocation
+        // watermark and (when wired) the account-level identity-assurance revocation watermark
+        // before minting fresh access/refresh/ID tokens. Failing to read either watermark fails
+        // closed rather than silently issuing refreshed tokens.
+        val subjectWatermark =
+            tokenStorage
+                .getSubjectRevocationWatermark(verified.subject)
+                .getOrElse { error ->
+                    return errOf(
+                        AuthorizationServerError.ServerError(
+                            details = "Failed to check subject revocation watermark: ${error.details}",
+                            exception = error.exception,
+                        ),
+                    )
+                }
+        if (subjectWatermark != null && isRefreshTokenRevokedByWatermark(verified.issuedAt, verified.authTime, subjectWatermark)) {
+            bestEffortRevokeRefreshToken(verified.refreshTokenId)
+            return errOf(
+                AuthorizationServerError.InvalidGrant(
+                    details = "Refresh token has been revoked by subject revocation watermark",
+                ),
+            )
+        }
+        if (accountRevocationWatermarkProvider != null) {
+            val tenantId = context.tenantId.takeIf { it.isNotBlank() && it != "anonymous" }
+            val accountWatermarkResult =
+                try {
+                    accountRevocationWatermarkProvider.revocationWatermark(
+                        tenantId = tenantId,
+                        subject = verified.subject,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    return errOf(
+                        AuthorizationServerError.ServerError(
+                            details = "Failed to check account revocation watermark: ${failure::class.simpleName}",
+                            exception = failure,
+                        ),
+                    )
+                }
+            val accountWatermark =
+                accountWatermarkResult.getOrElse { error ->
+                    return Err(error)
+                }
+            if (accountWatermark != null && isRefreshTokenRevokedByWatermark(verified.issuedAt, verified.authTime, accountWatermark)) {
+                bestEffortRevokeRefreshToken(verified.refreshTokenId)
+                return errOf(
+                    AuthorizationServerError.InvalidGrant(
+                        details = "Refresh token has been revoked by account assurance revocation watermark",
+                    ),
+                )
+            }
+        }
 
         // RFC 9449 §5: refresh-token rotation. Public clients MUST re-present the same
         // DPoP key for the entire chain (the AS pinned the refresh token to the original
@@ -371,6 +430,16 @@ class RefreshTokenGrantHandlerImpl(
                 authorizationDetails = authorizationDetails.tokenResponseMember,
             ),
         )
+    }
+
+    private suspend fun bestEffortRevokeRefreshToken(refreshTokenId: String) {
+        try {
+            tokenStorage.revokeRefreshToken(refreshTokenId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Best-effort revocation; the grant is rejected regardless.
+        }
     }
 
     private companion object {

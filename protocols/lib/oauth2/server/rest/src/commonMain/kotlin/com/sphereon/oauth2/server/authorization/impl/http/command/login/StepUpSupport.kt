@@ -81,6 +81,8 @@ internal object StepUpSupport {
             acrValues = vocabulary.signInValues(pending.acrValues.orEmpty()),
             claims = VerifiedClaimsRequests.parse(pending.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] as? String),
             preferredMethod = preferredMethod,
+            requiredIdentityAssurance = pending.requiredIdentityAssurance,
+            idvPurpose = pending.idvPurpose,
         )
 
     fun verificationCookieHeader(

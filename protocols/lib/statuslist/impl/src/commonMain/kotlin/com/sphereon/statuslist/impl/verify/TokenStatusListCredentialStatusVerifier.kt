@@ -67,6 +67,7 @@ class TokenStatusListCredentialStatusVerifier(
                 index = reference.index,
                 expectedSpec = StatusListSpec.TOKEN_STATUS_LIST,
                 atTime = atTime,
+                trustedCerts = reference.trustedCertificates?.toTypedArray(),
             ),
         )
 

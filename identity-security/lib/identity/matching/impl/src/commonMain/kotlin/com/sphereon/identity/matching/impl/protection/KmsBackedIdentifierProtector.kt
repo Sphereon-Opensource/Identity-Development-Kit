@@ -322,7 +322,8 @@ class KmsBackedIdentifierProtector(
             val existing = findTenantKey(alias, label, tenantId).getOrElse { return@withLock Err(it) }
             if (existing != null) return@withLock Ok(existing)
 
-            val generated = generateKeyCommand.execute(generate(alias))
+            val args = generate(alias)
+            val generated = keyAccess?.generateKey(tenantId, args) ?: generateKeyCommand.execute(args)
             if (generated.isOk) {
                 val reference = generated.value.keyReference
                     ?: return@withLock Err(unknown("$label key generation returned no metadata receipt for tenant $tenantId"))

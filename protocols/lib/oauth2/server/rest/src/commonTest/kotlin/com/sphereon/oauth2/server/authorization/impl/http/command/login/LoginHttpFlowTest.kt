@@ -543,7 +543,7 @@ class LoginHttpFlowTest {
             assertEquals("alice", stored.sub)
             assertEquals(AuthenticationMethod.WEBAUTHN, stored.authMethod)
             assertEquals(AuthAssuranceLevel.AAL2.acr, stored.acr)
-            assertEquals(listOf(Amr.WEBAUTHN), stored.amr)
+            assertEquals(listOf(Amr.SWK, Amr.USER, Amr.MFA), stored.amr)
         }
 
     private fun submitRequest(
@@ -1686,9 +1686,13 @@ class LoginHttpFlowTest {
         sessionAcr: String = AuthAssuranceLevel.AAL1.acr,
         webAuthn: Boolean = false,
         stepUpVerification: LoginStepUpVerification = NoLoginStepUpVerification(),
+        challengeProviderAvailable: Boolean = true,
+        requiredIdentityAssurance: String? = null,
+        idvPurpose: String? = null,
     ): StepUpFixture {
         val pendingStore = InMemoryPendingAuthorizationSessionStore()
-        pendingStore.create(pendingSession("sess-1").copy(acrValues = acrValues, additionalData = pendingData))
+        pendingStore.create(pendingSession("sess-1").copy(acrValues = acrValues, additionalData = pendingData,
+            requiredIdentityAssurance = requiredIdentityAssurance, idvPurpose = idvPurpose))
         val loginSessions = InMemoryLoginSessionStore()
         val now = Clock.System.now()
         loginSessions.create(
@@ -1726,11 +1730,12 @@ class LoginHttpFlowTest {
                 baseUrlResolver = DefaultOAuth2ServerBaseUrlResolver(),
                 csrfTokenizer = csrfTokenizer,
                 pendingAuthorizationSessionStore = pendingStore,
-                userAuthProvider = StubUserAuthProvider("alice" to "wonderland"),
+                userAuthProvider = StubUserAuthProvider("alice" to "wonderland", conditionalPasskeyUi = true),
                 loginSessionStore = loginSessions,
                 loginSecondFactor = secondFactor,
                 createAuthorizationErrorResponseCommand = RedirectingAuthorizationErrorResponse,
                 loginStepUpVerification = stepUpVerification,
+                challengeProvider = if (challengeProviderAvailable) Provider { CapturingWebAuthnAssertionChallengeProvider() } else null,
             )
         return StepUpFixture(command, renderer, pendingStore)
     }
@@ -1742,6 +1747,17 @@ class LoginHttpFlowTest {
             queryParameters = mapOf("session_id" to "sess-1") + extra,
             headers = mapOf("Host" to "as.example", "Cookie" to "oidc_login_sid=login-sid-1"),
         )
+
+    @Test
+    fun identityOnlyStepUpKeepsTheBoundPurposeAndAvailableMethods() = runTest {
+        val factor = StepUpSecondFactor(SecondFactorDecision.SessionSufficient)
+        val fixture = stepUpFixture(factor, acrValues = null, requiredIdentityAssurance = "high", idvPurpose = "sensitive",
+            webAuthn = true, challengeProviderAvailable = false)
+        fixture.command.execute(stepUpPageRequest())
+        assertEquals("high", factor.context?.requiredIdentityAssurance)
+        assertEquals("sensitive", factor.context?.idvPurpose)
+        assertEquals(false, factor.context?.passkeyAvailable)
+    }
 
     @Test
     fun aStepUpTheSessionAlreadyMeetsContinuesToTheCallback() =
@@ -1798,14 +1814,57 @@ class LoginHttpFlowTest {
         }
 
     @Test
-    fun aPasskeyStepUpWithoutWebAuthnShowsTheOrdinarySignInPage() =
+    fun ordinaryLoginOffersPasskeysAndConditionalUiOnlyWithAnAssertionProvider() =
         runTest {
-            val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Passkey()), webAuthn = false)
+            for (available in listOf(false, true)) {
+                val fixture = stepUpFixture(
+                    StepUpSecondFactor(SecondFactorDecision.NotRequired),
+                    acrValues = null,
+                    webAuthn = true,
+                    challengeProviderAvailable = available,
+                )
+                val response = fixture.command.execute(stepUpPageRequest()).value
+                assertEquals(200, response.statusCode)
+                val ctx = assertNotNull(fixture.renderer.lastContext)
+                assertTrue(ctx.showPasswordForm)
+                assertEquals(available, ctx.showWebAuthn)
+                assertEquals(available, ctx.conditionalPasskeyUi)
+            }
+        }
+
+    @Test
+    fun requiredPasskeyWithoutASupportedCeremonyEndsUnmet() =
+        runTest {
+            for (enabled in listOf(false, true)) {
+                val fixture = stepUpFixture(
+                    StepUpSecondFactor(SecondFactorDecision.Passkey()),
+                    webAuthn = enabled,
+                    challengeProviderAvailable = !enabled,
+                )
+                val response = fixture.command.execute(stepUpPageRequest()).value
+                assertEquals(302, response.statusCode)
+                assertTrue(response.headers["Location"].orEmpty().contains("error=unmet_authentication_requirements"))
+                assertNull(fixture.renderer.lastContext)
+            }
+        }
+
+    @Test
+    fun missingPasskeyProviderOffersOnlyUsableAlternativesAuthorizedForStepUp() =
+        runTest {
+            val otp = StepUpAlternative(StepUpMethods.OTP, "Enter a code")
+            val alternatives = listOf(otp, StepUpAlternative(StepUpMethods.PASSKEY, "Use a passkey"))
+            val fixture = stepUpFixture(
+                StepUpSecondFactor(SecondFactorDecision.Passkey(alternatives = alternatives)),
+                webAuthn = true,
+                challengeProviderAvailable = false,
+            )
             val response = fixture.command.execute(stepUpPageRequest()).value
             assertEquals(200, response.statusCode)
             val ctx = assertNotNull(fixture.renderer.lastContext)
-            assertEquals(true, ctx.showPasswordForm)
-            assertTrue(ctx.stepUpAlternatives.isEmpty())
+            assertEquals(false, ctx.showPasswordForm)
+            assertEquals(false, ctx.showWebAuthn)
+            assertEquals(false, ctx.conditionalPasskeyUi)
+            assertEquals(listOf(otp), ctx.stepUpAlternatives)
         }
 
     @Test
@@ -1926,6 +1985,18 @@ class LoginHttpFlowTest {
             assertTrue(cookie.startsWith("oidc_login_stepup=sess-1.run-1;"), cookie)
             assertTrue(verification.startedWith.single().endsWith("/login"), verification.startedWith.toString())
         }
+
+    @Test
+    fun framedSignInCanContinueTheSameVerificationOutsideTheFrame() = runTest {
+        val verification = ScriptedVerification()
+        val fixture = stepUpFixture(StepUpSecondFactor(SecondFactorDecision.Verification), stepUpVerification = verification)
+        val request = stepUpPageRequest()
+        val response = fixture.command.execute(request.copy(headers = request.headers + ("Sec-Fetch-Dest" to "iframe"))).value
+        assertEquals(200, response.statusCode)
+        assertTrue(response.body.orEmpty().contains("https://as.example/idv/run-1"))
+        assertTrue(response.headers["Set-Cookie"].orEmpty().startsWith("oidc_login_stepup=sess-1.run-1;"))
+        assertEquals(1, verification.startedWith.size)
+    }
 
     @Test
     fun aStepUpVerificationThatCannotReachTheRequestEndsUnmet() =
@@ -2178,8 +2249,11 @@ class LoginHttpFlowTest {
         private val roles: List<String> = emptyList(),
         private val validPasskeyCredentialId: String? = null,
         private val failure: AuthenticationError? = null,
+        private val conditionalPasskeyUi: Boolean = false,
     ) : UserAuthenticationProvider {
         var lastAuthenticationContext: AuthenticationContext? = null
+
+        override suspend fun conditionalPasskeyUiEnabled(): Boolean = conditionalPasskeyUi
 
         override suspend fun getAuthenticatedUser(sessionId: String): IdkResult<AuthenticatedUser?, AuthenticationError> = Ok(null)
 
@@ -2221,7 +2295,7 @@ class LoginHttpFlowTest {
                             authenticatedAt = Clock.System.now(),
                             authenticationMethod = AuthenticationMethod.WEBAUTHN,
                             acr = AuthAssuranceLevel.AAL2.acr,
-                            amr = listOf(Amr.WEBAUTHN),
+                            amr = listOf(Amr.SWK, Amr.USER, Amr.MFA),
                             credentialReference = webAuthn.credentialId,
                         ),
                     )

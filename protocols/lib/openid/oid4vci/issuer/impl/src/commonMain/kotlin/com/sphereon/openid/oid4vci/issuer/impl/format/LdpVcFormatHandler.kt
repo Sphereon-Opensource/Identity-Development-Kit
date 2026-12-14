@@ -229,7 +229,7 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
         }
 
         // A governed profile may rewrite the unsigned document, but never issuer authority, ids, dates, status or proofs.
-        val credential =
+        val transformed =
             applyGovernedVcdmTransform(
                 transformer = transformer,
                 unsigned = untransformed,
@@ -238,6 +238,7 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
                 now = now,
                 errorCode = "invalid_ldp_vc_configuration",
             ) { validateCredential(profile, it) }.getOrElse { return Err(it) }
+        val credential = applyConfiguredCredentialSchema(transformed, context).getOrElse { return Err(it) }
 
         if (rawHolderDid != null) {
             val rebound = bindPreparedHolder(credential, rawHolderDid).getOrElse { return Err(it) }
@@ -425,6 +426,22 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
                 properties = suppliedProperties,
             ),
         )
+    }
+
+    private fun applyConfiguredCredentialSchema(
+        credential: JsonObject,
+        context: IssuanceContext,
+    ): IdkResult<JsonObject, IdkError> {
+        val schema = context.credentialConfiguration.issuanceCredentialSchema ?: return Ok(credential)
+        val declaration = buildJsonObject {
+            put("id", schema.id)
+            put("type", schema.type)
+        }
+        val supplied = credential["credentialSchema"]
+        if (supplied != null && supplied != declaration && supplied != JsonArray(listOf(declaration))) {
+            return Err(invalidConfiguration("credentialSchema conflicts with the configured credential schema"))
+        }
+        return Ok(JsonObject(credential + ("credentialSchema" to JsonArray(listOf(declaration)))))
     }
 
     /**

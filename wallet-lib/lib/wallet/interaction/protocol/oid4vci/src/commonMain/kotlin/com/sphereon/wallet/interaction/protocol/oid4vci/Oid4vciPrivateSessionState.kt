@@ -76,6 +76,7 @@ data class Oid4vciPrivateSessionState(
         val redirectUri: String? = null,
         val clientId: String? = null,
         val attestationChallenge: String? = null,
+        val clientAttestationJwt: String? = null,
     )
 
     @Serializable

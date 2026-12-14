@@ -244,6 +244,13 @@ internal fun parseAuthorizationParameters(queryParameters: Map<String, String>):
                 }
             }
 
+        val requiredIdentityAssurance =
+            parseStepUpTokenParameter("required_identity_assurance", queryParameters["required_identity_assurance"])
+                .getOrElse { return Err(it) }
+        val idvPurpose =
+            parseStepUpTokenParameter("idv_purpose", queryParameters["idv_purpose"])
+                .getOrElse { return Err(it) }
+
         // authorization_details (RFC 9396 / OID4VCI) — validated by verifier
         val authorizationDetails = queryParameters["authorization_details"]
         val resources =
@@ -283,12 +290,36 @@ internal fun parseAuthorizationParameters(queryParameters: Map<String, String>):
                         authorizationDetails?.let { put("authorization_details", it) }
                         queryParameters["issuer_state"]?.takeIf(String::isNotBlank)?.let { put("issuer_state", it) }
                     },
+                requiredIdentityAssurance = requiredIdentityAssurance,
+                idvPurpose = idvPurpose,
             ),
         )
     }
 
+/**
+ * Validates optional step-up / IDV token parameters (`required_identity_assurance`, `idv_purpose`).
+ * Rejects blank strings, CRLF/control characters, whitespace, and overly long values with
+ * `invalid_request` so untrusted query inputs cannot inject headers or URL parameters.
+ */
+internal fun parseStepUpTokenParameter(
+    name: String,
+    raw: String?,
+): IdkResult<String?, AuthorizationServerError> {
+    if (raw == null) return Ok(null)
+    if (!STEP_UP_TOKEN_REGEX.matches(raw)) {
+        return Err(
+            AuthorizationServerError.InvalidRequest(
+                details = "$name must match ${STEP_UP_TOKEN_REGEX.pattern}",
+            ),
+        )
+    }
+    return Ok(raw)
+}
+
 // base64url alphabet for PKCE code_challenge per RFC 7636 §4.2
 private val PKCE_CHAR_REGEX = Regex("^[A-Za-z0-9._~-]+$")
+
+private val STEP_UP_TOKEN_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
 
 private fun String.splitToNonEmpty(): List<String> = split(" ").map { it.trim() }.filter { it.isNotEmpty() }
 

@@ -86,19 +86,19 @@ data class BinaryError(
     fun toIdkError(): IdkError =
         when (code) {
             "UNAUTHORIZED" -> {
-                IdkError.UNAUTHORIZED_ERROR(message = message)
+                IdkError.UNAUTHORIZED_ERROR(message = message).withWireDetails()
             }
 
             "FORBIDDEN" -> {
-                IdkError.FORBIDDEN_ERROR(message = message)
+                IdkError.FORBIDDEN_ERROR(message = message).withWireDetails()
             }
 
             "NOT_FOUND" -> {
-                IdkError.NOT_FOUND_ERROR(message = message)
+                IdkError.NOT_FOUND_ERROR(message = message).withWireDetails()
             }
 
             "BAD_REQUEST" -> {
-                IdkError.ILLEGAL_ARGUMENT_ERROR(message = message)
+                IdkError.ILLEGAL_ARGUMENT_ERROR(message = message).withWireDetails()
             }
 
             "INVALID_STATE" -> {
@@ -111,7 +111,7 @@ data class BinaryError(
                 val invalidState = IdkError.INVALID_STATE(message = message)
                 val explicit = category?.let { name -> ErrorCategory.entries.firstOrNull { it.name == name } }
                 if (explicit == null || explicit == invalidState.category) {
-                    invalidState
+                    invalidState.withWireDetails()
                 } else {
                     IdkError(
                         code = invalidState.code,
@@ -119,7 +119,7 @@ data class BinaryError(
                         severity = invalidState.severity,
                         category = explicit,
                         causes = invalidState.causes,
-                        meta = details,
+                        meta = wireMeta(),
                         exception = invalidState.exception,
                     )
                 }
@@ -129,27 +129,27 @@ data class BinaryError(
                 IdkError.SERVICE_UNAVAILABLE_ERROR(
                     message = message,
                     retryAfter = details["retry_after"]?.toLongOrNull()?.coerceAtLeast(1)?.seconds,
-                )
+                ).withWireDetails()
             }
 
             "QUOTA_EXCEEDED_ERROR" -> {
                 IdkError.QUOTA_EXCEEDED_ERROR(
                     message = message,
                     retryAfter = details["retry_after"]?.toLongOrNull()?.coerceAtLeast(1)?.seconds,
-                )
+                ).withWireDetails()
             }
 
             "COMMAND_DISABLED" -> {
                 IdkError.COMMAND_DISABLED_ERROR(
                     commandId = details["commandId"] ?: "unknown",
-                )
+                ).withWireDetails()
             }
 
             "COMMAND_NOT_AUTHORIZED" -> {
                 IdkError.COMMAND_NOT_AUTHORIZED_ERROR(
                     commandId = details["commandId"] ?: "unknown",
                     reason = message,
-                )
+                ).withWireDetails()
             }
 
             else -> {
@@ -166,8 +166,28 @@ data class BinaryError(
                     code = code,
                     message = IdkError.Message(i18nKey = code, defaultMessage = message),
                     category = parseCategory(category),
-                    meta = details,
+                    meta = wireMeta(),
                 )
+            }
+        }
+
+    private fun IdkError.withWireDetails(): IdkError {
+        if (details.isEmpty()) return this
+        val typed = wireMeta()
+        val extra = if (meta.isEmpty()) typed else typed.filterKeys { it !in meta }
+        return if (extra.isEmpty()) this else withMeta(extra)
+    }
+
+    private fun wireMeta(): Map<String, Any> =
+        if (details.isEmpty()) {
+            emptyMap()
+        } else {
+            details.mapValues { (key, value) ->
+                when (key) {
+                    "step_up" -> value.trim().lowercase().toBooleanStrictOrNull() ?: value
+                    "max_age" -> value.trim().toLongOrNull()?.takeIf { it >= 0L } ?: value
+                    else -> value
+                }
             }
         }
 

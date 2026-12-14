@@ -7,6 +7,19 @@ import com.sphereon.core.api.conf.PropertyResolver
 interface AcrAalVocabulary {
     fun requestedLevel(acr: String): AuthAssuranceLevel?
     fun acrFor(level: AuthAssuranceLevel): String
+
+    /**
+     * What an incoming `acr` value stands for. By default this vocabulary's own level, else the registered values of
+     * [AcrTable.REGISTERED].
+     */
+    fun meaningOf(acr: String): AcrMeaning? =
+        requestedLevel(acr)?.let { AcrMeaning(aal = it) } ?: AcrTable.REGISTERED.meaningOf(acr)
+
+    /** The table a step-up challenge reads. By default this vocabulary's own level names, then the registered values. */
+    val table: AcrTable
+        get() = AcrTable(
+            AuthAssuranceLevel.entries.map { AcrEntry(acrFor(it), AcrMeaning(aal = it)) } + AcrTable.REGISTERED.entries,
+        )
 }
 
 /**
@@ -16,6 +29,10 @@ interface AcrAalVocabulary {
 fun AcrAalVocabulary.assuranceLevelOf(acr: String): AuthAssuranceLevel? =
     AuthAssuranceLevel.entries.firstOrNull { it.acr == acr } ?: requestedLevel(acr)
 
+/**
+ * The vocabulary of an authorization server whose own values live under an HTTPS base URI. It reads the standard
+ * [AcrTable] for that base, so `phr`, `phrh` and their long forms are accepted on input too.
+ */
 class HttpsAcrAalVocabulary(baseUri: String = DEFAULT_BASE) : AcrAalVocabulary {
     private val base = baseUri.trimEnd('/')
 
@@ -28,10 +45,14 @@ class HttpsAcrAalVocabulary(baseUri: String = DEFAULT_BASE) : AcrAalVocabulary {
         }
     }
 
-    override fun acrFor(level: AuthAssuranceLevel): String = "$base/aal/${level.ordinal + 1}"
+    /** The table this vocabulary reads. */
+    override val table: AcrTable = AcrTable.standard(base)
 
-    override fun requestedLevel(acr: String): AuthAssuranceLevel? =
-        AuthAssuranceLevel.entries.firstOrNull { acrFor(it) == acr }
+    override fun acrFor(level: AuthAssuranceLevel): String = checkNotNull(table.authenticationAcr(level))
+
+    override fun requestedLevel(acr: String): AuthAssuranceLevel? = table.meaningOf(acr)?.aal
+
+    override fun meaningOf(acr: String): AcrMeaning? = table.meaningOf(acr)
 
     companion object {
         const val TENANT_CONFIG_KEY = "oauth2.servers.acr-aal-base-uri"

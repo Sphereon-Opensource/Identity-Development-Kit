@@ -17,6 +17,7 @@
 package com.sphereon.oauth2.server.authorization.storage
 
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.model.AccessTokenData
 import com.sphereon.oauth2.server.authorization.model.RefreshTokenData
@@ -219,4 +220,17 @@ interface TokenStorage {
      * @return Number of tokens revoked, or storage error
      */
     suspend fun revokeAllTokensForClient(clientId: String): IdkResult<Int, AuthorizationServerError.StorageError>
+
+    /**
+     * Returns the hosted authorization server's subject revocation watermark instant for
+     * [subject], or `null` when the subject has no revocation watermark (or this store does
+     * not track subject revocation watermarks).
+     *
+     * Used by Continuous Access Evaluation (CAE) on refresh-token exchanges: any refresh
+     * token issued or authenticated at or before the returned instant MUST be rejected with
+     * `invalid_grant`.
+     */
+    suspend fun getSubjectRevocationWatermark(
+        subject: String,
+    ): IdkResult<Instant?, AuthorizationServerError.StorageError> = Ok(null)
 }

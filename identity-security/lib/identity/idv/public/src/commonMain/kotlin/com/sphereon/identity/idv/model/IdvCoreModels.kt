@@ -220,14 +220,8 @@ data class AuthMethodReference(
         val SC = AuthMethodReference("sc")
         val PIN = AuthMethodReference("pin")
         val PWD = AuthMethodReference("pwd")
-
-        /**
-         * Magic-link sign-in. Not registered in IANA's RFC 8176 AMR registry; the
-         * value is widely used by IdPs that ship magic-link auth and signals
-         * "single-factor link click via verified inbox" so step-up policies can
-         * treat it distinctly from [OTP] or [PWD].
-         */
-        val MLK = AuthMethodReference("mlk")
+        val USER = AuthMethodReference("user")
+        val POP = AuthMethodReference("pop")
     }
 }
 

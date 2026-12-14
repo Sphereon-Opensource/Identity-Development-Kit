@@ -77,7 +77,7 @@ abstract class BaseAzureKeyvaultCryptoProvider(
             providerId = id,
             providerType = kmsProviderType,
             // Storage capabilities
-            storageTypes = arrayOf(KeyStorageType.HARDWARE),
+            storageTypes = arrayOf(KeyStorageType.HARDWARE, KeyStorageType.PERSISTENT),
             supportsKeyImport = true,
             supportsKeyExport = false, // Azure Key Vault doesn't allow private key export
             exposePrivateKeys = false,

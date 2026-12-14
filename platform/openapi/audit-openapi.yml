@@ -36,6 +36,11 @@ paths:
         Returns immutable EDK audit events for the requested tenant. The query
         fields mirror `AuditQueryFilter` and are AND-combined by the audit query
         service. Events are ordered newest first by the underlying store.
+
+        Reading needs `audit.events.read` on the tenant's audit log. A reader whose grant
+        is scoped to organization units receives only the events of the units it may read;
+        events that carry no unit are returned to tenant-wide readers only. Platform
+        administrators may read any tenant.
       operationId: listAuditEvents
       parameters:
         - name: tenantId
@@ -63,6 +68,14 @@ paths:
           in: query
           required: false
           description: Actor/principal identifier to match.
+          schema:
+            type: string
+        - name: organizationUnitId
+          in: query
+          required: false
+          description: |
+            Organization unit whose events to return. A reader whose grant is scoped to
+            organization units is refused for a unit outside its units.
           schema:
             type: string
         - name: traceId
@@ -142,6 +155,51 @@ paths:
           $ref: './common-components.yml#/components/responses/Unauthorized'
         '403':
           $ref: './common-components.yml#/components/responses/Forbidden'
+  /exports:
+    post:
+      tags: [Audit]
+      summary: Export audit events
+      description: |
+        Returns the audit events matching the filters in one JSON download, newest first,
+        up to `maxEvents` (at most 10000). When more events match, the newest `maxEvents`
+        are returned and `truncated` is true. Without `toTimestamp` the export ends at
+        `exportedAt`.
+
+        Exporting needs `audit.events.export` on the tenant's audit log. Audit events hold
+        personal identifiers, so the export requires a high-assurance sign-in of at most
+        300 seconds ago; otherwise the response is 401 with a step-up challenge in
+        `WWW-Authenticate`. A grant scoped to organization units exports only the events
+        of those units. Every export, refused or not, is recorded in the audit log.
+      operationId: exportAuditEvents
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditExportRequest'
+            example:
+              tenantId: 7b3c2d9e-1f4a-4c8b-9e2d-5a6f7c8b9d01
+              organizationUnitId: 2f0c8e8a-6d0b-4b8e-9c55-2f7f1a9f4c11
+              fromTimestamp: 1782662400000
+              maxEvents: 5000
+      responses:
+        '200':
+          description: The exported audit events, sent as an attachment.
+          headers:
+            Content-Disposition:
+              description: '`attachment; filename="audit-events-<tenantId>-<exportedAt>.json"`'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditEventExport'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
 
 components:
   securitySchemes:
@@ -156,3 +214,74 @@ components:
       $ref: './audit-components.yml#/components/schemas/AuditEvent'
     AuditEventList:
       $ref: './audit-components.yml#/components/schemas/AuditEventList'
+    AuditExportRequest:
+      type: object
+      description: Filters of an audit export. They have the same meaning as the query parameters of the event list.
+      required: [tenantId]
+      properties:
+        tenantId:
+          type: string
+          description: Tenant whose audit log is exported.
+        commandId:
+          type: string
+          description: Exact command identifier to match.
+        module:
+          type: string
+          description: Command module segment to match.
+        actorId:
+          type: string
+          description: Actor/principal identifier to match.
+        actorType:
+          type: string
+          description: Actor type to match, as in the event list.
+        actionType:
+          type: string
+          description: Action type to match, as in the event list.
+        origin:
+          type: string
+          description: Execution origin to match, as in the event list.
+        traceId:
+          type: string
+          description: W3C trace identifier to match.
+        result:
+          type: string
+          description: Audit result status to match.
+        organizationUnitId:
+          type: string
+          description: Organization unit whose events to export.
+        fromTimestamp:
+          type: integer
+          format: int64
+          description: Inclusive lower timestamp bound in epoch milliseconds.
+        toTimestamp:
+          type: integer
+          format: int64
+          description: Inclusive upper timestamp bound in epoch milliseconds. Defaults to the export time.
+        maxEvents:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 10000
+          description: Most events to return.
+    AuditEventExport:
+      type: object
+      required: [data, count, truncated, maxEvents, exportedAt]
+      properties:
+        data:
+          type: array
+          description: Exported events, newest first.
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+        count:
+          type: integer
+          description: Number of events in `data`.
+        truncated:
+          type: boolean
+          description: True when more events matched than `maxEvents`.
+        maxEvents:
+          type: integer
+          description: The cap applied to this export.
+        exportedAt:
+          type: integer
+          format: int64
+          description: Export time in epoch milliseconds.

@@ -16,7 +16,11 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.oidc
 
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
 import com.sphereon.core.api.decodeFromBase64Url
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.oauth2.server.authorization.provider.SessionParticipationRecorder
 import com.sphereon.crypto.core.KeyInfo
 import com.sphereon.crypto.core.KeyType
 import com.sphereon.crypto.core.KeyVisibility
@@ -203,6 +207,84 @@ class CreateIdTokenSigningAlgorithmTest {
             assertEquals("ES256", header["alg"]?.jsonPrimitive?.contentOrNull)
         }
         assertTrue(result.isErr, "A requested ES384 algorithm cannot be satisfied by the selected ES256 handle")
+    }
+
+    @Test
+    fun explicitGrantSessionIdWinsOverStaleOidcLoginCookieForIdTokenSidAndRpParticipation() = runTest {
+        val keyPair =
+            ctx.keyManagerService.generateKeyAsync(
+                alias = "id-token-sid-binding-key",
+                use = JwkUse.sig,
+                keyOperations = arrayOf(KeyOperations.SIGN, KeyOperations.VERIFY),
+                alg = SignatureAlgorithm.ECDSA_SHA384,
+                keyVisibility = KeyVisibility.PRIVATE,
+            )
+        val signingIdentifier =
+            ManagedOptsKeyInfo(
+                identifier =
+                    KeyInfo<KeyType>(
+                        alias = keyPair.alias,
+                        kid = requireNotNull(keyPair.kid),
+                        providerId = keyPair.providerId,
+                        signatureAlgorithm = SignatureAlgorithm.ECDSA_SHA384,
+                    ),
+            )
+        val recordedParticipation = mutableListOf<Pair<String, String>>()
+        val recorder =
+            object : SessionParticipationRecorder {
+                override suspend fun recordRpParticipation(
+                    sessionId: String,
+                    clientId: String,
+                ): IdkResult<Unit, IdkError> {
+                    recordedParticipation += sessionId to clientId
+                    return Ok(Unit)
+                }
+            }
+        val staleCookieProvider =
+            object : OidcLoginSessionIdProvider {
+                override fun currentLoginSessionId(): String = "stale-or-attacker-cookie-L"
+            }
+        val command =
+            CreateIdTokenCommandImpl(
+                execution = ctx.execution,
+                jwtService = (ctx.session.graph as JwtServiceImpl.Graph).jwtService,
+                configProvider =
+                    TestOAuth2ServersConfigProvider(
+                        OAuth2ServersConfig(
+                            servers = mapOf("default" to OAuth2ServerInstanceConfig(issuer = ISSUER)),
+                        ),
+                    ),
+                asInstanceIdProvider = fixedAsInstanceIdProvider(),
+                signingIdentifierResolver = RecordingSigningIdentifierResolver(signingIdentifier),
+                clientRegistry =
+                    StubClientRegistry(
+                        mapOf(
+                            CLIENT_ID to
+                                ClientRegistration(
+                                    clientId = CLIENT_ID,
+                                    grantTypes = listOf(GrantType.AUTHORIZATION_CODE),
+                                    idTokenSignedResponseAlg = "ES384",
+                                ),
+                        ),
+                    ),
+                sessionParticipationRecorders = setOf(recorder),
+                loginSessionIdProvider = staleCookieProvider,
+            )
+
+        val result =
+            command.execute(
+                CreateIdTokenArgs(
+                    subject = "user-1",
+                    clientId = CLIENT_ID,
+                    sessionId = "federated-session-P",
+                    accessToken = "access-token",
+                ),
+            )
+
+        assertTrue(result.isOk, "Expected ID token mint to succeed, got: $result")
+        val payload = Json.parseToJsonElement(result.value.value.split('.')[1].decodeFromBase64Url().decodeToString()) as JsonObject
+        assertEquals("federated-session-P", payload["sid"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(listOf("federated-session-P" to CLIENT_ID), recordedParticipation)
     }
 
    private class RecordingSigningIdentifierResolver(

@@ -52,6 +52,9 @@ import com.sphereon.wallet.interaction.WalletSecurityOperation
 import com.sphereon.wallet.interaction.WalletSecurityGrantValidation
 import com.sphereon.wallet.interaction.validateFor
 import com.sphereon.wallet.interaction.WalletTrustPolicyAction
+import com.sphereon.wallet.interaction.WalletTrustSource
+import com.sphereon.wallet.interaction.WalletTrustSourceType
+import com.sphereon.wallet.interaction.WalletTrustStatus
 import com.sphereon.wallet.interaction.WalletRelyingPartyPolicy
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationRequest
 import com.sphereon.wallet.interaction.WalletIssuerAuthenticationResult
@@ -234,7 +237,29 @@ class Oid4vciWalletInteractionProtocolAdapter(
             walletInteractionStage("oid4vci.issuer-authentication") {
                 context.resolveIssuerAuthentication(summary.issuer, trust.issuerAuthentication)
             }
-        val resolvedTrust = trust.copy(issuerAuthentication = issuerAuthentication)
+        val trustedListRecognized =
+            trust.status != WalletTrustStatus.TRUSTED &&
+                trustedListMatchesIssuer(issuerAuthentication?.trustedX509Anchors, summary.issuer.identifier)
+        val resolvedTrust =
+            if (trustedListRecognized) {
+                trust.copy(
+                    status = WalletTrustStatus.TRUSTED,
+                    policyAction = WalletTrustPolicyAction.ALLOW,
+                    sources =
+                        trust.sources +
+                            WalletTrustSource(
+                                type = WalletTrustSourceType.EUDI_TRUSTED_LIST,
+                                identifier = "trust-domain:trusted-list",
+                                labelKey = "wallet.interaction.trust.source.eudi_trusted_list",
+                            ),
+                    diagnostics =
+                        trust.diagnostics.filterNot { it == "wallet.interaction.trust.no_matching_anchor" } +
+                            "wallet.interaction.trust.trusted_list_matched",
+                    issuerAuthentication = issuerAuthentication,
+                )
+            } else {
+                trust.copy(issuerAuthentication = issuerAuthentication)
+            }
         if (!encounter.organizationCreated && resolvedTrust.policyAction == WalletTrustPolicyAction.BLOCK) {
             val state =
                 context
@@ -699,7 +724,8 @@ class Oid4vciWalletInteractionProtocolAdapter(
     private fun WalletInteractionState.canRetryHolderKeyProvisioning(): Boolean =
         !terminal &&
             (
-                error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED ||
+                error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_STEP_UP_REQUIRED ||
+                    error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED ||
                     error?.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED_AFTER_REDEMPTION
             )
 

@@ -192,6 +192,12 @@ data class AuthenticationContext(
     val claims: JsonObject? = null,
     /** The step-up method the person picked under "Use another way", or null for the default order. */
     val preferredMethod: String? = null,
+    /** Optional required identity assurance level from `/authorize` (`required_identity_assurance`). */
+    val requiredIdentityAssurance: String? = null,
+    /** Optional identity verification purpose from `/authorize` (`idv_purpose`). */
+    val idvPurpose: String? = null,
+    /** Whether this sign-in surface can run a passkey assertion. */
+    val passkeyAvailable: Boolean = true,
 )
 
 /**
@@ -534,10 +540,46 @@ sealed interface AuthenticationError : IdkErrorType {
         override val code: String = "AUTH_ACCOUNT_LOCKED"
     }
 
+    /**
+     * Interactive hosted identity verification is required before the externally provisioned
+     * account can activate and establish a login session.
+     *
+     * Carries the hosted IDV [launchUrl] and required [purpose] in structured [meta] while keeping
+     * [description] free of internal identifiers (`identityId`, `idvRunId`).
+     */
+    data class InteractiveVerificationRequired(
+        val launchUrl: String?,
+        val purpose: String,
+        override val description: String = "Identity verification is required before activating this account",
+    ) : AuthenticationError {
+        override val code: String = "AUTH_EXTERNAL_PROVISIONING_PENDING_IDV"
+
+        override val meta: Map<String, Any?>
+            get() = buildMap {
+                put("onboardingIdvPurpose", purpose)
+                launchUrl?.takeIf(String::isNotBlank)?.let {
+                    put("idvLaunchUrl", it)
+                    put("hostedUrl", it)
+                    put("onboardingRedirectUrl", it)
+                }
+            }
+    }
+
     data class Generic(
         override val exception: Throwable? = null,
         override val description: String = "Authentication error",
     ) : AuthenticationError {
         override val code: String = "AUTH_GENERIC"
+    }
+
+    /**
+     * The sign-in demands an assurance the selected upstream IdP cannot be asked for. The authorization ends with
+     * `unmet_authentication_requirements`; a weaker request is never sent instead.
+     */
+    data class UnmetAuthenticationRequirements(
+        val requestedAcrValues: List<String>,
+        override val description: String = "The identity provider cannot be asked for the requested authentication",
+    ) : AuthenticationError {
+        override val code: String = "AUTH_UNMET_AUTHENTICATION_REQUIREMENTS"
     }
 }

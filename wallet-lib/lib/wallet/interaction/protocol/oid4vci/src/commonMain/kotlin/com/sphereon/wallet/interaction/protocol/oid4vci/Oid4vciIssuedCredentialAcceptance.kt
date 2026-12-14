@@ -9,6 +9,7 @@ package com.sphereon.wallet.interaction.protocol.oid4vci
 import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.decodeFromBase64
 import com.sphereon.core.api.decodeFromBase64Url
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.cbor.tDateToEpochSeconds
@@ -17,12 +18,14 @@ import com.sphereon.crypto.core.cose.CoseSign1CborCodec
 import com.sphereon.crypto.core.cose.CoseSign1CborCodecImpl
 import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.crypto.core.jose.hasWellFormedPublicJwkMaterial
+import com.sphereon.crypto.core.x509.Certificate
 import com.sphereon.crypto.dataintegrity.model.ProofPurpose
 import com.sphereon.crypto.dataintegrity.resolution.VerificationMethodResolutionPolicy
 import com.sphereon.crypto.jose.jws.JwsUtils
 import com.sphereon.crypto.jose.jws.JwsCompact
 import com.sphereon.crypto.jose.jws.command.VerifyJwsArgs
 import com.sphereon.crypto.jose.jws.command.VerifyJwsCommand
+import com.sphereon.crypto.resolution.extern.ExternalIdentifierX5cOpts
 import com.sphereon.data.store.party.model.IdentityRole
 import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.mdoc.data.device.IssuerSignedCborCodec
@@ -164,6 +167,12 @@ class Oid4vciIssuedCredentialAcceptance(
     private val coseCryptoService: CoseCryptoService? = null,
     /** Decodes a `vc+cose` credential (base64url COSE_Sign1 bytes). */
     private val coseSign1CborCodec: CoseSign1CborCodec = acceptanceCoseSign1CborCodec,
+    /**
+     * Resolves `/.well-known/jwt-vc-issuer` (IETF SD-JWT-VC §5.3) ONLY when the issuer is already
+     * admitted by an active Trusted List / LOTL (`trustedX509Anchors` SAN match) and the issued
+     * SD-JWT-VC carries `kid` or `jwk` rather than `x5c`.
+     */
+    private val trustedListIssuerMetadataResolver: IssuerMetadataResolver? = null,
 ) {
     constructor(
         verifySdJwtVcCommand: VerifySdJwtVcCommand,
@@ -173,6 +182,7 @@ class Oid4vciIssuedCredentialAcceptance(
         vcdmDataIntegrityVerifier: VcdmDataIntegrityVerifier? = null,
         coseCryptoService: CoseCryptoService? = null,
         coseSign1CborCodec: CoseSign1CborCodec = acceptanceCoseSign1CborCodec,
+        trustedListIssuerMetadataResolver: IssuerMetadataResolver? = null,
     ) : this(
         verifySdJwtVcCommand = verifySdJwtVcCommand,
         verifyJwsCommand = verifyJwsCommand,
@@ -181,6 +191,7 @@ class Oid4vciIssuedCredentialAcceptance(
         vcdmDataIntegrityVerifier = vcdmDataIntegrityVerifier,
         coseCryptoService = coseCryptoService,
         coseSign1CborCodec = coseSign1CborCodec,
+        trustedListIssuerMetadataResolver = trustedListIssuerMetadataResolver,
     )
     /**
      * VERIFY: for SD-JWT VC formats, runs [VerifySdJwtVcCommand] per instance; a failed
@@ -283,17 +294,63 @@ class Oid4vciIssuedCredentialAcceptance(
                 IssuedCredentialVerificationReason.ISSUER_AUTHENTICATION_MISMATCH, "resolved issuer authentication is not bound to the credential issuer",
             )
         }
+        var resolvedTrustedListJwks: JsonObject? = null
+        var attemptedTrustedListJwks = false
         for (instance in instances) {
+            val raw = instance.requireRaw()
+            val x5cHeader = extractJwsHeaderX5c(raw)
+            val x509Anchors = authentication.trustedX509Anchors
+            val useX5cVerification = !x5cHeader.isNullOrEmpty() && !x509Anchors.isNullOrEmpty()
+            if (useX5cVerification) {
+                val leafMatch = verifyLeafX509IssuerBinding(
+                    leafCertBase64 = x5cHeader!!.first(),
+                    expectedIssuer = authentication.credentialIssuer,
+                    trustedAnchors = x509Anchors!!,
+                )
+                if (!leafMatch) {
+                    return verificationFailure(
+                        credentialConfigurationId,
+                        IssuedCredentialVerificationReason.CREDENTIAL_ISSUER_MISMATCH,
+                        "SD-JWT VC x5c leaf certificate SAN does not match the credential issuer",
+                    )
+                }
+            }
+            val effectiveTrustedJwks =
+                when {
+                    useX5cVerification -> null
+                    authentication.trustedJwks.hasJwksKeys() -> authentication.trustedJwks
+                    trustedListIssuerMetadataResolver != null &&
+                        trustedListMatchesIssuer(x509Anchors, authentication.credentialIssuer) -> {
+                        if (!attemptedTrustedListJwks) {
+                            attemptedTrustedListJwks = true
+                            resolvedTrustedListJwks = resolveTrustedListIssuerSigningJwks(
+                                resolver = trustedListIssuerMetadataResolver,
+                                issuer = authentication.credentialIssuer,
+                            )
+                        }
+                        resolvedTrustedListJwks ?: authentication.trustedJwks
+                    }
+                    else -> authentication.trustedJwks
+                }
             val verifyResult =
                 verifySdJwtVcCommand.execute(
                     VerifySdJwtVcArgs(
-                        sdJwt = instance.requireRaw(),
+                        sdJwt = raw,
                         opts =
                             SdJwtVcVerificationOpts(
                                 validateTypeMetadata = false,
                                 validateStatus = false,
                                 issuerMetadataResolver = ReceiveTimeNoFetchIssuerMetadataResolver,
-                                trustedJwks = authentication.trustedJwks,
+                                identifier = if (useX5cVerification) {
+                                    ExternalIdentifierX5cOpts(
+                                        identifier = x5cHeader!!,
+                                        verify = true,
+                                        trustAnchors = x509Anchors!!,
+                                    )
+                                } else {
+                                    null
+                                },
+                                trustedJwks = effectiveTrustedJwks,
                                 expectedIssuer = authentication.credentialIssuer,
                             ),
                     ),
@@ -1097,3 +1154,83 @@ private fun JsonElement.issuerIdentifier(): String? =
         is JsonObject -> this["id"]?.stringValue()
         else -> null
     }
+
+private fun extractJwsHeaderX5c(rawSdJwt: String): List<String>? {
+    val jwt = rawSdJwt.substringBefore('~')
+    val headerSegment = jwt.substringBefore('.', "").takeIf { it.isNotBlank() } ?: return null
+    val headerJson = runCatching {
+        kotlinx.serialization.json.Json.parseToJsonElement(headerSegment.decodeFromBase64Url().decodeToString()) as? JsonObject
+    }.getOrNull() ?: return null
+    val x5c = headerJson["x5c"] as? JsonArray ?: return null
+    val certs = x5c.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim()?.takeIf { s -> s.isNotEmpty() } }
+    return certs.takeIf { it.isNotEmpty() && it.size == x5c.size }
+}
+
+/**
+ * SD-JWT-VC §3.5 / RFC 9901 X.509 issuer binding: the leaf certificate must either be directly
+ * pinned in [trustedAnchors] or carry a SAN URI matching [expectedIssuer] or a SAN dNSName
+ * matching the host of [expectedIssuer].
+ */
+private fun verifyLeafX509IssuerBinding(
+    leafCertBase64: String,
+    expectedIssuer: String,
+    trustedAnchors: List<String>,
+): Boolean {
+    val trimmedLeaf = leafCertBase64.trim()
+    if (trustedAnchors.any { it.trim() == trimmedLeaf }) return true
+    val cert = runCatching { Certificate.fromDer(trimmedLeaf.decodeFromBase64()) }.getOrNull() ?: return false
+    val san = cert.subjectAlternativeNames ?: return false
+    if (san.containsUri(expectedIssuer)) return true
+    val host = extractHttpsHost(expectedIssuer) ?: return false
+    return san.containsDnsName(host)
+}
+
+/**
+ * Returns true when at least one X.509 certificate from the active Trusted List / LOTL carries
+ * a SAN URI matching [expectedIssuer] or a SAN dNSName matching the HTTPS host of [expectedIssuer].
+ */
+internal fun trustedListMatchesIssuer(
+    trustedAnchors: List<String>?,
+    expectedIssuer: String,
+): Boolean {
+    if (trustedAnchors.isNullOrEmpty() || expectedIssuer.isBlank()) return false
+    val host = extractHttpsHost(expectedIssuer)
+    return trustedAnchors.any { raw ->
+        val cert = runCatching { Certificate.fromDer(raw.trim().decodeFromBase64()) }.getOrNull() ?: return@any false
+        val san = cert.subjectAlternativeNames ?: return@any false
+        san.containsUri(expectedIssuer) || (host != null && san.containsDnsName(host))
+    }
+}
+
+private fun JsonObject?.hasJwksKeys(): Boolean =
+    (this?.get("keys") as? JsonArray)?.isNotEmpty() == true
+
+private suspend fun resolveTrustedListIssuerSigningJwks(
+    resolver: IssuerMetadataResolver,
+    issuer: String,
+): JsonObject? {
+    val result = runCatching { resolver.resolve(issuer) }.getOrNull() ?: return null
+    val metadata = (result as? IssuerMetadataResolutionResult.Success)?.metadata ?: return null
+    val rawJwks = metadata.jwks ?: return null
+    val keys = (rawJwks["keys"] as? JsonArray) ?: return null
+    val signingKeys =
+        keys.filter { entry ->
+            val obj = entry as? JsonObject ?: return@filter false
+            val use = (obj["use"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            use == null || use == "sig"
+        }
+    if (signingKeys.isEmpty()) return null
+    return JsonObject(mapOf("keys" to JsonArray(signingKeys)))
+}
+
+private fun extractHttpsHost(issuer: String): String? {
+    if (!issuer.startsWith("https://", ignoreCase = true)) return null
+    val authority = issuer.substring("https://".length).substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isBlank() || '@' in authority) return null
+    val host = if (authority.startsWith("[")) {
+        authority.substringAfter('[').substringBefore(']')
+    } else {
+        authority.substringBefore(':')
+    }
+    return host.takeIf { it.isNotBlank() }
+}

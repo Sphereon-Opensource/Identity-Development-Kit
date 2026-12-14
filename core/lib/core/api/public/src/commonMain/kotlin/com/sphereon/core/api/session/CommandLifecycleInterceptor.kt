@@ -126,9 +126,14 @@ data class CommandExecutionContext(
 sealed class InterceptorVerdict {
     data object Continue : InterceptorVerdict()
 
+    /**
+     * Stops the command. When [error] is set the command fails with that typed error (for example "approval
+     * required" with the pending request id) instead of the generic not-authorized error.
+     */
     data class Deny(
         val reason: String,
         val errorCode: String = "INTERCEPTOR_DENIED",
+        val error: com.sphereon.core.api.error.IdkError? = null,
     ) : InterceptorVerdict()
 }
 
@@ -159,6 +164,17 @@ interface CommandLifecycleInterceptor {
         context: CommandExecutionContext,
         args: Any,
     ): InterceptorVerdict = InterceptorVerdict.Continue
+
+    /**
+     * The hook the runtime calls. [priorDenial] is the first denial of an interceptor with a lower [order], or null.
+     * Override this instead of [beforeExecute] when the interceptor starts work on its own verdict, such as recording a
+     * pending approval, that must not happen for a command another interceptor already refused.
+     */
+    suspend fun beforeExecuteWithPriorDenial(
+        context: CommandExecutionContext,
+        args: Any,
+        priorDenial: InterceptorVerdict.Deny?,
+    ): InterceptorVerdict = beforeExecute(context, args)
 
     /**
      * Contributes execution-local coroutine context that remains active for the

@@ -40,8 +40,11 @@ import com.sphereon.oauth2.server.authorization.command.jar.VerifyRequestObjectC
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.model.ConsentDecision
 import com.sphereon.oauth2.server.authorization.model.Prompt
+import com.sphereon.core.api.service.AcrMeaning
 import com.sphereon.core.api.service.AuthAssuranceLevel
+import com.sphereon.core.api.service.SignInAcr
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
+import com.sphereon.oauth2.server.authorization.provider.AuthenticationError
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationHint
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
@@ -59,6 +62,8 @@ import com.sphereon.oauth2.server.authorization.impl.storage.NoOpLoginSessionLis
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
 import com.sphereon.oauth2.server.authorization.provider.CredentialIssuerAudienceResolver
 import com.sphereon.oauth2.server.authorization.provider.UnregisteredClientAdmissionRule
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceEvaluation
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceStepUpEvaluator
 import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -102,6 +107,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
     private val unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
     private val loginSessionListener: LoginSessionListener,
     private val codeStorage: AuthorizationCodeStorage? = null,
+    private val identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
 ) : TypedServiceCommandAdapter<HandleAuthorizeRequestArgs, AuthorizationRequestOutcome, IdkError>(
         commandId = COMMAND_ID,
         execution = execution,
@@ -130,8 +136,10 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         unregisteredClientAdmissionRule: UnregisteredClientAdmissionRule,
         loginSessionListener: LoginSessionListener = NoOpLoginSessionListener(),
         codeStorage: AuthorizationCodeStorage? = null,
+        identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
     ) : this(
         codeStorage = codeStorage,
+        identityAssuranceStepUpEvaluator = identityAssuranceStepUpEvaluator,
         execution = execution,
         authorizationServerService = authorizationServerService,
         clientRegistry = clientRegistry,
@@ -456,7 +464,16 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
             )
         }
         val route = routeResult.value
-        val routedSession = session.copy(authenticationRoute = route)
+        val effectiveAcrValues = session.acrValues ?: sessionEvalRequest.acrValues
+        val effectiveMaxAge = session.maxAge ?: sessionEvalRequest.maxAge?.toLong()
+        val effectiveRequiredIdentityAssurance = session.requiredIdentityAssurance ?: sessionEvalRequest.requiredIdentityAssurance
+        val effectiveIdvPurpose = session.idvPurpose ?: sessionEvalRequest.idvPurpose
+        val routedSession =
+            session.copy(
+                authenticationRoute = route,
+                requiredIdentityAssurance = effectiveRequiredIdentityAssurance,
+                idvPurpose = effectiveIdvPurpose,
+            )
         val storeResult = pendingAuthorizationSessionStore.create(routedSession)
         if (storeResult.isErr) {
             return Ok(
@@ -471,7 +488,17 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         }
 
         if (route.route != AuthenticationRoute.UPSTREAM_REDIRECT) {
-            val loginUrl = buildLoginUrl(applied.returnUrl, session.sessionId, forceReauth, applied.loginHint)
+            val loginUrl =
+                buildLoginUrl(
+                    returnUrlBase = applied.returnUrl,
+                    pendingSessionId = session.sessionId,
+                    forceReauth = forceReauth,
+                    loginHint = applied.loginHint,
+                    acrValues = effectiveAcrValues,
+                    maxAge = effectiveMaxAge,
+                    requiredIdentityAssurance = effectiveRequiredIdentityAssurance,
+                    idvPurpose = effectiveIdvPurpose,
+                )
             return Ok(AuthorizationRequestOutcome.NeedsLogin(loginUrl = loginUrl, forceReauth = forceReauth))
         }
 
@@ -502,16 +529,21 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                     AuthenticationContext(
                         sessionId = session.sessionId,
                         applicationId = session.applicationId,
-                        acrValues = session.acrValues.orEmpty(),
+                        acrValues = effectiveAcrValues.orEmpty(),
+                        requiredIdentityAssurance = effectiveRequiredIdentityAssurance,
+                        idvPurpose = effectiveIdvPurpose,
                     ),
             )
         if (authResult.isErr) {
             // Auth-provider unreachable / misconfigured; surface to the client via the
             // already-validated redirect URI using the session's resolved response mode,
             // not as bare JSON.
+            // An IdP that cannot be asked for the demanded assurance ends the authorization the same way an unmet
+            // step-up does (OpenID Connect Core 1.0 errata 2, section 3.1.2.6).
+            val unmet = authResult.error is AuthenticationError.UnmetAuthenticationRequirements
             return Ok(
                 AuthorizationRequestOutcome.PostRedirectError(
-                    error = "server_error",
+                    error = if (unmet) "unmet_authentication_requirements" else "server_error",
                     errorDescription = authResult.error.message.defaultMessage,
                     redirectUri = session.redirectUri,
                     state = session.state,
@@ -599,6 +631,40 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
             }
         }
 
+        // Inline IDV step-up (`required_identity_assurance` / `idv_purpose`): verify via the
+        // optional [IdentityAssuranceStepUpEvaluator] SPI whether the authenticated subject
+        // currently satisfies `required_identity_assurance`. Fails closed to interactive step-up
+        // whenever `required_identity_assurance` cannot be proven satisfied (including when no
+        // evaluator is wired or evaluation errors) or when an explicit `idv_purpose` is requested
+        // without a satisfiable assurance check.
+        val requiredIdentityAssurance = parsed.requiredIdentityAssurance
+        if (requiredIdentityAssurance != null) {
+            val satisfied =
+                isIdentityAssuranceSatisfied(
+                    subject = activeSession.sub,
+                    requiredIdentityAssurance = requiredIdentityAssurance,
+                    idvPurpose = parsed.idvPurpose,
+                    at = now,
+                )
+            if (!satisfied) {
+                return if (Prompt.NONE in parsed.prompt) {
+                    SessionEvaluation.FailLoginRequired(
+                        "prompt=none and active session does not satisfy required_identity_assurance '$requiredIdentityAssurance'",
+                    )
+                } else {
+                    SessionEvaluation.RedirectToLogin(forceReauth = false)
+                }
+            }
+        } else if (parsed.idvPurpose != null) {
+            return if (Prompt.NONE in parsed.prompt) {
+                SessionEvaluation.FailLoginRequired(
+                    "prompt=none and idv_purpose '${parsed.idvPurpose}' requires interactive identity verification",
+                )
+            } else {
+                SessionEvaluation.RedirectToLogin(forceReauth = false)
+            }
+        }
+
         // Identity assurance (`verified_claims`): only the sign-in knows what the account has reached, so
         // the login page resolves it for the existing session. Without interaction the session stands and
         // the claims the account cannot back are left out.
@@ -607,6 +673,38 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         }
 
         return SessionEvaluation.IssueCode(activeSession)
+    }
+
+    private suspend fun isIdentityAssuranceSatisfied(
+        subject: String,
+        requiredIdentityAssurance: String,
+        idvPurpose: String?,
+        at: kotlin.time.Instant,
+    ): Boolean {
+        val evaluator = identityAssuranceStepUpEvaluator ?: return false
+        val tenantId =
+            runCatching { execution.tenantId }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() && it != "anonymous" }
+        return try {
+            val result =
+                evaluator.evaluate(
+                    tenantId = tenantId,
+                    subject = subject,
+                    requiredIdentityAssurance = requiredIdentityAssurance,
+                    idvPurpose = idvPurpose,
+                    at = at,
+                )
+            result.isOk && result.value is IdentityAssuranceEvaluation.Satisfied
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            execution.log.warn(
+                "IdentityAssuranceStepUpEvaluator failed during /authorize session evaluation; failing closed to step-up: " +
+                    "${failure::class.simpleName}: ${failure.message}",
+            )
+            false
+        }
     }
 
     /**
@@ -676,6 +774,7 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                     acr = oidcSession.acr,
                     authenticationMethod = oidcSession.authMethod,
                     amr = oidcSession.amr,
+                    loginSessionId = oidcSession.sessionId,
                 ),
             )
         if (codeResult.isErr) {
@@ -803,6 +902,10 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         pendingSessionId: String,
         forceReauth: Boolean,
         loginHint: String? = null,
+        acrValues: List<String>? = null,
+        maxAge: Long? = null,
+        requiredIdentityAssurance: String? = null,
+        idvPurpose: String? = null,
     ): String {
         val callbackBase = returnUrlBase ?: ""
         val basePath = callbackBase.substringBefore("/authorize/callback")
@@ -821,6 +924,27 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
                     append("&login_hint=")
                     append(percentEncodeQueryComponent(loginHint))
                 }
+                val joinedAcrValues =
+                    acrValues
+                        ?.filter(String::isNotBlank)
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.joinToString(" ")
+                if (joinedAcrValues != null) {
+                    append("&acr_values=")
+                    append(percentEncodeQueryComponent(joinedAcrValues))
+                }
+                if (maxAge != null) {
+                    append("&max_age=")
+                    append(maxAge)
+                }
+                if (!requiredIdentityAssurance.isNullOrBlank()) {
+                    append("&required_identity_assurance=")
+                    append(percentEncodeQueryComponent(requiredIdentityAssurance))
+                }
+                if (!idvPurpose.isNullOrBlank()) {
+                    append("&idv_purpose=")
+                    append(percentEncodeQueryComponent(idvPurpose))
+                }
             }
         return "$basePath/login?$params"
     }
@@ -833,10 +957,11 @@ class StandardAuthorizeRequestCommandImpl @Inject constructor(
         sessionAcr: String?,
         requested: List<String>,
     ): Boolean {
-        val levels = requested.mapNotNull(serversConfigProvider.serverConfig.acrVocabulary::requestedLevel)
-        if (levels.isEmpty()) return true
-        val current = AuthAssuranceLevel.entries.firstOrNull { it.acr == sessionAcr } ?: AuthAssuranceLevel.AAL1
-        return levels.any { current.ordinal >= it.ordinal }
+        val vocabulary = serversConfigProvider.serverConfig.acrVocabulary
+        val requirements = requested.mapNotNull(vocabulary::meaningOf)
+        if (requirements.isEmpty()) return true
+        val current = SignInAcr.meaningOf(sessionAcr) ?: sessionAcr?.let(vocabulary::meaningOf) ?: AcrMeaning(aal = AuthAssuranceLevel.AAL1)
+        return requirements.any { it.identity == null && current.covers(it.aal, it.phishingResistant, it.hardwareBound) }
     }
 
     /**

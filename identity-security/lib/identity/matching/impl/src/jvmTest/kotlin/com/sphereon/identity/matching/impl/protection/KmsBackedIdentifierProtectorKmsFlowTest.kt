@@ -245,6 +245,8 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
         val lookups = mutableListOf<String>()
         val macs = mutableListOf<String>()
         val keyAccess = object : IdentifierProtectionKeyAccess {
+            override suspend fun generateKey(tenantId: String, args: GenerateKeyArgs): IdkResult<GenerateKeyResult, IdkError> =
+                error("Blind indexing must never provision keys")
             override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
                 assertEquals(tenant, tenantId)
                 assertEquals("software", args.providerId)
@@ -277,6 +279,8 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
         val kms = InMemoryAesGcmKms()
         val denied = IdkError.FORBIDDEN_ERROR(message = "Identifier lookup refused")
         val access = object : IdentifierProtectionKeyAccess {
+            override suspend fun generateKey(tenantId: String, args: GenerateKeyArgs): IdkResult<GenerateKeyResult, IdkError> =
+                error("Blind indexing must never provision keys")
             override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
                 assertEquals(tenant, tenantId)
                 assertEquals("idfr:bi:$tenant", args.alias)
@@ -302,6 +306,8 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
         val lookup = MapBackedListKeysCommand(kms)
         var macCalls = 0
         val access = object : IdentifierProtectionKeyAccess {
+            override suspend fun generateKey(tenantId: String, args: GenerateKeyArgs): IdkResult<GenerateKeyResult, IdkError> =
+                error("Blind indexing must never provision keys")
             override suspend fun listKeys(tenantId: String, args: ListKeysArgs): IdkResult<ListKeysResult, IdkError> {
                 assertEquals(tenant, tenantId)
                 return lookup.execute(args)
@@ -623,6 +629,9 @@ class KmsBackedIdentifierProtectorKmsFlowTest {
     private class CountingKeyAccess(
         private val kms: InMemoryAesGcmKms,
     ) : IdentifierProtectionKeyAccess {
+        override suspend fun generateKey(tenantId: String, args: GenerateKeyArgs): IdkResult<GenerateKeyResult, IdkError> =
+            MapBackedGenerateKeyCommand(kms).execute(args)
+
         val lookups = mutableListOf<String>()
         val macs = mutableListOf<String>()
 

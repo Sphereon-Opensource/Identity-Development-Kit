@@ -101,6 +101,10 @@ class TokenExchangeJourneyCommandImpl(
 
     private val tenantId = execution.tenantId
 
+    /** The profile's own parameters; a standard parameter name never becomes one. */
+    private val extensionParameterNames: Set<String> =
+        tokenExchangeProfile.extensionParameterNames - STANDARD_TOKEN_REQUEST_PARAMETERS
+
     private val authenticator =
         TokenEndpointRequestAuthenticator(
             parseTokenRequestCommand = parseTokenRequestCommand,
@@ -175,6 +179,7 @@ class TokenExchangeJourneyCommandImpl(
                 ?: return Err(AuthorizationServerError.InvalidClient(details = "The token-exchange grant requires client_id"))
         val authenticated = authenticator.authenticate(args, tokenRequest, tenantId, timings).getOrElse { return Err(it.asProtocolError()) }
         val context = authenticated.context
+        val extensionParameters = extensionParametersOf(args.requestBody).getOrElse { return Err(it) }
         return Ok(
             ClientAuthenticatedExchange(
                 requestedClientId = requestedClientId,
@@ -195,11 +200,61 @@ class TokenExchangeJourneyCommandImpl(
                         audiences = parameters.audiences,
                         scope = parameters.scope,
                         requestedTokenType = parameters.requestedTokenType,
+                        extensionParameters = extensionParameters,
                     ),
             ),
         )
     }
+
+    /** Copies the declared extension parameters; each must appear once and stay within [MAX_EXTENSION_PARAMETER_LENGTH]. */
+    private fun extensionParametersOf(requestBody: Map<String, List<String>>): IdkResult<Map<String, String>, AuthorizationServerError> {
+        if (extensionParameterNames.isEmpty()) return Ok(emptyMap())
+        val copied = mutableMapOf<String, String>()
+        for (name in extensionParameterNames) {
+            val values = requestBody[name] ?: continue
+            if (values.isEmpty()) continue
+            val value = values.singleOrNull()
+                ?: return Err(AuthorizationServerError.InvalidRequest(details = "Parameter '$name' must not be repeated"))
+            if (value.length > MAX_EXTENSION_PARAMETER_LENGTH) {
+                return Err(AuthorizationServerError.InvalidRequest(details = "Parameter '$name' is too long"))
+            }
+            copied[name] = value
+        }
+        return Ok(copied)
+    }
 }
+
+/** Upper bound for one extension parameter value, before the profile applies its own limits. */
+private const val MAX_EXTENSION_PARAMETER_LENGTH = 1024
+
+/** RFC 6749, RFC 7521/7523, RFC 8693, RFC 8707 and RFC 9449 token request parameters. */
+private val STANDARD_TOKEN_REQUEST_PARAMETERS: Set<String> =
+    setOf(
+        "grant_type",
+        "client_id",
+        "client_secret",
+        "client_assertion",
+        "client_assertion_type",
+        "subject_token",
+        "subject_token_type",
+        "actor_token",
+        "actor_token_type",
+        "requested_token_type",
+        "resource",
+        "audience",
+        "scope",
+        "code",
+        "code_verifier",
+        "redirect_uri",
+        "refresh_token",
+        "username",
+        "password",
+        "assertion",
+        "device_code",
+        "pre-authorized_code",
+        "tx_code",
+        "dpop_jkt",
+    )
 
 /** The full raw-request journey, from client authentication to the token response. */
 internal fun tokenExchangeJourney(

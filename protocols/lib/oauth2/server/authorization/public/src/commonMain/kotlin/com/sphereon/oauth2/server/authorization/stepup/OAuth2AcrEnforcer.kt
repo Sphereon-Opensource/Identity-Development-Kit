@@ -42,7 +42,9 @@ interface OAuth2AcrEnforcer {
      * Decide whether the achieved authentication satisfies the request.
      *
      * @param requestedAcrValues OIDC `acr_values` parameter (already split into a list).
-     * @param currentAcr Achieved ACR string from the authenticator, or null.
+     * @param currentAcr The acr of the sign-in path actually used (`com.sphereon.core.api.service.SignInAcr`), or null.
+     *   Phishing resistance and hardware binding are read from its meaning in [vocabulary] (`phr`, `phrh`), never
+     *   from the authentication method or the amr.
      * @param currentAal Achieved AAL.
      * @param currentAmr Achieved AMR set (RFC 8176 short codes such as "pwd", "mfa").
      * @param authTimeEpochSeconds When the achieved authentication happened, or null when unknown.
@@ -59,7 +61,6 @@ interface OAuth2AcrEnforcer {
         maxAge: Long?,
         nowEpochSeconds: Long,
         vocabulary: AcrAalVocabulary = HttpsAcrAalVocabulary(),
-        passkeyAuthenticated: Boolean = false,
     ): OAuth2AcrEnforcementResult
 }
 

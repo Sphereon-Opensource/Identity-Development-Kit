@@ -4061,6 +4061,23 @@ components:
         registrations share this resource; confidential credential material is write-only and every
         response contains only opaque typed secret/KMS references.
       properties: &AsClientProperties
+        key_custody:
+          type: object
+          writeOnly: true
+          additionalProperties: false
+          description: Evidence for hardware custody of the client's registered inline keys. Supply exactly one value. The target tenant verifies the evidence before saving.
+          oneOf:
+            - required: [keyAttestationJwt]
+            - required: [keyReferenceId]
+          properties:
+            keyAttestationJwt:
+              type: string
+              minLength: 1
+              description: Key attestation JWT signed by a chain trusted by the target tenant.
+            keyReferenceId:
+              type: string
+              minLength: 1
+              description: The target tenant's platform-managed key reference.
         clientId:
           type: string
           description: Stable OAuth2 client identifier.
@@ -4456,12 +4473,17 @@ components:
           items:
             $ref: '#/components/schemas/AuthorizationServerRoleName'
           description: >
-            Roles to issue from this authorization server. When omitted or empty, the
+            Roles to issue from this authorization server. An empty role selection with requireIdentityVerification
+            receives no authorization-server roles. Otherwise when omitted or empty, the
             authorization server's administrator role is issued (tenant-admin
             for tenant authorization servers, platform-admin for the platform
             management authorization server). Otherwise the value is exactly
             the administrator role, or one or more of the server's
             memberRoles, never a mix of both.
+        requireIdentityVerification:
+          type: boolean
+          default: false
+          description: The invitation requires successful account onboarding verification before activation. A bound onboarding flow is required to send the invitation.
       example:
         displayName: Sofia Almeida
         email: sofia.almeida@acme.example

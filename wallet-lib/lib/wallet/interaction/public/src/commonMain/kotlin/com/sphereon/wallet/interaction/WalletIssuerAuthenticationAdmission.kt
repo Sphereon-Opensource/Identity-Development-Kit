@@ -27,7 +27,16 @@ fun WalletIssuerAuthenticationResult.admitForIssuer(expectedIssuer: String): Wal
     if (provenance.any { it.source.isBlank() || it.reference.isBlank() || it.source.lowercase() in FORBIDDEN_SOURCES }) return null
     val values = trustedJwks["keys"] as? JsonArray ?: return null
     val explicitIssuerPublicKeys = credentialIssuerPublicKeys
-    if (values.isEmpty() && explicitIssuerPublicKeys.isNullOrEmpty()) return null
+    val normalizedX509Anchors = trustedX509Anchors?.let { anchors ->
+        if (anchors.isEmpty()) return null
+        val cleaned = anchors.map { anchor ->
+            val trimmed = anchor.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code in 0x7f..0x9f }) return null
+            trimmed
+        }.distinct()
+        cleaned.takeIf { it.isNotEmpty() } ?: return null
+    }
+    if (values.isEmpty() && explicitIssuerPublicKeys.isNullOrEmpty() && normalizedX509Anchors.isNullOrEmpty()) return null
     val keys = values.map { value ->
         val json = value as? JsonObject ?: return null
         val kid = json["kid"]?.jsonPrimitive?.content?.takeUnless { it.isBlank() } ?: return null
@@ -54,6 +63,7 @@ fun WalletIssuerAuthenticationResult.admitForIssuer(expectedIssuer: String): Wal
     return copy(
         trustedJwks = JsonObject(mapOf("keys" to JsonArray(keys))),
         credentialIssuerPublicKeys = issuerPublicKeys,
+        trustedX509Anchors = normalizedX509Anchors,
     )
 }
 

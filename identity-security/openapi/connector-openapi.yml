@@ -2331,6 +2331,65 @@ paths:
         '404':
           $ref: './common-components.yml#/components/responses/NotFound'
 
+  /usage:
+    get:
+      operationId: getConnectorUsage
+      summary: Get connector usage per connector, endpoint and caller
+      description: |
+        Counts the tenant's run records per connector instance, per endpoint and per caller. An endpoint
+        is a route exposure id, or `<connector instance id>/<connector resource id>` for an attached
+        resource. A caller is the user who started the run, or the caller party of an external exchange.
+        Reading usage needs `connector.run.read`. One summary reads at most 10000 runs; `truncated`
+        says when the tenant holds more.
+      tags: [Runs]
+      parameters:
+        - name: connectorId
+          in: query
+          description: Counts only runs of this connector instance.
+          required: false
+          schema:
+            type: string
+        - $ref: './connector-components.yml#/components/parameters/RouteIdQuery'
+        - name: endpointId
+          in: query
+          description: Counts only runs on this endpoint.
+          required: false
+          schema:
+            type: string
+        - name: callerId
+          in: query
+          description: Counts only runs this user or caller party started.
+          required: false
+          schema:
+            type: string
+        - name: startedFrom
+          in: query
+          description: Counts only runs started at or after this time.
+          required: false
+          schema:
+            type: string
+            format: date-time
+        - name: startedBefore
+          in: query
+          description: Counts only runs started before this time.
+          required: false
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Usage per connector, endpoint and caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorUsageSummary'
+        '400':
+          $ref: './common-components.yml#/components/responses/ValidationError'
+        '401':
+          $ref: './common-components.yml#/components/responses/Unauthorized'
+        '403':
+          $ref: './common-components.yml#/components/responses/Forbidden'
+
 components:
   securitySchemes:
     bearer:
@@ -2540,3 +2599,7 @@ components:
       $ref: './connector-components.yml#/components/schemas/ConnectorRunEventPage'
     ConnectorDeadLetterPage:
       $ref: './connector-components.yml#/components/schemas/ConnectorDeadLetterPage'
+    ConnectorUsageSummary:
+      $ref: './connector-components.yml#/components/schemas/ConnectorUsageSummary'
+    ConnectorUsageEntry:
+      $ref: './connector-components.yml#/components/schemas/ConnectorUsageEntry'

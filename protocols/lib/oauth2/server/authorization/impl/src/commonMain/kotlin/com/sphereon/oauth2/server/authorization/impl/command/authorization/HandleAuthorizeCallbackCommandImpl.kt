@@ -29,10 +29,13 @@ import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationCodeA
 import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationResponseArgs
 import com.sphereon.oauth2.server.authorization.command.authorization.HandleAuthorizeCallbackArgs
 import com.sphereon.oauth2.server.authorization.command.authorization.HandleAuthorizeCallbackCommand
+import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.model.ConsentDecision
 import com.sphereon.oauth2.server.authorization.provider.AuthenticatedUser
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
 import com.sphereon.oauth2.server.authorization.service.AuthorizationServerService
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceEvaluation
+import com.sphereon.oauth2.server.authorization.stepup.IdentityAssuranceStepUpEvaluator
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionIdProvider
 import com.sphereon.oauth2.server.authorization.storage.OidcLoginSessionStore
 import com.sphereon.oauth2.server.authorization.storage.PendingAuthorizationSessionStore
@@ -40,6 +43,7 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -62,6 +66,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
     private val loginSessionIdProvider: OidcLoginSessionIdProvider,
     private val loginSessionStore: OidcLoginSessionStore,
     private val codeStorage: AuthorizationCodeStorage? = null,
+    private val identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
 ) : TypedServiceCommandAdapter<HandleAuthorizeCallbackArgs, AuthorizationResponseData, IdkError>(
         commandId = HandleAuthorizeCallbackCommand.COMMAND_ID,
         execution = execution,
@@ -69,6 +74,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
         outputTypeToken = typeToken<AuthorizationResponseData>(),
     ),
     HandleAuthorizeCallbackCommand {
+    internal var clock: Clock = Clock.System
     private val userAuthProvider: UserAuthenticationProvider by lazy(userAuthProviderFactory)
 
     /** Source-compatible constructor for callers that already own these dependencies. */
@@ -80,8 +86,10 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
         loginSessionIdProvider: OidcLoginSessionIdProvider,
         loginSessionStore: OidcLoginSessionStore,
         codeStorage: AuthorizationCodeStorage? = null,
+        identityAssuranceStepUpEvaluator: IdentityAssuranceStepUpEvaluator? = null,
     ) : this(
         codeStorage = codeStorage,
+        identityAssuranceStepUpEvaluator = identityAssuranceStepUpEvaluator,
         execution = execution,
         authorizationServerService = authorizationServerService,
         pendingAuthorizationSessionStore = pendingAuthorizationSessionStore,
@@ -132,6 +140,73 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                     ),
                 )
         val authenticatedUser = resolvedAuthenticatedUser.user
+
+        // Inline IDV step-up post-authentication gate: when the pending authorization requested
+        // `required_identity_assurance` and an evaluator SPI is wired, verify that the subject
+        // now satisfies the requirement before minting an authorization code. Fails closed with
+        // `access_denied` if IDV was skipped, failed, revoked, or could not be verified.
+        val requiredIdentityAssurance = pendingSession.requiredIdentityAssurance
+        if (requiredIdentityAssurance != null && identityAssuranceStepUpEvaluator != null) {
+            val tenantId =
+                runCatching { execution.tenantId }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() && it != "anonymous" }
+            val evalOutcome =
+                try {
+                    identityAssuranceStepUpEvaluator.evaluate(
+                        tenantId = tenantId,
+                        subject = authenticatedUser.userId,
+                        requiredIdentityAssurance = requiredIdentityAssurance,
+                        idvPurpose = pendingSession.idvPurpose,
+                        at = clock.now(),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    return Err(
+                        IdkError.fromDTO(
+                            AuthorizationServerError.AccessDenied(
+                                reason = "Identity assurance verification failed: ${failure::class.simpleName}",
+                                meta =
+                                    buildMap {
+                                        put("required_identity_assurance", requiredIdentityAssurance)
+                                        pendingSession.idvPurpose?.let { put("idv_purpose", it) }
+                                    },
+                            ),
+                        ),
+                    )
+                }
+            if (evalOutcome.isErr) {
+                return Err(
+                    IdkError.fromDTO(
+                        AuthorizationServerError.AccessDenied(
+                            reason = "Identity assurance verification failed: ${evalOutcome.error.message.defaultMessage}",
+                            meta =
+                                buildMap {
+                                    put("required_identity_assurance", requiredIdentityAssurance)
+                                    pendingSession.idvPurpose?.let { put("idv_purpose", it) }
+                                },
+                        ),
+                    ),
+                )
+            }
+            val evaluation = evalOutcome.value
+            if (evaluation is IdentityAssuranceEvaluation.Unsatisfied) {
+                return Err(
+                    IdkError.fromDTO(
+                        AuthorizationServerError.AccessDenied(
+                            reason = "Required identity assurance '$requiredIdentityAssurance' not satisfied: ${evaluation.reason}",
+                            meta =
+                                buildMap {
+                                    put("required_identity_assurance", requiredIdentityAssurance)
+                                    pendingSession.idvPurpose?.let { put("idv_purpose", it) }
+                                    evaluation.achievedLevel?.let { put("achieved_identity_assurance", it) }
+                                },
+                        ),
+                    ),
+                )
+            }
+        }
 
         // The request was parked before the person authenticated, so it carries no authentication
         // time, or the time of an earlier session that `prompt=login` or `max_age` sent back to the
@@ -185,6 +260,7 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                         acr = authenticatedUser.acr,
                         authenticationMethod = authenticatedUser.authenticationMethod,
                         amr = authenticatedUser.amr,
+                        loginSessionId = resolvedAuthenticatedUser.bindingSessionId,
                     ),
                 ).getOrElse { error -> return Err(error) }
 
@@ -229,7 +305,12 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
     private suspend fun resolveAuthenticatedUser(authenticationSessionId: String): ResolvedAuthenticatedUser? {
         val providerResult = userAuthProvider.getAuthenticatedUser(authenticationSessionId)
         if (providerResult.isOk) {
-            providerResult.value?.let { return ResolvedAuthenticatedUser(user = it) }
+            providerResult.value?.let {
+                return ResolvedAuthenticatedUser(
+                    user = it,
+                    bindingSessionId = authenticationSessionId,
+                )
+            }
         }
         val loginSessionId = loginSessionIdProvider.currentLoginSessionId() ?: return null
         val sessionResult = loginSessionStore.findById(loginSessionId)
@@ -253,11 +334,13 @@ class HandleAuthorizeCallbackCommandImpl @Inject constructor(
                     roles = roles,
                 ),
             sessionClaims = session.claims,
+            bindingSessionId = session.sessionId,
         )
     }
 
     private data class ResolvedAuthenticatedUser(
         val user: AuthenticatedUser,
         val sessionClaims: Map<String, JsonElement> = emptyMap(),
+        val bindingSessionId: String,
     )
 }

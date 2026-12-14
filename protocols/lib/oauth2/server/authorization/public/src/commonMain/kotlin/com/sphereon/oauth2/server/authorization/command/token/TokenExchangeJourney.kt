@@ -66,6 +66,12 @@ data class AuthorizeTokenExchangeInput(
     val registeredTargets: Set<String>,
     /** The authenticated client's registration-controlled exchange authority, uninterpreted. */
     val clientExchangeAuthority: Map<String, String> = emptyMap(),
+    /**
+     * Single-valued token request parameters the profile declared in
+     * [TokenExchangeProfile.extensionParameterNames] and the request supplied. Untrusted caller
+     * input: the profile validates every value it reads.
+     */
+    val extensionParameters: Map<String, String> = emptyMap(),
 )
 
 /** Result of the authorize-exchange extension. Target and history bounds are applied afterwards. */
@@ -160,6 +166,14 @@ interface TokenExchangeProfile : JourneyProfile {
     val authorize: AuthorizeTokenExchangeCommand
     val mapClaims: MapTokenExchangeClaimsCommand
     val buildActorChain: BuildTokenExchangeActorChainCommand
+
+    /**
+     * Token request parameters outside RFC 6749 and RFC 8693 that this profile reads. The journey
+     * copies only these into [AuthorizeTokenExchangeInput.extensionParameters]; a declared name that
+     * a standard parameter already uses is ignored. A repeated or oversized value is refused with
+     * `invalid_request` before the profile runs.
+     */
+    val extensionParameterNames: Set<String> get() = emptySet()
 }
 
 /** Step identifiers of the RFC 8693 token-exchange journey, in execution order. */

@@ -11,8 +11,14 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.wallet.credential.CredentialLifecycleState
 import com.sphereon.wallet.credential.CredentialRecord
+import com.sphereon.wallet.credential.CredentialStatusSnapshot
+import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.history.WalletCredentialLifecycleRecorder
+import com.sphereon.wallet.history.WalletCredentialStatusObservation
+import com.sphereon.wallet.history.WalletCredentialStatusResolver
+import com.sphereon.wallet.history.WalletCredentialStatusValue
 import com.sphereon.wallet.history.WalletInteractionRecord
 import com.sphereon.wallet.history.WalletInteractionRecordKind
 import com.sphereon.wallet.history.WalletInteractionRecordQuery
@@ -63,6 +69,8 @@ class DefaultWalletInteractionRecordWriter(
     private val diagnostics: WalletInteractionDiagnostics = WalletInteractionDiagnostics.none,
     private val clock: Clock = Clock.System,
     private val partyObserver: WalletPartySourceObserver = WalletPartySourceObserver(),
+    private val statusResolver: WalletCredentialStatusResolver? = null,
+    private val credentialStore: WalletCredentialStore? = null,
 ) : WalletInteractionRecordWriter,
     WalletCredentialLifecycleRecorder {
     override suspend fun interactionEnded(state: WalletInteractionState): IdkResult<WalletSealedInteractionRecord?, IdkError> =
@@ -71,8 +79,52 @@ class DefaultWalletInteractionRecordWriter(
             val now = state.activity?.metadata?.get(RECORDED_AT_METADATA)?.toLongOrNull() ?: clock.now().epochSeconds
             observeParty(state, now)
             val record = buildInteractionRecord(state, now) ?: return@guarded Ok(null)
-            records.append(record)
+            val sealed = records.append(record).getOrElse { return@guarded Err(it) }
+            if (state.status == WalletInteractionStatus.Completed && state.flowKind == WalletInteractionFlowKind.CredentialReceive) {
+                observeReceivedCredentialStatuses(state)
+            }
+            Ok(sealed)
         }
+
+    private suspend fun observeReceivedCredentialStatuses(state: WalletInteractionState) {
+        val resolver = statusResolver ?: return
+        for (preview in state.receivedCredentialPreview) {
+            try {
+                val envelope = snapshotter.envelope(state.walletUnitId, preview.id) ?: continue
+                val newInstances = envelope.instances.filter { it.issuanceSessionId == state.sessionId.value }
+                val representative = newInstances.firstOrNull { it.statusPointers.isNotEmpty() } ?: continue
+                val observed = resolver.resolve(envelope, representative).getOrElse { error ->
+                    diagnostics.warn("history.record.initial_status_check_failed", state.sessionId, mapOf("credentialRecordId" to envelope.id, "error" to error.code))
+                    continue
+                } ?: continue
+                if (observed.status == WalletCredentialStatusValue.UNKNOWN) continue
+                val observedAt = clock.now()
+                val instanceIds = newInstances.map { it.id }
+                syncCredentialStoreStatus(credentialStore, state.walletUnitId, envelope.id, instanceIds.toSet(), observed, observedAt)
+                if (observed.status == WalletCredentialStatusValue.REVOKED || observed.status == WalletCredentialStatusValue.SUSPENDED) {
+                    recordStatusChange(
+                        walletUnitId = state.walletUnitId,
+                        credentialRecordId = envelope.id,
+                        change =
+                            WalletRecordStatusChange(
+                                from = WalletCredentialStatusValue.VALID,
+                                to = observed.status,
+                                statusReference = observed.statusReference,
+                                statusIndex = observed.statusIndex,
+                                observedAtEpochSeconds = observedAt.epochSeconds,
+                            ),
+                        instanceIds = instanceIds,
+                    ).onFailure { error ->
+                        diagnostics.warn("history.record.initial_status_change_failed", state.sessionId, mapOf("credentialRecordId" to envelope.id, "error" to error.code))
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                diagnostics.warn("history.record.initial_status_check_failed", state.sessionId, mapOf("credentialRecordId" to preview.id, "error" to (failure.message ?: failure::class.simpleName.orEmpty())))
+            }
+        }
+    }
 
     override suspend fun recordStatusChange(
         walletUnitId: String,

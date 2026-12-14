@@ -153,6 +153,7 @@ class CreateSignedJarCommandImpl(
                     x5cChain != null -> {
                         buildJsonObject {
                             put("typ", JsonPrimitive(JAR_JWT_TYP))
+                            put("iat", JsonPrimitive(iat))
                             put("x5c", JsonArray(x5cChain.map { JsonPrimitive(it) }))
                         }
                     }
@@ -160,6 +161,7 @@ class CreateSignedJarCommandImpl(
                     explicitKid != null -> {
                         buildJsonObject {
                             put("typ", JsonPrimitive(JAR_JWT_TYP))
+                            put("iat", JsonPrimitive(iat))
                             put("kid", explicitKid)
                         }
                     }
@@ -167,6 +169,7 @@ class CreateSignedJarCommandImpl(
                     else -> {
                         buildJsonObject {
                             put("typ", JsonPrimitive(JAR_JWT_TYP))
+                            put("iat", JsonPrimitive(iat))
                         }
                     }
                 }

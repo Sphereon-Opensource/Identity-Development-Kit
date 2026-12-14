@@ -58,6 +58,7 @@ import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
 import com.sphereon.jsonld.loader.MapBackedBuiltInContextRegistry
 import dev.zacsweers.metro.Provider
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -503,6 +504,31 @@ class LdpVcFormatHandlerTest {
         assertTrue(v2Result.isOk)
         assertEquals("Employee credential", v2Command.lastInput!!.unsecuredDocument["name"]!!.jsonPrimitive.content)
         assertEquals("A credential", v2Command.lastInput!!.unsecuredDocument["description"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun signsTheConfiguredCredentialSchemaAndRefusesAnOverride() = runTest {
+        val issuer = RecordingAddProofCommand()
+        val handler = DiHandler(issuer, testLoader)
+        val request = CredentialRequest(format = CredentialFormat.LDP_VC.value)
+        val base = context(VcdmProfiles.V1_1_CONTEXT)
+        val schema = com.sphereon.openid.oid4vc.common.vcdm.VcdmCredentialSchema(
+            "http://data.europa.eu/snb/model/ap/edc-generic-full",
+            "ShaclValidator2017",
+        )
+        val configured = base.copy(
+            credentialConfiguration = base.credentialConfiguration.copy(issuanceCredentialSchema = schema),
+        )
+
+        assertTrue(handler.issueCredential(request, configured).isOk)
+        assertEquals(
+            JsonArray(listOf(buildJsonObject { put("id", schema.id); put("type", schema.type) })),
+            issuer.lastInput!!.unsecuredDocument["credentialSchema"],
+        )
+        val conflict = configured.copy(vcdmProperties = buildJsonObject {
+            put("credentialSchema", buildJsonObject { put("id", "https://example.com/other"); put("type", schema.type) })
+        })
+        assertTrue(handler.issueCredential(request, conflict).isErr)
     }
 
     @Test

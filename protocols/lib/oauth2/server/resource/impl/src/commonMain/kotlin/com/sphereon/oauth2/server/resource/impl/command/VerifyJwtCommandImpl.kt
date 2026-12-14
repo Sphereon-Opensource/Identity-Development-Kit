@@ -230,6 +230,10 @@ class VerifyJwtCommandImpl(
         }
         if (standardArtifactContext != null) {
             val artifactTyp = protectedHeader["typ"]
+            // SSF 1.0 and RFC 8417 §2.3: a SET names its type explicitly, so it cannot pass as another JWT.
+            if (artifactTyp == null && standardArtifactContext == StandardJwtArtifactContext.SECURITY_EVENT_TOKEN) {
+                return Err(ResourceServerError.InvalidToken.Malformed(reason = "Security Event Token is missing typ"))
+            }
             if (artifactTyp != null) {
                 val typ = artifactTyp as? JsonPrimitive
                 val isCompatible = typ != null && typ.isString && isArtifactTypCompatible(standardArtifactContext, typ.content)
@@ -259,19 +263,24 @@ class VerifyJwtCommandImpl(
         if ((standardArtifactContext == null || standardArtifactContext == StandardJwtArtifactContext.ID_TOKEN) && sub == null) {
             return Err(ResourceServerError.InvalidToken.Malformed(reason = "Missing sub claim"))
         }
-        if (standardArtifactContext == StandardJwtArtifactContext.LOGOUT_TOKEN && subValue != null && sub.isNullOrBlank()) {
+        if ((standardArtifactContext == StandardJwtArtifactContext.LOGOUT_TOKEN || standardArtifactContext == StandardJwtArtifactContext.SECURITY_EVENT_TOKEN) &&
+            subValue != null && sub.isNullOrBlank()
+        ) {
             return Err(ResourceServerError.InvalidToken.Malformed(reason = "Invalid sub claim"))
         }
 
-        val exp =
-            payloadJson["exp"]
-                ?.let { it as? JsonPrimitive }
-                ?.content
-                ?.toDoubleOrNull()
-                ?.toLong()
-                ?: return Err(
-                    ResourceServerError.InvalidToken.Malformed(reason = "Missing or invalid exp claim"),
-                )
+        // OIDC BCL 1.0 §2.4: `exp` is OPTIONAL on logout tokens; required for access/ID/JARM tokens.
+        val expValue = payloadJson["exp"]
+        val exp = expValue?.let { it as? JsonPrimitive }?.content?.toDoubleOrNull()?.toLong()
+        if (expValue != null && exp == null) {
+            return Err(ResourceServerError.InvalidToken.Malformed(reason = "Invalid exp claim"))
+        }
+        if (exp == null &&
+            standardArtifactContext != StandardJwtArtifactContext.LOGOUT_TOKEN &&
+            standardArtifactContext != StandardJwtArtifactContext.SECURITY_EVENT_TOKEN
+        ) {
+            return Err(ResourceServerError.InvalidToken.Malformed(reason = "Missing or invalid exp claim"))
+        }
 
         val iatValue = payloadJson["iat"]
         val iat = iatValue?.let { value -> (value as? JsonPrimitive)?.content?.toDoubleOrNull()?.toLong() }
@@ -281,9 +290,9 @@ class VerifyJwtCommandImpl(
             return Err(ResourceServerError.InvalidToken.Malformed(reason = "Missing or invalid iat claim"))
         }
 
-        // 5. Validate expiration (with skew tolerance)
+        // 5. Validate expiration (with skew tolerance) when present
         val now = Clock.System.now()
-        if (now.epochSeconds > exp + clockSkewSeconds) {
+        if (exp != null && now.epochSeconds > exp + clockSkewSeconds) {
             return Err(ResourceServerError.InvalidToken.Expired(expiresAt = exp))
         }
 
@@ -339,6 +348,15 @@ class VerifyJwtCommandImpl(
             }
         }
 
+        if (standardArtifactContext == StandardJwtArtifactContext.SECURITY_EVENT_TOKEN) {
+            // RFC 8417 §2.2: `events` is a non-empty object of event objects; `jti` identifies the SET for replay checks.
+            val events = payloadJson["events"] as? JsonObject
+            val jti = payloadJson["jti"]?.let { value -> (value as? JsonPrimitive)?.takeIf { it.isString }?.content }
+            if (events.isNullOrEmpty() || events.values.any { it !is JsonObject } || jti.isNullOrBlank() || "nonce" in payloadJson) {
+                return Err(ResourceServerError.InvalidToken.Malformed(reason = "Invalid Security Event Token claims"))
+            }
+        }
+
         if (standardArtifactContext == StandardJwtArtifactContext.JARM_RESPONSE && !hasSupportedAuthorizationResponse(payloadJson)) {
             return Err(ResourceServerError.InvalidToken.Malformed(reason = "JARM response is missing a supported authorization response field"))
         }
@@ -356,7 +374,7 @@ class VerifyJwtCommandImpl(
             sub = subject ?: error("Verified resource access token is missing sub"),
             iss = claims["iss"]?.jsonPrimitive?.content ?: authorizationServer,
             aud = audiences,
-            exp = Instant.fromEpochSeconds(exp),
+            exp = Instant.fromEpochSeconds(exp ?: error("Verified resource access token is missing exp")),
             iat = Instant.fromEpochSeconds(iat ?: error("Verified resource access token is missing iat")),
             scope = scope,
             clientId = clientId,
@@ -402,7 +420,7 @@ private data class VerifiedJwtPayload(
     val claims: JsonObject,
     val audiences: List<String>?,
     val subject: String?,
-    val exp: Long,
+    val exp: Long?,
     val iat: Long?,
 )
 
@@ -412,6 +430,7 @@ private fun isArtifactTypCompatible(context: StandardJwtArtifactContext, typ: St
         StandardJwtArtifactContext.ID_TOKEN -> typ in setOf("JWT", "id+jwt", "application/id+jwt")
         StandardJwtArtifactContext.JARM_RESPONSE -> typ in setOf("JWT", "oauth-authz-resp+jwt", "application/oauth-authz-resp+jwt")
         StandardJwtArtifactContext.LOGOUT_TOKEN -> typ in setOf("JWT", "logout+jwt", "application/logout+jwt")
+        StandardJwtArtifactContext.SECURITY_EVENT_TOKEN -> typ in setOf("secevent+jwt", "application/secevent+jwt")
     }
 
 private fun hasSupportedAuthorizationResponse(claims: JsonObject): Boolean =

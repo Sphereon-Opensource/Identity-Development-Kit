@@ -179,4 +179,56 @@ class BinaryErrorRoundTripTest {
         assertEquals(422, BinaryError.categoryToHttpStatus("UNPROCESSABLE_ENTITY"))
         assertEquals(409, BinaryError.categoryToHttpStatus("CONFLICT"))
     }
+
+    @Test
+    fun canonicalStepUpErrorsRoundTripWwwAuthenticateAndAssuranceMeta() {
+        val stepUpMeta =
+            mapOf<String, Any>(
+                "WWW-Authenticate" to
+                    "Bearer error=\"insufficient_user_authentication\", acr_values=\"urn:sphereon:assurance:high\", max_age=300",
+                "step_up" to true,
+                "acr_values" to "urn:sphereon:assurance:high",
+                "max_age" to 300L,
+                "required_identity_assurance" to "HIGH",
+                "idv_purpose" to "entitlement-admin",
+            )
+
+        val canonicalErrors =
+            listOf(
+                IdkError.UNAUTHORIZED_ERROR(message = "Step-up authentication required").withMeta(stepUpMeta),
+                IdkError.FORBIDDEN_ERROR(message = "Identity assurance required").withMeta(stepUpMeta),
+                IdkError.INVALID_STATE(message = "Assurance state conflict").withMeta(stepUpMeta),
+            )
+
+        for (original in canonicalErrors) {
+            val roundTripped = BinaryError.fromIdkError(original).toIdkError()
+            assertEquals(original.code, roundTripped.code)
+            assertEquals(original.category, roundTripped.category)
+            assertEquals(stepUpMeta["WWW-Authenticate"], roundTripped.meta["WWW-Authenticate"])
+            assertEquals(true, roundTripped.meta["step_up"])
+            assertEquals("urn:sphereon:assurance:high", roundTripped.meta["acr_values"])
+            assertEquals(300L, roundTripped.meta["max_age"])
+            assertEquals("HIGH", roundTripped.meta["required_identity_assurance"])
+            assertEquals("entitlement-admin", roundTripped.meta["idv_purpose"])
+        }
+    }
+
+    @Test
+    fun wireMetaRejectsNegativeMaxAgeAsTypedLongWhileAllowingZero() {
+        val zeroWire = BinaryError(
+            code = "UNAUTHORIZED",
+            message = "Re-authenticate immediately",
+            category = "UNAUTHORIZED",
+            details = mapOf("max_age" to "0"),
+        )
+        assertEquals(0L, zeroWire.toIdkError().meta["max_age"])
+
+        val negativeWire = BinaryError(
+            code = "UNAUTHORIZED",
+            message = "Malformed max_age",
+            category = "UNAUTHORIZED",
+            details = mapOf("max_age" to "-5"),
+        )
+        assertEquals("-5", negativeWire.toIdkError().meta["max_age"])
+    }
 }

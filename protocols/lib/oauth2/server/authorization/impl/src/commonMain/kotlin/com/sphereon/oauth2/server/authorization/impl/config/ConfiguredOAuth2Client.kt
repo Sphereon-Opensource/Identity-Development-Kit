@@ -20,6 +20,7 @@ import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.ResponseType
+import com.sphereon.oauth2.server.authorization.model.ClientKeyCustodyEvidence
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
 import com.sphereon.oauth2.server.authorization.model.ClientType
 
@@ -70,6 +71,8 @@ internal data class ConfiguredOAuth2Client(
     val tlsClientAuthSanUri: String? = null,
     val tlsClientCertificateBoundAccessTokens: Boolean = false,
     val tokenExchangeAuthority: Map<String, String> = emptyMap(),
+    /** Unverified evidence for hardware custody of [jwks]; the client registry verifies it. */
+    val keyCustodyEvidence: ClientKeyCustodyEvidence? = null,
 ) {
     fun toClientRegistration(resolvedClientSecret: String?): ClientRegistration =
         ClientRegistration(
@@ -116,5 +119,6 @@ internal data class ConfiguredOAuth2Client(
             tlsClientAuthSanUri = tlsClientAuthSanUri,
             tlsClientCertificateBoundAccessTokens = tlsClientCertificateBoundAccessTokens,
             tokenExchangeAuthority = tokenExchangeAuthority,
+            keyCustodyEvidence = keyCustodyEvidence,
         )
 }

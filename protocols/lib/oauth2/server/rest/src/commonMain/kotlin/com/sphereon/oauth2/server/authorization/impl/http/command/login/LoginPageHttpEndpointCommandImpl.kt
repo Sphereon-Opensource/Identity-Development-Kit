@@ -56,6 +56,7 @@ import com.sphereon.oauth2.server.authorization.provider.LoginPageRenderer
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeProvider
 import com.sphereon.oauth2.server.authorization.provider.LoginPageThemeSnapshot
 import com.sphereon.oauth2.server.authorization.provider.UserAuthenticationProvider
+import com.sphereon.oauth2.server.authorization.provider.WebAuthnAssertionChallengeProvider
 import com.sphereon.oauth2.server.authorization.model.AuthorizationSession
 import com.sphereon.oauth2.server.authorization.provider.AuthenticatedUser
 import com.sphereon.oauth2.server.authorization.provider.AuthenticationContext
@@ -101,6 +102,7 @@ class LoginPageHttpEndpointCommandImpl(
     // Theming is strictly optional: assemblies without a [LoginPageThemeProvider] (platform
     // theme adapter) render the neutral default page.
     private val themeProvider: Provider<LoginPageThemeProvider>? = null,
+    private val challengeProvider: Provider<WebAuthnAssertionChallengeProvider>? = null,
 ) : HttpEndpointCommandAdapter(
         id = LoginPageHttpEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -183,7 +185,9 @@ class LoginPageHttpEndpointCommandImpl(
                 forceReauth = params["force_reauth"].toBoolean(),
                 preferredMethod = params[STEP_UP_METHOD_PARAM]?.takeIf(String::isNotBlank),
             )
-        val webAuthnEnabled = configProvider.serverConfig.webAuthn.enabled
+        // A shared server configuration may enable WebAuthn on an assembly without login ceremonies.
+        // Check the binding without issuing an assertion challenge while rendering the page.
+        val webAuthnEnabled = configProvider.serverConfig.webAuthn.enabled && challengeProvider != null
         // Passkey ways need WebAuthn on this server; the step-up page leaves them out otherwise.
         fun usable(alternatives: List<StepUpAlternative>): List<StepUpAlternative> =
             if (webAuthnEnabled) alternatives else alternatives.filterNot { it.method == StepUpMethods.PASSKEY || it.method == StepUpMethods.PASSKEY_SETUP }
@@ -204,8 +208,16 @@ class LoginPageHttpEndpointCommandImpl(
                     return Ok(unmetResponse(pending.value!!, sessionId, SecondFactorDecision.Unmet("No way to raise the sign-in is available")))
                 }
             }
-            is StepUp.Passkey ->
-                if (webAuthnEnabled) passkeyStepUp = stepUp.decision.copy(alternatives = usable(stepUp.decision.alternatives))
+            is StepUp.Passkey -> {
+                if (webAuthnEnabled) {
+                    passkeyStepUp = stepUp.decision
+                } else {
+                    choice = usable(stepUp.decision.alternatives)
+                    if (choice.isEmpty()) {
+                        return Ok(unmetResponse(pending.value!!, sessionId, SecondFactorDecision.Unmet("Passkey sign-in is unavailable")))
+                    }
+                }
+            }
         }
         val stepUpPage = passkeyStepUp != null || choice != null
         val federationOptions =
@@ -312,7 +324,10 @@ class LoginPageHttpEndpointCommandImpl(
     ): StepUp? {
         if (forceReauth) return null
         val context = StepUpSupport.context(pending, sessionId, preferredMethod, configProvider.serverConfig.acrVocabulary)
-        if (context.acrValues.isEmpty() && !VerifiedClaimsRequests.requested(context.claims)) return null
+            .copy(passkeyAvailable = configProvider.serverConfig.webAuthn.enabled && challengeProvider != null)
+        if (context.acrValues.isEmpty() && context.requiredIdentityAssurance.isNullOrBlank() &&
+            context.idvPurpose.isNullOrBlank() && !VerifiedClaimsRequests.requested(context.claims)
+        ) return null
         return try {
             val user = StepUpSupport.sessionUser(request, loginSessionStore) ?: return null
             when (val decision = loginSecondFactor.forStepUp(user, context).getOrNull()) {
@@ -358,6 +373,16 @@ class LoginPageHttpEndpointCommandImpl(
             is StepUpVerificationStart.Redirect -> {
                 val secure = request.effectiveScheme(configProvider) == "https"
                 val cookie = StepUpSupport.verificationCookieHeader(sessionId, started.verificationId, secure, loginCsrfCookiePath(trustedBase))
+                // Proofing pages require a top-level browsing context. Hand the existing
+                // run to a framed sign-in's parent rather than starting a second run.
+                if (request.headers.entries.any { it.key.equals("Sec-Fetch-Dest", true) && it.value == "iframe" }) {
+                    val href = started.url.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+                    return GenericHttpResponse(
+                        statusCode = 200,
+                        headers = mapOf("Content-Type" to "text/html; charset=utf-8", "Cache-Control" to "no-store", "Set-Cookie" to cookie),
+                        body = """<!doctype html><title>Verify your identity</title><a id="verification-continuation" href="$href" target="_blank" rel="noopener noreferrer">Continue verification</a>""",
+                    ).withSecurityHeaders(ResponseCategory.HTML)
+                }
                 GenericHttpResponse(
                     statusCode = 302,
                     headers = mapOf("Location" to started.url, "Cache-Control" to "no-store", "Set-Cookie" to cookie),

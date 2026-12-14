@@ -41,6 +41,10 @@ components:
           type: string
           nullable: true
           description: Resource identifier, when the event targets a resource.
+        organizationUnitId:
+          type: string
+          nullable: true
+          description: Organization unit the event belongs to, when one is known. Readers limited to units see only events of those units.
         result:
           $ref: '#/components/schemas/AuditEventResult'
         timestamp:

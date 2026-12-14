@@ -10,12 +10,24 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.compat.JsExportCompat
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Instant
+
+/** A schema declaration for the signed VCDM document. */
+@JsExportCompat
+@Serializable
+data class VcdmCredentialSchema(val id: String, val type: String) {
+    init {
+        require(VcdmUris.isValid(id)) { "credential schema id must be an absolute URI" }
+        require(type.isNotBlank()) { "credential schema type must not be blank" }
+    }
+}
 
 /** A VCDM version profile used for structural detection and J1 validation. */
 interface VcdmProfile {

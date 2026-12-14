@@ -169,6 +169,12 @@ class ClientCredentialsGrantHandlerImpl(
                             dpopJkt = proofJkt,
                             certificateThumbprintS256 = certThumbprint,
                             baseUrlOverride = applied.baseUrlOverride,
+                            // RFC 8176: how the client proved itself on this request. The token's `iat` is
+                            // that authentication's time. Nothing proven, no `amr`.
+                            amr =
+                                (clientAuthorization ?: context.clientAuthorization)
+                                    ?.takeIf { it.clientId == clientId }
+                                    ?.authenticationAmr(),
                             additionalClaims = accessTokenAdditional,
                         ),
                     )

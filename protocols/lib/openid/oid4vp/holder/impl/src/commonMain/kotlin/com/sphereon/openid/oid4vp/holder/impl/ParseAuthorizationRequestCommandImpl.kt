@@ -838,7 +838,9 @@ class ParseAuthorizationRequestCommandImpl(
                     } ?: return Err(
                         IdkError.NOT_FOUND_ERROR(message = "No openid_credential_verifier key of $entityId matches the Request Object kid '$requestedKid'"),
                     )
-                return Ok(ManagedOptsKeyInfo(identifier = selected))
+                // The verified entity's protocol key is external. Preserve its trust provenance and
+                // select only the key matching the Request Object, without consulting the local KMS.
+                return Ok(federated.copy(keyInfo = selected))
             }
 
             else -> Unit

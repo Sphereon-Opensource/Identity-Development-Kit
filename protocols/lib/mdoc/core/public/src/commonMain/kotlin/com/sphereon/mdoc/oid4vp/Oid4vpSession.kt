@@ -116,7 +116,7 @@ fun parseConstraintFieldPath(path: String) {
 
 fun assertedPathEntry(pathEntry: String): Pair<NameSpace, DataElementIdentifier> {
     // WARNING: Do not remove the backslashes that seem redundant near the ] bracket. If you do JS will fail!
-    val match = Regex("^\\\$\\['([\\w.]+)'\\]\\['(\\w+)'\\]$").matchEntire(pathEntry)
+    val match = Regex("^\\\$\\['([\\w.:/-]+)'\\]\\['([\\w.-]+)'\\]$").matchEntire(pathEntry)
     val results = match?.groupValues
     require(!results.isNullOrEmpty() && results.size == PATH_ENTRY_GROUP_COUNT) {
         "Path entry in the OID4VP constraint field is not valid: $pathEntry"

@@ -10,7 +10,9 @@
 
 package com.sphereon.crypto.core.security
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 
 /**
@@ -41,6 +43,36 @@ interface TenantEncryptionService {
         plaintext: ByteArray,
         associatedData: ByteArray? = null,
     ): IdkResult<EncryptedBlob, IdkError>
+
+    /**
+     * Encrypt [plaintext] under the named key [keyId] for [tenantId], ignoring the
+     * tenant's and the app's active key id. The key resolves the same way
+     * [TenantEncryptionKeyProvider.findKey] does (tenant first, then app) for that key id
+     * only; there is no fallback to another key id. Use this when a purpose needs its own
+     * key that must never be shared with other data. The tenant id is mixed into the AAD
+     * exactly as in [encrypt], and [decrypt] reads the blob back through its key id.
+     *
+     * The default implementation refuses, so an implementation that cannot select a named
+     * key fails closed instead of silently using the active key.
+     */
+    suspend fun encryptWithKey(
+        tenantId: String,
+        keyId: String,
+        plaintext: ByteArray,
+        associatedData: ByteArray? = null,
+    ): IdkResult<EncryptedBlob, IdkError> =
+        Err(
+            IdkError(
+                code = "ENCRYPTION_FAILURE",
+                message =
+                    IdkError.Message(
+                        i18nKey = "core.security.encryption.failure",
+                        defaultMessage = "This encryption service cannot encrypt under a named key id ('$keyId').",
+                    ),
+                severity = IdkError.Severity.ERROR,
+                category = ErrorCategory.INTERNAL,
+            ),
+        )
 
     /**
      * Decrypt [blob] using [tenantId]'s historical key identified by

@@ -244,7 +244,10 @@ class RequestObjectVerificationKeyTest {
 
             assertTrue(result.isErr, "the recording JAR service reports the key it was given")
             assertEquals(1, jarService.mergeCalls)
-            assertTrue(jarService.lastVerificationKey.toString().contains(VERIFIER_REQUEST_KID), "the openid_credential_verifier key named by kid")
+            val key = jarService.lastVerificationKey
+            assertTrue(key is ExternalIdentifierResult.OIDFEntityId)
+            assertTrue(key.trustEstablished)
+            assertEquals(VERIFIER_REQUEST_KID, key.keyInfo.key.kid?.toString())
             val opts = federation.lastOpts
             assertEquals(FEDERATION_VERIFIER, opts?.identifier)
             assertEquals(listOf(FEDERATION_TRUST_ANCHOR), opts?.trustAnchors)

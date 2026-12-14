@@ -289,6 +289,9 @@ class VerifyJwsCommandImpl(
                         is ExternalIdentifierResult.JwksUrl,
                         is ExternalIdentifierResult.Jwk,
                         -> supplied.asOkResult()
+                        is ExternalIdentifierResult.OIDFEntityId ->
+                            if (supplied.trustEstablished) supplied.asOkResult()
+                            else IdkResult.err(IdkError.fromString(code = "OIDF_TRUST_VALIDATION_FAILED", message = "Untrusted federation verification key"))
                         null -> resolveIdentifierFromHeader(protectedHeader)
                         // All managed variants and other external forms retain native resolution.
                         else -> identifierService.resolve(supplied as IdentifierOptsOrResult)

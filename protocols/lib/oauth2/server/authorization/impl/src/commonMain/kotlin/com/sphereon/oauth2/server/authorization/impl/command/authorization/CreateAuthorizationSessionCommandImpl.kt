@@ -178,6 +178,8 @@ class CreateAuthorizationSessionCommandImpl(
                 // elapsed during a slow consent flow.
                 maxAge = request.request.maxAge?.toLong(),
                 applicationId = applicationId,
+                requiredIdentityAssurance = request.request.requiredIdentityAssurance,
+                idvPurpose = request.request.idvPurpose,
                 additionalData =
                     buildMap {
                         // OID4VCI authorization-code correlation. This is the issuance session ID

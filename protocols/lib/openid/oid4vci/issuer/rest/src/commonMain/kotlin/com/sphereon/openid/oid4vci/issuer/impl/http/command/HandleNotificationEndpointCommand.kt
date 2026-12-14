@@ -70,6 +70,8 @@ class HandleNotificationEndpointCommandImpl(
     execution: SessionExecution,
     private val handleNotificationCommand: HandleNotificationCommand,
     private val configProvider: com.sphereon.openid.oid4vci.issuer.config.Oid4vciIssuerConfigProvider,
+    private val restConfigProvider: com.sphereon.openid.oid4vci.rest.Oid4vciRestConfigProvider,
+    private val publicUrlResolver: Oid4vciIssuerPublicUrlResolver,
 ) : HttpEndpointCommandAdapter(
         id = HandleNotificationEndpointCommand.COMMAND_ID,
         execution = execution,
@@ -81,6 +83,11 @@ class HandleNotificationEndpointCommandImpl(
         applyDuring: (GenericHttpRequest) -> GenericHttpRequest,
     ): IdkResult<GenericHttpResponse, IdkError> {
         val request = applyDuring(args)
+        configProvider.prepare()
+        val publicUrls =
+            publicUrlResolver
+                .resolve(request, configProvider, restConfigProvider)
+                .getOrElse { return Err(it) }
 
         val accessToken =
             extractAccessToken(request)
@@ -112,7 +119,7 @@ class HandleNotificationEndpointCommandImpl(
                     dpopProof = dpopProof,
                     // RFC 9449 §7.1: use the metadata-advertised public URL (matches the
                     // `notification_endpoint` field built from the issuer identifier).
-                    httpUrl = "${configProvider.issuerIdentifier}/notification",
+                    httpUrl = "${publicUrls.endpointBaseUrl}/notification",
                     httpMethod = request.method,
                 ),
             ).map { GenericHttpResponse(statusCode = 204, headers = emptyMap(), body = null) }

@@ -12,6 +12,9 @@ import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.http.GenericHttpRequest
 import com.sphereon.oauth2.common.config.OAuth2ServerInstanceConfig
 import com.sphereon.oauth2.common.config.OAuth2ServersConfig
+import com.sphereon.oauth2.server.authorization.command.AuthorizationErrorResponseData
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseArgs
+import com.sphereon.oauth2.server.authorization.command.CreateAuthorizationErrorResponseCommand
 import com.sphereon.oauth2.server.authorization.command.federation.AuthorizationUrl
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationArgs
 import com.sphereon.oauth2.server.authorization.command.federation.InitiateProviderAuthenticationCommand
@@ -123,7 +126,19 @@ class FederationAuthorizeHttpEndpointCommandImplTest {
             baseUrlResolver = DefaultFederationBaseUrlResolver(),
             pendingAuthorizationSessionStore = PendingStore,
             authenticationRoutePlanner = AllowingAuthenticationRoutePlanner,
+            createAuthorizationErrorResponseCommand = UnusedErrorResponseCommand,
         )
+
+    private object UnusedErrorResponseCommand : CreateAuthorizationErrorResponseCommand {
+        override val inputTypeToken get() = typeToken<CreateAuthorizationErrorResponseArgs>()
+        override val outputTypeToken get() = typeToken<AuthorizationErrorResponseData>()
+        override val isEnabled: Boolean = true
+
+        override suspend fun supports(args: Any): Boolean = args is CreateAuthorizationErrorResponseArgs
+
+        override suspend fun execute(args: CreateAuthorizationErrorResponseArgs): IdkResult<AuthorizationErrorResponseData, IdkError> =
+            error("A started upstream sign-in must not create an authorization error response")
+    }
 
     private object PendingStore : PendingAuthorizationSessionStore {
         override suspend fun create(session: AuthorizationSession): IdkResult<AuthorizationSession, IdkError> = Ok(session)

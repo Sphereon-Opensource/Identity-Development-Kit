@@ -10,6 +10,8 @@ import com.sphereon.core.api.Err
 import com.sphereon.core.api.IdkResult
 import com.sphereon.core.api.Ok
 import com.sphereon.core.api.error.IdkError
+import com.sphereon.core.api.error.IdkErrorException
+import com.sphereon.core.api.service.StepUpChallenge
 import com.sphereon.openid.oid4vci.common.model.CredentialNotificationEvent
 import com.sphereon.openid.oid4vci.common.model.CredentialOffer
 import com.sphereon.openid.oid4vci.common.model.CredentialRequestProofs
@@ -231,6 +233,7 @@ data class Oid4vciHaipTokenProofOptions(
     val signer: WalletProviderAttestationSignerRef? = null,
     val attestationChallenge: String? = null,
     val evidence: Map<String, String> = emptyMap(),
+    val existingClientAttestationJwt: String? = null,
 )
 
 data class Oid4vciTokenEndpointProofRequest(
@@ -459,6 +462,7 @@ class SecureComponentOid4vciTokenEndpointProofsProvider(
                         signer = haip.signer,
                         challenge = haip.attestationChallenge,
                         evidence = haip.evidence,
+                        existingClientAttestationJwt = haip.existingClientAttestationJwt,
                     ),
                 ).getOrElse { return Err(it) }
         return Ok(
@@ -925,6 +929,10 @@ class Oid4vciHolderIssuanceExecutor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (cause: Exception) {
+                val refusal = (cause as? IdkErrorException)?.error as? IdkError
+                if (refusal?.code == "UNAUTHORIZED" && refusal.meta[StepUpChallenge.STEP_UP].toString() == "true") {
+                    return Err(refusal)
+                }
                 return Err(holderKeyProvisioningError(cause))
             }
         if (aliases.size != options.batchSize || aliases.any(String::isBlank) || aliases.distinct().size != aliases.size) {
@@ -950,7 +958,24 @@ class Oid4vciHolderIssuanceExecutor(
 
     /** Nothing was redeemed yet: a provisioning failure may be tried again with the same offer. */
     private fun holderKeysBeforeRedemptionFailure(error: IdkError): Oid4vciIssuanceExecutionResult =
-        if (error.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED) {
+        if (error.code == "UNAUTHORIZED" && error.meta[StepUpChallenge.STEP_UP].toString() == "true") {
+            val acr = StepUpChallenge.safeAcrValues(error.meta[StepUpChallenge.ACR_VALUES]?.toString())
+            val age = StepUpChallenge.safeMaxAge(error.meta[StepUpChallenge.MAX_AGE]?.toString())
+            if (acr.isNullOrEmpty() && age == null) {
+                failed(WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
+                    "wallet.interaction.error.oid4vci_holder_key_provisioning_failed", error, retryable = true)
+            } else {
+                failed(
+                    code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_STEP_UP_REQUIRED,
+                    messageKey = "wallet.interaction.error.oid4vci_holder_key_step_up_required",
+                    retryable = true,
+                    arguments = buildMap {
+                        if (!acr.isNullOrEmpty()) put(StepUpChallenge.ACR_VALUES, acr.joinToString(" "))
+                        if (age != null) put(StepUpChallenge.MAX_AGE, age.toString())
+                    },
+                )
+            }
+        } else if (error.code == WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED) {
             failed(
                 code = WalletInteractionFailureCodes.OID4VCI_HOLDER_KEY_PROVISIONING_FAILED,
                 messageKey = "wallet.interaction.error.oid4vci_holder_key_provisioning_failed",
@@ -1754,6 +1779,7 @@ class Oid4vciHolderIssuanceExecutor(
                 .distinct()
                 .joinToString(" ")
                 .takeIf(String::isNotBlank)
+        var parClientAttestationJwt: String? = null
         val authorizationRequest =
             if (usePar) {
                 val parEndpoint =
@@ -1772,6 +1798,7 @@ class Oid4vciHolderIssuanceExecutor(
                     credentialConfigurationIds = credentialConfigurationIds,
                     scope = scope,
                     issuerState = authorizationGrant.issuerState,
+                    onClientAttestationIssued = { parClientAttestationJwt = it },
                 )
             } else {
                 holder.buildAuthorizationRequest(
@@ -1798,6 +1825,7 @@ class Oid4vciHolderIssuanceExecutor(
                         redirectUri = redirectUri,
                         clientId = clientId,
                         attestationChallenge = challengedOptions.managedClientAttestationChallenge ?: challengedOptions.haipTokenProofs?.attestationChallenge,
+                        clientAttestationJwt = parClientAttestationJwt,
                     ),
             )
         }
@@ -1817,19 +1845,29 @@ class Oid4vciHolderIssuanceExecutor(
         credentialConfigurationIds: List<String>,
         scope: String?,
         issuerState: String?,
+        onClientAttestationIssued: (String) -> Unit = {},
     ): IdkResult<AuthorizationRequestResult, IdkError> {
+        var issuedClientAttestationJwt: String? = options.haipTokenProofs?.existingClientAttestationJwt
         suspend fun attempt(nonce: String?): IdkResult<AuthorizationRequestResult, IdkError> {
+            val attemptOptions =
+                issuedClientAttestationJwt?.let { existing ->
+                    options.copy(haipTokenProofs = options.haipTokenProofs?.copy(existingClientAttestationJwt = existing))
+                } ?: options
             val proofs =
                 tokenEndpointProofs(
                     context = context,
                     state = state,
                     resolvedOffer = resolvedOffer,
-                    options = options,
+                    options = attemptOptions,
                     tokenEndpoint = parEndpoint,
                     authorizationServerIssuer = authorizationServer.issuer,
                     nonce = nonce,
                 )
             if (proofs.isErr) return Err(proofs.error)
+            proofs.value.clientAttestationJwt?.takeIf(String::isNotBlank)?.let {
+                issuedClientAttestationJwt = it
+                onClientAttestationIssued(it)
+            }
             return holder.buildAuthorizationRequest(
                 authorizationEndpoint = authorizationEndpoint,
                 clientId = clientId,
@@ -2504,9 +2542,14 @@ class Oid4vciHolderIssuanceExecutor(
                 ?: return failed(WalletInteractionFailureCodes.OID4VCI_REDIRECT_URI_MISSING, "wallet.interaction.error.oid4vci_redirect_uri_missing")
         val clientId = authorization.clientId ?: options.clientId
         val challengedOptions =
-            authorization.attestationChallenge?.let { challenge ->
-                options.copy(haipTokenProofs = options.haipTokenProofs?.copy(attestationChallenge = challenge), managedClientAttestationChallenge = challenge)
-            } ?: options
+            options.copy(
+                haipTokenProofs =
+                    options.haipTokenProofs?.copy(
+                        attestationChallenge = authorization.attestationChallenge ?: options.haipTokenProofs.attestationChallenge,
+                        existingClientAttestationJwt = authorization.clientAttestationJwt ?: options.haipTokenProofs.existingClientAttestationJwt,
+                    ),
+                managedClientAttestationChallenge = authorization.attestationChallenge ?: options.managedClientAttestationChallenge,
+            )
         // The authorization code is single use (RFC 6749 section 4.1.2): keys first, then the exchange.
         val keyedOptions =
             provisionHolderKeysBeforeRedemption(context, state, options).getOrElse { return holderKeysBeforeRedemptionFailure(it) }

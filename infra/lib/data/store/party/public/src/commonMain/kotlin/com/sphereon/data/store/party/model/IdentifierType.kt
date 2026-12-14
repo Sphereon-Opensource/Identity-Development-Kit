@@ -114,6 +114,15 @@ value class IdentifierType(
          * JSON, built with [oidcSubjectValue].
          */
         val OIDC_SUBJECT = IdentifierType("oidc_subject")
+
+        /** A user name a person signs in or is known by, for example a SCIM `userName` or an IdP `preferred_username`. */
+        val USERNAME = IdentifierType("username")
+
+        /**
+         * A subject id assigned by an external directory, such as a SCIM `externalId`, qualified by the directory and
+         * object kind. Built with [externalDirectorySubjectValue].
+         */
+        val EXTERNAL_DIRECTORY_SUBJECT = IdentifierType("external_directory_subject")
     }
 
     override fun toString(): String = value

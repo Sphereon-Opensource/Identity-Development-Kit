@@ -36,7 +36,11 @@ import com.sphereon.oauth2.common.model.PreAuthorizedAnonymousAccess
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
 import com.sphereon.oauth2.server.authorization.impl.config.OAuth2ClientsConfigBinder
 import com.sphereon.oauth2.server.authorization.impl.config.OpaqueInternalClientRegistration
+import com.sphereon.oauth2.server.authorization.model.ClientKeyHardwareBinding
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
+import com.sphereon.oauth2.server.authorization.model.registeredKeyThumbprints
+import com.sphereon.oauth2.server.authorization.storage.ClientKeyCustodyVerification
+import com.sphereon.oauth2.server.authorization.storage.ClientKeyCustodyVerifier
 import com.sphereon.oauth2.server.authorization.model.ClientType
 import com.sphereon.oauth2.server.authorization.storage.ClientSecretHasher
 import com.sphereon.oauth2.server.authorization.storage.ClientRegistrationStore
@@ -78,6 +82,7 @@ class ConfigAwareClientRegistry(
     private val clientRegistrationStore: ClientRegistrationStore,
     private val clientSecretHasher: ClientSecretHasher,
     private val externalClientSources: Lazy<Set<ExternalClientSource>>,
+    private val keyCustodyVerifier: ClientKeyCustodyVerifier,
     private val clock: Clock = Clock.System,
     private val configuredClientSetMemoizer: ConfiguredClientSetMemoizer = ConfiguredClientSetMemoizer(),
 ) : ClientRegistry {
@@ -206,6 +211,11 @@ class ConfigAwareClientRegistry(
         if (merged.keys.any(PreAuthorizedAnonymousAccess::isReservedClientId)) {
             return Err(reservedClientIdRefusal("configured-client-set"))
         }
+        // Configuration names evidence, never the custody itself: each resolution proves it again,
+        // so a rotated key, a removed KMS key or an expired attestation ends it.
+        for ((clientId, registration) in merged.entries.toList()) {
+            merged[clientId] = withVerifiedKeyCustody(registration)
+        }
         execution.log.debug {
             "VDX_OAUTH2_CLIENT_REGISTRY_TIMING stage=configured-client-set " +
                 "elapsedMs=${started.elapsedNow().inWholeMilliseconds} " +
@@ -286,14 +296,70 @@ class ConfigAwareClientRegistry(
         operation: String,
         registration: ClientRegistration,
     ): AuthorizationServerError.StorageError? =
-        if (registration.tokenExchangeAuthority.isEmpty()) {
-            null
-        } else {
-            AuthorizationServerError.StorageError(
-                operation = operation,
-                details = "Token-exchange authority can only be configured for server-configured clients",
-            )
+        when {
+            registration.tokenExchangeAuthority.isNotEmpty() -> {
+                AuthorizationServerError.StorageError(
+                    operation = operation,
+                    details = "Token-exchange authority can only be configured for server-configured clients",
+                )
+            }
+
+            else -> {
+                null
+            }
         }
+
+    /**
+     * The registration with its hardware key custody as verification proves it now: verified from
+     * its evidence, or absent. A binding the registration already carried is never trusted.
+     * Refusals are logged and leave the client usable without hardware custody.
+     */
+    private suspend fun withVerifiedKeyCustody(registration: ClientRegistration): ClientRegistration {
+        if (registration.keyCustodyEvidence == null) {
+            return if (registration.keyHardwareBinding == null) registration else registration.copy(keyHardwareBinding = null)
+        }
+        return when (val verification = keyCustodyVerifier.verify(registration.copy(keyHardwareBinding = null))) {
+            is ClientKeyCustodyVerification.Verified -> {
+                registration.copy(keyHardwareBinding = verification.binding)
+            }
+
+            is ClientKeyCustodyVerification.Refused -> {
+                execution.log.warn(
+                    "VDX_OAUTH2_CLIENT_KEY_CUSTODY_REFUSED clientId=${registration.clientId} reason=${verification.reason}",
+                )
+                registration.copy(keyHardwareBinding = null)
+            }
+        }
+    }
+
+    /**
+     * Key custody for a dynamic write. A hardware custody the written registration states itself is
+     * never trusted and is replaced. Evidence presented with the write must verify, or the write is
+     * refused. Without evidence, the custody recorded for the stored registration carries over only
+     * while it still covers every key now registered; a key rotation without new evidence ends it.
+     */
+    private suspend fun dynamicKeyCustody(
+        operation: String,
+        registration: ClientRegistration,
+        existingBinding: ClientKeyHardwareBinding?,
+    ): IdkResult<ClientRegistration, AuthorizationServerError.StorageError> {
+        if (registration.keyCustodyEvidence == null) {
+            val carried = existingBinding?.takeIf { it.covers(registration.registeredKeyThumbprints(), clock.now().epochSeconds) }
+            return Ok(registration.copy(keyHardwareBinding = carried))
+        }
+        return when (val verification = keyCustodyVerifier.verify(registration.copy(keyHardwareBinding = null))) {
+            is ClientKeyCustodyVerification.Verified -> {
+                Ok(registration.copy(keyCustodyEvidence = null, keyHardwareBinding = verification.binding))
+            }
+
+            is ClientKeyCustodyVerification.Refused -> {
+                execution.log.warn(
+                    "VDX_OAUTH2_CLIENT_KEY_CUSTODY_REFUSED clientId=${registration.clientId} operation=$operation reason=${verification.reason}",
+                )
+                Err(AuthorizationServerError.StorageError(operation = operation, details = "Client key custody evidence could not be verified"))
+            }
+        }
+    }
 
     /** Tenant the durable dynamic registrations partition under (same discipline as signing keys). */
     private fun dynamicTenantId(): String = execution.tenantId
@@ -334,7 +400,8 @@ class ConfigAwareClientRegistry(
             }
             found = client
         }
-        return Ok(found)
+        // An external source states evidence at most; hardware custody is proven here like any other.
+        return Ok(found?.let { withVerifiedKeyCustody(it) })
     }
 
     private suspend fun dynamicClient(clientId: String, activeServerId: String): DurableClientLookup {
@@ -374,6 +441,10 @@ class ConfigAwareClientRegistry(
             tokenEndpointAuthSigningAlg = registration.tokenEndpointAuthSigningAlg,
             jwks = registration.jwks,
             jwksUri = registration.jwksUri,
+            credentialConfigurationIds = registration.credentialConfigurationIds,
+            trustedAttesterIssuers = registration.trustedAttesterIssuers,
+            trustedAttesterJwks = registration.trustedAttesterJwks,
+            trustedAttesterJwksUris = registration.trustedAttesterJwksUris,
             requirePkce = registration.requirePkce ?: (registration.clientType == ClientType.PUBLIC),
             requirePushedAuthorizationRequests = registration.requirePushedAuthorizationRequests,
             dpopBoundAccessTokens = registration.dpopBoundAccessTokens,
@@ -384,6 +455,8 @@ class ConfigAwareClientRegistry(
             postLogoutRedirectUris = registration.postLogoutRedirectUris,
             additionalMetadata = registration.metadata,
             expiresAt = registration.expiresAt,
+            // Recorded by verification when the registration was written; honoured only while it covers the keys.
+            keyHardwareBinding = registration.keyHardwareBinding,
         )
 
     private fun DynamicClientRegistrationMetadata.isExpired(): Boolean =
@@ -414,6 +487,10 @@ class ConfigAwareClientRegistry(
             tokenEndpointAuthSigningAlg = tokenEndpointAuthSigningAlg,
             jwks = jwks,
             jwksUri = jwksUri,
+            credentialConfigurationIds = credentialConfigurationIds,
+            trustedAttesterIssuers = trustedAttesterIssuers,
+            trustedAttesterJwks = trustedAttesterJwks,
+            trustedAttesterJwksUris = trustedAttesterJwksUris,
             requirePkce = requirePkce,
             requirePushedAuthorizationRequests = requirePushedAuthorizationRequests,
             dpopBoundAccessTokens = dpopBoundAccessTokens,
@@ -424,6 +501,7 @@ class ConfigAwareClientRegistry(
             postLogoutRedirectUris = postLogoutRedirectUris,
             metadata = additionalMetadata.mapValues { (_, value) -> value.toString() },
             expiresAt = expiresAt,
+            keyHardwareBinding = keyHardwareBinding,
         )
         return StoredClientRegistration(
             tenantId = dynamicTenantId(),
@@ -522,13 +600,15 @@ class ConfigAwareClientRegistry(
                 ),
             )
         }
+        val custodied = dynamicKeyCustody("registerClient", registration, existingBinding = null)
+        if (custodied.isErr) return Err(custodied.error)
         val saved =
             clientRegistrationStore.save(
                 dynamicTenantId(),
-                registration.toStored(clock.now(), null, currentServerId()),
+                custodied.value.toStored(clock.now(), null, currentServerId()),
             )
         return when {
-            saved.isOk -> Ok(registration)
+            saved.isOk -> Ok(custodied.value)
             else ->
                 Err(
                     AuthorizationServerError.StorageError(
@@ -545,7 +625,9 @@ class ConfigAwareClientRegistry(
     ): IdkResult<ClientRegistration, AuthorizationServerError> =
         withConfiguredClients { configured ->
             when {
-                registration.tokenExchangeAuthority.isNotEmpty() -> Err(rejectDynamicExchangeAuthority("updateClient", registration)!!)
+                rejectDynamicExchangeAuthority("updateClient", registration) != null -> {
+                    Err(rejectDynamicExchangeAuthority("updateClient", registration)!!)
+                }
 
                 configured.containsKey(clientId) -> {
                     Err(
@@ -557,12 +639,19 @@ class ConfigAwareClientRegistry(
                 }
 
                 partition.clients.containsKey(clientId) -> {
-                    partition.clients[clientId] = registration
-                    Ok(registration)
+                    val custodied = dynamicKeyCustody("updateClient", registration, partition.clients[clientId]?.keyHardwareBinding)
+                    if (custodied.isErr) {
+                        Err(custodied.error)
+                    } else {
+                        partition.clients[clientId] = custodied.value
+                        Ok(custodied.value)
+                    }
                 }
 
                 else -> {
                     val stored = clientRegistrationStore.findByClientId(dynamicTenantId(), currentServerId(), clientId)
+                    val custodied =
+                        stored.getOrNull()?.let { dynamicKeyCustody("updateClient", registration, it.registration.keyHardwareBinding) }
                     when {
                         stored.isErr -> {
                             Err(
@@ -577,14 +666,18 @@ class ConfigAwareClientRegistry(
                             Err(AuthorizationServerError.ClientNotFound(clientId = clientId))
                         }
 
+                        custodied == null || custodied.isErr -> {
+                            Err(custodied?.error ?: AuthorizationServerError.ClientNotFound(clientId = clientId))
+                        }
+
                         else -> {
                             val saved =
                                 clientRegistrationStore.save(
                                     dynamicTenantId(),
-                                    registration.toStored(clock.now(), stored.value!!, currentServerId()).copy(status = ClientRegistrationStatus.ACTIVE),
+                                    custodied!!.value.toStored(clock.now(), stored.value!!, currentServerId()).copy(status = ClientRegistrationStatus.ACTIVE),
                                 )
                             if (saved.isOk) {
-                                Ok(registration)
+                                Ok(custodied!!.value)
                             } else {
                                 Err(
                                     AuthorizationServerError.StorageError(

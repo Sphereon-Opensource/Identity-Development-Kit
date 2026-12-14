@@ -68,6 +68,7 @@ import com.azure.security.keyvault.keys.cryptography.models.DecryptParameters
 import com.sphereon.core.api.error.NotFoundException
 import com.sphereon.crypto.core.kms.ContentEncryptionAlgorithm
 import com.sphereon.crypto.core.kms.BackendKeyOperationProofProvider
+import com.sphereon.crypto.core.kms.HardwareSigningKeyCustodyProvider
 import com.sphereon.crypto.core.kms.BackendKeyProvedDecryption
 import com.sphereon.crypto.core.kms.BackendKeyProvedEncryption
 import com.sphereon.crypto.core.kms.BackendSymmetricKmsKeyLifecycle
@@ -213,10 +214,16 @@ actual class AzureKeyVaultCryptoProvider actual constructor(
     ProviderCertificateIdCanonicalizer,
     ProviderTenantAssignmentVerifier,
     BackendKeyOperationProofProvider,
-    BackendSymmetricKmsKeyLifecycle {
+    BackendSymmetricKmsKeyLifecycle,
+    HardwareSigningKeyCustodyProvider {
 
     private val keyClient: KeyAsyncClient = config.buildKeyAsyncClient()
 
+    override suspend fun isNonExportableHardwareSigningKey(keyReference: String): Boolean {
+        val identity = requireImmutableAzureKeyIdentity(KeyInfo<JwkType>(kid = keyReference))
+        val (name, version) = kidToKVKeyName(identity)
+        return keyClient.getKey(name, version).awaitSingle().provesHardwareSigningCustody(identity)
+    }
 
     private val hasCertsApi = config.hsmType == HSMType.KEYVAULT
 
@@ -359,12 +366,15 @@ actual class AzureKeyVaultCryptoProvider actual constructor(
             }
             .toTypedArray()
 
+        val useHardwareProtection = config.hardwareProtectedKeys || config.hsmType == HSMType.MANAGED_HSM
         val keyVaultKey = when (signatureAlgorithm.cryptoAlgorithm) {
             CryptoAlg.RSA -> {
-                // Create RSA key
+                // Create RSA key (RSA-HSM on Azure Key Vault Premium / Managed HSM)
                 val createRsaKeyOptions = CreateRsaKeyOptions(keyName)
                     .setKeySize(2048) // Default RSA key size
                     .setKeyOperations(*operations)
+                    .setHardwareProtected(useHardwareProtection)
+                    .setExportable(!useHardwareProtection)
 
                 keyClient.createRsaKey(createRsaKeyOptions)
                     .timeout(Duration.ofSeconds(10))
@@ -374,12 +384,14 @@ actual class AzureKeyVaultCryptoProvider actual constructor(
                     .awaitSingle()
             }
             else -> {
-                // Create EC key (ECDSA)
+                // Create EC key (EC-HSM on Azure Key Vault Premium / Managed HSM)
                 val curve = signatureAlgorithm.curve ?: Curve.P_256
 
                 val createEcKeyOptions = CreateEcKeyOptions(keyName)
                     .setCurveName(curve.toAzureKeyCurveName())
                     .setKeyOperations(*operations)
+                    .setHardwareProtected(useHardwareProtection)
+                    .setExportable(!useHardwareProtection)
 
                 keyClient.createEcKey(createEcKeyOptions)
                     .timeout(Duration.ofSeconds(10))
@@ -771,7 +783,7 @@ actual class AzureKeyVaultCryptoProvider actual constructor(
         val (name, version) = kidToKVKeyName(alias)
         val importedKey = keyClient.importKey(
             ImportKeyOptions(name, jsonWebKey)
-                .setHardwareProtected(config.hsmType == HSMType.MANAGED_HSM)
+                .setHardwareProtected(config.hardwareProtectedKeys || config.hsmType == HSMType.MANAGED_HSM)
         ).awaitSingle()
 
 
@@ -1222,6 +1234,12 @@ internal fun azureKeyReference(keyInfo: KeyInfoType<*>): String =
 private fun KeyInfoType<*>.requireVerificationKeyCompatible(requestedAlgorithm: SignatureAlgorithm) {
     keyCompatibilityFailure(requestedAlgorithm, KeyOperations.VERIFY)?.let { throw IllegalArgumentException(it) }
 }
+
+internal fun KeyVaultKey.provesHardwareSigningCustody(expectedId: String): Boolean =
+    key.id == expectedId &&
+        (keyType == KeyType.EC_HSM || keyType == KeyType.RSA_HSM) &&
+        properties.isEnabled == true && properties.isExportable != true &&
+        keyOperations?.contains(KeyOperation.SIGN) == true
 
 private fun requireSymmetricNonExportableAzureKey(key: KeyVaultKey): KeyVaultKey {
     require(key.keyType == KeyType.OCT_HSM) { "Azure key is not hardware-protected symmetric key material" }

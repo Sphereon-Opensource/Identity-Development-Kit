@@ -38,6 +38,7 @@ import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.ResponseType
 import com.sphereon.oauth2.server.authorization.error.AuthorizationServerError
+import com.sphereon.oauth2.server.authorization.model.ClientKeyCustodyEvidence
 import com.sphereon.oauth2.server.authorization.model.ClientRegistration
 import com.sphereon.oauth2.server.authorization.model.ClientType
 import com.sphereon.oauth2.server.authorization.impl.storage.memory.OpaqueInternalClientCredential
@@ -427,6 +428,7 @@ class OAuth2ClientsConfigBinder(
             tlsClientAuthSanUri = readString(properties, "tlsClientAuthSanUri"),
             tlsClientCertificateBoundAccessTokens = readBoolean(properties, "tlsClientCertificateBoundAccessTokens") ?: false,
             tokenExchangeAuthority = readTokenExchangeAuthority(properties),
+            keyCustodyEvidence = readKeyCustodyEvidence(properties, entryKey),
         )
     }
 
@@ -738,6 +740,25 @@ class OAuth2ClientsConfigBinder(
             is String -> value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
             else -> listOf(value.toString().trim()).filter { it.isNotEmpty() }
         }
+
+    /**
+     * Evidence for hardware custody of the client's registered keys: `key-custody-attestation` (a
+     * `key-attestation+jwt`) or `key-custody-platform-managed-key` (a key reference id). It is only
+     * evidence: the client registry verifies it before any hardware custody is recorded. Naming
+     * both is a configuration error.
+     */
+    private fun readKeyCustodyEvidence(
+        properties: Map<String, Any>,
+        entryKey: String,
+    ): ClientKeyCustodyEvidence? {
+        val attestation = readString(properties, "keyCustodyAttestation")
+        val managedKey = readString(properties, "keyCustodyPlatformManagedKey")
+        require(attestation == null || managedKey == null) {
+            "'$CONFIG_PREFIX.$entryKey' names both key-custody-attestation and key-custody-platform-managed-key; choose one"
+        }
+        return attestation?.let { ClientKeyCustodyEvidence.KeyAttestation(it) }
+            ?: managedKey?.let { ClientKeyCustodyEvidence.PlatformManagedKey(it) }
+    }
 
     private fun parseClientType(
         value: String,

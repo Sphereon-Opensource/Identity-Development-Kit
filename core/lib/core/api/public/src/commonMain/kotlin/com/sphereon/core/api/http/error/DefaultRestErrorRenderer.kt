@@ -51,6 +51,29 @@ fun categoryToHttpStatus(category: ErrorCategory): Int =
         ErrorCategory.PROTOCOL -> HTTP_NOT_IMPLEMENTED
     }
 
+/**
+ * Error meta key marking an error as "accepted, pending": the action did not run now, but was accepted and waits for
+ * something else, such as another person's approval. Set it to `"true"`. HTTP renders such an error as
+ * 202 Accepted, with the error's code, message and details as the body, so a client can follow the pending work.
+ */
+const val ACCEPTED_PENDING_META: String = "acceptedPending"
+
+/** True when [error] was accepted and waits, see [ACCEPTED_PENDING_META]. */
+fun isAcceptedPending(error: IdkErrorType): Boolean = error.meta[ACCEPTED_PENDING_META]?.toString() == "true"
+
+/** The HTTP status of [error]: 202 for an accepted, pending action, otherwise from its category. */
+fun errorHttpStatus(error: IdkErrorType): Int = if (isAcceptedPending(error)) HTTP_ACCEPTED else categoryToHttpStatus(error.category)
+
+/** The body of an accepted, pending action: what was accepted and how to follow it. */
+@JsExportCompat
+@Serializable
+data class RestAcceptedPendingBody(
+    val code: String,
+    val message: String,
+    val details: Map<String, String> = emptyMap(),
+)
+
+private const val HTTP_ACCEPTED = 202
 private const val HTTP_BAD_REQUEST = 400
 private const val HTTP_UNAUTHORIZED = 401
 private const val HTTP_FORBIDDEN = 403
@@ -81,12 +104,20 @@ class DefaultRestErrorRenderer : HttpErrorRenderer {
         error: IdkErrorType,
         request: GenericHttpRequest?,
     ): GenericHttpResponse {
-        val status = categoryToHttpStatus(error.category)
+        val status = errorHttpStatus(error)
         val details =
             error.meta
                 .filterValues { it != null }
+                .filterKeys { it != ACCEPTED_PENDING_META }
                 .mapValues { it.value.toString() }
                 .ifEmpty { emptyMap() }
+        if (status == HTTP_ACCEPTED) {
+            return GenericHttpResponse(
+                statusCode = status,
+                headers = mapOf("Content-Type" to "application/json"),
+                body = json.encodeToString(RestAcceptedPendingBody(error.code, error.message.defaultMessage, details)),
+            )
+        }
         val body =
             RestErrorBody(
                 error =
@@ -103,6 +134,12 @@ class DefaultRestErrorRenderer : HttpErrorRenderer {
                 error.retryAfter?.let { retryAfter ->
                     put("Retry-After", retryAfter.inWholeSeconds.coerceAtLeast(1).toString())
                 }
+                error.meta["WWW-Authenticate"]
+                    ?.toString()
+                    ?.takeIf { it.isNotBlank() && '\r' !in it && '\n' !in it }
+                    ?.let { wwwAuth ->
+                        put("WWW-Authenticate", wwwAuth)
+                    }
             }
         return GenericHttpResponse(
             statusCode = status,

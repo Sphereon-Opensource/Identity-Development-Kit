@@ -1287,7 +1287,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"displayName\": \"{{tenantName}} Authorization Operator\",\n  \"email\": \"authorization-operator@{{tenantSlug}}.example\",\n  \"givenName\": \"Authorization\",\n  \"familyName\": \"Operator\",\n  \"roles\": [\n    \"tenant-admin\"\n  ]\n}"
+              "raw": "{\n  \"mode\": \"NEW_PERSON\",\n  \"displayName\": \"{{tenantName}} Authorization Operator\",\n  \"email\": \"authorization-operator@{{tenantSlug}}.example\",\n  \"givenName\": \"Authorization\",\n  \"familyName\": \"Operator\",\n  \"roles\": [\n    \"tenant-admin\"\n  ]\n}"
             }
           },
           "event": [

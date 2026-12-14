@@ -12,6 +12,7 @@ package com.sphereon.oauth2.server.authorization.impl.stepup
 
 import com.sphereon.core.api.service.AcrAalVocabulary
 import com.sphereon.core.api.service.AuthAssuranceLevel
+import com.sphereon.core.api.service.SignInAcr
 import com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcementResult
 import com.sphereon.oauth2.server.authorization.stepup.OAuth2AcrEnforcer
 import dev.zacsweers.metro.AppScope
@@ -41,9 +42,12 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         maxAge: Long?,
         nowEpochSeconds: Long,
         vocabulary: AcrAalVocabulary,
-        passkeyAuthenticated: Boolean,
     ): OAuth2AcrEnforcementResult {
         val nonEmpty = requestedAcrValues?.filter { it.isNotBlank() }.orEmpty()
+        // What the sign-in path proved. A session records only values [SignInAcr] writes (a level name, meaning the
+        // server's own value for it, or a registered value), so only those are read: any other string, the server's own
+        // token URIs included, proves nothing beyond [currentAal] and cannot be planted by an upstream provider.
+        val currentMeaning = SignInAcr.meaningOf(currentAcr)
 
         // Stale-auth check first (independent of ACR comparison): an over-strong achieved
         // authentication can still be too old. Missing authTime + non-null maxAge fails
@@ -61,19 +65,27 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
             }
         }
 
-        // No ACR demand → grant whatever the authenticator surfaced.
+        // No ACR demand: grant the acr of the path actually used, as the row of the tenant's acr table that means
+        // what it proved (`phr`, `phrh` or the tenant's own level value). An unknown value gets the plain level.
         if (nonEmpty.isEmpty()) {
-            return OAuth2AcrEnforcementResult.Sufficient(grantedAcr = currentAcr?.let { vocabulary.acrFor(currentAal) })
+            return OAuth2AcrEnforcementResult.Sufficient(
+                grantedAcr = currentAcr?.let {
+                    currentMeaning?.let { proved ->
+                        proved.aal?.let { aal -> vocabulary.table.authenticationAcr(aal, proved.phishingResistant, proved.hardwareBound) }
+                    } ?: vocabulary.acrFor(currentAal)
+                },
+            )
         }
 
         // OIDC Core §3.1.2.1 — acr_values is voluntary; OP SHOULD echo a requested ACR when
         // satisfied. First requested ACR whose AAL is ≤ currentAal wins (priority order).
         val matched =
             nonEmpty.firstOrNull { acr ->
-                if (acr == "phr") return@firstOrNull passkeyAuthenticated && currentAal.ordinal >= AuthAssuranceLevel.AAL2.ordinal
-                if (acr == "phrh") return@firstOrNull passkeyAuthenticated && currentAal == AuthAssuranceLevel.AAL3
-                val requiredAal = vocabulary.requestedLevel(acr) ?: return@firstOrNull acr == currentAcr && samlLevel(acr) != null
-                currentAal.ordinal >= requiredAal.ordinal
+                val meaning = vocabulary.meaningOf(acr) ?: return@firstOrNull acr == currentAcr && samlLevel(acr) != null
+                val requiredAal = meaning.aal ?: return@firstOrNull false
+                currentAal.ordinal >= requiredAal.ordinal &&
+                    (!meaning.phishingResistant || currentMeaning?.phishingResistant == true) &&
+                    (!meaning.hardwareBound || currentMeaning?.hardwareBound == true)
             }
         if (matched != null) {
             return OAuth2AcrEnforcementResult.Sufficient(grantedAcr = matched)
@@ -92,11 +104,8 @@ class DefaultOAuth2AcrEnforcer : OAuth2AcrEnforcer {
         )
     }
 
-    private fun requestedLevel(acr: String, vocabulary: AcrAalVocabulary): AuthAssuranceLevel? = when (acr) {
-        "phr" -> AuthAssuranceLevel.AAL2
-        "phrh" -> AuthAssuranceLevel.AAL3
-        else -> vocabulary.requestedLevel(acr) ?: samlLevel(acr)
-    }
+    private fun requestedLevel(acr: String, vocabulary: AcrAalVocabulary): AuthAssuranceLevel? =
+        vocabulary.meaningOf(acr)?.aal ?: samlLevel(acr)
 
     private fun samlLevel(acr: String): AuthAssuranceLevel? = when (acr) {
         SAML_PASSWORD_PROTECTED_TRANSPORT -> AuthAssuranceLevel.AAL1

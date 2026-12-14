@@ -16,7 +16,9 @@
 
 package com.sphereon.oauth2.server.authorization.impl.command.federation
 
+import com.sphereon.core.api.Err
 import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.ErrorCategory
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.oauth2.common.model.AuthorizationServerMetadata
 import com.sphereon.oauth2.client.model.PkceData
@@ -28,6 +30,7 @@ import com.sphereon.oauth2.server.authorization.command.federation.HandleFederat
 import com.sphereon.oauth2.server.authorization.config.FederationProviderConfig
 import com.sphereon.oauth2.server.authorization.impl.provider.storage.InMemoryFederationSessionStore
 import com.sphereon.oauth2.server.authorization.impl.testutil.OAuth2ServerTestContext
+import com.sphereon.oauth2.server.authorization.provider.AuthenticationError
 import com.sphereon.oauth2.server.authorization.provider.FederatedClaimMapper
 import com.sphereon.oauth2.server.authorization.provider.FederatedIdentityLinker
 import com.sphereon.oauth2.server.authorization.provider.FederationFlowConfig
@@ -115,10 +118,11 @@ class HandleFederationOutcomeCommandImplTest {
     private fun buildCommand(
         sessionStore: InMemoryFederationSessionStore,
         clock: Clock = Clock.System,
+        linker: FederatedIdentityLinker = stubbedLinker,
     ) = HandleFederationOutcomeCommandImpl(
         execution = ctx.execution,
         claimMapper = passthroughClaimMapper,
-        federatedIdentityLinker = stubbedLinker,
+        federatedIdentityLinker = linker,
         sessionStore = sessionStore,
         flowConfig = flowConfig,
         clock = clock,
@@ -153,10 +157,23 @@ class HandleFederationOutcomeCommandImplTest {
             val store = InMemoryFederationSessionStore(clock)
             store.storePendingFederation(pendingFederation, flowConfig.pendingTtl)
 
-            val command = buildCommand(store, clock)
+            val authority = mapOf<String, Any>(
+                "roles" to listOf("admin"),
+                "groups" to listOf("ops"),
+                "realm_access" to mapOf("roles" to listOf("admin")),
+                "resource_access" to mapOf("client" to mapOf("roles" to listOf("admin"))),
+                "realm_access.roles" to listOf("admin"),
+            )
+            val command = buildCommand(store, clock, object : FederatedIdentityLinker {
+                override suspend fun linkFederatedSession(request: LinkFederatedSessionRequest) =
+                    stubbedLinker.linkFederatedSession(request).also {
+                        assertEquals(pendingFederation.federationBindingId, request.federationBindingId)
+                        assertEquals(authority, request.claims.filterKeys { it in authority })
+                    }
+            })
             val exchange =
                 FederatedExchangeResult(
-                    claims = upstreamClaims("upstream-user-99"),
+                    claims = upstreamClaims("upstream-user-99") + authority,
                     upstreamAcr = "urn:example:acr:high",
                     upstreamAmr = listOf("pwd", "totp"),
                     upstreamSid = null,
@@ -183,6 +200,8 @@ class HandleFederationOutcomeCommandImplTest {
             assertNotNull(claims)
 
             // upstream_sub carries the identifier claim value resolved from the merged claims map.
+            assertTrue(claims.claims.keys.intersect(authority.keys).isEmpty())
+            assertEquals(JsonPrimitive("upstream@example.com"), claims.claims["email"])
             assertEquals(JsonPrimitive("upstream-user-99"), claims.claims["upstream_sub"])
             // upstream_iss carries the provider issuerUrl.
             assertEquals(JsonPrimitive("https://idp.example.com"), claims.claims["upstream_iss"])
@@ -294,6 +313,138 @@ class HandleFederationOutcomeCommandImplTest {
             assertFalse(evidence.toString().contains("raw-code"))
             assertFalse(evidence.toString().contains("raw-secret"))
             assertFalse(evidence.toString().contains("must-not-enter-evidence"))
+        }
+
+    @Test
+    fun reservedExternalProvisioningKeysAreExcludedFromGovernedClaimsAndDuplicateChecks() =
+        runTest {
+            val clock = FakeClock()
+            val store = InMemoryFederationSessionStore(clock)
+            val routeWithReservedKeys = AuthenticationRouteDecision(
+                AuthenticationRoute.UPSTREAM_REDIRECT,
+                "11111111-1111-4111-8111-111111111111",
+                3,
+                false,
+                listOf(
+                    AuthenticationRouteBinding(
+                        bindingId = "22222222-2222-4222-8222-222222222222",
+                        upstreamResourceId = "33333333-3333-4333-8333-333333333333",
+                        displayName = "Upstream",
+                        upstreamIssuer = "https://idp.example.com",
+                        bindingRevision = 5,
+                        upstreamResourceRevision = 7,
+                        claimsMapping = mapOf(
+                            "email" to "email",
+                            "roles" to "profile_roles",
+                            "department" to "groups",
+                            "realm_access.roles" to "upstream_roles",
+                            "vdx.external.idp_preset" to "ENTRA_ID",
+                            "vdx.external.provisioning_policy" to """{"mode":"LINK_EXISTING"}""",
+                            "vdx.external.claim_mapping" to """{"assurance":{"trustedForIdentityAssurance":false}}""",
+                        ),
+                    ),
+                ),
+                "22222222-2222-4222-8222-222222222222",
+            )
+            val pending = pendingFederation.copy(state = "state-reserved-keys", authenticationRoute = routeWithReservedKeys)
+            store.storePendingFederation(pending, flowConfig.pendingTtl)
+
+            val result = buildCommand(store, clock).execute(
+                HandleFederationOutcomeArgs(
+                    exchange = FederatedExchangeResult(
+                        claims = upstreamClaims("user-reserved") + mapOf(
+                            "roles" to listOf("admin"),
+                            "department" to "ops",
+                            "realm_access.roles" to listOf("tenant-admin"),
+                            "vdx.external.idp_preset" to "attacker-value",
+                            "vdx.external.provisioning_policy" to "attacker-policy",
+                        ),
+                        upstreamAcr = null,
+                        upstreamAmr = null,
+                        upstreamSid = null,
+                        upstreamSubject = "user-reserved",
+                        upstreamAuthTime = null,
+                        validatedAt = clock.now(),
+                    ),
+                    state = pending.state,
+                    pending = pending,
+                    providerConfig = providerConfig,
+                ),
+            )
+
+            assertTrue(result.isOk)
+            val evidence = assertNotNull(store.retrievePendingFederation(pending.state).value?.evidence)
+            assertEquals(setOf("email"), evidence.governedClaims.keys, "vdx.external.* keys must never appear in governedClaims")
+        }
+
+    @Test
+    fun pendingIdvLinkerErrorMapsToInteractiveVerificationRequiredWithoutLeakingInternalIds() =
+        runTest {
+            val clock = FakeClock()
+            val store = InMemoryFederationSessionStore(clock)
+            val pending = pendingFederation.copy(
+                state = "state-pending-idv",
+                callbackRedirectUri = "https://as.tenant.example/as/default/federation/callback",
+            )
+            store.storePendingFederation(pending, flowConfig.pendingTtl)
+
+            var capturedRequest: LinkFederatedSessionRequest? = null
+            val pendingIdvLinker = object : FederatedIdentityLinker {
+                override suspend fun linkFederatedSession(request: LinkFederatedSessionRequest) = Err(
+                    IdkError(
+                        code = "AUTH_EXTERNAL_PROVISIONING_PENDING_IDV",
+                        message = IdkError.Message(
+                            i18nKey = "auth.error.external-provisioning.pending-idv",
+                            defaultMessage = "Pending IDV (identityId=secret-uuid, idvRunId=run-secret)",
+                        ),
+                        severity = IdkError.Severity.ERROR,
+                        category = ErrorCategory.FORBIDDEN,
+                        meta = mapOf(
+                            "identityId" to "secret-uuid",
+                            "idvRunId" to "run-secret",
+                            "onboardingIdvPurpose" to "account.onboarding",
+                            "idvLaunchUrl" to "https://as.tenant.example/idv/run-secret",
+                        ),
+                    ),
+                ).also { capturedRequest = request }
+            }
+
+            val command = HandleFederationOutcomeCommandImpl(
+                execution = ctx.execution,
+                claimMapper = passthroughClaimMapper,
+                federatedIdentityLinker = pendingIdvLinker,
+                sessionStore = store,
+                flowConfig = flowConfig,
+                clock = clock,
+            )
+
+            val result = command.execute(
+                HandleFederationOutcomeArgs(
+                    exchange = FederatedExchangeResult(
+                        claims = upstreamClaims("user-pending-idv"),
+                        upstreamAcr = null,
+                        upstreamAmr = null,
+                        upstreamSid = null,
+                        upstreamSubject = "user-pending-idv",
+                        upstreamAuthTime = null,
+                        validatedAt = clock.now(),
+                    ),
+                    state = pending.state,
+                    pending = pending,
+                    providerConfig = providerConfig,
+                ),
+            )
+
+            assertEquals("https://as.tenant.example", capturedRequest?.hostedBaseUrl)
+            assertTrue(result.isErr)
+            val error = result.error
+            assertTrue(error is AuthenticationError.InteractiveVerificationRequired, "Expected InteractiveVerificationRequired, got $error")
+            assertEquals("https://as.tenant.example/idv/run-secret", error.launchUrl)
+            assertEquals("account.onboarding", error.purpose)
+            assertEquals("https://as.tenant.example/idv/run-secret", error.meta["idvLaunchUrl"])
+            assertFalse(error.description.contains("identityId="), "Public description must not leak identityId=")
+            assertFalse(error.description.contains("idvRunId="), "Public description must not leak idvRunId=")
+            assertFalse(error.description.contains("secret-uuid"), "Public description must not leak internal ids")
         }
 
     // Minimal Clock implementation for deterministic time in tests.

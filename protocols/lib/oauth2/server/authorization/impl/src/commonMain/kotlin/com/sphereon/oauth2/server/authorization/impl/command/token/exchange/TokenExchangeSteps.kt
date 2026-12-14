@@ -496,6 +496,7 @@ internal class TokenExchangeStepCommands(
                 requestedScope = parsed.parameters.scope,
                 registeredTargets = parsed.registeredTargets.toSet(),
                 clientExchangeAuthority = parsed.client.tokenExchangeAuthority.toMap(),
+                extensionParameters = parsed.parameters.extensionParameters,
             )
         val authorization =
             profile.authorize.execute(input).getOrElse { error ->
@@ -574,11 +575,24 @@ internal class TokenExchangeStepCommands(
     // ---------------------------------------------------------------- map-claims
 
     private suspend fun mapIssuedClaims(bounded: TargetBoundedExchange): IdkResult<ClaimsMappedExchange, AuthorizationServerError> {
+        val subject = bounded.authorized.principals.subject
+        // RFC 9396 grants limit what a token may do. When the subject token was issued by THIS
+        // authorization server, keep the verified subject's grant unchanged so a token limited by
+        // `authorization_details` never turns into an unlimited one by passing through an exchange.
+        // External-issuer subjects carrying `authorization_details` cannot have their fine-grained
+        // grants safely enforced or translated across trust boundaries, so reject fail-closed rather
+        // than silently dropping them.
+        if (subject.issuer.anchor != TokenIssuerAnchor.THIS_AUTHORIZATION_SERVER &&
+            subject.claims[CLAIM_AUTHORIZATION_DETAILS] != null
+        ) {
+            return Err(
+                AuthorizationServerError.InvalidRequest(
+                    details = "External subject tokens carrying authorization_details are not eligible for token exchange",
+                ),
+            )
+        }
         val mapping = profile.mapClaims.execute(bounded.bounded).getOrElse { return Err(it) }
-        // RFC 9396 grants limit what a token may do. The exchanged token keeps the verified subject's grant unchanged,
-        // so a token limited by `authorization_details` never turns into an unlimited one by passing through an exchange.
-        // A profile can neither drop nor replace it: the name is reserved.
-        val subjectAuthorizationDetails = bounded.authorized.principals.subject.claims[CLAIM_AUTHORIZATION_DETAILS]
+        val subjectAuthorizationDetails = subject.claims[CLAIM_AUTHORIZATION_DETAILS]
         return Ok(
             ClaimsMappedExchange(
                 bounded = bounded,
@@ -658,7 +672,14 @@ internal class TokenExchangeStepCommands(
                 actorClaim = actorClaim,
                 authTime = subject.claims.numericDate("auth_time"),
                 acr = subject.claims.strictString("acr"),
-                amr = subject.claims.stringValuesLenient("amr"),
+                amr =
+                    if (isWorkloadSelfExchange(isDelegation, subject, parsed)) {
+                        // A workload exchanging its own token: the issued token states how the client proved
+                        // itself on this request, never what an earlier token said.
+                        parsed.client.authenticationAmr()
+                    } else {
+                        subject.claims.stringValuesLenient("amr")
+                    },
                 loginSessionHash = subject.claims.strictString(LOGIN_SESSION_HASH_CLAIM).takeIf {
                     !isDelegation &&
                         subject.tokenType == TokenTypeIdentifier.ACCESS_TOKEN &&
@@ -807,6 +828,20 @@ internal fun registeredTargetsOf(client: VerifiedClientAuthorization): Set<Strin
         client.defaultAccessTokenAudience?.trim()?.takeIf(String::isNotEmpty)?.let(::add)
         client.allowedAccessTokenAudiences.map(String::trim).filter(String::isNotEmpty).forEach(::add)
     }
+
+/**
+ * The issued token's subject is the client that just authenticated, without delegation, so it is a
+ * workload token (`sub == client_id == azp`). Its `amr` then only ever states this request's client
+ * authentication, whoever issued the subject token: an upstream issuer can never assert it.
+ */
+private fun isWorkloadSelfExchange(
+    isDelegation: Boolean,
+    subject: AnchoredSubjectToken,
+    parsed: ParsedExchange,
+): Boolean =
+    !isDelegation &&
+        subject.subject == parsed.clientId &&
+        parsed.client.clientId == parsed.clientId
 
 internal fun actorChainDepth(actor: ActorClaim): Int = 1 + (actor.act?.let(::actorChainDepth) ?: 0)
 

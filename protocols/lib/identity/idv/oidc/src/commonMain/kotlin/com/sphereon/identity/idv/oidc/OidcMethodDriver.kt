@@ -425,8 +425,20 @@ class OidcMethodDriver(
                 add("nonce=${urlEncode(nonce)}")
                 add("code_challenge=${urlEncode(codeChallenge)}")
                 add("code_challenge_method=${urlEncode(codeChallengeMethod)}")
+                val configuredAcr = definition.acrValues.map(String::trim).filter(String::isNotEmpty)
+                if (configuredAcr.isNotEmpty()) {
+                    add("acr_values=${urlEncode(configuredAcr.joinToString(" "))}")
+                }
+                definition.claimsRequest?.let { claimsJson ->
+                    add("claims=${urlEncode(claimsJson.toString())}")
+                }
+                val excluded = buildSet {
+                    addAll(RESERVED_PARAMETERS)
+                    if (configuredAcr.isNotEmpty()) add("acr_values")
+                    if (definition.claimsRequest != null) add("claims")
+                }
                 definition.additionalParams
-                    .filterKeys { it !in RESERVED_PARAMETERS }
+                    .filterKeys { it !in excluded }
                     .forEach { (key, value) -> add("${urlEncode(key)}=${urlEncode(value)}") }
             }
         val separator = if (authorizationEndpoint.contains('?')) "&" else "?"

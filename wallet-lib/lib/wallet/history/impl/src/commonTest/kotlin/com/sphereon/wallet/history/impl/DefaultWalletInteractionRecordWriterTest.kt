@@ -349,6 +349,49 @@ class DefaultWalletInteractionRecordWriterTest {
         )
     }
 
+    @Test
+    fun receivingAnAlreadyRevokedCredentialRecordsStatusChangeAndUpdatesStore() =
+        runTest {
+            val pointer =
+                com.sphereon.wallet.credential.CredentialStatusPointer(
+                    mechanism = com.sphereon.wallet.credential.CredentialStatusPointer.TOKEN_STATUS_LIST,
+                    uri = "https://issuer.example/status/1",
+                    index = 42,
+                )
+            val baseRecord = adlRecord(instances = listOf(instance("adl", "inst-revoked", "s-revoked").copy(statusPointers = listOf(pointer))))
+            credentials.putCredential(UNIT, baseRecord)
+            val revokedResolver =
+                object : WalletCredentialStatusResolver {
+                    override suspend fun resolve(
+                        record: CredentialRecord,
+                        instance: CredentialInstance,
+                    ): IdkResult<WalletCredentialStatusObservation?, IdkError> =
+                        Ok(WalletCredentialStatusObservation(WalletCredentialStatusValue.REVOKED, pointer.uri, pointer.index))
+                }
+            val writerWithStatus =
+                DefaultWalletInteractionRecordWriter(
+                    records = records,
+                    snapshotter = snapshotter,
+                    partySources = parties,
+                    clock = clock,
+                    statusResolver = revokedResolver,
+                    credentialStore = credentials,
+                )
+
+            writerWithStatus.interactionEnded(receiveState("s-revoked")).getOrThrow()
+
+            val listed = records.list(WalletInteractionRecordQuery(UNIT, credentialRecordId = "adl")).getOrThrow().records
+            assertEquals(2, listed.size)
+            assertEquals(WalletInteractionRecordKind.STATUS_CHANGED, listed.first().record.kind)
+            assertEquals(WalletRecordOutcome.REVOKED, listed.first().record.outcome)
+            assertEquals(WalletCredentialStatusValue.REVOKED, listed.first().record.statusChange?.to)
+
+            val stored = credentials.getCredential(UNIT, "adl").getOrThrow()!!
+            assertEquals(com.sphereon.wallet.credential.CredentialLifecycleState.REVOKED, stored.instances.single().lifecycleState)
+            assertEquals("REVOKED", stored.instances.single().status?.status)
+            assertEquals(pointer.uri, stored.instances.single().status?.source)
+        }
+
     private fun shareState(
         sessionId: String,
         status: WalletInteractionStatus,

@@ -32,6 +32,7 @@ data class ETSITrustListTreePolicy(
     val allowedHosts: Set<String>,
     val allowUnlistedChildHosts: Boolean = false,
     val territory: String? = null,
+    val roles: Set<EidasRole> = setOf(EidasRole.QEAA_PROVIDER),
 )
 
 data class ETSIResolvedTrustList(
@@ -74,7 +75,9 @@ class ETSITrustListTreeResolver(
             ),
         )
 
-        val pointers = LoTERoleTrustListRouting.findPointersForRole(root, EidasRole.QEAA_PROVIDER, policy.territory)
+        val pointers = policy.roles
+            .flatMap { role -> LoTERoleTrustListRouting.findPointersForRole(root, role, policy.territory) }
+            .distinctBy { it.location }
         if (pointers.size > MAX_POINTERS) {
             fail(TrustDiagnosticReasonCodes.TRUST_LIST_POINTER_MISSING, "Too many LoTL pointers")
         }

@@ -89,6 +89,12 @@ import com.sphereon.oauth2.server.authorization.impl.testutil.RecordingJwtServic
 import com.sphereon.oauth2.server.authorization.impl.testutil.TestOAuth2ServersConfigProvider
 import com.sphereon.oauth2.server.authorization.impl.testutil.fixedSigningIdentifierResolver
 import com.sphereon.oauth2.server.authorization.impl.testutil.fixedAsInstanceIdProvider
+import com.sphereon.oauth2.server.authorization.model.ClientRegistration
+import com.sphereon.oauth2.server.authorization.signing.AsSigningKeyPublicJwkResolver
+import com.sphereon.oauth2.server.authorization.storage.ClientRegistry
+import com.sphereon.oauth2.server.authorization.storage.OAuth2SigningKey
+import com.sphereon.oauth2.server.authorization.storage.OAuth2SigningKeyState
+import com.sphereon.oauth2.server.authorization.storage.SigningKeyStore
 import com.sphereon.oauth2.server.authorization.trust.SubjectTokenIssuerTrust
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -329,6 +335,9 @@ class TokenExchangeJourneyCommandImplTest {
         dpopProof: String? = null,
         verifyDpop: Lazy<VerifyDpopProofCommand> = dpop(null),
         jtiCache: InMemoryDpopProofJtiCacheImpl = InMemoryDpopProofJtiCacheImpl(InMemorySingleUseObjectStore()),
+        signingKeyStore: SigningKeyStore = InMemorySigningKeyStore(),
+        signingKeyPublicJwkResolver: AsSigningKeyPublicJwkResolver? = null,
+        clientRegistry: ClientRegistry = InMemoryClientRegistryImpl(InMemoryOAuth2BackingStorageImpl()),
     ): TokenExchangeJourneyCommandImpl =
         TokenExchangeJourneyCommandImpl(
             execution = ctx.execution,
@@ -338,13 +347,14 @@ class TokenExchangeJourneyCommandImplTest {
             verifyDpopProofCommand = verifyDpop,
             dpopProofJtiCache = lazyOf(jtiCache),
             dpopNonceManager = nonceManager,
-            clientRegistry = InMemoryClientRegistryImpl(InMemoryOAuth2BackingStorageImpl()),
+            clientRegistry = clientRegistry,
             jwtService = RecordingJwtService(),
-            signingKeyStore = InMemorySigningKeyStore(),
+            signingKeyStore = signingKeyStore,
             subjectTokenIssuerTrust = trust(recorder),
             tokenExchangeProfile = profile,
             createAccessToken = mint(recorder),
             createTokenResponse = respond(recorder),
+            signingKeyPublicJwkResolver = signingKeyPublicJwkResolver,
         )
 
     private fun tokenEndpoint(
@@ -701,8 +711,77 @@ class TokenExchangeJourneyCommandImplTest {
         }
 
     @Test
+    fun onlyDeclaredSingleValuedExtensionParametersReachTheProfile() =
+        runTest {
+            val grant = parameters(jwt(buildJsonObject { put("sub", "alice") }))
+            fun declaring(recorder: Recorder): TokenExchangeProfile =
+                object : TokenExchangeProfile by profile(recorder) {
+                    // A standard parameter name never becomes an extension parameter.
+                    override val extensionParameterNames = setOf("purpose", "case_id", "client_secret")
+                }
+            fun request(body: Map<String, List<String>>) = rawRequest.copy(requestBody = body)
+
+            val recorder = Recorder()
+            val body = mapOf("purpose" to listOf("support"), "client_secret" to listOf("s3cret"), "unrelated" to listOf("x"))
+            assertTrue(journey(recorder, grant, declaring(recorder)).execute(request(body)).isOk)
+            assertEquals(mapOf("purpose" to "support"), recorder.authorizeInputs.single().extensionParameters)
+
+            val undeclared = Recorder()
+            assertTrue(journey(undeclared, grant).execute(request(body)).isOk)
+            assertEquals(emptyMap<String, String>(), undeclared.authorizeInputs.single().extensionParameters)
+
+            for ((case, refusedBody) in listOf(
+                "repeated" to mapOf("purpose" to listOf("a", "b")),
+                "oversized" to mapOf("case_id" to listOf("x".repeat(1025))),
+            )) {
+                val refused = Recorder()
+                val result = journey(refused, grant, declaring(refused)).execute(request(refusedBody))
+                assertEquals("invalid_request", result.error.code, case)
+                assertTrue(refused.authorizeInputs.isEmpty(), case)
+            }
+        }
+
+    @Test
     fun exchangedTokenKeepsTheSubjectAuthorizationDetailsAndAProfileCannotReplaceThem() =
         runTest {
+            val localKid = "local-as-key"
+            val now = Clock.System.now()
+            val localKeyStore = InMemorySigningKeyStore()
+            assertTrue(
+                localKeyStore.register(
+                    OAuth2SigningKey(
+                        tenantId = ctx.execution.tenantId,
+                        keyInfo =
+                            KeyInfo<KeyType>(
+                                kid = localKid,
+                                alias = localKid,
+                                providerId = "tenant-kms",
+                                signatureAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                            ),
+                        state = OAuth2SigningKeyState.ACTIVE,
+                        priority = 1,
+                        createdAt = now,
+                        notBefore = now,
+                    ),
+                ).isOk,
+            )
+            val localResolver =
+                object : AsSigningKeyPublicJwkResolver {
+                    override suspend fun resolve(signingKey: OAuth2SigningKey): Jwk =
+                        Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "x", y = "y", kid = signingKey.kid)
+                }
+            val localClients = InMemoryClientRegistryImpl(InMemoryOAuth2BackingStorageImpl())
+            assertTrue(
+                localClients.registerClient(
+                    ClientRegistration(
+                        clientId = client.clientId,
+                        grantTypes = listOf(GrantType.TOKEN_EXCHANGE),
+                        defaultAccessTokenAudience = audience,
+                        allowedAccessTokenAudiences = setOf(audience, resource),
+                    ),
+                ).isOk,
+            )
+
             val grant =
                 JsonArray(
                     listOf(
@@ -715,18 +794,174 @@ class TokenExchangeJourneyCommandImplTest {
             val widened = buildJsonObject { put("authorization_details", JsonArray(emptyList())) }
 
             val limited = Recorder()
-            val subject = jwt(buildJsonObject { put("sub", "alice"); put("authorization_details", grant) })
-            val issued = journey(limited, parameters(subject), profile(limited, claims = widened)).execute(rawRequest)
+            val localSubject = jwt(
+                buildJsonObject {
+                    put("iss", issuer)
+                    put("sub", "alice")
+                    put("aud", audience)
+                    put("client_id", client.clientId)
+                    put("authorization_details", grant)
+                },
+                kid = localKid,
+            )
+            val issued =
+                journey(
+                    limited,
+                    parameters(localSubject),
+                    profile(limited, claims = widened),
+                    signingKeyStore = localKeyStore,
+                    signingKeyPublicJwkResolver = localResolver,
+                    clientRegistry = localClients,
+                ).execute(rawRequest)
             assertTrue(issued.isOk, if (issued.isErr) issued.error.message.defaultMessage else "")
             assertEquals(grant, assertNotNull(limited.mintedArgs).additionalClaims["authorization_details"])
             assertEquals(grant, payloadOf(assertNotNull(limited.response).accessToken)["authorization_details"])
 
             val unlimited = Recorder()
-            val plain = jwt(buildJsonObject { put("sub", "alice") })
+            val plain = jwt(
+                buildJsonObject {
+                    put("iss", issuer)
+                    put("sub", "alice")
+                    put("aud", audience)
+                    put("client_id", client.clientId)
+                },
+                kid = localKid,
+            )
             val added = buildJsonObject { put("authorization_details", grant) }
-            val unlimitedResult = journey(unlimited, parameters(plain), profile(unlimited, claims = added)).execute(rawRequest)
+            val unlimitedResult =
+                journey(
+                    unlimited,
+                    parameters(plain),
+                    profile(unlimited, claims = added),
+                    signingKeyStore = localKeyStore,
+                    signingKeyPublicJwkResolver = localResolver,
+                    clientRegistry = localClients,
+                ).execute(rawRequest)
             assertTrue(unlimitedResult.isOk)
             assertFalse("authorization_details" in assertNotNull(unlimited.mintedArgs).additionalClaims, "a profile cannot invent a grant")
+        }
+
+    /**
+     * A workload exchanging its own token from this server gets an `amr` that states how it authenticated on this
+     * request (RFC 8176 `pop`, plus `hwk` for a verified hardware key), never what the earlier token said. Another
+     * subject keeps its own authentication methods.
+     */
+    @Test
+    fun workloadSelfExchangeStatesTheClientAuthenticationOfThisRequest() =
+        runTest {
+            val localKid = "local-as-key"
+            val now = Clock.System.now()
+            val localKeyStore = InMemorySigningKeyStore()
+            assertTrue(
+                localKeyStore.register(
+                    OAuth2SigningKey(
+                        tenantId = ctx.execution.tenantId,
+                        keyInfo =
+                            KeyInfo<KeyType>(
+                                kid = localKid,
+                                alias = localKid,
+                                providerId = "tenant-kms",
+                                signatureAlgorithm = SignatureAlgorithm.ECDSA_SHA256,
+                            ),
+                        state = OAuth2SigningKeyState.ACTIVE,
+                        priority = 1,
+                        createdAt = now,
+                        notBefore = now,
+                    ),
+                ).isOk,
+            )
+            val localResolver =
+                object : AsSigningKeyPublicJwkResolver {
+                    override suspend fun resolve(signingKey: OAuth2SigningKey): Jwk =
+                        Jwk(kty = JwaKeyType.EC, crv = JwaCurve.P_256, x = "x", y = "y", kid = signingKey.kid)
+                }
+            val localClients = InMemoryClientRegistryImpl(InMemoryOAuth2BackingStorageImpl())
+            assertTrue(
+                localClients.registerClient(
+                    ClientRegistration(
+                        clientId = client.clientId,
+                        grantTypes = listOf(GrantType.TOKEN_EXCHANGE),
+                        defaultAccessTokenAudience = audience,
+                        allowedAccessTokenAudiences = setOf(audience, resource),
+                    ),
+                ).isOk,
+            )
+
+            suspend fun exchange(
+                subject: String,
+                method: ClientAuthenticationMethod,
+                hardwareBound: Boolean,
+            ): CreateAccessTokenArgs {
+                val recorder = Recorder()
+                val token =
+                    jwt(
+                        buildJsonObject {
+                            put("iss", issuer)
+                            put("sub", subject)
+                            put("aud", audience)
+                            put("client_id", client.clientId)
+                            // A workload token from this server is bound to its client: sub == client_id == azp.
+                            put("azp", client.clientId)
+                            put("amr", JsonArray(listOf(JsonPrimitive("pop"), JsonPrimitive("hwk"))))
+                        },
+                        kid = localKid,
+                    )
+                val authenticated = client.copy(registeredKeysHardwareBound = hardwareBound, authenticationMethod = method)
+                val result =
+                    journey(
+                        recorder,
+                        parameters(token),
+                        authentication =
+                            authenticate(
+                                recorder,
+                                Ok(VerifiedClientAuthentication(clientId = client.clientId, method = method, clientAuthorization = authenticated)),
+                            ),
+                        signingKeyStore = localKeyStore,
+                        signingKeyPublicJwkResolver = localResolver,
+                        clientRegistry = localClients,
+                    ).execute(rawRequest)
+                assertTrue(result.isOk, if (result.isErr) result.error.message.defaultMessage else "")
+                return assertNotNull(recorder.mintedArgs)
+            }
+
+            assertEquals(
+                listOf("pop", "hwk"),
+                exchange(client.clientId, ClientAuthenticationMethod.PRIVATE_KEY_JWT, hardwareBound = true).amr,
+            )
+            assertEquals(
+                listOf("pop"),
+                exchange(client.clientId, ClientAuthenticationMethod.TLS_CLIENT_AUTH, hardwareBound = false).amr,
+            )
+            assertTrue(
+                exchange(client.clientId, ClientAuthenticationMethod.CLIENT_SECRET_BASIC, hardwareBound = true).amr.isNullOrEmpty(),
+                "a secret proves nothing, and the earlier token's amr is not carried",
+            )
+            assertEquals(
+                listOf("pop", "hwk"),
+                exchange("alice", ClientAuthenticationMethod.CLIENT_SECRET_BASIC, hardwareBound = false).amr,
+                "another subject keeps its own authentication methods",
+            )
+        }
+
+    @Test
+    fun externalSubjectTokenWithAuthorizationDetailsIsRejected() =
+        runTest {
+            val grant =
+                JsonArray(
+                    listOf(
+                        buildJsonObject {
+                            put("type", "external_grant")
+                            put("identifier", "unit-ext")
+                        },
+                    ),
+                )
+            val recorder = Recorder()
+            val externalSubject = jwt(buildJsonObject { put("sub", "alice"); put("authorization_details", grant) })
+            val result = journey(recorder, parameters(externalSubject)).execute(rawRequest)
+
+            assertTrue(result.isErr, "External subject token carrying authorization_details must be rejected")
+            assertEquals("invalid_request", result.error.code)
+            assertNull(recorder.mintedArgs, "Rejected external token with authorization_details must not mint an access token")
         }
 
     private fun authorizeWith(decide: suspend (AuthorizeTokenExchangeInput) -> IdkResult<TokenExchangeAuthorization, AuthorizationServerError>): AuthorizeTokenExchangeCommand =

@@ -21,6 +21,7 @@ import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.oauth2.common.model.ClientAuthenticationMethod
 import com.sphereon.oauth2.common.model.GrantType
 import com.sphereon.oauth2.common.model.ResponseType
+import com.sphereon.oauth2.server.authorization.model.ClientKeyHardwareBinding
 import com.sphereon.oauth2.server.authorization.model.ClientType
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -211,6 +212,11 @@ data class DynamicClientRegistrationMetadata(
     val metadata: Map<String, String> = emptyMap(),
     /** Epoch seconds after which the registration is no longer served; null for a registration without expiry. */
     val expiresAt: Long? = null,
+    /**
+     * Verified hardware custody of [jwks] with its evidence reference, written only by the client
+     * registry after it verified key custody evidence. Honoured only while it covers every key.
+     */
+    val keyHardwareBinding: ClientKeyHardwareBinding? = null,
 )
 
 /**

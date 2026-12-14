@@ -171,6 +171,11 @@ interface KmsProviderManager {
     }
 }
 
+/** Proves custody for one immutable provider key reference in a store with mixed storage types. */
+interface HardwareSigningKeyCustodyProvider {
+    suspend fun isNonExportableHardwareSigningKey(keyReference: String): Boolean
+}
+
 /**
  * Interface `KmsProvider` provides a blueprint for managing cryptographic keys, including their generation,
  * supported types, and cryptographic curves. Extends the `SimpleSignatureService` to offer functionalities for

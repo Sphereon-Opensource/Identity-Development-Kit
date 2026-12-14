@@ -21,6 +21,7 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.trust.etsi.lote.model.MultiLangString
 import com.sphereon.trust.etsi.lote.model.MultiLangURI
 import com.sphereon.trust.etsi.lote.serialization.LoTEJson
+import com.sphereon.trust.etsi.lote.serialization.LoTEXml
 import com.sphereon.trust.etsi.model.AdditionalServiceInformation
 import com.sphereon.trust.etsi.model.ETSIAdditionalInformation
 import com.sphereon.trust.etsi.model.ETSILoTE
@@ -57,11 +58,25 @@ class StreamingETSITrustListParser : ETSITrustListParser {
 
     override fun parseFromString(xmlString: String): ETSILoTE =
         try {
-            val reader = xmlStreaming.newReader(xmlString)
-            parseWithReader(reader)
+            if (isLoTE602XmlDocument(xmlString)) {
+                LoTEXml.parse(xmlString).toETSILoTE()
+            } else {
+                val reader = xmlStreaming.newReader(xmlString)
+                parseWithReader(reader)
+            }
         } catch (e: Exception) {
             throw ETSIParseException("Failed to parse ETSI Trust List XML: ${e.message}", e)
         }
+
+    private fun isLoTE602XmlDocument(xmlString: String): Boolean {
+        val reader = xmlStreaming.newReader(xmlString)
+        while (reader.hasNext()) {
+            if (reader.next() == EventType.START_ELEMENT) {
+                return reader.localName == "ListOfTrustedEntities"
+            }
+        }
+        return false
+    }
 
     override fun validate(xmlData: ByteArray): Boolean =
         try {

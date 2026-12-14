@@ -260,7 +260,8 @@ class VerifyClientAuthenticationCommandImpl(
             } else if (result.clientId != client.clientId) {
                 Err(AuthorizationServerError.InvalidClient(details = "Authenticated client does not match resolved client"))
             } else {
-                Ok(result.copy(clientAuthorization = client.toVerifiedClientAuthorization()))
+                // The method this request verified, so issuance states only what was proven here.
+                Ok(result.copy(clientAuthorization = client.toVerifiedClientAuthorization().copy(authenticationMethod = result.method)))
             }
         }
     }

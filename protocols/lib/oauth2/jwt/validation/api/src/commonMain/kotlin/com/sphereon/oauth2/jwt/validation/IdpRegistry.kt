@@ -76,6 +76,20 @@ interface IdpRegistry {
     fun getAllIdps(): List<IdpConfig>
 
     /**
+     * Resolve the unique tenant owning [issuer], or null if unknown or ambiguous.
+     * Used by unauthenticated server-to-server endpoints (e.g., OIDC Back-Channel Logout)
+     * so tenant routing is bound strictly to the verified token issuer.
+     */
+    fun getTenantIdByIssuer(issuer: String): String? = null
+
+    /**
+     * Resolve every tenant explicitly owning [issuer] across tenant-mapped IdPs,
+     * `IdpConfig.tenantId` tags, and `defaultIdp.tenantId`. Returns an empty set when
+     * no tenant ownership is recorded for [issuer].
+     */
+    fun getTenantIdsByIssuer(issuer: String): Set<String> = emptySet()
+
+    /**
      * Check if an issuer is trusted by any registered IdP.
      *
      * @param issuer The issuer URL to check

@@ -92,6 +92,26 @@ interface JwtValidationService {
     ): IdkResult<ValidatedIdToken, JwtValidationError>
 
     /**
+     * Validates an OIDC Back-Channel Logout 1.0 `logout_token` (`typ: logout+jwt` or standard JWT).
+     * Allows `sid`-only tokens (empty `subject`) and optional `exp` per OIDC BCL 1.0 §2.4.
+     */
+    suspend fun validateLogoutToken(
+        token: String,
+        options: IdTokenValidationOptions = IdTokenValidationOptions(),
+    ): IdkResult<ValidatedIdToken, JwtValidationError> = validateIdToken(token, options)
+
+    /**
+     * Validates a Security Event Token (RFC 8417) pushed under the OpenID Shared Signals Framework 1.0: signature with
+     * the issuing provider's keys, `iss`, `aud`, `typ: secevent+jwt`, `jti`, `iat` and a non-empty `events` object.
+     * `sub` and `exp` are optional; the subject of a CAEP event is in `sub_id`. Fails closed unless implemented.
+     */
+    suspend fun validateSecurityEventToken(
+        token: String,
+        options: IdTokenValidationOptions = IdTokenValidationOptions(),
+    ): IdkResult<ValidatedIdToken, JwtValidationError> =
+        Err(JwtValidationError.validationError("Security Event Token validation is not configured"))
+
+    /**
      * Extract claims from a token without full validation.
      *
      * Useful for inspecting tokens during debugging or when
@@ -146,6 +166,13 @@ data class IdTokenValidationOptions(
     val idpId: String? = null,
     /** Tenant hint for IdP selection */
     val tenantHint: String? = null,
+    /**
+     * Ephemeral per-call IdP configuration (for example, resolved dynamically from a tenant's
+     * federation binding) used for this verification call only without mutating the shared
+     * [IdpRegistry]. Mutually exclusive with [idpId] and [tenantHint].
+     */
+    @Transient
+    val ephemeralIdpConfig: IdpConfig? = null,
 )
 
 /**

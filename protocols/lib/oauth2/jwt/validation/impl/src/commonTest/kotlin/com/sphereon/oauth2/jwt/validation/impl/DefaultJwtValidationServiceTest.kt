@@ -41,6 +41,7 @@ import com.sphereon.core.api.log.SessionLogService
 import com.sphereon.core.api.session.CommandLifecycleInterceptorChain
 import com.sphereon.core.api.session.EmptyInterceptorChain
 import com.sphereon.crypto.core.jose.Jwk
+import com.sphereon.oauth2.jwt.validation.IdpType
 import com.sphereon.crypto.jose.jws.*
 import com.sphereon.crypto.jose.jws.command.*
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierJwkOpts
@@ -405,6 +406,86 @@ class DefaultJwtValidationServiceTest {
         }
 
     @Test
+    fun validateLogoutTokenUsesEphemeralIdpConfigWithoutMutatingIdpRegistry() =
+        runTest {
+            val issuer = "https://dynamic-idp.example.com"
+            val discoveredJwksUri = "$issuer/oauth2/jwks"
+            val now = kotlin.time.Clock.System.now().epochSeconds
+            val logoutToken =
+                buildJwt(
+                    mapOf(
+                        "iss" to JsonPrimitive(issuer),
+                        "sub" to JsonPrimitive("upstream-sub-1"),
+                        "aud" to JsonPrimitive("dynamic-client"),
+                        "sid" to JsonPrimitive("upstream-sid-1"),
+                        "jti" to JsonPrimitive("logout-jti-ephemeral"),
+                        "iat" to JsonPrimitive(now),
+                        "events" to buildJsonObject {
+                            put("http://schemas.openid.net/event/backchannel-logout", JsonObject(emptyMap()))
+                        },
+                    ),
+                    typ = "logout+jwt",
+                )
+            val stub =
+                StubVerifyJwtCommand.returning(
+                    logoutToken,
+                    Ok(jwtPayload(iss = issuer, sub = "upstream-sub-1", aud = listOf("dynamic-client"))),
+                )
+            val registry = NoLookupIdpRegistry()
+            val discovery = StubOidcDiscoveryService.returning(issuer, discoveredJwksUri)
+            val svc = DefaultJwtValidationService(stub, registry, discovery)
+            val ephemeral =
+                IdpConfig(
+                    id = "federation-bcl:acme:binding-1",
+                    type = IdpType.OIDC,
+                    issuer = issuer,
+                    audience = "dynamic-client",
+                    tenantId = "acme",
+                )
+
+            // Reject combining ephemeralIdpConfig with idpId or tenantHint
+            val conflicting =
+                svc.validateLogoutToken(
+                    logoutToken,
+                    IdTokenValidationOptions(
+                        idpId = "static-id",
+                        expectedAudience = "dynamic-client",
+                        ephemeralIdpConfig = ephemeral,
+                    ),
+                )
+            assertTrue(conflicting.isErr)
+
+            // Validating with ephemeralIdpConfig succeeds via discovery without touching IdpRegistry
+            val ok =
+                svc.validateLogoutToken(
+                    logoutToken,
+                    IdTokenValidationOptions(
+                        expectedAudience = "dynamic-client",
+                        ephemeralIdpConfig = ephemeral,
+                    ),
+                )
+            assertTrue(ok.isOk, "Expected ephemeral logout token validation to succeed, got: $ok")
+            assertEquals("federation-bcl:acme:binding-1", ok.value.idpId)
+            assertEquals(issuer, ok.value.issuer)
+            assertEquals(discoveredJwksUri, stub.lastArgs?.jwksUri)
+            assertEquals(StandardJwtArtifactContext.LOGOUT_TOKEN, stub.lastStandardContext)
+            assertEquals(0, registry.lookups, "IdpRegistry must not be consulted for ephemeralIdpConfig")
+            assertTrue(registry.getAllIdps().isEmpty(), "IdpRegistry must remain untouched")
+
+            // A pushed Security Event Token takes the same per-provider trust path with its own artifact context.
+            val set =
+                svc.validateSecurityEventToken(
+                    logoutToken,
+                    IdTokenValidationOptions(
+                        expectedAudience = "dynamic-client",
+                        ephemeralIdpConfig = ephemeral,
+                    ),
+                )
+            assertTrue(set.isOk, "Expected ephemeral SET validation to succeed, got: $set")
+            assertEquals(StandardJwtArtifactContext.SECURITY_EVENT_TOKEN, stub.lastStandardContext)
+        }
+
+    @Test
     fun testOidcDiscoveryFailureDoesNotFallBackToManagedKmsLookup() =
         runTest {
             val issuer = "https://tenant-as.example.com"
@@ -745,6 +826,42 @@ class DefaultJwtValidationServiceTest {
         }
 
     @Test
+    fun validateLogoutTokenDefaultsMissingExpToIssuedAtPlus600Seconds() =
+        runTest {
+            val now = kotlin.time.Clock.System.now().epochSeconds
+            val token =
+                buildJwt(
+                    mapOf(
+                        "iss" to JsonPrimitive(keycloakIssuer),
+                        "sub" to JsonPrimitive("user-42"),
+                        "aud" to JsonPrimitive("my-api"),
+                        "iat" to JsonPrimitive(now),
+                        "jti" to JsonPrimitive("logout-no-exp"),
+                        "events" to buildJsonObject {
+                            put("http://schemas.openid.net/event/backchannel-logout", JsonObject(emptyMap()))
+                        },
+                    ),
+                    typ = "logout+jwt",
+                )
+            val verifier = VerifyJwtCommandImpl(TestCommandSessionExecution, SignatureBoundaryJwtService())
+            val service =
+                DefaultJwtValidationService(
+                    verifyJwtCommand = verifier,
+                    idpRegistry =
+                        DefaultIdpRegistry(
+                            JwtValidationConfig(enabled = true, defaultIdp = keycloakIdp, strictIssuerMatching = true),
+                        ),
+                    oidcDiscoveryService = StubOidcDiscoveryService.conventionBased(),
+                )
+
+            val result = service.validateLogoutToken(token, IdTokenValidationOptions())
+
+            assertTrue(result.isOk, "Expected exp-less logout token to validate, got: $result")
+            assertEquals(now, result.value.issuedAt)
+            assertEquals(now + 600L, result.value.expiresAt)
+        }
+
+    @Test
     fun testIdTokenNonceMismatchReturnsValidationError() =
         runTest {
             val token =
@@ -772,6 +889,73 @@ class DefaultJwtValidationServiceTest {
                 is Ok -> fail("Expected Err but got Ok=${result.value}")
                 is Err -> assertEquals(JwtValidationErrorType.VALIDATION_ERROR, result.error.type)
             }
+        }
+
+    @Test
+    fun testIdTokenMultiAudienceRequiresMatchingAzpClaim() =
+        runTest {
+            val token =
+                buildJwt(
+                    mapOf(
+                        "iss" to JsonPrimitive(keycloakIssuer),
+                        "sub" to JsonPrimitive("user-42"),
+                    ),
+                    typ = "JWT",
+                )
+            // 1. Multi-audience without azp fails closed with MISSING_REQUIRED_CLAIM
+            val missingAzpSvc = service(
+                stub = StubVerifyJwtCommand.returning(
+                    token,
+                    Ok(jwtPayload(aud = listOf("my-api", "other-rp"))),
+                ),
+            )
+            val missingAzp = missingAzpSvc.validateIdToken(
+                token,
+                IdTokenValidationOptions(expectedAudience = "my-api"),
+            )
+            assertTrue(missingAzp.isErr)
+            assertEquals(JwtValidationErrorType.MISSING_REQUIRED_CLAIM, missingAzp.error.type)
+
+            // 2. Multi-audience with wrong azp fails closed with VALIDATION_ERROR
+            val wrongAzpSvc = service(
+                stub = StubVerifyJwtCommand.returning(
+                    token,
+                    Ok(jwtPayload(aud = listOf("my-api", "other-rp"), additional = mapOf("azp" to "other-rp"))),
+                ),
+            )
+            val wrongAzp = wrongAzpSvc.validateIdToken(
+                token,
+                IdTokenValidationOptions(expectedAudience = "my-api"),
+            )
+            assertTrue(wrongAzp.isErr)
+            assertEquals(JwtValidationErrorType.VALIDATION_ERROR, wrongAzp.error.type)
+
+            // 3. Single-audience with mismatched azp fails closed with VALIDATION_ERROR
+            val singleWrongAzpSvc = service(
+                stub = StubVerifyJwtCommand.returning(
+                    token,
+                    Ok(jwtPayload(aud = listOf("my-api"), additional = mapOf("azp" to "other-rp"))),
+                ),
+            )
+            val singleWrongAzp = singleWrongAzpSvc.validateIdToken(
+                token,
+                IdTokenValidationOptions(expectedAudience = "my-api"),
+            )
+            assertTrue(singleWrongAzp.isErr)
+            assertEquals(JwtValidationErrorType.VALIDATION_ERROR, singleWrongAzp.error.type)
+
+            // 4. Multi-audience with matching azp succeeds
+            val matchingAzpSvc = service(
+                stub = StubVerifyJwtCommand.returning(
+                    token,
+                    Ok(jwtPayload(aud = listOf("my-api", "other-rp"), additional = mapOf("azp" to "my-api"))),
+                ),
+            )
+            val matchingAzp = matchingAzpSvc.validateIdToken(
+                token,
+                IdTokenValidationOptions(expectedAudience = "my-api"),
+            )
+            assertTrue(matchingAzp.isOk)
         }
 
     // ========== 3. Unknown issuer, strict mode ==========

@@ -47,7 +47,2400 @@ components:
         format: uuid
       description: Unique identifier of the tenant.
 
+  headers:
+    RevisionETag:
+      description: Strong ETag representing the entitlement revision (e.g. `"rev-42"`), echoed for optimistic concurrency via `If-Match`.
+      schema:
+        type: string
+
   schemas:
+    IdentityAssuranceLevelEnum:
+      type: string
+      enum: [low, substantial, high]
+    AuthenticationAssuranceLevelEnum:
+      type: string
+      enum: [aal1, aal2, aal3]
+    EntitlementEffectEnum:
+      type: string
+      enum: [ALLOW, DENY]
+    AssignmentModeEnum:
+      type: string
+      enum: [STANDING, ELIGIBLE]
+    SodEnforcementModeEnum:
+      type: string
+      enum: [STATIC, DYNAMIC, BOTH]
+    ProxyDelegationStatusEnum:
+      type: string
+      enum: [PENDING_ACCEPTANCE, ACTIVE, REVOKED]
+    JitActivationStatusEnum:
+      type: string
+      enum: [PENDING_APPROVAL, ACTIVE, EXPIRED, REVOKED]
+    TenantAdministratorStatusEnum:
+      type: string
+      enum: [ACTIVE, PENDING_APPROVAL]
+    RecertificationDecisionStatusEnum:
+      type: string
+      enum: [PENDING, ATTESTED, REVOKED]
+    AccessSchedule:
+      type: object
+      additionalProperties: false
+      properties:
+        daysOfWeek:
+          type: array
+          uniqueItems: true
+          items: {type: string, enum: [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]}
+        startTime: {type: string, nullable: true, description: 'Daily window start in HH:mm format.'}
+        endTime: {type: string, nullable: true, description: 'Daily window end in HH:mm format.'}
+        timezone: {type: string, minLength: 1, default: UTC, description: 'IANA timezone identifier.'}
+        blackoutDates:
+          type: array
+          uniqueItems: true
+          items: {type: string, pattern: '^\d{4}-\d{2}-\d{2}$'}
+    IdentityProofingLevelEnum:
+      type: string
+      enum: [baseline, extended]
+      description: Identity proofing level of ETSI TS 119 461. extended is stronger than baseline.
+    ProtectionTargetKindEnum:
+      type: string
+      enum: [PERMISSION, TIER, RISK, RESOURCE_TYPE]
+    AssuranceProfile:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      description: >-
+        A named, reusable assurance requirement. The authentication part is what the sign-in must show; the identity
+        part is what identity proofing must show. Built-in profiles cannot be deleted or replaced; a tenant can make
+        one stricter through its override.
+      properties:
+        id: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        description: {type: string, nullable: true, maxLength: 1024}
+        builtin: {type: boolean, default: false, readOnly: true}
+        minimumAal:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AuthenticationAssuranceLevelEnum'}]
+        phishingResistant: {type: boolean, default: false}
+        hardwareBound:
+          type: boolean
+          default: false
+          description: >-
+            Requires sign-in with a non-exportable, device-bound key that is not synced, proven by attestation.
+            Separate from minimumAal; a profile may ask for both.
+        requiredAmr:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {type: string, pattern: '^[A-Za-z0-9_-]{1,32}$'}
+        maxAuthAgeSeconds: {type: integer, format: int64, minimum: 1, nullable: true}
+        minimumIdentityAssurance:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/IdentityAssuranceLevelEnum'}]
+        minimumProofingLevel:
+          nullable: true
+          description: Needs minimumIdentityAssurance.
+          allOf: [{$ref: '#/components/schemas/IdentityProofingLevelEnum'}]
+        allowedUseCases:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          description: ETSI TS 119 461 use case clause numbers the proofing must have followed. Empty allows any.
+          items: {type: string, pattern: '^[0-9]+(\.[0-9]+){0,5}$'}
+        applicantKind:
+          type: string
+          nullable: true
+          enum: [natural_person, legal_person, natural_person_representing_legal_person]
+        maxProofingAgeSeconds: {type: integer, format: int64, minimum: 1, nullable: true}
+        idvPurpose: {type: string, nullable: true, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+        workload:
+          nullable: true
+          description: >-
+            What a workload must show instead of the sign-in and identity parts. Without it, a profile that asks
+            anything of a person cannot be met by a workload.
+          allOf: [{$ref: '#/components/schemas/WorkloadAssurance'}]
+    WorkloadAssurance:
+      type: object
+      additionalProperties: false
+      description: >-
+        What a workload must show. A workload earns these facts only from how it authenticates, never from its client
+        type. A client secret meets neither phishingResistant nor hardwareBound.
+      properties:
+        phishingResistant:
+          type: boolean
+          default: false
+          description: Requires a private_key_jwt client key or an mTLS client certificate (RFC 8705).
+        hardwareBound:
+          type: boolean
+          default: false
+          description: Requires a key held in an HSM or KMS, or proven by attestation evidence.
+        maxTokenAgeSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: The oldest access token accepted, in seconds since it was issued.
+    AssuranceProfileView:
+      type: object
+      additionalProperties: false
+      required: [id, name, builtin, overridden]
+      description: >-
+        A profile as it applies to the tenant: for a built-in profile, the tenant's stricter override when it has one,
+        otherwise the platform default. overridden says whether an override applies; platformDefault is the platform's
+        own version of a built-in profile, so a console can show what the tenant changed.
+      properties:
+        id: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        description: {type: string, nullable: true, maxLength: 1024}
+        builtin: {type: boolean}
+        minimumAal:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AuthenticationAssuranceLevelEnum'}]
+        phishingResistant: {type: boolean, default: false}
+        hardwareBound: {type: boolean, default: false}
+        requiredAmr:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {type: string, pattern: '^[A-Za-z0-9_-]{1,32}$'}
+        maxAuthAgeSeconds: {type: integer, format: int64, minimum: 1, nullable: true}
+        minimumIdentityAssurance:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/IdentityAssuranceLevelEnum'}]
+        minimumProofingLevel:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/IdentityProofingLevelEnum'}]
+        allowedUseCases:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {type: string, pattern: '^[0-9]+(\.[0-9]+){0,5}$'}
+        applicantKind:
+          type: string
+          nullable: true
+          enum: [natural_person, legal_person, natural_person_representing_legal_person]
+        maxProofingAgeSeconds: {type: integer, format: int64, minimum: 1, nullable: true}
+        idvPurpose: {type: string, nullable: true, pattern: '^[A-Za-z0-9._:-]{1,128}$'}
+        workload:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/WorkloadAssurance'}]
+        overridden: {type: boolean, description: True when the tenant made this built-in profile stricter.}
+        platformDefault:
+          description: The platform default of a built-in profile; absent for the tenant's own profiles.
+          allOf: [{$ref: '#/components/schemas/AssuranceProfile'}]
+    AuthorizationCataloguePagination:
+      type: object
+      required: [total, offset, limit]
+      properties:
+        total: {type: integer, minimum: 0}
+        offset: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 200}
+    AssuranceProfilesResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        pagination: {$ref: '#/components/schemas/AuthorizationCataloguePagination'}
+        items:
+          type: array
+          description: The built-in profiles first (with the tenant's overrides applied), then the tenant's own.
+          items: {$ref: '#/components/schemas/AssuranceProfileView'}
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The entitlement revision the list was read from.
+        roleActivationPolicies:
+          type: array
+          description: The activation policies visible to the caller at the same revision. Delegated administrators see the roles in their delegations.
+          items: {$ref: '#/components/schemas/RoleActivationPolicy'}
+    UpsertAssuranceProfileRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, profile]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        profile:
+          description: The profile. On PUT its id must match the path.
+          allOf: [{$ref: '#/components/schemas/AssuranceProfile'}]
+    AssuranceProfilePreview:
+      type: object
+      required: [profileId, partyId, outcome, openRequirements]
+      properties:
+        profileId: {type: string}
+        partyId: {type: string, format: uuid}
+        outcome:
+          type: string
+          enum: [SATISFIED, REQUIREMENTS_UNMET, SIGN_IN_REQUIRED]
+        openRequirements: {type: array, items: {type: string}}
+    AssuranceProfileMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        profile:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AssuranceProfile'}]
+        deleted: {type: boolean, default: false}
+    ApproverRule:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        Who may approve. PERMISSION: people who hold a permission on the request's resource; without a value, the
+        permission of the requested command. ROLE: people who hold a tenant role, directly or through a group. RELATION:
+        people who hold a relation on the request's resource.
+      properties:
+        kind: {type: string, enum: [PERMISSION, ROLE, RELATION]}
+        value: {type: string, nullable: true, minLength: 1, maxLength: 255, description: The permission id, role id or relation name.}
+    ApprovalProfile:
+      type: object
+      additionalProperties: false
+      required: [id, name, requiredApprovals, approvers, expirySeconds, reasonRequired, builtin, version]
+      description: >-
+        A tenant's rule for running a protected command only after other people approved it (four eyes). The requester
+        never approves their own request. Built-in profiles are read-only.
+      properties:
+        id: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,63}$'}
+        name: {type: string, minLength: 1, maxLength: 120}
+        description: {type: string, nullable: true}
+        requiredApprovals: {type: integer, format: int32, minimum: 1, maximum: 10}
+        approvers: {$ref: '#/components/schemas/ApproverRule'}
+        forbiddenRelations:
+          type: array
+          uniqueItems: true
+          description: Approvers holding one of these relations on the request's resource are refused.
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+        expirySeconds: {type: integer, format: int64, minimum: 300, maximum: 7776000}
+        reasonRequired: {type: boolean, description: Whether the requester must give a reason before approvers decide.}
+        appliesTo:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          description: The kinds of request the profile may govern. Defaults to all three.
+          items: {$ref: '#/components/schemas/ApprovalRequestKindEnum'}
+        approverAssuranceProfileId:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          description: >-
+            The assurance profile (built-in or the tenant's own) an approver's sign-in must meet to approve. A weaker
+            sign-in gets the standard step-up challenge. None when absent.
+        builtin: {type: boolean, readOnly: true}
+        version: {type: integer, format: int64, minimum: 1, readOnly: true}
+        createdAt: {type: string, format: date-time, nullable: true, readOnly: true}
+        updatedAt: {type: string, format: date-time, nullable: true, readOnly: true}
+    ApprovalProfilesResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        pagination: {$ref: '#/components/schemas/AuthorizationCataloguePagination'}
+        items:
+          type: array
+          description: The built-in profiles first, then the tenant's own.
+          items: {$ref: '#/components/schemas/ApprovalProfile'}
+    UpsertApprovalProfileRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        id: {type: string, nullable: true, pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: Required on create; on update it must match the path.}
+        name: {type: string, minLength: 1, maxLength: 120}
+        description: {type: string, nullable: true}
+        requiredApprovals: {type: integer, format: int32, minimum: 1, maximum: 10, default: 1}
+        approvers: {$ref: '#/components/schemas/ApproverRule'}
+        forbiddenRelations:
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+        expirySeconds: {type: integer, format: int64, minimum: 300, maximum: 7776000, default: 604800}
+        reasonRequired: {type: boolean, default: false}
+        appliesTo:
+          type: array
+          uniqueItems: true
+          minItems: 1
+          description: The kinds of request the profile may govern. Defaults to all three.
+          items: {$ref: '#/components/schemas/ApprovalRequestKindEnum'}
+        approverAssuranceProfileId:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 64
+          description: >-
+            The assurance profile (built-in or the tenant's own) an approver's sign-in must meet to approve. A weaker
+            sign-in gets the standard step-up challenge. None when absent.
+        expectedVersion: {type: integer, format: int64, minimum: 1, nullable: true, description: Required on update.}
+    ApprovalRequestStatusEnum:
+      type: string
+      enum: [PENDING, APPROVED, EXECUTING, EXECUTED, FAILED, REJECTED, EXPIRED, CANCELLED]
+    ApprovalDecisionKindEnum:
+      type: string
+      enum: [APPROVE, REJECT]
+    ApprovalRequestKindEnum:
+      type: string
+      enum: [OPERATION, ACCESS, ACTIVATION]
+      description: >-
+        OPERATION runs one protected command. ACCESS asks for a role on a scope. ACTIVATION activates an eligible role
+        assignment for a while.
+    AccessRequestTarget:
+      type: object
+      additionalProperties: false
+      required: [roleId, scopeKind]
+      description: The role and scope an ACCESS or ACTIVATION request asks for. An activation names its eligible assignment.
+      properties:
+        roleId: {type: string, minLength: 1}
+        scopeKind: {type: string, enum: [TENANT, OU_EXACT, OU_SUBTREE, RESOURCE, RESOURCE_TAG]}
+        scopeId: {type: string, nullable: true}
+        scopeResourceType: {type: string, nullable: true, description: The resource type of a RESOURCE scope.}
+        eligibleAssignmentId: {type: string, nullable: true}
+        durationSeconds: {type: integer, format: int64, minimum: 1, nullable: true, description: How long the access lasts once granted.}
+    ApprovalDecision:
+      type: object
+      additionalProperties: false
+      required: [approverPartyId, decision, decidedAt]
+      description: >-
+        One approver's decision. The approver is the natural person party behind the account they used, so two
+        accounts or identifiers of one person count as one approver.
+      properties:
+        approverPartyId: {type: string, description: The natural person party of the approver.}
+        approverAccountPartyId: {type: string, nullable: true, description: The account party the approver acted with, when it is not the natural person.}
+        approverLoginId: {type: string, nullable: true, description: The login the approver used. Display only.}
+        decision: {$ref: '#/components/schemas/ApprovalDecisionKindEnum'}
+        reason: {type: string, nullable: true}
+        decidedAt: {type: string, format: date-time}
+        approverSource:
+          nullable: true
+          description: How the approver qualified, for example through a group an external identity provider manages.
+          allOf: [{$ref: '#/components/schemas/PermissionGrantSource'}]
+    ApprovalRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - commandId
+        - arguments
+        - requesterPartyId
+        - profileId
+        - profileName
+        - requiredApprovals
+        - approvalsMissing
+        - reasonRequired
+        - status
+        - decisions
+        - createdAt
+        - expiresAt
+        - updatedAt
+        - callerIsRequester
+      description: >-
+        A protected command waiting for approval. Once approved it runs as the requester, with authorization checked
+        again. Arguments show the request's top-level values; secret-looking ones are hidden.
+      properties:
+        id: {type: string}
+        kind: {$ref: '#/components/schemas/ApprovalRequestKindEnum'}
+        access:
+          nullable: true
+          description: The access asked for; set for ACCESS and ACTIVATION requests only.
+          allOf: [{$ref: '#/components/schemas/AccessRequestTarget'}]
+        requestedAssignment:
+          nullable: true
+          description: The standing grant proposed by a held administration change.
+          allOf: [{$ref: '#/components/schemas/ScopedRoleAssignment'}]
+        reviewerRoster:
+          $ref: '#/components/schemas/ApprovalReviewerRoster'
+        callerCanDecide:
+          type: boolean
+          nullable: true
+          description: Whether the caller may still record a decision under the current approver rule. Approval may require stronger sign-in.
+        inboxLink:
+          type: string
+          nullable: true
+          description: The Inbox task path supplied when reading a pending request. The Inbox applies its own visibility and escalation policy.
+        commandId: {type: string}
+        permissionId: {type: string, nullable: true}
+        resourceType: {type: string, nullable: true}
+        resourceId: {type: string, nullable: true}
+        arguments:
+          type: object
+          additionalProperties: {type: string}
+        requesterPartyId: {type: string, description: 'The natural person party who asked; requests are matched to people by this id.'}
+        requesterAccountPartyId: {type: string, nullable: true, description: The account party the requester acted with, when it is not the natural person.}
+        requesterLoginId: {type: string, nullable: true, description: The login the requester used. Display only.}
+        reason: {type: string, nullable: true}
+        profileId: {type: string}
+        profileName: {type: string}
+        requiredApprovals: {type: integer, format: int32, minimum: 1}
+        approvalsMissing: {type: integer, format: int32, minimum: 0}
+        reasonRequired: {type: boolean}
+        status: {$ref: '#/components/schemas/ApprovalRequestStatusEnum'}
+        decisions:
+          type: array
+          items: {$ref: '#/components/schemas/ApprovalDecision'}
+        createdAt: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        completedAt: {type: string, format: date-time, nullable: true}
+        outcomeDetail: {type: string, nullable: true, description: How the request ended, such as the error code of a failed run.}
+        callerIsRequester: {type: boolean, description: Whether the caller made the request and may explain or cancel it.}
+        requesterAuthentication:
+          nullable: true
+          description: How the requester signed in when making the request; the approved run carries these facts.
+          allOf: [{$ref: '#/components/schemas/RequesterAuthentication'}]
+    ApprovalRequestPageResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, offset, limit]
+      description: One page of the tenant's pending approval requests, oldest first.
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ApprovalRequest'}
+        total: {type: integer, format: int64, minimum: 0, description: How many pending requests match the filters.}
+        offset: {type: integer, format: int32, minimum: 0}
+        limit: {type: integer, format: int32, minimum: 1}
+    ApprovalPendingCount:
+      type: object
+      additionalProperties: false
+      required: [profileId, pending]
+      properties:
+        profileId: {type: string}
+        pending: {type: integer, format: int64, minimum: 1}
+    ApprovalPendingCountsResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total]
+      description: Pending approval requests per approval profile. Profiles with none are absent.
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ApprovalPendingCount'}
+        total: {type: integer, format: int64, minimum: 0, description: All pending requests of the tenant.}
+    RequesterAuthentication:
+      type: object
+      additionalProperties: false
+      required: [subject, tenantId]
+      properties:
+        subject: {type: string}
+        tenantId: {type: string}
+        acr: {type: string, nullable: true}
+        amr:
+          type: array
+          items: {type: string}
+        authTimeEpochSeconds: {type: integer, format: int64, nullable: true}
+        issuer: {type: string, nullable: true}
+    CreateApprovalRequestRequest:
+      type: object
+      additionalProperties: false
+      required: [kind, access]
+      description: Asks for a role (ACCESS) or for activating an eligible assignment (ACTIVATION). Operations are held by the command itself.
+      properties:
+        kind:
+          type: string
+          enum: [ACCESS, ACTIVATION]
+        access: {$ref: '#/components/schemas/AccessRequestTarget'}
+        reason: {type: string, nullable: true, maxLength: 2000}
+    ApprovalRequestsResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, offset, limit]
+      properties:
+        items:
+          type: array
+          description: The caller's own requests, newest first.
+          items: {$ref: '#/components/schemas/ApprovalRequest'}
+        total: {type: integer, format: int64, minimum: 0, description: How many of the caller's requests match the search.}
+        offset: {type: integer, format: int32, minimum: 0}
+        limit: {type: integer, format: int32, minimum: 1, maximum: 500}
+    ExplainApprovalRequestRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string, minLength: 1, maxLength: 2000}
+    DecideApprovalRequestRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: {$ref: '#/components/schemas/ApprovalDecisionKindEnum'}
+        reason: {type: string, nullable: true, maxLength: 2000}
+    ApprovalPendingResponse:
+      type: object
+      description: >-
+        The 202 Accepted answer when an action needs approval. The action did not run yet; it waits as a pending
+        approval request. Repeating the identical call while that request is pending answers with the same request.
+        Read the status back at details.statusLink; approvers find the task at details.inboxLink.
+      required: [code, message, details]
+      properties:
+        code: {type: string, example: APPROVAL_REQUIRED}
+        message: {type: string}
+        details:
+          type: object
+          required: [approvalRequestId, approvalProfileId, status, statusLink, inboxLink]
+          properties:
+            approvalRequestId: {type: string}
+            approvalProfileId: {type: string}
+            commandId: {type: string}
+            status: {$ref: '#/components/schemas/ApprovalRequestStatusEnum'}
+            expiresAt: {type: string, format: date-time}
+            statusLink: {type: string, example: /api/users/v1/authorization/approvalrequests/7d0c...}
+            inboxLink: {type: string, example: /api/inbox/v1/items/approval-request:7d0c...}
+    ApprovalProfileInUseError:
+      type: object
+      description: The 409 answer when a profile cannot be deleted because rules or permissions still use it.
+      required: [code, message]
+      properties:
+        code: {type: string, example: APPROVAL_PROFILE_IN_USE}
+        message: {type: string}
+        details:
+          type: object
+          properties:
+            approvalProfileId: {type: string}
+            references: {type: string, description: "Comma-separated, as rule:<id> and permission:<id>."}
+    ProtectionRule:
+      type: object
+      additionalProperties: false
+      required: [id, targetKind, target]
+      description: >-
+        Attaches an assurance profile and/or an approval profile to a permission, a tier, a risk class or a resource
+        type. A rule only adds requirements: the strictest of every applying rule, the permission default and the
+        built-in floor wins. Built-in rules are read-only.
+      properties:
+        id: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'}
+        name: {type: string, nullable: true, minLength: 1, maxLength: 128}
+        targetKind: {$ref: '#/components/schemas/ProtectionTargetKindEnum'}
+        target:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The permission id, tier (VIEW, EDIT, FULL), risk (LOW, MEDIUM, HIGH, CRITICAL) or resource type.
+        resourceType:
+          type: string
+          nullable: true
+          description: Narrows a TIER or RISK rule to one resource type.
+        conditions:
+          type: array
+          maxItems: 8
+          description: Resource attribute conditions (AND). The rule also applies when an attribute a condition needs is missing.
+          items: {$ref: '#/components/schemas/ResourceAttributeCondition'}
+        organizationUnitId:
+          type: string
+          nullable: true
+          description: Limits the rule to resources owned by this unit or its descendants.
+        assuranceProfileId: {type: string, nullable: true, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        approvalProfileId: {type: string, nullable: true, minLength: 1}
+        builtin: {type: boolean, default: false, readOnly: true}
+    ProtectionRulesResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        pagination: {$ref: '#/components/schemas/AuthorizationCataloguePagination'}
+        actionDefaults:
+          type: array
+          description: The action defaults in the shared result page when source is supplied.
+          items: {$ref: '#/components/schemas/PermissionProtection'}
+        items:
+          type: array
+          description: The built-in rules first, then the tenant's own.
+          items: {$ref: '#/components/schemas/ProtectionRule'}
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The entitlement revision the list was read from.
+    UpsertProtectionRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, rule]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        rule:
+          description: The rule. On PUT its id must match the path.
+          allOf: [{$ref: '#/components/schemas/ProtectionRule'}]
+    ProtectionRuleMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        rule:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ProtectionRule'}]
+        deleted: {type: boolean, default: false}
+    AssuranceException:
+      type: object
+      additionalProperties: false
+      required: [id, name, reason, workloadPartyId, createdBy, createdAt]
+      description: >-
+        Exempts one workload from the assurance of a protected action or of an assurance profile. Exactly one of action
+        and assuranceProfileId is set. It applies only to that workload, never to a person, and never lifts the platform
+        floor or the built-in protection rules. It never grants a permission.
+      properties:
+        id: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        reason: {type: string, minLength: 1, maxLength: 1024}
+        workloadPartyId:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The party id of the workload (a software party). Never a client name.
+        action:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 255
+          description: The permission id whose assurance is lifted.
+        assuranceProfileId:
+          type: string
+          nullable: true
+          pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'
+          description: The assurance profile that is lifted wherever the tenant asks for it.
+        organizationUnitId:
+          type: string
+          nullable: true
+          description: Limits the exception to resources owned by this unit or its descendants.
+        validUntil: {type: string, format: date-time, nullable: true}
+        createdBy: {type: string, readOnly: true}
+        createdAt: {type: string, format: date-time, readOnly: true}
+    AssuranceExceptionPageResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items, total]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceException'}
+        total: {type: integer, minimum: 0, description: Number of exceptions of the tenant.}
+        offset: {type: integer, minimum: 0}
+        limit: {type: integer, minimum: 1, maximum: 200}
+    CreateAssuranceExceptionRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, exception]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        exception:
+          description: The exception. createdBy and createdAt are set by the server.
+          allOf: [{$ref: '#/components/schemas/NewAssuranceException'}]
+    NewAssuranceException:
+      type: object
+      additionalProperties: false
+      required: [id, name, reason, workloadPartyId]
+      properties:
+        id: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        reason: {type: string, minLength: 1, maxLength: 1024}
+        workloadPartyId: {type: string, minLength: 1, maxLength: 255}
+        action: {type: string, nullable: true, minLength: 1, maxLength: 255}
+        assuranceProfileId: {type: string, nullable: true, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        organizationUnitId: {type: string, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+    AssuranceExceptionMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        exception:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AssuranceException'}]
+        deleted: {type: boolean, default: false}
+    PermissionProtection:
+      type: object
+      additionalProperties: false
+      required: [permissionId, resourceType, tier, risk, ruleIds, conditional]
+      properties:
+        permissionId: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+        tier: {type: string, enum: [VIEW, EDIT, FULL]}
+        risk: {type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL]}
+        defaultAssuranceProfileId:
+          type: string
+          nullable: true
+          description: The permission's own default profile, or the one of its risk class.
+        effectiveAssuranceProfileId:
+          type: string
+          nullable: true
+          description: The strictest profile that always applies, from the floor, the default and the unconditional rules.
+        requiredApprovalProfileId: {type: string, nullable: true}
+        ruleIds:
+          type: array
+          description: Every rule that targets the permission, conditional or limited to a unit ones included.
+          items: {type: string}
+        conditional:
+          type: boolean
+          description: True when a rule that targets the permission only applies under conditions or within a unit.
+    PermissionProtectionsResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        pagination: {$ref: '#/components/schemas/AuthorizationCataloguePagination'}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionProtection'}
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The entitlement revision the protections were computed from.
+    CapabilitiesResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        The console areas and actions the caller may use. It is advisory: every API still authorizes each request.
+        An area that is not listed is not gated by capabilities.
+      required: [tenantId, tenantAdministrator, revision, areas]
+      properties:
+        tenantId: {type: string}
+        tenantAdministrator:
+          type: boolean
+          description: True when the caller administers the tenant and may use every action tenant-wide.
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The entitlement revision the capabilities were computed from. Also sent as the ETag.
+        areas:
+          type: array
+          items: {$ref: '#/components/schemas/CapabilityArea'}
+    CapabilityArea:
+      type: object
+      additionalProperties: false
+      required: [id, actions]
+      properties:
+        id:
+          type: string
+          description: Console area id, for example accessControl.roles or kms.keys.
+        actions:
+          type: array
+          items: {$ref: '#/components/schemas/CapabilityAction'}
+    CapabilityAction:
+      type: object
+      additionalProperties: false
+      required: [action, allowed]
+      properties:
+        action:
+          type: string
+          description: The action, for example view, create, update, delete, or an area-specific one such as rotate.
+        allowed:
+          type: boolean
+          description: >-
+            True when the caller holds every required permission somewhere. When view is not allowed the console hides
+            the area; when only view is allowed it shows the area read-only.
+        tenantAdministratorRequired:
+          type: boolean
+          description: True when only tenant administrators may use the action today.
+        reach: {$ref: '#/components/schemas/CapabilityReach'}
+        requires:
+          type: array
+          description: Every permission the action needs, including the view permissions and what its page loads.
+          items: {$ref: '#/components/schemas/CapabilityPermission'}
+        missing:
+          type: array
+          description: The required permissions the caller holds nowhere.
+          items: {$ref: '#/components/schemas/CapabilityPermission'}
+    CapabilityReach:
+      type: object
+      additionalProperties: false
+      description: Where an allowed action applies, from the caller's role assignments for the action's own permission.
+      properties:
+        tenantWide: {type: boolean}
+        organizationUnitIds:
+          type: array
+          description: Units where the caller holds the permission in that unit only.
+          items: {type: string}
+        subtreeOrganizationUnitIds:
+          type: array
+          description: Units where the caller holds the permission in the unit and every unit below it.
+          items: {type: string}
+        resourceGrants:
+          type: integer
+          minimum: 0
+          description: Number of assignments that grant the permission on single resources.
+        conditional:
+          type: boolean
+          description: True when attribute conditions, excluded units or a partial deny decide per resource.
+        viaResourceTag:
+          type: boolean
+          description: True when a tag-scoped assignment grants the permission on tagged resources.
+    CapabilityPermission:
+      type: object
+      additionalProperties: false
+      required: [id, resourceType]
+      properties:
+        id: {type: string}
+        resourceType: {type: string}
+    RoleHierarchyLink:
+      type: object
+      additionalProperties: false
+      required: [roleId, extendsRoleId]
+      properties:
+        roleId: {type: string, minLength: 1}
+        extendsRoleId: {type: string, minLength: 1}
+    RolePermissionBundleSubscription:
+      type: object
+      additionalProperties: false
+      required: [roleId, bundleId]
+      properties:
+        roleId: {type: string, minLength: 1}
+        bundleId: {type: string, minLength: 1}
+    SodPolicy:
+      type: object
+      additionalProperties: false
+      required: [id, name, mutuallyExclusiveRoleIds]
+      properties:
+        id: {type: string, minLength: 1}
+        name: {type: string, minLength: 1}
+        mutuallyExclusiveRoleIds:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        enforcement: {$ref: '#/components/schemas/SodEnforcementModeEnum'}
+    UserProxyDelegation:
+      type: object
+      additionalProperties: false
+      required: [id, delegatorPartyId, delegatePartyId, allowedRoleIds, scope, validUntil, reason]
+      properties:
+        id: {type: string, minLength: 1}
+        delegatorPartyId: {type: string, minLength: 1}
+        delegatePartyId: {type: string, minLength: 1}
+        allowedRoleIds:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        scope: {$ref: '#/components/schemas/AuthorizationRoleScope'}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time}
+        status: {$ref: '#/components/schemas/ProxyDelegationStatusEnum'}
+        reason: {type: string, minLength: 1}
+        createdAt: {type: string, format: date-time, nullable: true}
+        acceptedAt: {type: string, format: date-time, nullable: true}
+        revokedAt: {type: string, format: date-time, nullable: true}
+    TenantAdministrator:
+      type: object
+      additionalProperties: false
+      required: [partyId, grantedAt, grantedBy]
+      properties:
+        partyId: {type: string, minLength: 1, description: The administrator's party.}
+        grantedAt: {type: string, format: date-time}
+        grantedBy: {type: string, minLength: 1, description: Party that granted the administration.}
+        breakGlass: {type: boolean, default: false}
+        status: {$ref: '#/components/schemas/TenantAdministratorStatusEnum'}
+        validUntil: {type: string, format: date-time, nullable: true}
+        justification: {type: string, nullable: true}
+        approvedBy: {type: string, nullable: true, description: Party that approved a break-glass elevation.}
+    JitRoleActivation:
+      type: object
+      additionalProperties: false
+      required: [id, assignmentId, partyId, roleId, activatedAt, expiresAt, ticketRef, justification]
+      properties:
+        id: {type: string, minLength: 1}
+        assignmentId: {type: string, minLength: 1}
+        partyId: {type: string, minLength: 1}
+        roleId: {type: string, minLength: 1}
+        activatedAt: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time}
+        status: {$ref: '#/components/schemas/JitActivationStatusEnum'}
+        ticketRef: {type: string, minLength: 1}
+        justification: {type: string, minLength: 1}
+        approvedBy: {type: string, nullable: true, description: Party that approved the activation.}
+        idvRunId: {type: string, nullable: true}
+    RecertificationItem:
+      type: object
+      additionalProperties: false
+      required: [assignmentId, reviewerPartyId]
+      properties:
+        assignmentId: {type: string, minLength: 1}
+        reviewerPartyId: {type: string, minLength: 1}
+        status: {$ref: '#/components/schemas/RecertificationDecisionStatusEnum'}
+        decidedAt: {type: string, format: date-time, nullable: true}
+        comment: {type: string, nullable: true}
+    RecertificationCampaign:
+      type: object
+      additionalProperties: false
+      required: [id, name, createdAt, dueAt]
+      properties:
+        id: {type: string, minLength: 1}
+        name: {type: string, minLength: 1}
+        scopeUnitId: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        dueAt: {type: string, format: date-time}
+        autoRevokeOnExpiry: {type: boolean, default: true}
+        finalizedAt: {type: string, format: date-time, nullable: true}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/RecertificationItem'}
+    ExpiryNotice:
+      type: object
+      additionalProperties: false
+      required: [kind, targetId, expiresAt, thresholdDays]
+      properties:
+        kind: {type: string, minLength: 1}
+        targetId: {type: string, minLength: 1}
+        expiresAt: {type: string, format: date-time}
+        thresholdDays: {type: integer, format: int32, minimum: 1}
+    ScopedEntitlementRevision:
+      type: object
+      additionalProperties: false
+      required: [revision, entitlements]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        entitlements: {$ref: '#/components/schemas/ScopedEntitlementSet'}
+    ScopedEntitlementSet:
+      type: object
+      additionalProperties: false
+      properties:
+        delegations:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/OuRoleDelegation'}
+        groupRules:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/AuthorizationGroupRule'}
+        sources:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+        permissions:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/ScopedRolePermission'}
+        assignments:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+        roleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+        bundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+        sodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+        proxyDelegations:
+          type: array
+          items: {$ref: '#/components/schemas/UserProxyDelegation'}
+        tenantAdministrators:
+          type: array
+          items: {$ref: '#/components/schemas/TenantAdministrator'}
+        jitActivations:
+          type: array
+          items: {$ref: '#/components/schemas/JitRoleActivation'}
+        recertificationCampaigns:
+          type: array
+          items: {$ref: '#/components/schemas/RecertificationCampaign'}
+        assuranceProfiles:
+          type: array
+          maxItems: 256
+          description: The tenant's own assurance profiles. Built-in profiles are not stored here.
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+        protectionRules:
+          type: array
+          maxItems: 4096
+          description: The tenant's own protection rules. Built-in rules are not stored here.
+          items: {$ref: '#/components/schemas/ProtectionRule'}
+        relationSodRules:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/RelationSodRule'}
+        partyRelationAccessRules:
+          type: array
+          maxItems: 4096
+          items: {$ref: '#/components/schemas/PartyRelationAccessRule'}
+        activationPolicies:
+          type: array
+          maxItems: 4096
+          description: Activation terms per role for its eligible assignments; at most one per role.
+          items: {$ref: '#/components/schemas/RoleActivationPolicy'}
+        assuranceExceptions:
+          type: array
+          maxItems: 4096
+          description: Named exemptions of single workloads from a protected action or an assurance profile.
+          items: {$ref: '#/components/schemas/AssuranceException'}
+        assuranceProfileOverrides:
+          type: array
+          maxItems: 4
+          description: The tenant's stricter versions of built-in assurance profiles, under the built-in ids.
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+    RoleActivationPolicy:
+      type: object
+      additionalProperties: false
+      description: >-
+        Terms for activating an eligible assignment of a role: the assurance the person proves, the approval profile
+        that must approve, and the longest activation.
+      required: [roleId]
+      properties:
+        roleId: {type: string, minLength: 1}
+        assuranceProfileId: {type: string, nullable: true, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        approvalProfileId:
+          type: string
+          nullable: true
+          minLength: 1
+          description: Approval profile an activation needs. Null activates without approval.
+        maxActivationDurationSeconds: {type: integer, format: int64, minimum: 60, maximum: 86400, nullable: true}
+    OuRoleDelegation:
+      type: object
+      additionalProperties: false
+      required: [partyId, unitId, roleIds]
+      properties:
+        partyId: {type: string, description: The delegate's party.}
+        unitId: {type: string}
+        roleIds: {type: array, minItems: 1, uniqueItems: true, items: {type: string}}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+        canSubDelegate: {type: boolean, default: false}
+        maxDelegationDepth: {type: integer, format: int32, minimum: 0, maximum: 5, default: 0}
+        delegatedBy: {type: string, nullable: true, description: Party of the parent delegation that sub-delegated this one.}
+        delegatedByUnitId: {type: string, nullable: true}
+        delegationDepth: {type: integer, format: int32, minimum: 0, maximum: 5, default: 0}
+        schedule:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AccessSchedule'}]
+    OuAssignmentEdit:
+      type: object
+      additionalProperties: false
+      required: [revision, assignmentId, replacement]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        assignmentId: {type: string, minLength: 1}
+        replacement:
+          description: The proposed assignment. Null removes an existing assignment.
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ScopedRoleAssignment'}]
+    ReviewedOuAssignmentEdit:
+      type: object
+      additionalProperties: false
+      required: [edit, reviewedImpact]
+      properties:
+        edit: {$ref: '#/components/schemas/OuAssignmentEdit'}
+        reviewedImpact: {$ref: '#/components/schemas/OuAssignmentImpact'}
+    OuAssignmentView:
+      type: object
+      description: >-
+        One page of the assignments the delegated administrator can edit in the unit. `permissions`, `unitIds` and
+        `roleIds` describe the whole delegation and are the same on every page.
+      required: [revision, assignments, permissions, unitIds, hasMore, total]
+      properties:
+        revision: {type: integer, format: int64}
+        assignments: {type: array, items: {$ref: '#/components/schemas/ScopedRoleAssignment'}}
+        permissions: {type: array, items: {$ref: '#/components/schemas/ScopedRolePermission'}}
+        unitIds: {type: array, items: {type: string}}
+        roleIds: {type: array, items: {type: string}}
+        nextCursor: {type: string, nullable: true}
+        hasMore: {type: boolean}
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of assignments matching the filters across all pages, independent of the cursor.
+    OuAssignmentImpact:
+      type: object
+      required: [revision, previousTargetUnits, proposedTargetUnits, previousMemberUnits, proposedMemberUnits, permissions]
+      properties:
+        revision: {type: integer, format: int64}
+        previous:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ScopedRoleAssignment'}]
+        proposed:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ScopedRoleAssignment'}]
+        previousMemberUnits: {type: array, items: {type: string}}
+        proposedMemberUnits: {type: array, items: {type: string}}
+        previousTargetUnits: {type: array, items: {type: string}}
+        proposedTargetUnits: {type: array, items: {type: string}}
+        permissions: {type: array, items: {$ref: '#/components/schemas/ScopedRolePermission'}}
+    AuthorizationGroupRule:
+      type: object
+      additionalProperties: false
+      required: [groupId]
+      properties:
+        groupId: {type: string, minLength: 1}
+        memberEligibility: {type: string, enum: [DIRECT, SUBTREE], default: SUBTREE}
+        resourceScope: {type: string, enum: [OU_EXACT, OU_SUBTREE], default: OU_EXACT}
+        allowCrossOuMembers: {type: boolean, default: false}
+        memberSourceUnits:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        excludedSources:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationSubject'}
+    AuthorizationSubject:
+      type: object
+      additionalProperties: false
+      required: [kind, id]
+      properties:
+        kind: {type: string, enum: [PARTY, GROUP, DIRECT_OU_AFFILIATION, EFFECTIVE_OU_AFFILIATION]}
+        id: {type: string, minLength: 1}
+    AuthorizationGroupSource:
+      type: object
+      additionalProperties: false
+      required: [groupId, source]
+      properties:
+        groupId: {type: string, minLength: 1}
+        source: {$ref: '#/components/schemas/AuthorizationSubject'}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+    ScopedRolePermission:
+      type: object
+      additionalProperties: false
+      required: [roleId, action, resourceType]
+      properties:
+        roleId: {type: string, minLength: 1}
+        action: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+        conditions:
+          type: array
+          maxItems: 8
+          description: Resource attribute conditions that must all hold (AND).
+          items: {$ref: '#/components/schemas/ResourceAttributeCondition'}
+    AuthorizationRoleScope:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: {type: string, enum: [TENANT, OU_EXACT, OU_SUBTREE, RESOURCE, RESOURCE_TAG]}
+        id: {type: string, nullable: true}
+        resourceType: {type: string, nullable: true}
+        excludedUnitIds:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+    ScopedRoleAssignment:
+      type: object
+      additionalProperties: false
+      required: [id, roleId, recipient, scope]
+      properties:
+        id: {type: string, minLength: 1}
+        roleId: {type: string, minLength: 1}
+        recipient: {$ref: '#/components/schemas/AuthorizationSubject'}
+        scope: {$ref: '#/components/schemas/AuthorizationRoleScope'}
+        includeNested: {type: boolean, default: false}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+        effect: {$ref: '#/components/schemas/EntitlementEffectEnum'}
+        schedule:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AccessSchedule'}]
+        assignmentMode:
+          description: ELIGIBLE assignments need an activation; the role's activation policy sets its terms.
+          allOf: [{$ref: '#/components/schemas/AssignmentModeEnum'}]
+        conditions:
+          type: array
+          maxItems: 8
+          description: Resource attribute conditions (AND). An ALLOW assignment applies only when all hold; a DENY assignment also applies when a condition's attribute is missing.
+          items: {$ref: '#/components/schemas/ResourceAttributeCondition'}
+        source:
+          description: How the assignment came to exist. Administrators create DIRECT assignments; an existing assignment keeps its source when it is written back.
+          allOf: [{$ref: '#/components/schemas/AssignmentSource'}]
+    AssignmentSource:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [DIRECT, APPROVAL, EXTERNAL_MAPPING, ELIGIBLE_ACTIVATION]
+          default: DIRECT
+          description: DIRECT is an administrator's assignment, APPROVAL an approved access request, EXTERNAL_MAPPING a directory sync or token claim mapping of an external identity provider, ELIGIBLE_ACTIVATION a time-limited activation of an eligible assignment.
+        requestId:
+          type: string
+          minLength: 1
+          nullable: true
+          description: The approval or activation request that granted the assignment (APPROVAL, ELIGIBLE_ACTIVATION).
+        providerId:
+          type: string
+          minLength: 1
+          nullable: true
+          description: The external identity provider whose mapping granted the assignment (EXTERNAL_MAPPING).
+        ruleId:
+          type: string
+          minLength: 1
+          nullable: true
+          description: The mapping rule of that provider.
+        claim:
+          type: string
+          minLength: 1
+          nullable: true
+          description: The token claim or SCIM attribute the rule matched, for example groups (EXTERNAL_MAPPING).
+    RolePermissionInput:
+      type: object
+      additionalProperties: false
+      required: [action, resourceType]
+      properties:
+        action: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+    AuthorizationPermissionDescriptor:
+      type: object
+      additionalProperties: false
+      required: [action, resourceType, domain, allowedScopeKinds, delegable, tier, risk, implies]
+      properties:
+        action: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+        domain: {type: string, minLength: 1}
+        allowedScopeKinds:
+          type: array
+          items: {type: string, enum: [TENANT, OU_EXACT, OU_SUBTREE, RESOURCE, RESOURCE_TAG]}
+        delegable: {type: boolean}
+        tier:
+          type: string
+          enum: [VIEW, EDIT, FULL]
+          description: Access level the permission grants on its resource type.
+        risk:
+          type: string
+          enum: [LOW, MEDIUM, HIGH, CRITICAL]
+          description: How much damage a misused grant of the permission can do.
+        implies:
+          type: array
+          description: Permission actions of the same resource type that this permission includes.
+          items: {type: string, minLength: 1}
+    AuthorizationPermissionCatalogResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationPermissionDescriptor'}
+        commands:
+          type: array
+          nullable: true
+          description: Present when include=commands. The commands this service runs and what each declares.
+          items: {$ref: '#/components/schemas/CommandAuthorizationManifestEntry'}
+    PermissionReference:
+      type: object
+      additionalProperties: false
+      required: [id, resourceType]
+      properties:
+        id: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+    CommandAuthorizationManifestEntry:
+      type: object
+      additionalProperties: false
+      required: [commandId, declared, alsoRequires, exposure]
+      properties:
+        commandId: {type: string, minLength: 1}
+        declared:
+          type: boolean
+          description: False when the command's contract does not declare its authorization yet.
+        permission:
+          allOf: [{$ref: '#/components/schemas/PermissionReference'}]
+          nullable: true
+        alsoRequires:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionReference'}
+        rolloutDomain: {type: string, nullable: true}
+        exposure:
+          type: string
+          enum: [USER, WORKLOAD, RUNTIME, PUBLIC, UNDECLARED]
+    RoleAssignmentPageResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items, hasMore, total]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+        nextCursor: {type: string, nullable: true}
+        hasMore: {type: boolean}
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Number of assignments matching the filters across all pages, independent of the cursor.
+        lastAuthorizedAt:
+          type: object
+          description: >-
+            Present when filtering by lastAuthorizedBefore. Maps assignment IDs on this page to their latest
+            recorded successful resource authorizations. IDs with no recorded use are omitted.
+          additionalProperties: {type: string, format: date-time}
+    CreateRoleAssignmentRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, assignment]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        idempotencyKey: {type: string, minLength: 1, nullable: true}
+        assignment: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+    PatchRoleAssignmentRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 1}
+        scope:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AuthorizationRoleScope'}]
+        includeNested: {type: boolean, nullable: true}
+        validFrom: {type: string, format: date-time, nullable: true}
+        clearValidFrom: {type: boolean, default: false}
+        validUntil: {type: string, format: date-time, nullable: true}
+        clearValidUntil: {type: boolean, default: false}
+        effect:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/EntitlementEffectEnum'}]
+        schedule:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AccessSchedule'}]
+        clearSchedule: {type: boolean, default: false}
+        assignmentMode:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AssignmentModeEnum'}]
+        conditions:
+          type: array
+          nullable: true
+          maxItems: 8
+          description: Replaces the assignment's attribute conditions when present; an empty list removes them.
+          items: {$ref: '#/components/schemas/ResourceAttributeCondition'}
+    PermissionBundleOperation:
+      type: object
+      additionalProperties: false
+      required: [action, resourceType]
+      properties:
+        action: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+    PermissionBundle:
+      type: object
+      additionalProperties: false
+      required: [bundleId, operations]
+      properties:
+        bundleId: {type: string, minLength: 1}
+        operations:
+          type: array
+          description: Every permission the bundle grants, with its included bundles resolved.
+          items: {$ref: '#/components/schemas/PermissionBundleOperation'}
+        builtIn:
+          type: boolean
+          default: true
+          description: True for a bundle the platform defines; false for a bundle the tenant defines.
+        name: {type: string, nullable: true, description: Display name of a tenant bundle.}
+        description: {type: string, nullable: true}
+        ownOperations:
+          type: array
+          description: The permissions the bundle lists itself, without its included bundles.
+          items: {$ref: '#/components/schemas/PermissionBundleOperation'}
+        includes:
+          type: array
+          description: The bundles this bundle includes directly.
+          items: {type: string}
+    PermissionBundlesResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionBundle'}
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: The entitlement revision the list was read from.
+    UpsertPermissionBundleRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, name]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        name: {type: string, minLength: 1, maxLength: 200}
+        description: {type: string, nullable: true, maxLength: 2000}
+        operations:
+          type: array
+          maxItems: 1000
+          description: The permissions the bundle grants itself.
+          items: {$ref: '#/components/schemas/PermissionBundleOperation'}
+        includes:
+          type: array
+          maxItems: 1000
+          description: Bundles whose permissions this bundle also grants. A bundle cannot include itself, directly or through other bundles.
+          items: {type: string, minLength: 1}
+    PermissionBundleMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        bundle:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/PermissionBundle'
+        deleted: {type: boolean, default: false}
+    ScopedEntitlementRevisionSummary:
+      type: object
+      additionalProperties: false
+      required: [revision, changedBy, changedAt]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        changedBy: {type: string}
+        changedAt: {type: string}
+    AuthorizationRevisionListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, hasMore]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedEntitlementRevisionSummary'}
+        hasMore: {type: boolean}
+        nextBeforeRevision: {type: integer, format: int64, nullable: true}
+        total: {type: integer, format: int64, minimum: 0}
+    PermissionBundleDefinition:
+      type: object
+      additionalProperties: false
+      description: A tenant bundle as recorded in a revision, including its own operations and referenced bundles.
+      required: [id, name]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        description: {type: string, nullable: true}
+        permissions:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionBundleOperation'}
+        includes:
+          type: array
+          uniqueItems: true
+          items: {type: string}
+    ScopedEntitlementRevisionDiff:
+      type: object
+      additionalProperties: false
+      required: [previousRevision, revision, changedBy, changedAt]
+      properties:
+        previousRevision: {type: integer, format: int64, minimum: 0}
+        revision: {type: integer, format: int64, minimum: 1}
+        changedBy: {type: string}
+        changedAt: {type: string}
+        addedPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedRolePermission'}
+        removedPermissions:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedRolePermission'}
+        addedAssignments:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+        removedAssignments:
+          type: array
+          items: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+        addedGroupRules:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationGroupRule'}
+        removedGroupRules:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationGroupRule'}
+        addedSources:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+        removedSources:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+        addedDelegations:
+          type: array
+          items: {$ref: '#/components/schemas/OuRoleDelegation'}
+        removedDelegations:
+          type: array
+          items: {$ref: '#/components/schemas/OuRoleDelegation'}
+        addedRoleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+        removedRoleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+        addedBundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+        removedBundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+        addedSodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+        removedSodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+        addedProxyDelegations:
+          type: array
+          items: {$ref: '#/components/schemas/UserProxyDelegation'}
+        removedProxyDelegations:
+          type: array
+          items: {$ref: '#/components/schemas/UserProxyDelegation'}
+        addedTenantAdministrators:
+          type: array
+          items: {$ref: '#/components/schemas/TenantAdministrator'}
+        removedTenantAdministrators:
+          type: array
+          items: {$ref: '#/components/schemas/TenantAdministrator'}
+        addedJitActivations:
+          type: array
+          items: {$ref: '#/components/schemas/JitRoleActivation'}
+        removedJitActivations:
+          type: array
+          items: {$ref: '#/components/schemas/JitRoleActivation'}
+        addedRecertificationCampaigns:
+          type: array
+          items: {$ref: '#/components/schemas/RecertificationCampaign'}
+        removedRecertificationCampaigns:
+          type: array
+          items: {$ref: '#/components/schemas/RecertificationCampaign'}
+        addedProtectionRules:
+          type: array
+          items: {$ref: '#/components/schemas/ProtectionRule'}
+        removedProtectionRules:
+          type: array
+          items: {$ref: '#/components/schemas/ProtectionRule'}
+        addedRelationSodRules:
+          type: array
+          items: {$ref: '#/components/schemas/RelationSodRule'}
+        removedRelationSodRules:
+          type: array
+          items: {$ref: '#/components/schemas/RelationSodRule'}
+        addedPartyRelationAccessRules:
+          type: array
+          items: {$ref: '#/components/schemas/PartyRelationAccessRule'}
+        removedPartyRelationAccessRules:
+          type: array
+          items: {$ref: '#/components/schemas/PartyRelationAccessRule'}
+        addedPermissionBundles:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionBundleDefinition'}
+        removedPermissionBundles:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionBundleDefinition'}
+        addedAssuranceProfiles:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+        removedAssuranceProfiles:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+        addedActivationPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/RoleActivationPolicy'}
+        removedActivationPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/RoleActivationPolicy'}
+        addedAssuranceExceptions:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceException'}
+        removedAssuranceExceptions:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceException'}
+        addedAssuranceProfileOverrides:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+        removedAssuranceProfileOverrides:
+          type: array
+          items: {$ref: '#/components/schemas/AssuranceProfile'}
+    AuthorizationExpiriesResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ExpiryNotice'}
+        total: {type: integer, format: int32, minimum: 0, description: How many upcoming expiries match the thresholds.}
+        offset: {type: integer, format: int32, minimum: 0}
+    ExpectedRevisionRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+    PolicyCompositionResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, roleHierarchy, bundleSubscriptions, sodPolicies]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        roleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+        bundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+        sodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+    SetRoleActivationRequest:
+      type: object
+      additionalProperties: false
+      description: The role comes from the path. All three terms null removes the role's activation terms.
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        assuranceProfileId: {type: string, nullable: true, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+        approvalProfileId: {type: string, nullable: true, minLength: 1}
+        maxActivationDurationSeconds: {type: integer, format: int64, minimum: 60, maximum: 86400, nullable: true}
+    RoleActivationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, roleId]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        roleId: {type: string, minLength: 1}
+        policy:
+          allOf: [{$ref: '#/components/schemas/RoleActivationPolicy'}]
+          nullable: true
+          description: Null when the role has no activation terms.
+    GrantNotHeldItem:
+      type: object
+      additionalProperties: false
+      description: One permission a refused change would hand out that the caller does not hold at that scope.
+      required: [permissionId, resourceType, scope]
+      properties:
+        permissionId: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+        scope: {type: string, enum: [TENANT, UNIT, SUBTREE, RESOURCE, RESOURCE_TAG]}
+        organizationUnitId: {type: string, description: The unit of a UNIT or SUBTREE scope.}
+        resourceId: {type: string, description: The resource of a RESOURCE scope.}
+        tag: {type: string, description: The tag of a RESOURCE_TAG scope.}
+    GrantExceedsHolderError:
+      type: object
+      description: >-
+        403 refusal of a change that hands out permissions the caller does not hold at the same scope (code
+        GRANT_EXCEEDS_HOLDER). Like every error detail, notHeld is a string: the JSON text of a GrantNotHeldItem array.
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code: {type: string, enum: [GRANT_EXCEEDS_HOLDER]}
+            message: {type: string}
+            details:
+              type: object
+              required: [notHeld]
+              properties:
+                notHeld:
+                  type: string
+                  description: JSON text of an array of GrantNotHeldItem.
+                  x-content-schema: {type: array, items: {$ref: '#/components/schemas/GrantNotHeldItem'}}
+    ReplaceRoleHierarchyRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, roleHierarchy]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        roleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+    RoleHierarchyResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, roleHierarchy]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        roleHierarchy:
+          type: array
+          items: {$ref: '#/components/schemas/RoleHierarchyLink'}
+    ReplaceRoleBundlesRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, bundleSubscriptions]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        bundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+    RoleBundlesResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, bundleSubscriptions]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        bundleSubscriptions:
+          type: array
+          items: {$ref: '#/components/schemas/RolePermissionBundleSubscription'}
+    ReplaceSodPoliciesRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, sodPolicies]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        sodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+    SodPoliciesResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, sodPolicies]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        sodPolicies:
+          type: array
+          items: {$ref: '#/components/schemas/SodPolicy'}
+    ProxyDelegationListResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/UserProxyDelegation'}
+    CreateProxyDelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, proxy]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        proxy: {$ref: '#/components/schemas/UserProxyDelegation'}
+    ProxyRoleOptionsPage:
+      type: object
+      required: [revision, items, total, offset, limit, hasMore]
+      properties:
+        revision: {type: integer, format: int64}
+        items:
+          type: array
+          items:
+            type: object
+            required: [roleId, name]
+            properties:
+              roleId: {type: string, format: uuid}
+              name: {type: string}
+        total: {type: integer, format: int64}
+        offset: {type: integer}
+        limit: {type: integer}
+        hasMore: {type: boolean}
+    ProxyDelegationMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, proxy]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        proxy: {$ref: '#/components/schemas/UserProxyDelegation'}
+    RevokeProxyDelegationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, proxyId, deleted]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        proxyId: {type: string, minLength: 1}
+        deleted: {type: boolean}
+    TenantAdministratorListResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/TenantAdministrator'}
+    UpsertTenantAdministratorInput:
+      type: object
+      additionalProperties: false
+      required: [partyId]
+      properties:
+        partyId: {type: string, minLength: 1}
+        breakGlass: {type: boolean, default: false}
+        validUntil: {type: string, format: date-time, nullable: true}
+        justification: {type: string, nullable: true}
+    UpsertTenantAdministratorRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, administrator]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        administrator: {$ref: '#/components/schemas/UpsertTenantAdministratorInput'}
+    TenantAdministratorMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, administrator]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        administrator: {$ref: '#/components/schemas/TenantAdministrator'}
+    DeleteTenantAdministratorResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, partyId, deleted]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        partyId: {type: string, minLength: 1}
+        deleted: {type: boolean}
+    JitActivationListResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/JitRoleActivation'}
+    CreateJitActivationRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, activation]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        activation: {$ref: '#/components/schemas/JitRoleActivation'}
+    JitActivationMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, activation]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        activation: {$ref: '#/components/schemas/JitRoleActivation'}
+    RevokeJitActivationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, activationId, revoked]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        activationId: {type: string, minLength: 1}
+        revoked: {type: boolean}
+    RecertificationCampaignListResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/RecertificationCampaign'}
+        total: {type: integer, format: int32, minimum: 0, description: How many visible campaigns match the filters.}
+        offset: {type: integer, format: int32, minimum: 0}
+        itemCounts:
+          type: object
+          description: Counts of visible items by campaign ID before applying item filters.
+          additionalProperties:
+            type: object
+            required: [total, pending]
+            properties:
+              total: {type: integer, format: int32, minimum: 0}
+              pending: {type: integer, format: int32, minimum: 0}
+        itemPage:
+          type: object
+          description: Paging metadata for the selected campaign's visible items after applying item filters.
+          nullable: true
+          required: [offset, total]
+          properties:
+            offset: {type: integer, format: int32, minimum: 0}
+            total: {type: integer, format: int32, minimum: 0}
+    CreateRecertificationCampaignRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, campaign]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        campaign: {$ref: '#/components/schemas/RecertificationCampaign'}
+    AttestRecertificationItemRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, assignmentId, status]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        assignmentId: {type: string, minLength: 1}
+        status: {$ref: '#/components/schemas/RecertificationDecisionStatusEnum'}
+        comment: {type: string, nullable: true}
+    RecertificationCampaignMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, campaign]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        campaign: {$ref: '#/components/schemas/RecertificationCampaign'}
+        revokedAssignmentCount: {type: integer, format: int32, minimum: 0, nullable: true}
+    WorkloadKind:
+      type: string
+      enum: [SERVICE_WORKLOAD, CONNECTOR, AUTOMATION_AGENT, SCIM_PROVISIONER, EXTERNAL_INTEGRATION]
+    WorkloadTokenRevocation:
+      type: string
+      description: >-
+        Outcome of revoking the tokens whose subject is the workload's OAuth client id. REVOKED on every hosted
+        authorization server of the tenant, NO_CLIENT_ID when the workload has none, UNAVAILABLE when the deployment
+        has no hosted authorization server revocation, FAILED when revocation returned an error.
+      enum: [REVOKED, NO_CLIENT_ID, UNAVAILABLE, FAILED]
+    WorkloadGovernance:
+      type: object
+      additionalProperties: false
+      required: [softwarePartyId, workloadKind, enabled, oboEnabled, oboAllowedActions, oboAllowedRoleIds, oboAllowedOuIds, maxOboChainDepth, createdAt, updatedAt, version]
+      properties:
+        softwarePartyId: {type: string, format: uuid}
+        displayName: {type: string, nullable: true}
+        oauthClientId: {type: string, nullable: true, maxLength: 255}
+        workloadKind: {$ref: '#/components/schemas/WorkloadKind'}
+        homeOrganizationUnitId: {type: string, format: uuid, nullable: true}
+        ownerPartyId: {type: string, format: uuid, nullable: true}
+        enabled: {type: boolean}
+        oboEnabled: {type: boolean}
+        oboAllowedActions: {type: array, items: {type: string}}
+        oboAllowedRoleIds: {type: array, items: {type: string}}
+        oboAllowedOuIds: {type: array, items: {type: string, format: uuid}}
+        maxOboChainDepth: {type: integer, format: int32, minimum: 1, maximum: 2}
+        credentialExpiresAt: {type: string, format: date-time, nullable: true}
+        rotationReminderDays: {type: integer, format: int32, minimum: 1, maximum: 365, nullable: true}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        version: {type: integer, format: int64, minimum: 1}
+        tokenRevocation:
+          allOf:
+            - $ref: '#/components/schemas/WorkloadTokenRevocation'
+          nullable: true
+          description: Present only on the response of a write that disabled the workload.
+    WorkloadGovernanceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, hasMore]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/WorkloadGovernance'}
+        total:
+          type: integer
+          format: int64
+          description: Number of workloads that match `q`, across all pages.
+        nextCursor:
+          type: string
+          nullable: true
+        hasMore:
+          type: boolean
+    RegisterWorkload:
+      type: object
+      additionalProperties: false
+      required: [registrationId, displayName, workloadKind, ownerPartyId]
+      properties:
+        registrationId:
+          type: string
+          format: uuid
+          description: A caller-generated ID that becomes the software party ID. Reuse it when retrying the same registration.
+        displayName: {type: string, minLength: 1, maxLength: 255}
+        workloadKind: {$ref: '#/components/schemas/WorkloadKind'}
+        homeOrganizationUnitId: {type: string, format: uuid, nullable: true}
+        ownerPartyId: {type: string, format: uuid, description: An active natural person in this tenant.}
+    UpsertWorkloadGovernance:
+      type: object
+      required: [workloadKind, ownerPartyId]
+      properties:
+        oauthClientId: {type: string, nullable: true, maxLength: 255}
+        workloadKind: {$ref: '#/components/schemas/WorkloadKind'}
+        homeOrganizationUnitId: {type: string, format: uuid, nullable: true}
+        ownerPartyId: {type: string, format: uuid}
+        enabled: {type: boolean, default: true}
+        oboEnabled: {type: boolean, default: false}
+        oboAllowedActions: {type: array, items: {type: string}}
+        oboAllowedRoleIds: {type: array, items: {type: string}}
+        oboAllowedOuIds: {type: array, items: {type: string, format: uuid}}
+        maxOboChainDepth: {type: integer, format: int32, minimum: 1, maximum: 2, default: 1}
+        credentialExpiresAt: {type: string, format: date-time, nullable: true}
+        rotationReminderDays: {type: integer, format: int32, minimum: 1, maximum: 365, nullable: true}
+        expectedVersion:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Omit or null to register; the current version to update.
+    RoleAssignmentMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, assignment, replayed]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        assignment: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+        replayed: {type: boolean}
+    RoleAssignmentResponse:
+      type: object
+      additionalProperties: false
+      description: One scoped role assignment and the entitlement revision it was read at.
+      required: [revision, assignment]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        assignment: {$ref: '#/components/schemas/ScopedRoleAssignment'}
+    DeleteRoleAssignmentResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, assignmentId, deleted]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        assignmentId: {type: string, minLength: 1}
+        deleted: {type: boolean}
+    AuthorizationDecisionTraceEntry:
+      type: object
+      additionalProperties: false
+      required: [stage, outcome, code, message]
+      properties:
+        stage:
+          type: string
+          minLength: 1
+          description: Evaluation stage (e.g. ASSIGNMENT, GROUP_EXCLUSION, SCOPE, VALIDITY_WINDOW, SCHEDULE, EXPLICIT_DENY, IDENTITY_ASSURANCE, SOD_CONFLICT, ABAC, RELATIONSHIP, CONDITIONAL_ASSURANCE, OBO_INTERSECTION, FINAL_DECISION).
+        outcome:
+          type: string
+          enum: [MATCHED, ALLOW, DENY, SKIPPED, STEP_UP_REQUIRED]
+        code:
+          type: string
+          minLength: 1
+          description: Machine-readable reason code explaining the step outcome.
+        message:
+          type: string
+          minLength: 1
+          description: Concise human-readable explanation of this evaluation step.
+        assignmentId: {type: string, nullable: true}
+        roleId: {type: string, nullable: true}
+        permissionId: {type: string, nullable: true}
+        groupId: {type: string, nullable: true}
+        policyId: {type: string, nullable: true}
+    PermissionGrantChain:
+      type: object
+      additionalProperties: false
+      required: [assignmentIds, steps]
+      properties:
+        assignmentIds:
+          type: array
+          description: The matched assignments of the role the chain starts at.
+          items: {type: string}
+        steps:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionGrantStep'}
+        sources:
+          type: array
+          description: Where each matched assignment of the chain comes from.
+          items: {$ref: '#/components/schemas/PermissionGrantSource'}
+        relationPaths:
+          type: array
+          description: The direct, group or configured party relationship paths that supplied the relation.
+          items: {$ref: '#/components/schemas/ResourceRelationGrant'}
+    ApprovalReviewerRoster:
+      type: object
+      additionalProperties: false
+      required: [partyIds]
+      description: People eligible to review on this page before any per-session sign-in requirement. An empty page may have a next offset.
+      properties:
+        partyIds:
+          type: array
+          items: {type: string}
+        nextOffset: {type: integer, format: int32, minimum: 0, nullable: true}
+    PermissionGrantSource:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [DIRECT, GROUP, EXTERNAL_GROUP, UNIT, RELATION, DELEGATION]
+          description: DIRECT is an assignment to the party, GROUP to a local group, EXTERNAL_GROUP to a group an external identity provider manages, UNIT to the people of a unit, RELATION a relation on the resource and DELEGATION another person's assignment used through a proxy delegation.
+        assignmentId: {type: string, nullable: true}
+        recipientId: {type: string, nullable: true, description: The party, group, unit or relation the grant is made to.}
+        providerId: {type: string, nullable: true, description: The identity provider that manages the group.}
+        externalGroupId: {type: string, nullable: true, description: The group id or claim value at the identity provider.}
+        managedBy: {type: string, nullable: true, enum: [SCIM, OIDC_JIT, null]}
+        delegatorPartyId: {type: string, nullable: true, description: The person who delegated.}
+        scopeKind: {type: string, nullable: true, enum: [TENANT, OU_EXACT, OU_SUBTREE, RESOURCE, RESOURCE_TAG, null]}
+        scopeId: {type: string, nullable: true}
+        parentRef: {type: string, nullable: true, description: 'The ancestor resource the assignment is scoped to, as type:id, when the grant reaches the resource through it.'}
+        assignmentSource:
+          nullable: true
+          description: How the matched assignment came to exist. The ASSIGNMENT node repeats it in its attributes (source, requestId, providerId, ruleId, claim).
+          allOf: [{$ref: '#/components/schemas/AssignmentSource'}]
+        groupSources:
+          type: array
+          description: One valid membership path through configured group sources, from the starting population or group to the assigned group.
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+    PermissionGrantNode:
+      type: object
+      additionalProperties: false
+      required: [kind, id]
+      properties:
+        kind:
+          type: string
+          enum: [ACTOR, EXTERNAL_MAPPING, GROUP, DELEGATION, ASSIGNMENT, CONDITION, MISSING_ATTRIBUTE, PARENT, POLICY_RULE, ROLE, INHERITED_ROLE, BUNDLE, INCLUDED_BUNDLE, PERMISSION, IMPLIED, RELATION]
+          description: >-
+            ACTOR is the party acting for the subject (RFC 8693 act) and sits above every path. EXTERNAL_MAPPING is an
+            identity provider group or claim mapped to a local group (id provider:group). GROUP is a local group.
+            DELEGATION is a proxy delegation (id is the delegator). ASSIGNMENT is the role assignment. CONDITION is a
+            condition that held and MISSING_ATTRIBUTE an attribute that was missing. PARENT is the unit or collection
+            the assignment reaches the resource through. POLICY_RULE is the rule that produced a grant. RELATION is a
+            relation on the resource. The other kinds are as in PermissionGrantStep.
+        id: {type: string, minLength: 1}
+        source:
+          allOf: [{$ref: '#/components/schemas/PermissionGrantSource'}]
+          description: Set on each root node.
+        attributes:
+          type: object
+          description: Node details, such as providerId, externalGroupId and managedBy on EXTERNAL_MAPPING, or operator, values and result on CONDITION.
+          additionalProperties: {type: string}
+        children:
+          type: array
+          items: {$ref: '#/components/schemas/PermissionGrantNode'}
+    PermissionGrantStep:
+      type: object
+      additionalProperties: false
+      required: [kind, id]
+      properties:
+        kind:
+          type: string
+          enum: [ROLE, INHERITED_ROLE, BUNDLE, INCLUDED_BUNDLE, PERMISSION, IMPLIED, RELATION]
+          description: ROLE is the assigned role, INHERITED_ROLE a role it inherits, BUNDLE and INCLUDED_BUNDLE the bundles on the way, PERMISSION the granted permission, IMPLIED a permission it implies and RELATION a resource relation.
+        id: {type: string, minLength: 1}
+    ResourceRelationGrant:
+      type: object
+      additionalProperties: false
+      required: [relation, path]
+      properties:
+        relation: {$ref: '#/components/schemas/ResourceRelation'}
+        path: {type: string, enum: [DIRECT, GROUP, PARTY_RELATIONSHIP]}
+        viaPartyId: {type: string, nullable: true, description: The group or related party through which the relation is reached.}
+        partyRelationshipType: {type: string, nullable: true}
+        ruleId: {type: string, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+    ResourceRelation:
+      type: string
+      enum: [OWNER, ASSIGNEE, REVIEWER, COLLABORATOR, VIEWER]
+    ResourceAttributeCondition:
+      type: object
+      additionalProperties: false
+      required: [attributePath, operator]
+      properties:
+        attributePath:
+          type: string
+          pattern: '^[A-Za-z][A-Za-z0-9_]{0,63}(\.[A-Za-z][A-Za-z0-9_]{0,63}){0,2}$'
+          description: Dotted path of at most three segments into the resource attributes.
+        operator:
+          type: string
+          enum: [EQ, NEQ, IN, NOT_IN, GTE, LTE, CONTAINS, EXISTS, EQUALS_CALLER_ATTR]
+        values:
+          type: array
+          maxItems: 64
+          description: >-
+            One value for EQ, NEQ, GTE and LTE (a number for GTE and LTE); one or more for IN, NOT_IN and CONTAINS; none for
+            EXISTS; one caller attribute (caller.party.id or caller.ou.id) for EQUALS_CALLER_ATTR.
+          items: {type: string, maxLength: 256}
+    RelationSodRule:
+      type: object
+      additionalProperties: false
+      required: [id, resourceType, action, forbiddenRelations]
+      description: A party holding any of the forbidden relations on the resource may not perform the action on it.
+      properties:
+        id: {type: string, minLength: 1}
+        resourceType: {type: string, minLength: 1}
+        action: {type: string, minLength: 1}
+        forbiddenRelations:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+    PartyRelationAccessRule:
+      type: object
+      additionalProperties: false
+      required: [id, relationshipType, direction, fromRelations]
+      description: >-
+        Lets a party reach a resource relation through one party relationship: when the party holds a relationship of
+        relationshipType (at the given end) with a party that holds one of fromRelations on the resource, it gets
+        grantsAs (or the same relation). One hop only; OWNER is never passed on and grantsAs is never stronger.
+      properties:
+        id: {type: string, minLength: 1}
+        relationshipType: {type: string, minLength: 1, maxLength: 255}
+        direction: {type: string, enum: [CALLER_IS_LEFT, CALLER_IS_RIGHT]}
+        fromRelations:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+        grantsAs:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ResourceRelation'}]
+        resourceTypes:
+          type: array
+          uniqueItems: true
+          description: The resource types the rule covers; empty covers every type with a relation profile.
+          items: {type: string, minLength: 1}
+    ResourceAccessRules:
+      type: object
+      additionalProperties: false
+      required: [revision, relationSodRules, partyRelationAccessRules]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        relationSodRules:
+          type: array
+          maxItems: 100000
+          items: {$ref: '#/components/schemas/RelationSodRule'}
+        partyRelationAccessRules:
+          type: array
+          maxItems: 100000
+          items: {$ref: '#/components/schemas/PartyRelationAccessRule'}
+    ReplaceResourceAccessRulesRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        relationSodRules:
+          type: array
+          maxItems: 100000
+          items: {$ref: '#/components/schemas/RelationSodRule'}
+        partyRelationAccessRules:
+          type: array
+          maxItems: 100000
+          items: {$ref: '#/components/schemas/PartyRelationAccessRule'}
+    ResourceRelationship:
+      type: object
+      additionalProperties: false
+      required: [resourceType, resourceId, subjectPartyId, relation, source, status, createdAt]
+      properties:
+        resourceType: {type: string, minLength: 1}
+        resourceId: {type: string, minLength: 1}
+        subjectPartyId: {type: string, minLength: 1}
+        relation: {$ref: '#/components/schemas/ResourceRelation'}
+        source: {type: string, enum: [SYSTEM, SHARED], description: SYSTEM rows are maintained by the owning domain; SHARED rows by the sharing API.}
+        status: {type: string, enum: [ACTIVE, PENDING, EXPIRED, REVOKED]}
+        grantedByPartyId: {type: string, nullable: true}
+        createdAt: {type: string, format: date-time}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true}
+        revokedAt: {type: string, format: date-time, nullable: true}
+    ResourceRelationshipList:
+      type: object
+      additionalProperties: false
+      required: [resourceType, resourceId, supportedRelations, grantableRelations, callerIsAdministrator, items]
+      properties:
+        resourceType: {type: string, minLength: 1}
+        resourceId: {type: string, minLength: 1}
+        supportedRelations:
+          type: array
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+        grantableRelations:
+          type: array
+          description: The relations the caller may grant now; empty when the caller can only view.
+          items: {$ref: '#/components/schemas/ResourceRelation'}
+        callerIsAdministrator: {type: boolean}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/ResourceRelationship'}
+    ShareResourceRequest:
+      type: object
+      additionalProperties: false
+      required: [subjectPartyId, relation]
+      properties:
+        subjectPartyId: {type: string, format: uuid}
+        relation: {$ref: '#/components/schemas/ResourceRelation'}
+        validFrom: {type: string, format: date-time, nullable: true}
+        validUntil: {type: string, format: date-time, nullable: true, description: Required when the caller shares as a resource owner.}
+    GroupAuthorizationResponse:
+      type: object
+      additionalProperties: false
+      required: [groupId, revision, memberEligibility, resourceScope, sources]
+      properties:
+        groupId: {type: string, minLength: 1}
+        revision: {type: integer, format: int64, minimum: 0}
+        organizationUnitId: {type: string, nullable: true}
+        memberEligibility: {type: string, enum: [DIRECT, SUBTREE]}
+        resourceScope: {type: string, enum: [OU_EXACT, OU_SUBTREE]}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+        allowCrossOuMembers: {type: boolean, default: false}
+        memberSourceUnits:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        excludedSources:
+          type: array
+          items: {$ref: '#/components/schemas/AuthorizationSubject'}
+    OuMembershipEnum:
+      type: string
+      enum: [DIRECT, SUBTREE]
+    GroupResourceScopeEnum:
+      type: string
+      enum: [OU_EXACT, OU_SUBTREE]
+    UpdateGroupAuthorizationRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        organizationUnitId: {type: string, nullable: true}
+        updateOrganizationUnit: {type: boolean, default: false}
+        memberEligibility:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/OuMembershipEnum'}]
+        resourceScope:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/GroupResourceScopeEnum'}]
+        sources:
+          type: array
+          nullable: true
+          items: {$ref: '#/components/schemas/AuthorizationGroupSource'}
+        allowCrossOuMembers: {type: boolean, nullable: true}
+        memberSourceUnits:
+          type: array
+          nullable: true
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        excludedSources:
+          type: array
+          nullable: true
+          items: {$ref: '#/components/schemas/AuthorizationSubject'}
+    OuRoleDelegationListResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, items]
+      properties:
+        revision: {type: integer, format: int64, minimum: 0}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/OuRoleDelegation'}
+    UpsertOuRoleDelegationInput:
+      type: object
+      additionalProperties: false
+      required: [partyId, unitId, roleIds]
+      properties:
+        partyId: {type: string}
+        unitId: {type: string}
+        roleIds: {type: array, minItems: 1, uniqueItems: true, items: {type: string}}
+        validFrom: {type: string, format: date-time, nullable: true}
+        clearValidFrom: {type: boolean, default: false}
+        validUntil: {type: string, format: date-time, nullable: true}
+        clearValidUntil: {type: boolean, default: false}
+        canSubDelegate: {type: boolean, nullable: true}
+        maxDelegationDepth: {type: integer, format: int32, minimum: 0, maximum: 5, nullable: true}
+        delegatedBy: {type: string, nullable: true}
+        delegatedByUnitId: {type: string, nullable: true}
+        delegationDepth: {type: integer, format: int32, minimum: 0, maximum: 5, nullable: true}
+        schedule:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/AccessSchedule'}]
+        clearSchedule: {type: boolean, default: false}
+    UpsertOuRoleDelegationRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, delegation]
+      properties:
+        expectedRevision: {type: integer, format: int64, minimum: 0}
+        delegation: {$ref: '#/components/schemas/UpsertOuRoleDelegationInput'}
+    OuRoleDelegationMutationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, delegation]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        delegation: {$ref: '#/components/schemas/OuRoleDelegation'}
+    DeleteOuRoleDelegationResponse:
+      type: object
+      additionalProperties: false
+      required: [revision, unitId, partyId, deleted]
+      properties:
+        revision: {type: integer, format: int64, minimum: 1}
+        unitId: {type: string, minLength: 1}
+        partyId: {type: string, minLength: 1}
+        deleted: {type: boolean}
+    UnitPopulationMembersResponse:
+      type: object
+      additionalProperties: false
+      required: [unitId, kind, items, hasMore]
+      properties:
+        unitId: {type: string, minLength: 1}
+        kind: {type: string, enum: [DIRECT_OU_AFFILIATION, EFFECTIVE_OU_AFFILIATION]}
+        items:
+          type: array
+          items: {type: string}
+        nextCursor: {type: string, nullable: true}
+        hasMore: {type: boolean}
     # Enums
     UserType:
       type: string
@@ -58,6 +2451,21 @@ components:
       type: string
       enum: [ACTIVE, SUSPENDED, PENDING_APPROVAL]
       description: Status of user's access to a tenant.
+
+    DirectoryManagedByEnum:
+      type: string
+      enum: [LOCAL, SCIM, OIDC_JIT]
+      description: External directory authority managing a user or group.
+
+    DirectorySyncLockModeEnum:
+      type: string
+      enum: [STRICT_READ_ONLY, HYBRID]
+      description: Write-lock policy applied to an externally managed user or group.
+
+    ExternalDirectoryActivationStateEnum:
+      type: string
+      enum: [ACTIVE, PENDING_IDV_ONBOARDING, DISABLED, ADMIN_DISABLED]
+      description: Activation lifecycle state for an externally managed account.
 
     # User schemas
     User:
@@ -91,6 +2499,31 @@ components:
         updatedAt:
           type: string
           format: date-time
+        identityId:
+          type: string
+          format: uuid
+        organizationUnitId:
+          type: string
+          format: uuid
+        groupIds:
+          type: array
+          items:
+            type: string
+        managedBy:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectoryManagedByEnum'}]
+        syncLockMode:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectorySyncLockModeEnum'}]
+        providerId:
+          type: string
+          nullable: true
+        externalId:
+          type: string
+          nullable: true
+        activationState:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ExternalDirectoryActivationStateEnum'}]
 
     UserDetail:
       type: object
@@ -111,6 +2544,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TenantAccess'
+        managedBy:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectoryManagedByEnum'}]
+        syncLockMode:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectorySyncLockModeEnum'}]
+        providerId:
+          type: string
+          nullable: true
+        externalId:
+          type: string
+          nullable: true
+        activationState:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ExternalDirectoryActivationStateEnum'}]
 
     # Group schemas
     Group:
@@ -132,12 +2580,41 @@ components:
           type: string
         displayName:
           type: string
+        organizationUnitId:
+          type: string
+          format: uuid
+          description: The organization unit that owns the group, when assigned.
         createdAt:
           type: string
           format: date-time
         updatedAt:
           type: string
           format: date-time
+        managedBy:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectoryManagedByEnum'}]
+        syncLockMode:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectorySyncLockModeEnum'}]
+        providerId:
+          type: string
+          nullable: true
+        externalId:
+          type: string
+          nullable: true
+        activationState:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ExternalDirectoryActivationStateEnum'}]
+        memberCount:
+          type: integer
+          format: int64
+          nullable: true
+          description: Number of active members. Present in group lists.
+        roleCount:
+          type: integer
+          format: int64
+          nullable: true
+          description: Number of distinct live roles with configured direct grants to the group, across all scopes. Present in group lists.
 
     GroupDetail:
       type: object
@@ -154,6 +2631,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Role'
+        managedBy:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectoryManagedByEnum'}]
+        syncLockMode:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/DirectorySyncLockModeEnum'}]
+        providerId:
+          type: string
+          nullable: true
+        externalId:
+          type: string
+          nullable: true
+        activationState:
+          nullable: true
+          allOf: [{$ref: '#/components/schemas/ExternalDirectoryActivationStateEnum'}]
 
     # Role schemas
     Role:
@@ -172,6 +2664,15 @@ components:
           type: string
         description:
           type: string
+        permissions:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/ScopedRolePermission'
+        entitlementRevision:
+          type: integer
+          format: int64
+          nullable: true
         createdAt:
           type: string
           format: date-time

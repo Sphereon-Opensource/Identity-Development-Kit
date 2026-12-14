@@ -50,6 +50,9 @@ data class WalletIssuerAuthenticationResult(
     /** Admitted public issuer keys for CID Data Integrity; JOSE continues to use only [trustedJwks]. */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val credentialIssuerPublicKeys: List<Jwk>? = null,
+    /** Admitted X.509 trust anchors (base64 DER, e.g. from ETSI TS 119 602 LoTE/LoTL or persisted X.509 anchors). */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val trustedX509Anchors: List<String>? = null,
     /** Exact credential `iss` authorized by this source; [issuer] remains the OID4VCI counterparty. */
     val credentialIssuer: String = issuer,
 ) {
@@ -57,8 +60,14 @@ data class WalletIssuerAuthenticationResult(
         require(issuer.isNotBlank()) { "wallet_issuer_authentication_issuer_blank" }
         val keys = trustedJwks["keys"]
         val issuerPublicKeys = credentialIssuerPublicKeys
-        require(keys is JsonArray && (keys.isNotEmpty() || !issuerPublicKeys.isNullOrEmpty()) && keys.all { it is JsonObject }) {
+        val x509Anchors = trustedX509Anchors
+        require(keys is JsonArray && (keys.isNotEmpty() || !issuerPublicKeys.isNullOrEmpty() || !x509Anchors.isNullOrEmpty()) && keys.all { it is JsonObject }) {
             "wallet_issuer_authentication_trusted_jwks_empty_or_invalid"
+        }
+        x509Anchors?.let { anchors ->
+            require(anchors.isNotEmpty() && anchors.all { it.isNotBlank() }) {
+                "wallet_issuer_authentication_x509_anchors_invalid"
+            }
         }
         issuerPublicKeys?.let { publicKeys ->
             require(publicKeys.isNotEmpty()) { "wallet_issuer_authentication_di_public_keys_empty" }

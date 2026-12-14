@@ -64,6 +64,13 @@ class DefaultIdpRegistry(
             idpsById[idpConfig.id] = idpConfig
             tenantIdps[tenantId] = idpConfig
         }
+        config.additionalIdps.forEach { idpConfig ->
+            idpsById[idpConfig.id] = idpConfig
+            val ownerTenant = idpConfig.tenantId?.takeIf(String::isNotBlank)
+            if (ownerTenant != null && ownerTenant !in tenantIdps) {
+                tenantIdps[ownerTenant] = idpConfig
+            }
+        }
     }
 
     override fun getDefaultIdp(): IdkResult<IdpConfig, JwtValidationError> =
@@ -106,6 +113,35 @@ class DefaultIdpRegistry(
     }
 
     override fun getAllIdps(): List<IdpConfig> = synchronized(this) { idpsById.values.toList() }
+
+    override fun getTenantIdsByIssuer(issuer: String): Set<String> {
+        val normalizedIssuer = issuer.trimEnd('/')
+        if (normalizedIssuer.isBlank()) return emptySet()
+        return synchronized(this) {
+            buildSet {
+                tenantIdps.forEach { (key, idpConfig) ->
+                    if (idpConfig.issuer.trimEnd('/') == normalizedIssuer) {
+                        val owner = idpConfig.tenantId?.takeIf(String::isNotBlank)
+                            ?: key.takeIf(String::isNotBlank)
+                        if (owner != null) add(owner)
+                    }
+                }
+                idpsById.values.forEach { idpConfig ->
+                    if (idpConfig.issuer.trimEnd('/') == normalizedIssuer) {
+                        idpConfig.tenantId?.takeIf(String::isNotBlank)?.let(::add)
+                    }
+                }
+                config.defaultIdp
+                    ?.takeIf { it.issuer.trimEnd('/') == normalizedIssuer }
+                    ?.tenantId
+                    ?.takeIf(String::isNotBlank)
+                    ?.let(::add)
+            }
+        }
+    }
+
+    override fun getTenantIdByIssuer(issuer: String): String? =
+        getTenantIdsByIssuer(issuer).singleOrNull()
 
     override fun isTrustedIssuer(issuer: String): Boolean {
         val normalizedIssuer = issuer.trimEnd('/')

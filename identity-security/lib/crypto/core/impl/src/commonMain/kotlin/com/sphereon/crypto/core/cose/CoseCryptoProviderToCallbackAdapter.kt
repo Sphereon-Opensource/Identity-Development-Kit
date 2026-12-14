@@ -303,6 +303,24 @@ class CoseCryptoProviderToCallbackAdapter(
     override suspend fun <KeyType : com.sphereon.crypto.core.KeyType> resolvePublicKey(keyInfo: KeyInfoType<KeyType>): ResolvedKeyInfoType<KeyType> {
         resolveNamedManagedPublicKey(keyInfo)?.let { return it }
         resolveManagedPublicKeyThroughKeyStore(keyInfo)?.let { return it }
+        val inlineKey = keyInfo.key
+        if (inlineKey != null && keyInfo.x5c.isNullOrEmpty() && inlineKey.getX509CertificateChain().isNullOrEmpty()) {
+            @Suppress("UNCHECKED_CAST")
+            val publicKey = inlineKey.toPublicKey() as KeyType
+            return ResolvedKeyInfo(
+                kid = keyInfo.kid,
+                key = publicKey,
+                opts = keyInfo.opts,
+                keyVisibility = KeyVisibility.PUBLIC,
+                signatureAlgorithm = keyInfo.signatureAlgorithm ?: publicKey.getSignatureAlgorithm(),
+                alias = keyInfo.alias,
+                x5c = null,
+                providerId = keyInfo.providerId,
+                keyType = keyInfo.keyType,
+                keyEncoding = keyInfo.keyEncoding,
+                noCache = keyInfo.noCache,
+            )
+        }
         // Note: When only a kid is supplied, the first matching provider is used.
         // For multi-provider scenarios, include providerId in keyInfo for deterministic resolution.
         return assertedPublicKeyProvider(keyInfo = keyInfo).resolvePublicKey(

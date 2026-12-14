@@ -112,6 +112,14 @@ data class CreateAuthorizationCodeArgs(
     val acr: String? = null,
     val amr: List<String>? = null,
     val authenticationMethod: com.sphereon.oauth2.server.authorization.provider.AuthenticationMethod? = null,
+    /**
+     * Authoritative session id that authenticated the user (for example, the federated
+     * `AuthenticationSessionRecord.sessionId` or a store-validated first-party
+     * `OidcLoginSession.sessionId`). When provided, takes precedence over any ambient
+     * `oidc_login_sid` browser cookie so an arbitrary or stale cookie cannot hijack
+     * token/ID-token session binding away from the actual authenticated session.
+     */
+    val loginSessionId: String? = null,
 )
 
 /**
@@ -338,6 +346,16 @@ data class AuthorizationRequestData(
     /** Process-only verifier result; HTTP parsing never creates or reads this field. */
     @kotlinx.serialization.Transient
     val authorizationEvidence: com.sphereon.oauth2.server.authorization.command.jar.AuthorizationRequestEvidence? = null,
+    /**
+     * Optional required identity assurance level (`required_identity_assurance`) for inline IDV
+     * step-up (sanitized token matching `^[A-Za-z0-9_.:-]{1,64}$`, e.g. `LOW`, `SUBSTANTIAL`, `HIGH`).
+     */
+    val requiredIdentityAssurance: String? = null,
+    /**
+     * Optional identity verification purpose (`idv_purpose`) propagated to the login / IDV
+     * step-up surface (sanitized token matching `^[A-Za-z0-9_.:-]{1,64}$`).
+     */
+    val idvPurpose: String? = null,
 )
 
 /**

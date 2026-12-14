@@ -64,10 +64,44 @@ class AesGcmTenantEncryptionService(
                             "Set tenants.$tenantId.security.encryption.activeKeyId.",
                     ),
                 )
+            encryptUnder(tenantId, key, plaintext, associatedData)
+        }.getOrElse { e ->
+            Err(internalError("AES-256-GCM encrypt failed for tenant '$tenantId': ${e.message}", e))
+        }
+
+    override suspend fun encryptWithKey(
+        tenantId: String,
+        keyId: String,
+        plaintext: ByteArray,
+        associatedData: ByteArray?,
+    ): IdkResult<EncryptedBlob, IdkError> =
+        runCatching {
+            val key =
+                keyProvider.findKey(tenantId, keyId) ?: return Err(
+                    internalError(
+                        "No encryption key '$keyId' is configured for tenant '$tenantId'. " +
+                            "Set tenants.$tenantId.security.encryption.keys.$keyId or app.security.encryption.keys.$keyId.",
+                    ),
+                )
+            if (key.keyId != keyId) {
+                return Err(internalError("Key provider returned key '${key.keyId}' when '$keyId' was requested"))
+            }
+            encryptUnder(tenantId, key, plaintext, associatedData)
+        }.getOrElse { e ->
+            Err(internalError("AES-256-GCM encrypt failed for tenant '$tenantId': ${e.message}", e))
+        }
+
+    private suspend fun encryptUnder(
+        tenantId: String,
+        key: EncryptionKeyMaterial,
+        plaintext: ByteArray,
+        associatedData: ByteArray?,
+    ): IdkResult<EncryptedBlob, IdkError> =
+        runCatching {
             if (key.algorithm != EncryptedBlob.ALG_AES_256_GCM) {
                 return Err(
                     internalError(
-                        "Active key algorithm '${key.algorithm}' for tenant '$tenantId' does not match " +
+                        "Key '${key.keyId}' algorithm '${key.algorithm}' for tenant '$tenantId' does not match " +
                             "AesGcmTenantEncryptionService's '${EncryptedBlob.ALG_AES_256_GCM}'",
                     ),
                 )

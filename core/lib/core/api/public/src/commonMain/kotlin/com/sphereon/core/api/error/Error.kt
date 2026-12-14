@@ -102,6 +102,27 @@ open class IdkError(
 
     fun hasMeta(): Boolean = meta.isNotEmpty()
 
+    /**
+     * Returns a copy of this [IdkError] with [additionalMeta] merged into [meta],
+     * preserving [source] (or capturing `this` as [source] when none was set so
+     * anonymous subclass overrides such as [retryability] and [retryAfter] survive).
+     */
+    fun withMeta(additionalMeta: Map<String, Any?>): IdkError =
+        if (additionalMeta.isEmpty()) {
+            this
+        } else {
+            IdkError(
+                code = code,
+                message = message,
+                severity = severity,
+                category = category,
+                causes = causes,
+                meta = meta + additionalMeta,
+                exception = exception,
+                source = source ?: this,
+            )
+        }
+
     fun addCause(cause: IdkError): IdkError = apply { (causes as MutableList).add(cause) }
 
     override fun toString(): String = "IdkError(code='$code', category=$category, severity=$severity, message=$message, causes=$causes, meta=$meta, exception=$exception)"
