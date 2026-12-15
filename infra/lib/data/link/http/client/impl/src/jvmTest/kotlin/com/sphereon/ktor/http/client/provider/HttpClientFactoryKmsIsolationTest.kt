@@ -8,7 +8,6 @@ package com.sphereon.ktor.http.client.provider
 
 import com.sphereon.ktor.http.client.TestSessionExecution
 import kotlinx.coroutines.job
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -21,8 +20,8 @@ import kotlin.test.assertTrue
  */
 class HttpClientFactoryKmsIsolationTest {
     @Test
-    fun defaultClientCreationDoesNotRequireKmsProvidersAndClosesItsEngine() = runBlocking {
-        val factory = HttpClientFactoryJvmImpl(execution = TestSessionExecution())
+    fun defaultClientCreationDoesNotRequireKmsProvidersAndClosesItsEngine() = runHttpTest {
+        val factory = HttpClientFactoryJvmImpl(execution = httpTestExecution())
         val client = factory.createClient(HttpClientOptions.createDefault())
         val engineJob = client.engine.coroutineContext.job
         assertTrue(engineJob.isActive)

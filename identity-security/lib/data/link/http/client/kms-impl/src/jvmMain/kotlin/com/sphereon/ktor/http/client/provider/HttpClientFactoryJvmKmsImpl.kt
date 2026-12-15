@@ -93,6 +93,7 @@ class HttpClientFactoryJvmKmsImpl(
             }
 
             return HttpClient(engineFactory) {
+                installHttpResilience(execution, options)
                 followRedirects = options.followRedirects
                 if (enableHttpCache) {
                     install(HttpCache) {
@@ -249,6 +250,7 @@ class HttpClientFactoryJvmKmsImpl(
                     }
             OkHttp.create {
                 config {
+                    retryOnConnectionFailure(false)
                     sslSocketFactory(sslContext.socketFactory, CompositeTrustManager(trustManagers))
                     followRedirects(options.followRedirects && egressGuard == null)
                     followSslRedirects(options.followRedirects && egressGuard == null)

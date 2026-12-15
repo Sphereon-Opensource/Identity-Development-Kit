@@ -157,6 +157,7 @@ class HttpClientFactoryIosKmsImpl(
             val engine = Darwin
 
             return HttpClient(engine) {
+                installHttpResilience(execution, options, "Darwin applies request and socket timeouts but has no separate connect timeout")
                 // install cache if requested
                 if (enableHttpCache) {
                     install(HttpCache) {

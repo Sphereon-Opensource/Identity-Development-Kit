@@ -53,6 +53,7 @@ class HttpClientFactoryJsImpl(
                 }
 
             return HttpClient(engine) {
+                installHttpResilience(execution, options, "Fetch applies the request timeout but has no separate connect or socket timeout")
                 if (enableHttpCache) {
                     install(HttpCache) {
                         httpCacheConfig?.invoke(this)

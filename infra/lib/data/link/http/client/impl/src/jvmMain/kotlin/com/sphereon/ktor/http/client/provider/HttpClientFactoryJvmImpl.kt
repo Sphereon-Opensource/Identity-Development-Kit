@@ -79,6 +79,7 @@ class HttpClientFactoryJvmImpl(
             }
 
             return HttpClient(engineFactory) {
+                installHttpResilience(execution, options)
                 followRedirects = options.followRedirects
                 if (enableHttpCache) {
                     install(HttpCache) {
@@ -220,6 +221,7 @@ class HttpClientFactoryJvmImpl(
                     }
         return OkHttp.create {
             config {
+                retryOnConnectionFailure(false)
                 sslSocketFactory(sslContext.socketFactory, trustManager)
                 followRedirects(options.followRedirects && egressGuard == null)
                 followSslRedirects(options.followRedirects && egressGuard == null)

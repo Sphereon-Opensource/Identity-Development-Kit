@@ -46,6 +46,7 @@ class HttpClientFactoryLinuxImpl(
         }
 
         return HttpClient(CIO) {
+            installHttpResilience(execution, options)
             if (options.enableHttpCache) {
                 install(HttpCache) {
                     options.httpCacheConfig?.invoke(this)

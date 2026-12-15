@@ -59,7 +59,6 @@ import com.sphereon.openid.oid4vp.holder.SubmitAuthorizationResponseCommandServi
 import com.sphereon.openid.oid4vp.holder.PreparedOid4vpJweRecipientBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Parameters
@@ -995,25 +994,5 @@ class SubmitAuthorizationResponseCommandImpl(
     private fun encodeJsonElement(element: JsonElement): String = json.encodeToString(JsonElement.serializer(), element)
 }
 
-/**
- * How long the holder waits for the verifier's answer to the response POST. A verifier checks the whole
- * presentation before it answers; the engine's own default is shorter than that can take, and giving up early
- * leaves the holder reporting a failure for a presentation the verifier accepted.
- */
-internal const val RESPONSE_SUBMISSION_TIMEOUT_MILLIS: Long = 30_000
-
-private const val RESPONSE_SUBMISSION_CONNECT_TIMEOUT_MILLIS: Long = 10_000
-
-/** Counterparty egress options for the response POST, with an explicit wait for the verifier's answer. */
-internal fun responseSubmissionOptions(): HttpClientOptions =
-    HttpClientOptions
-        .createDefault()
-        .copy(
-            additionalConfig = {
-                install(HttpTimeout) {
-                    connectTimeoutMillis = RESPONSE_SUBMISSION_CONNECT_TIMEOUT_MILLIS
-                    requestTimeoutMillis = RESPONSE_SUBMISSION_TIMEOUT_MILLIS
-                    socketTimeoutMillis = RESPONSE_SUBMISSION_TIMEOUT_MILLIS
-                }
-            },
-        ).counterpartyEgress()
+/** Timeout and retry policy are resolved by the session's factory. */
+internal fun responseSubmissionOptions(): HttpClientOptions = HttpClientOptions.createDefault().counterpartyEgress()

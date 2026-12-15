@@ -15,7 +15,6 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Url
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.Inet6Address
@@ -53,7 +52,7 @@ class HttpClientFactoryEgressGuardTest {
     private fun Throwable.chainText(): String = generateSequence(this) { it.cause }.take(8).joinToString(" | ") { "${it::class.simpleName}: ${it.message}" }
 
     @Test
-    fun hostNamesResolvingToInternalAddressesAreRefusedUnderBlockPrivate() = runTest {
+    fun hostNamesResolvingToInternalAddressesAreRefusedUnderBlockPrivate() = runHttpTest {
         val cases =
             mapOf(
                 "loopback.example.test" to ip("127.0.0.1"),
@@ -75,7 +74,7 @@ class HttpClientFactoryEgressGuardTest {
     }
 
     @Test
-    fun aHostNameWithOneInternalAnswerAmongPublicOnesIsRefused() = runTest {
+    fun aHostNameWithOneInternalAnswerAmongPublicOnesIsRefused() = runHttpTest {
         val factory = newFactory { listOf(ip("93.184.216.34"), ip("10.0.0.5")) }
         val client = factory.createClient(HttpClientOptions.createDefault().copy(urlValidation = UrlValidationPolicy.BLOCK_PRIVATE))
         client.use {
@@ -85,7 +84,7 @@ class HttpClientFactoryEgressGuardTest {
     }
 
     @Test
-    fun literalInternalUrlsAreRefusedUnderBlockPrivate() = runTest {
+    fun literalInternalUrlsAreRefusedUnderBlockPrivate() = runHttpTest {
         val factory = newFactory { error("literals must not need DNS") }
         val client = factory.createClient(HttpClientOptions.createDefault().copy(urlValidation = UrlValidationPolicy.BLOCK_PRIVATE))
         client.use {
@@ -96,7 +95,7 @@ class HttpClientFactoryEgressGuardTest {
     }
 
     @Test
-    fun internalPoliciesReachInternalAddressesByLiteralAndByResolvedName() = runTest {
+    fun internalPoliciesReachInternalAddressesByLiteralAndByResolvedName() = runHttpTest {
         val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
         server.createContext("/ok") { exchange ->
             val body = "internal".encodeToByteArray()
@@ -142,7 +141,7 @@ class HttpClientFactoryEgressGuardTest {
         UrlValidationPolicy.BLOCK_PRIVATE.copy(blockPrivateNetworks = false, blockedHosts = emptySet(), blockedHostSuffixes = emptySet())
 
     @Test
-    fun aRedirectToAPrivateLiteralIsRefusedBeforeItIsFollowed() = runTest {
+    fun aRedirectToAPrivateLiteralIsRefusedBeforeItIsFollowed() = runHttpTest {
         val finalHits = AtomicInteger()
         val server = redirectingServer("http://10.0.0.5/final", finalHits)
         try {
@@ -158,7 +157,7 @@ class HttpClientFactoryEgressGuardTest {
     }
 
     @Test
-    fun aRedirectToAHostNameThatResolvesToAPrivateAddressIsRefused() = runTest {
+    fun aRedirectToAHostNameThatResolvesToAPrivateAddressIsRefused() = runHttpTest {
         val finalHits = AtomicInteger()
         val server = redirectingServer("http://rebind.example.test/final", finalHits)
         try {
@@ -175,7 +174,7 @@ class HttpClientFactoryEgressGuardTest {
     }
 
     @Test
-    fun aRedirectToAnAllowedSameOriginTargetIsStillFollowed() = runTest {
+    fun aRedirectToAnAllowedSameOriginTargetIsStillFollowed() = runHttpTest {
         val finalHits = AtomicInteger()
         val server = redirectingServer("/final", finalHits)
         try {

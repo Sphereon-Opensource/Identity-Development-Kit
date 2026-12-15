@@ -19,23 +19,32 @@ package com.sphereon.ktor.http.client.retry
 
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.IOException
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.jvm.JvmStatic
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+
+/** A direct retry policy already owns the retry budget of requests made inside it. */
+internal class ExplicitHttpRetry : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ExplicitHttpRetry>
+}
 
 /**
  * Retry policy for HTTP requests with exponential backoff, `Retry-After` header
  * support, adaptive rate limiting, and configurable retry predicates for both
  * HTTP status codes and network-level exceptions.
  *
- * **Idempotency note:** This policy has no awareness of HTTP method semantics.
+ * **Idempotency note:** Use withMethods and pass the request method to execute to restrict retries.
  * Callers should only enable retry for idempotent requests (GET, PUT, DELETE)
  * or for non-idempotent requests (POST, PATCH) only when the server is known
  * to handle duplicates safely (e.g. via idempotency keys).
@@ -66,6 +75,8 @@ class HttpRetry private constructor(
     private val retryableExceptionPredicate: ((Throwable) -> Boolean)?,
     private val onRetry: (suspend (attempt: Int, cause: RetryTrigger, delayMs: Long) -> Unit)?,
     private val rateLimiter: RateLimiter?,
+    private val methods: Set<HttpMethod>?,
+    private val retryAfterCapMs: Long?,
 ) {
     constructor() : this(
         maxRetries = DEFAULT_MAX_RETRIES,
@@ -76,7 +87,16 @@ class HttpRetry private constructor(
         retryableExceptionPredicate = null,
         onRetry = null,
         rateLimiter = null,
+        methods = null,
+        retryAfterCapMs = null,
     )
+
+    fun withMethods(vararg methods: HttpMethod): HttpRetry = copy(methods = methods.toSet())
+
+    fun withRetryAfterCap(capMs: Long): HttpRetry {
+        require(capMs >= 0)
+        return copy(retryAfterCapMs = capMs)
+    }
 
     fun withMaxRetries(maxRetries: Int): HttpRetry {
         require(maxRetries >= 0) { "maxRetries must be >= 0, got $maxRetries" }
@@ -154,7 +174,7 @@ class HttpRetry private constructor(
      * If a rate limit interval is configured, the call will suspend until the
      * minimum interval since the last request has elapsed before firing.
      *
-     * `Retry-After` headers from the server are respected without capping,
+     * `Retry-After` headers are uncapped unless withRetryAfterCap is set,
      * so the caller should use coroutine timeouts if an upper bound on total
      * execution time is needed.
      *
@@ -165,7 +185,13 @@ class HttpRetry private constructor(
      * @throws Exception if all retries are exhausted on network errors,
      *   the last exception is rethrown
      */
-    suspend fun execute(request: suspend () -> HttpResponse): HttpResponse {
+    suspend fun execute(request: suspend () -> HttpResponse): HttpResponse =
+        withContext(ExplicitHttpRetry()) { execute(null, request) }
+
+    internal fun permits(method: HttpMethod?): Boolean = methods == null || (method != null && method in methods)
+
+    suspend fun execute(method: HttpMethod?, request: suspend () -> HttpResponse): HttpResponse {
+        if (!permits(method)) return request()
         var lastResponse: HttpResponse? = null
         var lastException: Throwable? = null
 
@@ -210,8 +236,8 @@ class HttpRetry private constructor(
 
     /**
      * Computes the delay before retrying. `Retry-After` from the server is
-     * respected without capping — the server knows best when the client should
-     * retry. Only the computed exponential backoff is capped by [maxBackoffMs].
+     * respected up to the optional retry-after cap. Backoff applies when no
+     * valid server delay is supplied.
      */
     private fun resolveDelay(
         response: HttpResponse,
@@ -220,8 +246,9 @@ class HttpRetry private constructor(
         val retryAfterMs =
             response.headers[HttpHeaders.RetryAfter]
                 ?.toLongOrNull()
-                ?.times(1000)
-        // Retry-After is NOT capped: the server mandate takes priority
+                ?.takeIf { it >= 0 }
+                ?.let { if (it > Long.MAX_VALUE / 1000) Long.MAX_VALUE else it * 1000 }
+                ?.coerceAtMost(retryAfterCapMs ?: Long.MAX_VALUE)
         return retryAfterMs ?: computeBackoff(attempt)
     }
 
@@ -236,7 +263,9 @@ class HttpRetry private constructor(
         retryableExceptionPredicate: ((Throwable) -> Boolean)? = this.retryableExceptionPredicate,
         onRetry: (suspend (Int, RetryTrigger, Long) -> Unit)? = this.onRetry,
         rateLimiter: RateLimiter? = this.rateLimiter,
-    ) = HttpRetry(maxRetries, initialBackoffMs, maxBackoffMs, backoffMultiplier, retryableStatusCodes, retryableExceptionPredicate, onRetry, rateLimiter)
+        methods: Set<HttpMethod>? = this.methods,
+        retryAfterCapMs: Long? = this.retryAfterCapMs,
+    ) = HttpRetry(maxRetries, initialBackoffMs, maxBackoffMs, backoffMultiplier, retryableStatusCodes, retryableExceptionPredicate, onRetry, rateLimiter, methods, retryAfterCapMs)
 
     /**
      * Describes what triggered a retry: either an HTTP status or a network exception.

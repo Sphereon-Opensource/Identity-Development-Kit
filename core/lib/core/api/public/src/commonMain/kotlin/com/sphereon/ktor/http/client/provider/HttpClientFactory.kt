@@ -19,6 +19,8 @@ package com.sphereon.ktor.http.client.provider
 
 import com.sphereon.core.api.log.LoggerConfig
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.ktor.http.client.config.HttpRetryProperties
+import com.sphereon.ktor.http.client.config.HttpTimeoutProperties
 import com.sphereon.ktor.http.client.config.SslConfig
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
@@ -26,10 +28,10 @@ import io.ktor.client.plugins.DefaultRequest
 import io.ktor.client.plugins.cache.HttpCache
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiationConfig
 import io.ktor.serialization.kotlinx.json.json
-import kotlinx.serialization.json.Json
 import kotlin.experimental.ExperimentalObjCName
 import kotlin.jvm.JvmStatic
 import kotlin.native.ObjCName
+import kotlinx.serialization.json.Json
 
 /**
  * Configuration options for creating an HTTP client.
@@ -75,6 +77,8 @@ data class HttpClientOptions(
     val urlValidation: UrlValidationPolicy? = null,
     /** Whether the client may automatically follow redirects. Governed contexts always set false. */
     val followRedirects: Boolean = true,
+    val timeout: HttpTimeoutProperties? = null,
+    val retry: HttpRetryProperties? = null,
 ) {
     companion object {
         @JvmStatic

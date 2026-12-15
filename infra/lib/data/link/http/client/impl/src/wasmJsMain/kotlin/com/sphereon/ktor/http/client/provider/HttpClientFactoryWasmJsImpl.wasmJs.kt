@@ -28,7 +28,7 @@ import io.ktor.client.plugins.defaultRequest
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(SessionScope::class)
-class HttpClientFactoryWasmJsImpl : HttpClientFactory {
+class HttpClientFactoryWasmJsImpl(private val execution: com.sphereon.core.api.context.SessionExecution) : HttpClientFactory {
 
     override fun createClient(options: HttpClientOptions): HttpClient {
         require(isSupportedOptions(options)) { "Provided http client options are not supported on this platform" }
@@ -37,6 +37,7 @@ class HttpClientFactoryWasmJsImpl : HttpClientFactory {
             "Wasm browser HTTP engine cannot construct a client with automatic redirects disabled"
         }
         return HttpClient(Js) {
+            installHttpResilience(execution, options, "Fetch applies the request timeout but has no separate connect or socket timeout")
             if (options.enableHttpCache) {
                 install(HttpCache) {
                     options.httpCacheConfig?.invoke(this)

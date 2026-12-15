@@ -6,12 +6,10 @@
 
 package com.sphereon.ktor.http.client.provider
 
-import com.sphereon.ktor.http.client.TestSessionExecution
 import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import kotlinx.coroutines.test.runTest
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -20,7 +18,7 @@ import kotlin.test.assertEquals
 class HttpClientFactoryRedirectSecurityTest {
     @Test
     fun redirectPolicyCannotBeOverriddenByAdditionalClientConfiguration() =
-        runTest {
+        runHttpTest {
             val redirectRequests = AtomicInteger(0)
             val finalRequests = AtomicInteger(0)
             val server = HttpServer.create(InetSocketAddress(0), 0)
@@ -39,7 +37,7 @@ class HttpClientFactoryRedirectSecurityTest {
             server.start()
 
             try {
-                val factory = HttpClientFactoryJvmImpl(execution = TestSessionExecution())
+                val factory = HttpClientFactoryJvmImpl(execution = httpTestExecution())
                 val client =
                     factory.createClient(
                         HttpClientOptions.createDefault().copy(

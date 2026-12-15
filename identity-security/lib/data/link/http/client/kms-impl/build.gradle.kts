@@ -97,6 +97,7 @@ kotlin {
         }
         val jvmTest by getting {
             dependencies {
+                implementation(if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") "com.sphereon.idk:lib-core-test:$version" else project(":lib-core-test"))
                 implementation(
                     if (rootProject.findProperty("idk.consumeCoreAsArtifacts") == "true") {
                         "com.sphereon.idk:lib-core-api-default:$version"

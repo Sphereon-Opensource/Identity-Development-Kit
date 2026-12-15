@@ -67,7 +67,6 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.HttpSend
-import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.plugin
 import io.ktor.http.ContentType
@@ -145,18 +144,11 @@ class SubmitAuthorizationResponseCommandImplTest {
     }
 
     @Test
-    fun theResponsePostWaitsThirtySecondsForTheVerifiersAnswerUnderTheCounterpartyEgressRule() {
+    fun responsePostUsesFactoryTimeoutAndCounterpartyEgress() {
         val options = responseSubmissionOptions()
-
         assertEquals(UrlValidationPolicy.COUNTERPARTY_EGRESS, options.urlValidation)
-        val client = HttpClient(MockEngine { respond("") }) { options.additionalConfig?.invoke(this) }
-        try {
-            // The plugin is installed with the wait; a client without it falls back to the engine's short default.
-            client.plugin(HttpTimeout)
-        } finally {
-            client.close()
-        }
-        assertEquals(30_000, RESPONSE_SUBMISSION_TIMEOUT_MILLIS)
+        assertEquals(null, options.timeout)
+        assertEquals(null, options.additionalConfig)
     }
 
     @Test

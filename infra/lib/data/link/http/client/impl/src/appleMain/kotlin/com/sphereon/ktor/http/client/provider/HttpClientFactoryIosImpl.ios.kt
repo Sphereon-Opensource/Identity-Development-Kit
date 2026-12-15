@@ -61,6 +61,7 @@ class HttpClientFactoryIosImpl(
 
         with(options) {
             return HttpClient(Darwin) {
+                installHttpResilience(execution, options, "Darwin applies request and socket timeouts but has no separate connect timeout")
                 if (enableHttpCache) {
                     install(HttpCache) {
                         httpCacheConfig?.invoke(this)

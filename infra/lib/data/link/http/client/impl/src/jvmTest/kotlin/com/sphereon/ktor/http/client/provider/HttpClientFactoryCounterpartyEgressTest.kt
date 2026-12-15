@@ -11,7 +11,6 @@ import com.sphereon.di.context.PrincipalType
 import com.sphereon.core.defaults.app.staticMinimalTestAppGraph
 import io.ktor.client.request.get
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.runTest
 import java.net.Inet6Address
 import java.io.IOException
 import java.net.InetAddress
@@ -91,7 +90,7 @@ class HttpClientFactoryCounterpartyEgressTest {
     }
 
     @Test
-    fun hostNamesResolvingToBlockedAddressesAreRefusedUnderTheCounterpartyRule() = runTest {
+    fun hostNamesResolvingToBlockedAddressesAreRefusedUnderTheCounterpartyRule() = runHttpTest {
         val cases =
             mapOf(
                 "loopback.example.test" to ip("127.0.0.1"),
@@ -122,7 +121,7 @@ class HttpClientFactoryCounterpartyEgressTest {
     }
 
     @Test
-    fun aHostNameWithOneBlockedAnswerAmongPublicOnesIsRefused() = runTest {
+    fun aHostNameWithOneBlockedAnswerAmongPublicOnesIsRefused() = runHttpTest {
         val factory = newFactory { listOf(ip("93.184.216.34"), ip("127.0.0.1")) }
         val client = factory.createClient(HttpClientOptions.createDefault().counterpartyEgress())
         client.use {
@@ -132,7 +131,7 @@ class HttpClientFactoryCounterpartyEgressTest {
     }
 
     @Test
-    fun literalBlockedUrlsAndNonHttpsUrlsAreRefusedWithoutAnyLookup() = runTest {
+    fun literalBlockedUrlsAndNonHttpsUrlsAreRefusedWithoutAnyLookup() = runHttpTest {
         val lookups = AtomicInteger()
         val factory = newFactory { lookups.incrementAndGet(); error("literals and refused schemes must not need DNS") }
         val client = factory.createClient(HttpClientOptions.createDefault().counterpartyEgress())
@@ -156,7 +155,7 @@ class HttpClientFactoryCounterpartyEgressTest {
     }
 
     @Test
-    fun theRuleCannotBeLoosenedThroughAdditionalConfigOrAnotherPolicyOnTheSameOptions() = runTest {
+    fun theRuleCannotBeLoosenedThroughAdditionalConfigOrAnotherPolicyOnTheSameOptions() = runHttpTest {
         val factory = newFactory { listOf(ip("127.0.0.1")) }
         val loosened =
             HttpClientOptions
@@ -170,7 +169,7 @@ class HttpClientFactoryCounterpartyEgressTest {
     }
 
     @Test
-    fun aSystemProxyDoesNotLetAGuardedClientSkipTheAddressCheck() = runTest {
+    fun aSystemProxyDoesNotLetAGuardedClientSkipTheAddressCheck() = runHttpTest {
         val previous = ProxySelector.getDefault()
         ProxySelector.setDefault(
             object : ProxySelector() {

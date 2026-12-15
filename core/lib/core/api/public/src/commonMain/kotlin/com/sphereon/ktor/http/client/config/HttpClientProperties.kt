@@ -274,6 +274,8 @@ fun HttpClientProperties.toOptions(
 
     return HttpClientOptions(
         engine = config.engine,
+        timeout = config.timeout,
+        retry = config.retry,
         enableContentNegotiation = config.contentNegotiation ?: true,
         sslConfig = sslConfig,
         enableHttpCache = config.cache?.enabled ?: false,
