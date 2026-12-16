@@ -460,6 +460,24 @@ class WalletHistoryGraphTest {
         }
 
     @Test
+    fun shouldAllowRemovalOfAHeldCredentialWithoutReceiptHistoryOnlyWithPermission() =
+        runTest {
+            val card = command<GetWalletCardHistoryCommand>(GetWalletCardHistoryCommand.COMMAND_ID)
+            val args = GetWalletCardHistoryArgs(UNIT, "adl", includeRemovalState = true)
+            assertFalse(card.execute(args).getOrThrow().canDelete)
+
+            val credentials = access.testCredentialStore as TestCredentialStore
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v1-1", "receive-1"))))
+            val held = card.execute(args).getOrThrow()
+            assertEquals(null, held.card)
+            assertTrue(held.canDelete)
+            assertFalse(card.execute(GetWalletCardHistoryArgs(UNIT, "adl")).getOrThrow().canDelete)
+
+            access.testDeletionPermission.denied += UNIT
+            assertFalse(card.execute(args).getOrThrow().canDelete)
+        }
+
+    @Test
     fun withoutTheDeletePermissionTheUserGetsPermissionDeniedAndTheApprovalIsKept() =
         runTest {
             val credentials = access.testCredentialStore as TestCredentialStore
@@ -481,6 +499,8 @@ class WalletHistoryGraphTest {
             assertTrue(card.execute(GetWalletCardHistoryArgs(UNIT, "adl")).getOrThrow().canDelete)
             assertTrue(delete.execute(DeleteWalletCredentialArgs(UNIT, "adl", approval("adl"))).isOk)
             assertFalse(card.execute(GetWalletCardHistoryArgs(UNIT, "adl")).getOrThrow().canDelete)
+            credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "adl-v2-1", "receive-3"))))
+            assertFalse(card.execute(GetWalletCardHistoryArgs(UNIT, "adl", includeRemovalState = true)).getOrThrow().canDelete)
         }
 
     @Test

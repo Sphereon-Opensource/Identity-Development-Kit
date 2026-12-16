@@ -61,10 +61,6 @@ kotlin {
                 implementation(kotlin("test"))
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-data-store-kv-impl-memory:$version" else project(":lib-data-store-kv-impl-memory"))
                 implementation(sphereonlib.org.jetbrains.kotlinx.coroutines.test)
-            }
-        }
-        val jvmTest by getting {
-            dependencies {
                 // Real Metro app and session graph for the command tests.
                 implementation(if (rootProject.findProperty("idk.consumeLowerAsArtifacts") == "true") "com.sphereon.idk:lib-core-api-default:$version" else project(":lib-core-api-default"))
                 implementation(sphereonlib.software.amazon.app.platform.metro.impl)

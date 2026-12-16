@@ -9,6 +9,7 @@ package com.sphereon.wallet.history.impl
 import com.sphereon.core.api.Ok
 import com.sphereon.wallet.history.SecurityGateWalletCredentialDeletionAuthorizer
 import com.sphereon.wallet.history.WalletCredentialDeletionApproval
+import com.sphereon.wallet.history.WalletCredentialDeletionSelection
 import com.sphereon.wallet.interaction.WalletSecurityAssurance
 import com.sphereon.wallet.interaction.WalletSecurityChallenge
 import com.sphereon.wallet.interaction.WalletSecurityChallengeKind
@@ -34,6 +35,33 @@ class WalletCredentialDeletionAuthorizerTest {
     }
 
     private val approval = WalletCredentialDeletionApproval("decision-1", "nonce-1", "https://wallet.example")
+
+    @Test
+    fun shouldRejectChangedMembershipAndReplayAndBindTheWholeSelectionOnce() =
+        runTest {
+            val selection = WalletCredentialDeletionSelection(listOf("a", "b"))
+            var consumed = false
+            val gate = RecordingGate { request ->
+                if (consumed || request.operationHash != selection.operationHash() || request.nonce != approval.nonce) {
+                    WalletSecurityGateResult.Denied("wallet.interaction.security.invalid_decision")
+                } else {
+                    consumed = true
+                    WalletSecurityGateResult.Authorized(WalletSecurityGrant(request.operationId, WalletSecurityAssurance.REMOTE_AUTHORIZED))
+                }
+            }
+            val authorizer = SecurityGateWalletCredentialDeletionAuthorizer(gate, { Ok(approval.audience) }, { Ok("account") })
+            assertTrue(authorizer.authorizeSelection(UNIT, selection, approval.copy(audience = "wrong")).isErr)
+            assertTrue(gate.requests.isEmpty())
+            assertTrue(authorizer.authorizeSelection(UNIT, selection.copy(credentialRecordIds = listOf("a", "c")), approval).isErr)
+            assertTrue(authorizer.authorizeSelection(UNIT, selection, approval.copy(nonce = "other")).isErr)
+            assertTrue(authorizer.authorizeSelection(UNIT, selection, approval).isOk)
+            val request = gate.requests.last()
+            assertEquals(UNIT, request.walletUnitId)
+            assertEquals("account", request.walletAccountId)
+            assertEquals(approval.activationDecisionId, request.activationDecisionId)
+            assertEquals(selection.operationHash(), request.operationBinding)
+            assertTrue(authorizer.authorizeSelection(UNIT, selection, approval).isErr)
+        }
 
     @Test
     fun anAuthorizedDecisionBoundToTheRecordAllowsTheDeletion() =

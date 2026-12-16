@@ -13,6 +13,7 @@ import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.di.context.IdentityConstants
 import com.sphereon.di.context.PrincipalType
+import com.sphereon.wallet.credential.CredentialRecord
 import com.sphereon.wallet.credential.WalletCredentialStore
 import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
@@ -45,6 +46,23 @@ class WalletRecordedCredentialDeletion(
     private val clock: Clock = Clock.System,
     private val deletionIds: () -> String = ::randomDeletionId,
 ) {
+    /** A durable claim takes precedence over a held envelope until its writer settles. */
+    suspend fun removalState(walletUnitId: String, id: String): IdkResult<WalletCredentialRemovalState, IdkError> {
+        permission.check(walletUnitId).getOrElse { error ->
+            if (error.code == WalletCredentialDeletionPermission.PERMISSION_DENIED) {
+                return Ok(WalletCredentialRemovalState.DENIED)
+            }
+            return Err(error)
+        }
+        val record = credentialStore.getCredentialEnvelope(walletUnitId, id).getOrElse { return Err(it) }
+            ?: return Ok(WalletCredentialRemovalState.ABSENT)
+        if (record.walletUnitId != walletUnitId || record.id != id) {
+            return Err(IdkError.FORBIDDEN_ERROR(message = "wallet_history_selection_ownership_mismatch"))
+        }
+        val claims = pending.list(walletUnitId).getOrElse { return Err(it) }
+        return Ok(if (claims.any { it.credentialRecordId == id }) WalletCredentialRemovalState.PENDING else WalletCredentialRemovalState.HELD)
+    }
+
     suspend fun delete(
         execution: SessionExecution,
         walletUnitId: String,
@@ -63,6 +81,78 @@ class WalletRecordedCredentialDeletion(
             return Err(WalletPendingDeletionStore.claimed(credentialRecordId))
         }
         authorizer.authorize(walletUnitId, credentialRecordId, approval).getOrElse { return Err(it) }
+        return deleteAuthorized(walletUnitId, credentialRecordId, envelope, approver)
+    }
+
+    /** Whether the authorizer verifies an exact managed selection. */
+    val supportsSelection: Boolean get() = authorizer.supportsSelection
+
+    /** Freeze and check every envelope before spending one decision. Only this call holds the authorized records. */
+    suspend fun deleteSelection(
+        execution: SessionExecution,
+        args: DeleteWalletCredentialsArgs,
+    ): IdkResult<DeleteWalletCredentialsResult, IdkError> {
+        val unit = args.walletUnitId
+        val approver = sessionApprover(execution).getOrElse { return Err(it) }
+        permission.check(unit).getOrElse { return Err(it) }
+        val selection = WalletCredentialDeletionSelection(args.selection.credentialRecordIds.toList())
+        val outcomes = linkedMapOf<String, WalletCredentialDeletionStatus>()
+        val held = linkedMapOf<String, CredentialRecord>()
+        for (id in selection.credentialRecordIds) {
+            val read = credentialStore.getCredentialEnvelope(unit, id)
+            if (read.isErr) {
+                outcomes[id] = if (read.error.code == WalletCredentialDeletionPermission.PERMISSION_DENIED) {
+                    WalletCredentialDeletionStatus.DENIED
+                } else {
+                    WalletCredentialDeletionStatus.FAILED
+                }
+                continue
+            }
+            val envelope = read.value
+            when {
+                envelope == null -> outcomes[id] = WalletCredentialDeletionStatus.ALREADY_ABSENT
+                envelope.walletUnitId != unit || envelope.id != id ->
+                    return Err(IdkError.FORBIDDEN_ERROR(message = "wallet_history_selection_ownership_mismatch"))
+                else -> held[id] = envelope
+            }
+        }
+        // Nothing held means nothing to delete, so the one-shot approval is not spent.
+        if (held.isEmpty()) {
+            return Ok(DeleteWalletCredentialsResult(outcomes, args.approval.nonce))
+        }
+        sealPending(unit).getOrElse { return Err(it) }
+        authorizer.authorizeSelection(unit, selection, args.approval).getOrElse { return Err(it) }
+        for ((id, envelope) in held) {
+            val deleted = deleteAuthorized(unit, id, envelope, approver)
+            outcomes[id] = when {
+                deleted.isOk -> WalletCredentialDeletionStatus.REMOVED
+                deleted.error.code == WalletPendingDeletionStore.CLAIMED -> WalletCredentialDeletionStatus.PENDING
+                deleted.error.code == WalletCredentialDeletionPermission.PERMISSION_DENIED -> WalletCredentialDeletionStatus.DENIED
+                else -> settleDeletion(unit, id)
+            }
+        }
+        return Ok(DeleteWalletCredentialsResult(outcomes, args.approval.nonce))
+    }
+
+    private suspend fun settleDeletion(unit: String, id: String): WalletCredentialDeletionStatus {
+        val held = credentialStore.getCredentialEnvelope(unit, id).getOrElse { return WalletCredentialDeletionStatus.PENDING }
+        if (held == null) {
+            return WalletCredentialDeletionStatus.ALREADY_ABSENT
+        }
+        val entries = pending.list(unit).getOrElse { return WalletCredentialDeletionStatus.PENDING }
+        return if (entries.any { it.credentialRecordId == id }) {
+            WalletCredentialDeletionStatus.PENDING
+        } else {
+            WalletCredentialDeletionStatus.FAILED
+        }
+    }
+
+    private suspend fun deleteAuthorized(
+        walletUnitId: String,
+        credentialRecordId: String,
+        envelope: CredentialRecord,
+        approver: WalletRecordApprover,
+    ): IdkResult<DeleteWalletCredentialResult, IdkError> {
         val entry = WalletPendingDeletion(walletUnitId, credentialRecordId, envelope, approver, clock.now().epochSeconds, deletionIds())
         // Only one deletion holds the card's slot; a concurrent one loses here and deletes nothing.
         pending.claim(entry).getOrElse { return Err(it) }

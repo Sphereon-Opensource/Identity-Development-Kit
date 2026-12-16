@@ -80,6 +80,17 @@ fun interface WalletCredentialDeletionAuthorizer {
         credentialRecordId: String,
         approval: WalletCredentialDeletionApproval?,
     ): IdkResult<Unit, IdkError>
+
+    /** Whether [authorizeSelection] verifies an exact managed selection. False for an authorizer that cannot. */
+    val supportsSelection: Boolean get() = false
+
+    /** Only an authorizer that verifies an exact managed selection can authorize this command. */
+    suspend fun authorizeSelection(
+        walletUnitId: String,
+        selection: WalletCredentialDeletionSelection,
+        approval: WalletCredentialDeletionApproval,
+    ): IdkResult<Unit, IdkError> =
+        Err(IdkError.UNSUPPORTED_OPERATION_ERROR(DeleteWalletCredentialsCommand.COMMAND_ID, "Selection approval unavailable"))
 }
 
 /**
@@ -178,14 +189,35 @@ class SecurityGateWalletCredentialDeletionAuthorizer(
         approval: WalletCredentialDeletionApproval?,
     ): IdkResult<Unit, IdkError> {
         if (approval == null) return Err(refused("wallet_credential_delete_approval_missing"))
+        return authorizeBinding(walletUnitId, credentialRecordId, WalletCredentialDeletionApproval.operationHash(credentialRecordId), approval)
+    }
+
+    override val supportsSelection: Boolean get() = true
+
+    override suspend fun authorizeSelection(
+        walletUnitId: String,
+        selection: WalletCredentialDeletionSelection,
+        approval: WalletCredentialDeletionApproval,
+    ): IdkResult<Unit, IdkError> =
+        authorizeBinding(walletUnitId, approval.nonce, selection.operationHash(), approval, requireAccount = true)
+
+    private suspend fun authorizeBinding(
+        walletUnitId: String,
+        reference: String,
+        operationHash: String,
+        approval: WalletCredentialDeletionApproval,
+        requireAccount: Boolean = false,
+    ): IdkResult<Unit, IdkError> {
         val expectedAudience = audience().getOrElse { return Err(it) }
         if (approval.audience != expectedAudience) return Err(refused("wallet_credential_delete_audience_mismatch"))
         val account = walletAccountId(walletUnitId).getOrElse { return Err(it) }
-        val operationHash = WalletCredentialDeletionApproval.operationHash(credentialRecordId)
+        if (requireAccount && account.isNullOrBlank()) {
+            return Err(refused("wallet_credential_delete_account_missing"))
+        }
         val outcome =
             gate.authorize(
                 WalletSecurityGateRequest(
-                    operationId = "${WalletCredentialDeletionApproval.OPERATION_TYPE}/$walletUnitId/$credentialRecordId",
+                    operationId = "${WalletCredentialDeletionApproval.OPERATION_TYPE}/$walletUnitId/$reference",
                     operation = WalletSecurityOperation.CREDENTIAL_STORAGE,
                     audience = expectedAudience,
                     walletUnitId = walletUnitId,

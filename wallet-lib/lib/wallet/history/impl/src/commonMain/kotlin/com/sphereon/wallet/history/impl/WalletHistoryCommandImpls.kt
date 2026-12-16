@@ -51,6 +51,7 @@ import com.sphereon.wallet.history.RunWalletScheduledChecksResult
 import com.sphereon.wallet.history.VerifyWalletInteractionRecordsArgs
 import com.sphereon.wallet.history.VerifyWalletInteractionRecordsCommand
 import com.sphereon.wallet.history.WalletCredentialDeletionPermission
+import com.sphereon.wallet.history.WalletCredentialRemovalState
 import com.sphereon.wallet.history.WalletIdentityCheckResult
 import com.sphereon.wallet.history.WalletInteractionRecord
 import com.sphereon.wallet.history.WalletInteractionRecordPage
@@ -162,6 +163,7 @@ class RevealWalletRecordClaimsCommandImpl(
 @SingleIn(SessionScope::class)
 class GetWalletCardHistoryCommandImpl(
     execution: SessionExecution,
+    private val deletion: WalletRecordedCredentialDeletion,
     private val records: WalletInteractionRecordStore,
     private val permission: WalletCredentialDeletionPermission,
 ) : TypedServiceCommandAdapter<GetWalletCardHistoryArgs, GetWalletCardHistoryResult, IdkError>(
@@ -182,8 +184,18 @@ class GetWalletCardHistoryCommandImpl(
             records.collect(WalletInteractionRecordQuery(input.walletUnitId, credentialRecordId = input.credentialRecordId, order = WalletRecordOrder.OLDEST_FIRST, limit = 500))
                 .getOrElse { return Err(it) }
         val card = WalletCardHistoryProjector.project(input.walletUnitId, input.credentialRecordId, cardRecords)
-        val canDelete = card != null && !card.deleted && permission.check(input.walletUnitId).isOk
-        return Ok(GetWalletCardHistoryResult(card, canDelete))
+        val state = if (input.includeRemovalState) {
+            deletion.removalState(input.walletUnitId, input.credentialRecordId).getOrElse { return Err(it) }
+        } else {
+            null
+        }
+        // A held credential can predate its interaction history. The state check verifies permission and ownership.
+        val canDelete = if (state != null) {
+            state == WalletCredentialRemovalState.HELD && card?.deleted != true
+        } else {
+            card != null && !card.deleted && permission.check(input.walletUnitId).isOk
+        }
+        return Ok(GetWalletCardHistoryResult(card, canDelete, supportsSelectionDeletion = deletion.supportsSelection, removalState = state))
     }
 }
 

@@ -91,9 +91,33 @@ interface RevealWalletRecordClaimsCommand : ServiceCommand<RevealWalletRecordCla
 data class GetWalletCardHistoryArgs(
     val walletUnitId: String,
     val credentialRecordId: String,
+    val includeRemovalState: Boolean = false,
 ) {
     init {
         require(walletUnitId.isNotBlank() && credentialRecordId.isNotBlank()) { "wallet_history_card_key_blank" }
+    }
+}
+
+/** Current unit-scoped storage and deletion-claim state, independent of list filters. */
+@Serializable
+enum class WalletCredentialRemovalState {
+    /** The unit holds the credential and the caller may remove it. */
+    HELD,
+
+    /** The unit no longer holds the credential. */
+    ABSENT,
+
+    /** A deletion of the credential is under way or waiting to be completed. */
+    PENDING,
+
+    /** The unit holds the credential and the caller may not remove it. */
+    DENIED,
+    ;
+
+    companion object {
+        fun fromValue(value: String): WalletCredentialRemovalState =
+            entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
+                ?: throw IllegalArgumentException("Unknown credential removal state: $value")
     }
 }
 
@@ -102,6 +126,9 @@ data class GetWalletCardHistoryResult(
     val card: WalletCardHistory? = null,
     /** Whether the session's user may delete this card (see [WalletCredentialDeletionPermission]). */
     val canDelete: Boolean = false,
+    /** Older deployments omit this and cannot receive selection approvals. */
+    val supportsSelectionDeletion: Boolean = false,
+    val removalState: WalletCredentialRemovalState? = null,
 )
 
 interface GetWalletCardHistoryCommand : ServiceCommand<GetWalletCardHistoryArgs, GetWalletCardHistoryResult, IdkError> {

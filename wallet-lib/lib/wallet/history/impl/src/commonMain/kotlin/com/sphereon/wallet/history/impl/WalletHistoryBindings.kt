@@ -13,6 +13,7 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.credential.store.WalletCredentialBodyProtector
 import com.sphereon.wallet.history.DeleteWalletCredentialCommand
+import com.sphereon.wallet.history.DeleteWalletCredentialsCommand
 import com.sphereon.wallet.history.GetWalletCardHistoryCommand
 import com.sphereon.wallet.history.GetWalletContactCommand
 import com.sphereon.wallet.history.GetWalletInteractionRecordCommand
@@ -174,6 +175,11 @@ interface WalletHistoryCommandDescriptors {
     @IntoMap
     @StringKey(DeleteWalletCredentialCommand.COMMAND_ID)
     fun deleteWalletCredential(impl: DeleteWalletCredentialCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides
+    @IntoMap
+    @StringKey(DeleteWalletCredentialsCommand.COMMAND_ID)
+    fun deleteWalletCredentials(impl: DeleteWalletCredentialsCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides
     @IntoMap
