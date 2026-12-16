@@ -220,6 +220,14 @@ class CoseCryptoProviderToCallbackAdapterTest {
                     requireX5Chain = false,
                 )
             assertFalse(verified.error, verified.message)
+
+            val local = CoseCryptoProviderToCallbackAdapter(
+                keyManagerServiceProvider = dev.zacsweers.metro.Provider { error("No KMS for inline public verification") },
+            )
+            val inline = KeyInfo<CoseKeyType>(key = returnedPublicKey, signatureAlgorithm = SignatureAlgorithm.ECDSA_SHA256)
+            assertFalse(local.verify1(signed.coseSign1, inline, false).error)
+            val altered = signed.coseSign1.copy(payload = CborByteString("altered".encodeToByteArray()))
+            assertTrue(local.verify1(altered, inline, false).error)
         }
 
     @Test

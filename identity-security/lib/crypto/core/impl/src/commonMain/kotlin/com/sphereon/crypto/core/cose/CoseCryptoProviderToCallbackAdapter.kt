@@ -46,6 +46,7 @@ import com.sphereon.crypto.core.kms.command.CreateRawSignatureArgs
 import com.sphereon.crypto.core.kms.command.CreateRawSignatureCommand
 import com.sphereon.crypto.core.sign.keyCompatibilityFailure
 import com.sphereon.crypto.core.sign.SimpleSignatureService
+import com.sphereon.crypto.jose.jws.command.verifyResolvedPublicJwkSignature
 import com.sphereon.crypto.kms.command.toSigningCommandKeyInfo
 import com.sphereon.di.session.SessionScope
 import dev.zacsweers.metro.ContributesBinding
@@ -264,16 +265,32 @@ class CoseCryptoProviderToCallbackAdapter(
                 alg = alg,
                 headerCodec = coseHeaderCborCodec,
             ).getOrElse { throw it.toException() }
+        // A detached mdoc signature can be checked with the MSO's inline public key.
+        // Never retry a denied managed-key operation through the public verifier.
+        val inline = keyInfo?.key as? CoseKeyType
         val validSig =
-            keyManagerService?.isValidRawSignature(
-                resolvedKeyInfo,
-                input = recalculatedToBeSignedCbor.value,
-                signature = input.signature.value,
-            ) ?: assertedSignatureProvider(alg = alg, kms = resolvedKeyInfo.providerId).isValidRawSignature(
-                resolvedKeyInfo,
-                input = recalculatedToBeSignedCbor.value,
-                signature = input.signature.value,
-            )
+            if (inline != null && inline.d == null && keyInfo.keyVisibility == KeyVisibility.PUBLIC &&
+                keyInfo.alias == null && keyInfo.providerId == null && keyInfo.x5c.isNullOrEmpty() &&
+                keyInfo !is com.sphereon.crypto.core.ManagedKeyInfoType<*> &&
+                alg == SignatureAlgorithm.ECDSA_SHA256
+            ) {
+                verifyResolvedPublicJwkSignature(
+                    keyInfo = CoseJoseKeyMappingService.toJwkKeyInfo(resolvedKeyInfo),
+                    headerAlg = "ES256",
+                    input = recalculatedToBeSignedCbor.value,
+                    signature = input.signature.value,
+                )
+            } else {
+                keyManagerService?.isValidRawSignature(
+                    resolvedKeyInfo,
+                    input = recalculatedToBeSignedCbor.value,
+                    signature = input.signature.value,
+                ) ?: assertedSignatureProvider(alg = alg, kms = resolvedKeyInfo.providerId).isValidRawSignature(
+                    resolvedKeyInfo,
+                    input = recalculatedToBeSignedCbor.value,
+                    signature = input.signature.value,
+                )
+            }
         return VerifySignatureResult(
             keyInfo = CoseJoseKeyMappingService.toCoseKeyInfo(resolvedKeyInfo),
             error = !validSig,
