@@ -26,6 +26,11 @@ import com.sphereon.core.api.binary.TypeToken
 import com.sphereon.core.api.binary.typeToken
 import com.sphereon.core.api.error.IdkError
 import com.sphereon.core.api.error.IdkErrorType
+import com.sphereon.core.api.http.error.DefaultRestErrorRenderer
+import com.sphereon.openid.oid4vp.holder.HolderDeliveryErrorCodes
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import com.sphereon.crypto.resolution.IIdentifierMethod
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierOpts
 import com.sphereon.crypto.resolution.extern.ExternalIdentifierOptsOrResult
@@ -724,6 +729,7 @@ class SubmitAuthorizationResponseCommandImplTest {
             assertIs<SubmissionResult.Error>(submissionResult)
             assertEquals("invalid_request", submissionResult.error)
             assertEquals("Invalid VP token", submissionResult.errorDescription)
+            assertTrue(submissionResult.protocolRefusal)
         }
 
     @Test
@@ -871,6 +877,115 @@ class SubmitAuthorizationResponseCommandImplTest {
             // Should succeed (validation should pass)
             assertIs<Ok<*>>(result)
         }
+
+    private fun presentationArgs(mode: ResponseMode): SubmitAuthorizationResponseArgs =
+        SubmitAuthorizationResponseArgs(
+            resolvedRequest = invalidRequest(mode, withEncryption = true).copy(authorizationError = null),
+            response = buildOid4vpAuthorizationResponse { vpToken("test_query", "header.payload.signature") },
+            responseMode = mode,
+            jarmOptions = JarmOptions(issuer = "wallet"),
+        )
+
+    @Test
+    fun shouldDistinguishConnectionFailuresFromLostRepliesForBothPostModes() = runTest {
+        val cases = listOf(
+            ConnectException("Connection refused") to true,
+            IllegalStateException("wrapped", UnknownHostException("verifier.example.com")) to true,
+            SocketTimeoutException("connect timed out") to true,
+            SocketTimeoutException("Read timed out") to false,
+            IllegalStateException("connection reset") to false,
+        )
+        for (mode in listOf(ResponseMode.DIRECT_POST, ResponseMode.DIRECT_POST_JWT)) {
+            for ((failure, notSent) in cases) {
+                var attempts = 0
+                val command = SubmitAuthorizationResponseCommandImpl(
+                    TestExecutionContext.createExecution(),
+                    createMockHttpClientFactory(onRequest = {
+                        attempts++
+                        throw failure
+                    }),
+                    createMockExternalIdentifierService(),
+                    createMockJarmCommand(),
+                )
+                val result = command.execute(presentationArgs(mode))
+                assertEquals(1, attempts)
+                assertTrue(result.isErr)
+                assertEquals(notSent, HolderDeliveryErrorCodes.isProvenNotSent(result.error), "$mode $failure")
+                assertTrue(result.error.exception != null)
+            }
+        }
+    }
+
+    @Test
+    fun shouldKeepJarmFailuresBeforeDispatchDistinctFromLostReplies() = runTest {
+        var requests = 0
+        var calls = 0
+        val failure = IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Encryption failed")
+        val command = SubmitAuthorizationResponseCommandImpl(
+            TestExecutionContext.createExecution(),
+            createMockHttpClientFactory(onRequest = { requests++ }),
+            createMockExternalIdentifierService(),
+            createMockJarmCommand(onExecute = { calls++ }, failure = failure),
+        )
+        val result = command.execute(presentationArgs(ResponseMode.DIRECT_POST_JWT))
+        assertEquals(1, calls)
+        assertEquals(0, requests)
+        assertTrue(result.isErr)
+        assertEquals(failure.code, result.error.code)
+        assertTrue(HolderDeliveryErrorCodes.isProvenNotSent(result.error))
+    }
+
+    @Test
+    fun shouldRecogniseOnlyVerifierValidationRefusalsInBadRequestEnvelopes() = runTest {
+        val renderer = DefaultRestErrorRenderer()
+        val invalid = renderer.render(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "VP token validation failed: bad signature"), null)
+        val unrelated = renderer.render(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Missing session state"), null)
+        assertEquals(400, invalid.statusCode)
+        for (mode in listOf(ResponseMode.DIRECT_POST, ResponseMode.DIRECT_POST_JWT)) {
+            for ((status, body, refused) in listOf(
+                Triple(HttpStatusCode.BadRequest, invalid.body, true),
+                Triple(HttpStatusCode.BadRequest, unrelated.body, false),
+                Triple(HttpStatusCode.BadGateway, invalid.body, false),
+            )) {
+                val command = SubmitAuthorizationResponseCommandImpl(
+                    TestExecutionContext.createExecution(),
+                    createMockHttpClientFactory(status, requireNotNull(body)),
+                    createMockExternalIdentifierService(),
+                    createMockJarmCommand(),
+                )
+                val result = assertIs<SubmissionResult.Error>(command.execute(presentationArgs(mode)).getOrThrow())
+                assertEquals(IdkError.ILLEGAL_ARGUMENT_ERROR().code, result.error)
+                assertEquals(refused, result.protocolRefusal, "$mode $status $body")
+            }
+        }
+    }
+
+    @Test
+    fun shouldReportMissingResponseEncryptionBeforeSending() = runTest {
+        var requests = 0
+        val command =
+            SubmitAuthorizationResponseCommandImpl(
+                execution = TestExecutionContext.createExecution(),
+                httpClientFactory = createMockHttpClientFactory(onRequest = { requests++ }),
+                externalIdentifierService = createMockExternalIdentifierService(),
+                createJarmCommand = createMockJarmCommand(onExecute = { error("Missing encryption configuration") }),
+            )
+        val response = buildOid4vpAuthorizationResponse { vpToken("test_query", "header.payload.signature") }
+        val result =
+            command.execute(
+                SubmitAuthorizationResponseArgs(
+                    resolvedRequest = createResolvedRequestDirectPost(),
+                    response = response,
+                    responseMode = ResponseMode.DIRECT_POST_JWT,
+                    jarmOptions = JarmOptions(issuer = "wallet"),
+                ),
+            )
+
+        assertEquals(0, requests)
+        assertIs<Err<*>>(result)
+        assertEquals("OID4VP_NOT_SENT", result.error.code)
+        assertEquals("No response encryption configuration", result.error.message.defaultMessage)
+    }
 
     @Test
     fun `test direct_post_jwt mode without jarmOptions returns error`() =

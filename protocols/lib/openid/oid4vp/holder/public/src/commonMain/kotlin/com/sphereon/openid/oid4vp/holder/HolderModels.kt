@@ -16,6 +16,7 @@
 
 package com.sphereon.openid.oid4vp.holder
 
+import com.sphereon.core.api.error.IdkError
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.mdoc.PreparedMdocDeviceAuthenticationSigning
 import com.sphereon.core.compat.JsExportCompat
@@ -370,6 +371,8 @@ sealed interface SubmissionResult {
     data class Error(
         val error: String,
         val errorDescription: String? = null,
+        /** True only for a recognized protocol rejection from the response endpoint. */
+        val protocolRefusal: Boolean = false,
     ) : SubmissionResult
 
     /**
@@ -396,3 +399,21 @@ class Oid4vpHolderException(
     message: String,
     cause: Throwable? = null,
 ) : Exception(message, cause)
+
+/**
+ * Error codes the holder returns when it can prove nothing reached the verifier. Callers that record delivery
+ * evidence treat them as "not sent" rather than "unconfirmed".
+ */
+object HolderDeliveryErrorCodes {
+    const val NOT_SENT: String = "OID4VP_NOT_SENT"
+    const val JWKS_URI_RESOLUTION_FAILED: String = "JWKS_URI_RESOLUTION_FAILED"
+
+    private val provenNotSent: Set<String> = setOf(NOT_SENT, JWKS_URI_RESOLUTION_FAILED)
+
+    fun isProvenNotSent(code: String): Boolean = code in provenNotSent
+
+    /** Preserve a preparation error's original code and cause while recording the dispatch boundary. */
+    fun notSent(error: IdkError): IdkError = error.withMeta(mapOf(NOT_SENT to true))
+
+    fun isProvenNotSent(error: IdkError): Boolean = isProvenNotSent(error.code) || error.meta[NOT_SENT] == true
+}

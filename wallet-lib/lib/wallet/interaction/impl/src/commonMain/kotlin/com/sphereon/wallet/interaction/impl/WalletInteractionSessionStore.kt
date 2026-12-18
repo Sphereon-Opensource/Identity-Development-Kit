@@ -29,6 +29,7 @@ data class WalletInteractionStoredSession(
     val input: WalletInteractionInput,
     val adapterId: String?,
     val state: WalletInteractionState,
+    val historyPending: Boolean = false,
 )
 
 interface WalletInteractionSessionStore {
@@ -108,7 +109,7 @@ fun WalletSealedInteractionRecord.toActivityProjection(): WalletInteractionActiv
         status =
             when (record.outcome) {
                 WalletRecordOutcome.DECLINED, WalletRecordOutcome.CANCELLED -> WalletInteractionStatus.Cancelled
-                WalletRecordOutcome.FAILED -> WalletInteractionStatus.Failed
+                WalletRecordOutcome.REFUSED, WalletRecordOutcome.UNCONFIRMED, WalletRecordOutcome.FAILED -> WalletInteractionStatus.Failed
                 else -> WalletInteractionStatus.Completed
             },
         counterparty =

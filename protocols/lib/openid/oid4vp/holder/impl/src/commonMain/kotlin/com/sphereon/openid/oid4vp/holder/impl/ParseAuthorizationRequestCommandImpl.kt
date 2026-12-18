@@ -63,6 +63,7 @@ import com.sphereon.openid.oid4vp.common.Oid4vpJson
 import com.sphereon.openid.oid4vp.common.Oid4vpRequestTrustMaterialProvider
 import com.sphereon.openid.oid4vp.common.qualifyDidJarVerificationMethodId
 import com.sphereon.openid.oid4vp.holder.DigitalCredentialsAuthorizationRequest
+import com.sphereon.openid.oid4vp.holder.HolderDeliveryErrorCodes
 import com.sphereon.openid.oid4vp.holder.ParseAuthorizationRequestArgs
 import com.sphereon.openid.oid4vp.holder.ParseAuthorizationRequestCommand
 import com.sphereon.openid.oid4vp.holder.ParseAuthorizationRequestCommandService
@@ -289,6 +290,7 @@ class ParseAuthorizationRequestCommandImpl(
                 "response_type",
                 "redirect_uri",
                 "scope",
+                "prompt",
                 "state",
                 "nonce",
                 "response_mode",
@@ -320,6 +322,13 @@ class ParseAuthorizationRequestCommandImpl(
 
         val jarParams = requestObjectJwt?.let { extractJarContextParams(it) } ?: emptyMap()
         val verifiedClaims = mergedRequestObject?.claims ?: verifiedDcaRequestClaims
+        // An outer query must not relabel a signed presentation as a sign-in.
+        val prompt =
+            when {
+                mergedRequestObject != null -> mergedRequestObject.claims["prompt"] as? String
+                verifiedDcaRequestClaims != null -> (verifiedDcaRequestClaims["prompt"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                else -> mergedParams.getOptional("prompt")
+            }
         val verifiedExpectedOrigins = verifiedExpectedOriginsClaim(verifiedClaims)
         val requestParameters =
             if (preserveVerifiedDcaExpectedOrigins) {
@@ -341,6 +350,7 @@ class ParseAuthorizationRequestCommandImpl(
                 redirectUri = redirectUri,
                 responseType = mergedParams.getOrDefault("response_type", "vp_token"),
                 scope = mergedParams.getOptional("scope"),
+                prompt = prompt,
                 state = mergedParams.getOptional("state"),
                 nonce = mergedParams.getOptional("nonce"),
                 responseMode = mergedParams.getOptional("response_mode"),
@@ -880,7 +890,7 @@ class ParseAuthorizationRequestCommandImpl(
                         lookup = AdditionalIdentifierLookup(kid = requestedKid),
                     ),
                 ).getOrElse { err ->
-                    return Err(IdkError.fromString(message = err.message.defaultMessage, code = "JWKS_URI_RESOLUTION_FAILED"))
+                    return Err(IdkError.fromString(message = err.message.defaultMessage, code = HolderDeliveryErrorCodes.JWKS_URI_RESOLUTION_FAILED))
                 }
 
         return Ok(resolved)

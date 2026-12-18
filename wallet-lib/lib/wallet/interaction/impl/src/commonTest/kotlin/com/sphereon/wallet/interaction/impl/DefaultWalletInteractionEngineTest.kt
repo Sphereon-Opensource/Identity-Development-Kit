@@ -6,12 +6,15 @@
 
 package com.sphereon.wallet.interaction.impl
 
+import com.sphereon.core.api.Err
+import com.sphereon.core.api.error.IdkError
 import com.sphereon.data.store.kv.InMemoryKvStoreConfig
 import com.sphereon.data.store.kv.KvStore
 import com.sphereon.data.store.kv.KvStoreScopeBinding
 import com.sphereon.data.store.kv.memory.InMemoryKvBackingStorageImpl
 import com.sphereon.data.store.kv.memory.InMemoryKvStoreFactoryImpl
 import com.sphereon.ktor.http.client.provider.isCounterpartyEgress
+import com.sphereon.wallet.history.WalletInteractionRecordWriter
 import com.sphereon.wallet.interaction.WalletEntryPoint
 import com.sphereon.wallet.interaction.WalletCredentialPreview
 import com.sphereon.wallet.interaction.WalletInteractionAction
@@ -140,6 +143,30 @@ class DefaultWalletInteractionEngineTest {
             engine.dispatch(session.sessionId, WalletInteractionAction.decline())
             assertNull(privateStore.get(session.sessionId, "private-test"))
         }
+
+    @Test
+    fun shouldClearPrivateStateAndCloseTheTaskWhileHistoryIsPending() = runTest {
+        val privateStore = InMemoryWalletInteractionPrivateSessionStore()
+        val writer = object : WalletInteractionRecordWriter {
+            override suspend fun interactionEnded(state: WalletInteractionState) =
+                Err(IdkError.INVALID_STATE(message = "history offline"))
+        }
+        val sessions = KvWalletInteractionSessionStore(createInteractionTestKvStore(), recordWriter = writer)
+        val engine = testWalletInteractionEngine(
+            adapters = listOf(PrivateWritingAdapter()),
+            privateSessionStore = privateStore,
+            sessionStore = sessions,
+        )
+        val session = engine.start(WalletInteractionInput("wallet", WalletEntryPoint.rawQr("private")))
+        assertNotNull(privateStore.get(session.sessionId, "private-test"))
+        assertEquals(session.sessionId.value, sessions.listTasks("wallet").single().sessionId)
+
+        engine.dispatch(session.sessionId, WalletInteractionAction.decline())
+
+        assertNull(privateStore.get(session.sessionId, "private-test"))
+        assertEquals(emptyList(), sessions.listTasks("wallet"))
+        assertEquals(true, sessions.load(session.sessionId)?.historyPending)
+    }
 
     @Test
     fun terminalCompletionHandoffSurvivesForOneUseClientRetrieval() =

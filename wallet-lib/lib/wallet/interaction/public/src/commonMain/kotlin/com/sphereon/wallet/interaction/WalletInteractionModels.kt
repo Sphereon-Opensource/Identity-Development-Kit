@@ -424,6 +424,7 @@ data class WalletInteractionState(
     val message: WalletDisplayMessage? = null,
     val error: WalletInteractionError? = null,
     val terminal: Boolean = false,
+    val presentationSubmission: PresentationSubmission? = null,
 ) {
     init {
         require(walletUnitId.isNotBlank()) { "wallet_interaction_wallet_unit_id_blank" }

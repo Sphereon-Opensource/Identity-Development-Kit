@@ -22,6 +22,12 @@ import com.sphereon.wallet.interaction.WalletInteractionTaskAction
 import com.sphereon.wallet.interaction.WalletInteractionTaskKind
 import com.sphereon.wallet.interaction.WalletInteractionTaskParty
 import kotlinx.coroutines.test.runTest
+import com.sphereon.core.api.Err
+import com.sphereon.core.api.IdkResult
+import com.sphereon.core.api.Ok
+import com.sphereon.core.api.error.IdkError
+import com.sphereon.wallet.history.WalletInteractionRecordWriter
+import com.sphereon.wallet.history.WalletSealedInteractionRecord
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -76,6 +82,27 @@ class KvWalletInteractionSessionStoreTaskTest {
             assertEquals(30, task.deferred?.intervalSeconds)
             assertTrue(WalletInteractionTaskAction.RETRY_DEFERRED_RETRIEVAL in task.actions)
         }
+
+    @Test
+    fun shouldRepairPendingHistoryAfterStoreRecreationWithoutRepeatingACompletedWrite() = runTest {
+        val kv = kv()
+        var attempts = 0
+        val writer = object : WalletInteractionRecordWriter {
+            override suspend fun interactionEnded(state: WalletInteractionState): IdkResult<WalletSealedInteractionRecord?, IdkError> {
+                attempts++
+                return if (attempts <= 2) Err(IdkError.INVALID_STATE(message = "history offline")) else Ok(null)
+            }
+        }
+        val terminal = session("repair", "wallet-a", WalletInteractionStatus.Completed, WalletInteractionFlowKind.CredentialPresent, terminal = true)
+        val store = KvWalletInteractionSessionStore(kv, recordWriter = writer)
+        store.save(terminal)
+        assertEquals(terminal.copy(historyPending = true), store.load(terminal.sessionId))
+        assertEquals(2, attempts)
+        val restored = KvWalletInteractionSessionStore(kv, recordWriter = writer)
+        assertEquals(terminal, restored.load(terminal.sessionId))
+        restored.save(terminal)
+        assertEquals(3, attempts)
+    }
 
     @Test
     fun aTerminalStateClosesTheTask() =

@@ -73,6 +73,8 @@ enum class WalletRecordOutcome {
     DECLINED,
     CANCELLED,
     FAILED,
+    REFUSED,
+    UNCONFIRMED,
     REVOKED,
     SUSPENDED,
 
@@ -348,6 +350,25 @@ data class WalletInteractionRecord(
     val technical: WalletRecordTechnicalDetails = WalletRecordTechnicalDetails(),
     val references: WalletRecordReferences = WalletRecordReferences(),
 ) {
+    companion object {
+        const val NOT_SENT = "oid4vp.delivery.v1.not_sent"
+        const val REFUSED = "oid4vp.delivery.v1.refused"
+        const val UNCONFIRMED = "oid4vp.delivery.v1.unconfirmed"
+    }
+
+    val provenNotSent: Boolean
+        get() = kind == WalletInteractionRecordKind.FAILED && outcome == WalletRecordOutcome.FAILED && technical.errorCode == NOT_SENT
+
+    val deliveryOutcome: WalletRecordOutcome
+        get() {
+            if (kind != WalletInteractionRecordKind.FAILED || outcome != WalletRecordOutcome.FAILED) return outcome
+            return when (technical.errorCode) {
+                REFUSED -> WalletRecordOutcome.REFUSED
+                UNCONFIRMED -> WalletRecordOutcome.UNCONFIRMED
+                else -> outcome
+            }
+        }
+
     init {
         require(recordId.isNotBlank()) { "wallet_record_id_blank" }
         require(walletUnitId.isNotBlank()) { "wallet_record_wallet_unit_blank" }

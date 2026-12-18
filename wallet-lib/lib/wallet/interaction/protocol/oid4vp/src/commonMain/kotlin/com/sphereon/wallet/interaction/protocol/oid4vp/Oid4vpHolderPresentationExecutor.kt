@@ -11,6 +11,7 @@ import com.sphereon.core.api.Ok
 import com.sphereon.core.api.IdkResult
 import com.sphereon.oauth2.common.model.AuthorizationResponse
 import com.sphereon.openid.oid4vp.common.CredentialFormat
+import com.sphereon.openid.oid4vp.holder.HolderDeliveryErrorCodes
 import com.sphereon.openid.oid4vp.holder.HolderJwtVpSigningResult
 import com.sphereon.wallet.interaction.ProtocolExecutionOwner
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
@@ -29,6 +30,8 @@ import com.sphereon.openid.oid4vp.holder.SubmissionResult
 import com.sphereon.openid.oid4vp.holder.WalletConfig
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
+import com.sphereon.wallet.interaction.PresentationDelivery
+import com.sphereon.wallet.interaction.PresentationSubmission
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.toDiagnosticDetails
 import com.sphereon.wallet.interaction.walletInteractionStage
@@ -345,7 +348,12 @@ class Oid4vpHolderPresentationExecutor(
     ): Oid4vpPresentationExecutionResult {
         var stagedJwt = false
         return try {
-            submitPresentationChecked(context, state) { stagedJwt = true }
+            val result = submitPresentationChecked(context, state) { stagedJwt = true }
+            if (result is Oid4vpPresentationExecutionResult.Failed && result.submission == null && !result.retryable) {
+                result.copy(submission = PresentationSubmission(PresentationDelivery.NOT_SENT))
+            } else {
+                result
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -580,7 +588,52 @@ class Oid4vpHolderPresentationExecutor(
                 null
             }
         val jarmOptions = walletInteractionStage("oid4vp.jarm-options") { jarmOptionsProvider.jarmOptions(context, state, resolved.value) }
-        val submission =
+        val selectedRecords = selectedIdsByRequirement(privateValues, state)
+        fun evidence(delivery: PresentationDelivery) = PresentationSubmission(
+            delivery = delivery,
+            verifier = resolved.value.verifierInfo.clientId,
+            recordsByQuery = selectedRecords,
+            instancesByQuery = selectedCredentials.groupBy({ it.credentialQueryId }, { it.credentialId }),
+        )
+
+        suspend fun recordPresentationSubmitted(): Oid4vpPresentationExecutionResult.Failed? =
+            try {
+                walletInteractionStage("oid4vp.history-record") {
+                    selectedCredentialResolver.recordPresentationSubmitted(
+                        context = context,
+                        state = state,
+                        resolvedRequest = resolved.value,
+                        selectedCredentialIdsByRequirement = selectedRecords,
+                        selectedCredentials = selectedCredentials,
+                    )
+                }
+                null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                context.diagnostics.warn("oid4vp.record_presentation_failed", context.sessionId, failure.toDiagnosticDetails())
+                failed(
+                    code = WalletInteractionFailureCodes.OID4VP_PRESENTATION_HISTORY_UPDATE_FAILED,
+                    messageKey = "wallet.interaction.error.oid4vp_presentation_history_update_failed",
+                    retryable = false,
+                ).copy(submission = evidence(PresentationDelivery.DELIVERED))
+            }
+
+        suspend fun accountForFailure(
+            failure: Oid4vpPresentationExecutionResult.Failed,
+            delivery: PresentationDelivery,
+        ): Oid4vpPresentationExecutionResult.Failed {
+            if (delivery != PresentationDelivery.NOT_SENT) {
+                // A failed binding is retried by the terminal history writer from the same selection.
+                val bindingFailure = recordPresentationSubmitted()
+                if (bindingFailure != null) {
+                    return bindingFailure.copy(submission = evidence(delivery))
+                }
+            }
+            return failure.copy(submission = evidence(delivery))
+        }
+
+        val submission = try {
             walletInteractionStage("oid4vp.response-submit") {
                 if (preparedJweRecipientBinding != null) {
                     holder.submitAuthorizationResponse(
@@ -599,40 +652,25 @@ class Oid4vpHolderPresentationExecutor(
                     )
                 }
             }
-        if (submission.isErr) {
-            // A response that left the wallet but got no answer in time may have reached the verifier: it is not "not shared".
-            if (submission.error.isUnansweredAfterSending()) {
-                return failed(
-                    WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED,
-                    "wallet.interaction.error.oid4vp_response_delivery_unconfirmed",
-                    submission.error,
-                )
-            }
-            return failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_SUBMISSION_FAILED, "wallet.interaction.error.oid4vp_response_submission_failed", submission.error)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            context.diagnostics.warn("oid4vp.submission_unknown", context.sessionId, failure.toDiagnosticDetails())
+            return accountForFailure(
+                failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED, "wallet.interaction.error.oid4vp_response_delivery_unconfirmed"),
+                PresentationDelivery.UNCONFIRMED,
+            )
         }
-
-        suspend fun recordPresentationSubmitted(): Oid4vpPresentationExecutionResult.Failed? =
-            try {
-                walletInteractionStage("oid4vp.history-record") {
-                    selectedCredentialResolver.recordPresentationSubmitted(
-                        context = context,
-                        state = state,
-                        resolvedRequest = resolved.value,
-                        selectedCredentialIdsByRequirement = selectedIdsByRequirement(privateValues, state),
-                        selectedCredentials = selectedCredentials,
-                    )
-                }
-                null
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                context.diagnostics.warn("oid4vp.record_presentation_failed", context.sessionId, failure.toDiagnosticDetails())
-                failed(
-                    code = WalletInteractionFailureCodes.OID4VP_PRESENTATION_HISTORY_UPDATE_FAILED,
-                    messageKey = "wallet.interaction.error.oid4vp_presentation_history_update_failed",
-                    retryable = false,
-                )
+        if (submission.isErr) {
+            val error = submission.error
+            val delivery = if (HolderDeliveryErrorCodes.isProvenNotSent(error)) PresentationDelivery.NOT_SENT else PresentationDelivery.UNCONFIRMED
+            val failure = if (delivery == PresentationDelivery.UNCONFIRMED && error.isUnansweredAfterSending()) {
+                failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_DELIVERY_UNCONFIRMED, "wallet.interaction.error.oid4vp_response_delivery_unconfirmed", error)
+            } else {
+                failed(WalletInteractionFailureCodes.OID4VP_RESPONSE_SUBMISSION_FAILED, "wallet.interaction.error.oid4vp_response_submission_failed", error)
             }
+            return accountForFailure(failure, delivery)
+        }
 
         return when (val result = submission.value) {
             is SubmissionResult.Success -> {
@@ -664,11 +702,12 @@ class Oid4vpHolderPresentationExecutor(
             }
 
             is SubmissionResult.Error -> {
-                Oid4vpPresentationExecutionResult.Failed(
+                val failure = Oid4vpPresentationExecutionResult.Failed(
                     code = WalletInteractionFailureCodes.OID4VP_VERIFIER_ERROR,
                     messageKey = "wallet.interaction.error.oid4vp_verifier_error",
                     arguments = mapOf("protocolError" to result.error),
                 )
+                accountForFailure(failure, if (result.protocolRefusal) PresentationDelivery.REFUSED else PresentationDelivery.UNCONFIRMED)
             }
         }
     }

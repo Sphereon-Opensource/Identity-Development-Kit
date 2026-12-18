@@ -9,6 +9,7 @@ package com.sphereon.wallet.interaction.protocol.oid4vp
 import com.sphereon.wallet.interaction.WalletApprovalOperation
 import com.sphereon.wallet.interaction.WalletInteractionContext
 import com.sphereon.wallet.interaction.WalletInteractionFailureCodes
+import com.sphereon.wallet.interaction.PresentationSubmission
 import com.sphereon.wallet.interaction.WalletInteractionState
 import kotlinx.serialization.json.JsonObject
 
@@ -91,5 +92,6 @@ sealed class Oid4vpPresentationExecutionResult {
         val messageKey: String,
         val retryable: Boolean = false,
         val arguments: Map<String, String> = emptyMap(),
+        val submission: PresentationSubmission? = null,
     ) : Oid4vpPresentationExecutionResult()
 }

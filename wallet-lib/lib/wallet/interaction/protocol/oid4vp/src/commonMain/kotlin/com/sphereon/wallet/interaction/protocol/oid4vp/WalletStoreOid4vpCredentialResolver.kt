@@ -6,7 +6,6 @@
 
 package com.sphereon.wallet.interaction.protocol.oid4vp
 
-import com.sphereon.data.store.party.model.IdentifierType
 import com.sphereon.crypto.core.generic.SignatureAlgorithm
 import com.sphereon.jsonld.loader.LinkedDataDocumentLoader
 import com.sphereon.openid.oid4vp.dcql.DcqlCredentialQuery
@@ -14,7 +13,7 @@ import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
 import com.sphereon.openid.oid4vp.holder.SelectedCredential
 import com.sphereon.openid.oid4vp.holder.HolderJwtVpSigningIdentifier
 import com.sphereon.openid.oid4vp.holder.credentialDisclosurePathOptions
-import com.sphereon.wallet.credential.CredentialBindingRef
+import com.sphereon.wallet.credential.recordPresentationBindings
 import com.sphereon.wallet.credential.CredentialFormat
 import com.sphereon.wallet.credential.CredentialLifecycleState
 import com.sphereon.wallet.credential.CredentialMetadata
@@ -24,7 +23,6 @@ import com.sphereon.wallet.credential.CredentialTypeRef
 import com.sphereon.wallet.credential.CredentialTypeRefKind
 import com.sphereon.wallet.credential.CredentialTypeRefSource
 import com.sphereon.wallet.credential.CredentialValidityState
-import com.sphereon.wallet.credential.IdentifierRef
 import com.sphereon.wallet.credential.WalletCredentialStore
 import com.sphereon.wallet.WalletHolderIdentityResolver
 import com.sphereon.wallet.WalletHolderVerificationMethodResolver
@@ -253,57 +251,13 @@ class WalletStoreOid4vpCredentialResolver(
     ) {
         if (selectedCredentials.isEmpty() || selectedCredentialIdsByRequirement.isEmpty()) return
 
-        val selectedInstanceIdsByRequirement =
-            selectedCredentials
-                .groupBy { it.credentialQueryId }
-                .mapValues { (_, credentials) -> credentials.map { it.credentialId }.toSet() }
-        val selectedRequirementIdsByRecordAndInstance = linkedMapOf<String, MutableMap<String, MutableSet<String>>>()
-        for ((requirementId, credentialRecordIds) in selectedCredentialIdsByRequirement) {
-            val selectedInstanceIds = selectedInstanceIdsByRequirement[requirementId].orEmpty()
-            if (selectedInstanceIds.isEmpty()) continue
-            for (credentialRecordId in credentialRecordIds.distinct()) {
-                val requirementIdsByInstance = selectedRequirementIdsByRecordAndInstance.getOrPut(credentialRecordId) { linkedMapOf() }
-                for (instanceId in selectedInstanceIds) {
-                    requirementIdsByInstance.getOrPut(instanceId) { linkedSetOf() }.add(requirementId)
-                }
-            }
-        }
-        if (selectedRequirementIdsByRecordAndInstance.isEmpty()) return
-        val verifierRef = resolvedRequest.verifierInfo.clientId.toVerifierRef()
-        val boundAt = Clock.System.now()
-        for ((credentialRecordId, requirementIdsByInstance) in selectedRequirementIdsByRecordAndInstance) {
-            val updateResult =
-                credentialStore.updateCredentialEnvelope(context.walletUnitId, credentialRecordId) { record ->
-                    if (record.instances.none { it.id in requirementIdsByInstance }) return@updateCredentialEnvelope record
-                    record.copy(
-                        instances =
-                            record.instances.map { instance ->
-                                val presentationIds = requirementIdsByInstance[instance.id].orEmpty()
-                                if (presentationIds.isEmpty()) {
-                                    instance
-                                } else {
-                                    instance.copy(
-                                        bindingRefs =
-                                            instance.bindingRefs +
-                                                presentationIds.map { presentationId ->
-                                                    CredentialBindingRef(
-                                                        verifierRef = verifierRef,
-                                                        boundAt = boundAt,
-                                                        presentationId = presentationId,
-                                                        interactionId = context.sessionId.value,
-                                                    )
-                                                },
-                                        updatedAt = boundAt,
-                                    )
-                                }
-                            },
-                        updatedAt = boundAt,
-                        syncState = record.syncState.copy(localRevision = record.syncState.localRevision + 1),
-                    )
-                }
-            if (updateResult.isErr) error("Failed to update wallet presentation history: ${updateResult.error.code}")
-            if (updateResult.value == null) error("Failed to update wallet presentation history: credential record is unavailable")
-        }
+        credentialStore.recordPresentationBindings(
+            walletUnitId = context.walletUnitId,
+            sessionId = context.sessionId.value,
+            verifier = resolvedRequest.verifierInfo.clientId,
+            recordsByQuery = selectedCredentialIdsByRequirement,
+            instancesByQuery = selectedCredentials.groupBy({ it.credentialQueryId }, { it.credentialId }),
+        )
     }
 
     private suspend fun candidateMetadata(
@@ -633,8 +587,3 @@ private fun jsonStringList(element: JsonElement?): List<String> =
         is JsonPrimitive -> element.contentOrNull?.let(::listOf).orEmpty()
         else -> emptyList()
     }
-
-private fun String.toVerifierRef(): IdentifierRef {
-    val verifierType = if (startsWith("did:")) IdentifierType.DID else IdentifierType("https")
-    return IdentifierRef(type = verifierType, value = this)
-}

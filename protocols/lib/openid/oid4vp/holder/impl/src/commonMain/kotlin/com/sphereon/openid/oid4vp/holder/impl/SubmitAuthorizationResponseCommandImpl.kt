@@ -49,6 +49,7 @@ import com.sphereon.openid.oid4vp.common.VpToken.Companion.toJson
 import com.sphereon.openid.oid4vp.common.responseUri
 import com.sphereon.openid.oid4vp.common.selectEncryptedResponseJwk
 import com.sphereon.openid.oid4vp.common.vpToken
+import com.sphereon.openid.oid4vp.holder.HolderDeliveryErrorCodes
 import com.sphereon.openid.oid4vp.holder.JarmOptions
 import com.sphereon.openid.oid4vp.holder.ResolvedOid4vpRequest
 import com.sphereon.openid.oid4vp.holder.SubmissionResult
@@ -59,22 +60,20 @@ import com.sphereon.openid.oid4vp.holder.SubmitAuthorizationResponseCommandServi
 import com.sphereon.openid.oid4vp.holder.PreparedOid4vpJweRecipientBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
-import io.ktor.client.request.forms.submitForm
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Parameters
 import io.ktor.http.Url
-import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 import dev.zacsweers.metro.ExposeImplBinding
+
 /**
  * Implementation of SubmitAuthorizationResponseCommand for OpenID4VP.
  *
@@ -160,9 +159,32 @@ class SubmitAuthorizationResponseCommandImpl(
     override suspend fun doExecute(
         args: SubmitAuthorizationResponseArgs,
         applyDuring: (SubmitAuthorizationResponseArgs) -> SubmitAuthorizationResponseArgs,
-    ): IdkResult<SubmissionResult, IdkError> = withCounterpartyEgress { executeUnderEgressRule(args, applyDuring) }
+    ): IdkResult<SubmissionResult, IdkError> = withCounterpartyEgress {
+        val attempt = AuthorizationResponsePost(httpClientFactory, log)
+        val result = try {
+            attempt.executeUnderEgressRule(args, applyDuring)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (attempt.started) {
+                throw failure
+            }
+            return@withCounterpartyEgress Err(
+                IdkError.fromString(
+                    code = HolderDeliveryErrorCodes.NOT_SENT,
+                    message = "Failed to prepare authorization response: ${failure.message}",
+                    exception = failure,
+                ),
+            )
+        }
+        if (result.isErr && !attempt.started) {
+            Err(HolderDeliveryErrorCodes.notSent(result.error))
+        } else {
+            result
+        }
+    }
 
-    private suspend fun executeUnderEgressRule(
+    private suspend fun AuthorizationResponsePost.executeUnderEgressRule(
         args: SubmitAuthorizationResponseArgs,
         applyDuring: (SubmitAuthorizationResponseArgs) -> SubmitAuthorizationResponseArgs,
     ): IdkResult<SubmissionResult, IdkError> {
@@ -285,7 +307,7 @@ class SubmitAuthorizationResponseCommandImpl(
      * @param response The authorization response containing vp_token
      * @return SubmissionResult with optional redirect_uri
      */
-    private suspend fun submitDirectPost(
+    private suspend fun AuthorizationResponsePost.submitDirectPost(
         resolvedRequest: ResolvedOid4vpRequest,
         response: AuthorizationResponse?,
         errorResponse: AuthorizationErrorResponse? = null,
@@ -320,102 +342,7 @@ class SubmitAuthorizationResponseCommandImpl(
             }
         }
 
-        // Create HTTP client and POST
-        val httpClient =
-            try {
-                httpClientFactory.createClient(responseSubmissionOptions())
-            } catch (expected: Exception) {
-                return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(
-                        message = "Failed to create HTTP client: ${expected.message}",
-                        throwable = expected,
-                    ),
-                )
-            }
-
-        return try {
-            val httpResponse =
-                httpClient.submitForm(
-                    url = responseUri,
-                    formParameters = formParameters,
-                )
-
-            // Handle HTTP response
-            if (httpResponse.status.isSuccess()) {
-                // Parse response body for redirect_uri
-                val responseBody =
-                    try {
-                        val bodyText = httpResponse.bodyAsText()
-                        if (bodyText.isNotBlank()) {
-                            json.parseToJsonElement(bodyText).jsonObject
-                        } else {
-                            null
-                        }
-                    } catch (expected: Exception) {
-                        log.debug("Could not parse response body as JSON: ${expected.message}")
-                        null
-                    }
-
-                val redirectUri = (responseBody?.get("redirect_uri") as? JsonPrimitive)?.contentOrNull
-
-                log.info(
-                    "Authorization response submitted successfully" +
-                        if (redirectUri != null) {
-                            ", redirect_uri received"
-                        } else {
-                            ""
-                        },
-                )
-
-                Ok(
-                    SubmissionResult.Success(
-                        redirectUri = redirectUri,
-                        responseBody = responseBody,
-                    ),
-                )
-            } else {
-                // Parse error response per OpenID4VP 1.0 Section 8.3.2
-                val errorBody =
-                    try {
-                        val bodyText = httpResponse.bodyAsText()
-                        if (bodyText.isNotBlank()) {
-                            json.parseToJsonElement(bodyText).jsonObject
-                        } else {
-                            null
-                        }
-                    } catch (_: Exception) {
-                        null
-                    }
-
-                // `error` is a plain OAuth error string per OID4VP 8.3.2, but server-side error
-                // envelopes ({"error": {"code": ..., "message": ...}}) must not crash the holder.
-                val errorElement = errorBody?.get("error")
-                val error =
-                    when (errorElement) {
-                        is JsonPrimitive -> errorElement.contentOrNull
-                        is JsonObject -> (errorElement["code"] as? JsonPrimitive)?.contentOrNull
-                        else -> null
-                    } ?: "http_error_${httpResponse.status.value}"
-                val errorDescription =
-                    (errorBody?.get("error_description") as? JsonPrimitive)?.contentOrNull
-                        ?: (errorElement as? JsonObject)?.get("message")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                        ?: "HTTP ${httpResponse.status.value}: ${httpResponse.status.description}"
-
-                log.error("Authorization response submission failed: $error - $errorDescription")
-
-                Ok(SubmissionResult.Error(error, errorDescription))
-            }
-        } catch (expected: Exception) {
-            Err(
-                IdkError.fromString(
-                    message = "Failed to submit authorization response: ${expected.message}",
-                    code = "SUBMISSION_FAILED",
-                    exception = expected,
-                ),
-            )
-        } finally {
-            httpClient.close()
-        }
+        return post(responseUri, formParameters, "SUBMISSION_FAILED")
     }
 
     /**
@@ -431,7 +358,7 @@ class SubmitAuthorizationResponseCommandImpl(
      * @param args The submission args including JARM options
      * @return SubmissionResult with optional redirect_uri
      */
-    private suspend fun submitDirectPostJwt(
+    private suspend fun AuthorizationResponsePost.submitDirectPostJwt(
         args: SubmitAuthorizationResponseArgs,
         digitalCredentialsApi: Boolean = false,
         interactiveAuthorization: Boolean = false,
@@ -471,7 +398,14 @@ class SubmitAuthorizationResponseCommandImpl(
         val jarmConfig = jarmOptions?.jarmConfig ?: deriveJarmConfigFromClientMetadata(resolvedRequest)
             ?: if (errorResponse != null && !digitalCredentialsApi) {
                 return submitDirectPost(resolvedRequest, null, errorResponse)
-            } else return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "No response encryption configuration"))
+            } else {
+                return Err(
+                    IdkError.fromString(
+                        code = HolderDeliveryErrorCodes.NOT_SENT,
+                        message = "No response encryption configuration",
+                    ),
+                )
+            }
 
         // OpenID4VP 1.0 §8.3/§8.4's final `.jwt` modes require an unsigned,
         // encrypted response. The same embedded JWK selected while preparing
@@ -640,100 +574,7 @@ class SubmitAuthorizationResponseCommandImpl(
                 append("response", jarmResult.jarmJwt)
             }
 
-        // Create HTTP client and POST
-        val httpClient =
-            try {
-                httpClientFactory.createClient(responseSubmissionOptions())
-            } catch (expected: Exception) {
-                return Err(
-                    IdkError.ILLEGAL_ARGUMENT_ERROR(
-                        message = "Failed to create HTTP client: ${expected.message}",
-                        throwable = expected,
-                    ),
-                )
-            }
-
-        return try {
-            val httpResponse =
-                httpClient.submitForm(
-                    url = responseUri,
-                    formParameters = formParameters,
-                )
-
-            // Handle HTTP response (same as direct_post)
-            if (httpResponse.status.isSuccess()) {
-                val responseBody =
-                    try {
-                        val bodyText = httpResponse.bodyAsText()
-                        if (bodyText.isNotBlank()) {
-                            json.parseToJsonElement(bodyText).jsonObject
-                        } else {
-                            null
-                        }
-                    } catch (expected: Exception) {
-                        log.debug("Could not parse response body as JSON: ${expected.message}")
-                        null
-                    }
-
-                val redirectUri = (responseBody?.get("redirect_uri") as? JsonPrimitive)?.contentOrNull
-
-                log.info(
-                    "JARM authorization response submitted successfully" +
-                        if (redirectUri != null) {
-                            ", redirect_uri received"
-                        } else {
-                            ""
-                        },
-                )
-
-                Ok(
-                    SubmissionResult.Success(
-                        redirectUri = redirectUri,
-                        responseBody = responseBody,
-                    ),
-                )
-            } else {
-                val errorBody =
-                    try {
-                        val bodyText = httpResponse.bodyAsText()
-                        if (bodyText.isNotBlank()) {
-                            json.parseToJsonElement(bodyText).jsonObject
-                        } else {
-                            null
-                        }
-                    } catch (_: Exception) {
-                        null
-                    }
-
-                // `error` is a plain OAuth error string per OID4VP 8.3.2, but server-side error
-                // envelopes ({"error": {"code": ..., "message": ...}}) must not crash the holder.
-                val errorElement = errorBody?.get("error")
-                val error =
-                    when (errorElement) {
-                        is JsonPrimitive -> errorElement.contentOrNull
-                        is JsonObject -> (errorElement["code"] as? JsonPrimitive)?.contentOrNull
-                        else -> null
-                    } ?: "http_error_${httpResponse.status.value}"
-                val errorDescription =
-                    (errorBody?.get("error_description") as? JsonPrimitive)?.contentOrNull
-                        ?: (errorElement as? JsonObject)?.get("message")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                        ?: "HTTP ${httpResponse.status.value}: ${httpResponse.status.description}"
-
-                log.error("JARM authorization response submission failed: $error - $errorDescription")
-
-                Ok(SubmissionResult.Error(error, errorDescription))
-            }
-        } catch (expected: Exception) {
-            Err(
-                IdkError.fromString(
-                    message = "Failed to submit JARM authorization response: ${expected.message}",
-                    code = "JARM_SUBMISSION_FAILED",
-                    exception = expected,
-                ),
-            )
-        } finally {
-            httpClient.close()
-        }
+        return post(responseUri, formParameters, "JARM_SUBMISSION_FAILED")
     }
 
     /**
@@ -818,7 +659,7 @@ class SubmitAuthorizationResponseCommandImpl(
                                 return Err(
                                     IdkError.fromString(
                                         message = err.message.defaultMessage,
-                                        code = "JWKS_URI_RESOLUTION_FAILED",
+                                        code = HolderDeliveryErrorCodes.JWKS_URI_RESOLUTION_FAILED,
                                     ),
                                 )
                             }

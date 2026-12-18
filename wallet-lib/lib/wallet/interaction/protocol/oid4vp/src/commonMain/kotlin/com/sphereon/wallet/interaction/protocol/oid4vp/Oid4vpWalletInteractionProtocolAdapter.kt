@@ -1120,7 +1120,7 @@ class Oid4vpWalletInteractionProtocolAdapter(
             }
 
             is Oid4vpPresentationExecutionResult.Failed -> {
-                sessionState.next(
+                sessionState.copy(presentationSubmission = result.submission).next(
                     status = WalletInteractionStatus.Failed,
                     terminal = !result.retryable,
                     error =

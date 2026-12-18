@@ -17,6 +17,7 @@ import com.sphereon.wallet.history.WalletCredentialStatusValue
 import com.sphereon.wallet.history.WalletInteractionRecord
 import com.sphereon.wallet.history.WalletInteractionRecordKind
 import com.sphereon.wallet.history.WalletRecordCredential
+import com.sphereon.wallet.history.WalletRecordOutcome
 import com.sphereon.wallet.history.WalletSharedCard
 
 /**
@@ -49,7 +50,14 @@ object WalletCardHistoryProjector {
                     credential.instances.forEach { instanceVersion[it.instanceId] = version }
                     if (issuer == null) issuer = record
                 }
-                WalletInteractionRecordKind.SHARED -> {
+                WalletInteractionRecordKind.FAILED -> {
+                    if (record.deliveryOutcome == WalletRecordOutcome.REFUSED || record.deliveryOutcome == WalletRecordOutcome.UNCONFIRMED) {
+                        credential.instances.forEach { instance ->
+                            instanceVersion[instance.instanceId]?.possiblyUsed?.add(instance.instanceId)
+                        }
+                    }
+                }
+                WalletInteractionRecordKind.SHARED, WalletInteractionRecordKind.SIGN_IN -> {
                     credential.instances.forEach { presented ->
                         val version = instanceVersion[presented.instanceId] ?: return@forEach
                         version.presentations.getOrPut(presented.instanceId) { mutableListOf() } +=
@@ -128,7 +136,7 @@ object WalletCardHistoryProjector {
         versionOf: (credentialRecordId: String, instanceId: String) -> String?,
     ): List<WalletSharedCard> =
         records
-            .filter { it.kind == WalletInteractionRecordKind.SHARED && it.partyId == partyId }
+            .filter { it.partyId == partyId && (it.kind == WalletInteractionRecordKind.SHARED || it.kind == WalletInteractionRecordKind.SIGN_IN) }
             .flatMap { record ->
                 record.credentials.flatMap { credential ->
                     credential.instances.map { instance ->
@@ -159,6 +167,7 @@ object WalletCardHistoryProjector {
         var replacedBy: String? = null
         var status: WalletCredentialStatusValue = WalletCredentialStatusValue.VALID
         var expired: Boolean = false
+        val possiblyUsed = mutableSetOf<String>()
         val presentations = mutableMapOf<String, MutableList<WalletCardInstancePresentation>>()
 
         fun build(
@@ -184,7 +193,7 @@ object WalletCardHistoryProjector {
                             state =
                                 when {
                                     deleted -> WalletCardInstanceState.DELETED
-                                    presented.isNotEmpty() -> WalletCardInstanceState.USED
+                                    presented.isNotEmpty() || instance.instanceId in possiblyUsed -> WalletCardInstanceState.USED
                                     replaced -> WalletCardInstanceState.DISCARDED
                                     else -> WalletCardInstanceState.AVAILABLE
                                 },

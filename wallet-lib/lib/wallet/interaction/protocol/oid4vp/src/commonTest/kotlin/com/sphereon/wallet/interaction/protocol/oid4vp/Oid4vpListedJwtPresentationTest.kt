@@ -201,8 +201,8 @@ class Oid4vpListedJwtPresentationTest {
         assertEquals(0, f.holder.submissions)
     }
 
-    @Test fun plainSdJwtUnexpectedFailuresKeepTheirOriginalPropagationAndCanBeRetried() = runTest {
-        for (phase in listOf("prepare", "create", "post")) {
+    @Test fun shouldAllowRetryAfterPlainSdJwtPreparationOrCreationFailure() = runTest {
+        for (phase in listOf("prepare", "create")) {
             val f = Fixture(CredentialFormat.SD_JWT_VC)
             val failure = IllegalStateException("temporary presentation transport failure")
             f.failurePhase = phase
@@ -221,6 +221,19 @@ class Oid4vpListedJwtPresentationTest {
             assertIs<Oid4vpPresentationPreparation.ApprovalRequired>(f.executor().preparePresentation(f.context, f.state))
             assertIs<Oid4vpPresentationExecutionResult.Submitted>(f.executor().submitPresentation(f.context, f.state))
         }
+    }
+
+    @Test fun shouldTreatAnAmbiguousPlainSdJwtPostAsTerminal() = runTest {
+        val f = Fixture(CredentialFormat.SD_JWT_VC)
+        assertIs<Oid4vpPresentationPreparation.ApprovalRequired>(f.executor().preparePresentation(f.context, f.state))
+        f.failurePhase = "post"
+        val failure = IllegalStateException("temporary presentation transport failure")
+        f.injectedFailure = failure
+        val result = assertIs<Oid4vpPresentationExecutionResult.Failed>(f.executor().submitPresentation(f.context, f.state))
+        assertFalse(result.retryable)
+        assertEquals(PresentationDelivery.UNCONFIRMED, result.submission?.delivery)
+        assertEquals(failure.message, f.diagnostics.single().second["cause.message"])
+        assertEquals(1, f.holder.submissions)
     }
 
     @Test fun stagedJwtPostFailureRemainsTerminalAndCannotRepeatSigningOrDispatch() = runTest {

@@ -44,6 +44,8 @@ import com.sphereon.wallet.interaction.WalletEntryPointKind
 import com.sphereon.wallet.interaction.WalletInteractionActivityType
 import com.sphereon.wallet.interaction.WalletInteractionDiagnostics
 import com.sphereon.wallet.interaction.WalletInteractionFlowKind
+import com.sphereon.wallet.credential.recordPresentationBindings
+import com.sphereon.wallet.interaction.PresentationDelivery
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletProtocol
@@ -61,6 +63,10 @@ private const val RECORDED_AT_METADATA = "recordedAtEpochSeconds"
 /**
  * Seals interaction records when interactions end and when credential lifecycle events happen,
  * and keeps contact sources current from what each interaction evaluated.
+ *
+ * [deliveryOutcomesEnabled] stores a failed presentation as [WalletRecordOutcome.REFUSED] or
+ * [WalletRecordOutcome.UNCONFIRMED] according to the recorded delivery. While it is off, a failed presentation is
+ * stored as [WalletRecordOutcome.FAILED] and readers derive the delivery outcome from the stored technical error code.
  */
 class DefaultWalletInteractionRecordWriter(
     private val records: WalletInteractionRecordStore,
@@ -71,20 +77,46 @@ class DefaultWalletInteractionRecordWriter(
     private val partyObserver: WalletPartySourceObserver = WalletPartySourceObserver(),
     private val statusResolver: WalletCredentialStatusResolver? = null,
     private val credentialStore: WalletCredentialStore? = null,
+    private val deliveryOutcomesEnabled: Boolean = false,
 ) : WalletInteractionRecordWriter,
     WalletCredentialLifecycleRecorder {
     override suspend fun interactionEnded(state: WalletInteractionState): IdkResult<WalletSealedInteractionRecord?, IdkError> =
         guarded("history.record.interaction_failed", state) {
+            existingInteraction(state)
+                .getOrElse { return@guarded Err(it) }?.let { return@guarded Ok(it) }
+            val submission = state.presentationSubmission
+            if (submission != null && submission.delivery != PresentationDelivery.NOT_SENT && submission.recordsByQuery.isNotEmpty()) {
+                requireNotNull(credentialStore).recordPresentationBindings(
+                    state.walletUnitId, state.sessionId.value, requireNotNull(submission.verifier),
+                    submission.recordsByQuery, submission.instancesByQuery,
+                )
+            }
             // A verified app outcome carries the time the wallet app recorded the end of the interaction.
             val now = state.activity?.metadata?.get(RECORDED_AT_METADATA)?.toLongOrNull() ?: clock.now().epochSeconds
             observeParty(state, now)
             val record = buildInteractionRecord(state, now) ?: return@guarded Ok(null)
-            val sealed = records.append(record).getOrElse { return@guarded Err(it) }
+            val sealed = records.append(record).getOrElse { error ->
+                if (error.code == IdkError.ALREADY_EXISTS_ERROR().code) {
+                    // A concurrent repair can seal the same session with a different IV or timestamp.
+                    existingInteraction(state).getOrElse { return@guarded Err(it) }?.let { return@guarded Ok(it) }
+                }
+                return@guarded Err(error)
+            }
             if (state.status == WalletInteractionStatus.Completed && state.flowKind == WalletInteractionFlowKind.CredentialReceive) {
                 observeReceivedCredentialStatuses(state)
             }
             Ok(sealed)
         }
+
+    private suspend fun existingInteraction(state: WalletInteractionState): IdkResult<WalletSealedInteractionRecord?, IdkError> {
+        val id = interactionRecordId(state.sessionId.value)
+        val existing = records.get(state.walletUnitId, id).getOrElse { return Err(it) } ?: return Ok(null)
+        val record = existing.record
+        if (record.walletUnitId != state.walletUnitId || record.recordId != id || record.technical.sessionId != state.sessionId.value) {
+            return Err(IdkError.ALREADY_EXISTS_ERROR(resource = "wallet_record:$id", message = "wallet_record_id_taken"))
+        }
+        return Ok(existing)
+    }
 
     private suspend fun observeReceivedCredentialStatuses(state: WalletInteractionState) {
         val resolver = statusResolver ?: return
@@ -252,6 +284,10 @@ class DefaultWalletInteractionRecordWriter(
         if (flowKind == null && counterpartySummary == null) return null
         if (state.status == WalletInteractionStatus.UnsupportedEntryPoint) return null
         val recordId = interactionRecordId(state.sessionId.value)
+        val delivery = state.presentationSubmission?.delivery
+        val sent = state.presentationSubmission?.takeUnless { it.delivery == PresentationDelivery.NOT_SENT }
+        // A submission without recorded credentials names no card, so the selected disclosure decides which ones were presented.
+        val withRecords = sent?.takeIf { it.recordsByQuery.isNotEmpty() }
         val receive = flowKind == WalletInteractionFlowKind.CredentialReceive
         val signIn = state.activity?.type == WalletInteractionActivityType.LOGIN
         val previousRecordIds = mutableListOf<String>()
@@ -295,12 +331,19 @@ class DefaultWalletInteractionRecordWriter(
                         )
                 }
             }
-            !receive && state.disclosure?.selectedCredentialIds.orEmpty().isNotEmpty() && state.status == WalletInteractionStatus.Completed -> {
-                val disclosure = requireNotNull(state.disclosure)
-                for (credentialRecordId in disclosure.selectedCredentialIds.distinct()) {
+            !receive && (sent != null || state.status == WalletInteractionStatus.Completed) -> {
+                val selected = withRecords?.recordsByQuery?.values?.flatten() ?: state.disclosure?.selectedCredentialIds.orEmpty()
+                for (credentialRecordId in selected.distinct()) {
                     val envelope = snapshotter.envelope(state.walletUnitId, credentialRecordId)
                     val presented =
-                        envelope?.instances.orEmpty().filter { instance -> instance.bindingRefs.any { it.interactionId == state.sessionId.value } }
+                        envelope?.instances.orEmpty().filter { instance ->
+                            instance.bindingRefs.any { binding ->
+                                binding.interactionId == state.sessionId.value && (withRecords == null ||
+                                    (credentialRecordId in withRecords.recordsByQuery[binding.presentationId].orEmpty() &&
+                                        instance.id in withRecords.instancesByQuery[binding.presentationId].orEmpty()))
+                            }
+                        }
+                    if (withRecords != null && presented.isEmpty()) continue
                     presented.forEach { instance -> deliveryOf(state.walletUnitId, instance.id)?.let { previousRecordIds += it } }
                     credentials +=
                         snapshotter.snapshot(
@@ -337,7 +380,7 @@ class DefaultWalletInteractionRecordWriter(
         }
 
         val (kind, outcome) =
-            when (state.status) {
+            when (if (delivery == PresentationDelivery.DELIVERED) WalletInteractionStatus.Completed else state.status) {
                 WalletInteractionStatus.Completed ->
                     when {
                         receive && refreshed -> WalletInteractionRecordKind.REFRESHED to WalletRecordOutcome.REPLACED
@@ -346,7 +389,12 @@ class DefaultWalletInteractionRecordWriter(
                         else -> WalletInteractionRecordKind.SHARED to WalletRecordOutcome.DELIVERED
                     }
                 WalletInteractionStatus.Cancelled -> WalletInteractionRecordKind.DECLINED to WalletRecordOutcome.DECLINED
-                else -> WalletInteractionRecordKind.FAILED to WalletRecordOutcome.FAILED
+                else -> WalletInteractionRecordKind.FAILED to when {
+                    !deliveryOutcomesEnabled -> WalletRecordOutcome.FAILED
+                    delivery == PresentationDelivery.REFUSED -> WalletRecordOutcome.REFUSED
+                    delivery == PresentationDelivery.UNCONFIRMED -> WalletRecordOutcome.UNCONFIRMED
+                    else -> WalletRecordOutcome.FAILED
+                }
             }
         val counterparty = counterpartySummary?.toRecordCounterparty(state)
         val decision = state.activity?.authorizationDecision
@@ -387,7 +435,12 @@ class DefaultWalletInteractionRecordWriter(
                     responseUri = counterpartySummary?.metadata?.get("response_uri"),
                     credentialIssuer = state.credentialOffer?.issuer?.identifier,
                     credentialConfigurationIds = state.selectedCredentialConfigurationIds.ifEmpty { state.credentialOffer?.credentialConfigurationIds.orEmpty() },
-                    errorCode = state.error?.code,
+                    errorCode = when (delivery) {
+                        PresentationDelivery.NOT_SENT -> WalletInteractionRecord.NOT_SENT
+                        PresentationDelivery.REFUSED -> WalletInteractionRecord.REFUSED
+                        PresentationDelivery.UNCONFIRMED -> WalletInteractionRecord.UNCONFIRMED
+                        PresentationDelivery.DELIVERED, null -> state.error?.code
+                    },
                 ),
             references = WalletRecordReferences(partyId = counterparty?.partyId, previousRecordIds = previousRecordIds.distinct()),
         )
@@ -534,13 +587,15 @@ private fun disclosedPaths(
     credentialRecordId: String,
 ): List<List<String>>? {
     val requirements = state.credentialSelection?.requirements.orEmpty()
+    val submitted = state.presentationSubmission?.takeUnless { it.delivery == PresentationDelivery.NOT_SENT }
     val candidatePaths =
         requirements
+            .filter { submitted == null || credentialRecordId in submitted.recordsByQuery[it.id].orEmpty() }
             .flatMap { it.candidateDisclosures }
             .filter { it.credentialId == credentialRecordId }
             .flatMap { it.disclosedClaims }
             .map { claim -> claim.path.map { it.pathSegment() } }
-    if (candidatePaths.isNotEmpty()) return candidatePaths.distinct()
+    if (submitted != null || candidatePaths.isNotEmpty()) return candidatePaths.distinct()
     val requested = state.disclosure?.requestedClaims.orEmpty().map { claim -> claim.path.map { it.pathSegment() } }
     return requested.distinct().ifEmpty { null }
 }

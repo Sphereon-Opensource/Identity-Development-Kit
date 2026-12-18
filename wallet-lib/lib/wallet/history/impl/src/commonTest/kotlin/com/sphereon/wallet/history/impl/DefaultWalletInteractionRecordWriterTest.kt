@@ -16,8 +16,11 @@ import com.sphereon.wallet.history.WalletCardVersionState
 import com.sphereon.wallet.history.WalletCredentialStatusObservation
 import com.sphereon.wallet.history.WalletCredentialStatusResolver
 import com.sphereon.wallet.history.WalletCredentialStatusValue
+import com.sphereon.wallet.history.WalletInteractionRecord
 import com.sphereon.wallet.history.WalletInteractionRecordKind
 import com.sphereon.wallet.history.WalletInteractionRecordQuery
+import com.sphereon.wallet.history.WalletInteractionRecordStore
+import com.sphereon.wallet.history.WalletSealedInteractionRecord
 import com.sphereon.wallet.history.WalletPartyIdentifierTypes
 import com.sphereon.wallet.history.WalletPartySourceKind
 import com.sphereon.wallet.history.WalletRecordApprover
@@ -43,6 +46,8 @@ import com.sphereon.wallet.interaction.WalletEntryPointKind
 import com.sphereon.wallet.interaction.WalletEntryPointSummary
 import com.sphereon.wallet.interaction.WalletInteractionFlowKind
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
+import com.sphereon.wallet.interaction.PresentationDelivery
+import com.sphereon.wallet.interaction.PresentationSubmission
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStatus
 import com.sphereon.wallet.interaction.WalletMultiLangString
@@ -56,6 +61,8 @@ import com.sphereon.wallet.interaction.WalletTrustChainLinks
 import com.sphereon.wallet.interaction.WalletTrustSource
 import com.sphereon.wallet.interaction.WalletTrustSourceType
 import com.sphereon.wallet.interaction.WalletTrustStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
@@ -71,6 +78,38 @@ class DefaultWalletInteractionRecordWriterTest {
     private val parties = KvWalletPartySourceStore(memoryKv())
     private val snapshotter = WalletRecordCredentialSnapshotter(credentials, TestClaimValues(mapOf("adl" to ADL_VALUES)), ContextBoundTestProtector)
     private val writer = DefaultWalletInteractionRecordWriter(records, snapshotter, parties, clock = clock)
+
+    @Test
+    fun shouldReturnTheWinningSealWhenTwoRepairsAppendDifferentSnapshots() = runTest {
+        val firstReady = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val delayed = object : WalletInteractionRecordStore by records {
+            override suspend fun append(record: WalletInteractionRecord): IdkResult<WalletSealedInteractionRecord, IdkError> {
+                firstReady.complete(Unit)
+                release.await()
+                return records.append(record)
+            }
+        }
+        val state = shareState("overlap", WalletInteractionStatus.Cancelled)
+        val other = DefaultWalletInteractionRecordWriter(delayed, snapshotter, clock = clock)
+        val pending = async { other.interactionEnded(state).getOrThrow() }
+        firstReady.await()
+        clock.advance(1)
+        val winner = assertNotNull(writer.interactionEnded(state).getOrThrow())
+        release.complete(Unit)
+        assertEquals(winner, pending.await())
+        assertEquals(listOf(winner.record), records.collect(WalletInteractionRecordQuery(UNIT)).getOrThrow())
+    }
+
+    @Test
+    fun shouldKeepAConflictWhenTheExistingRecordNamesAnotherSession() = runTest {
+        val state = shareState("original", WalletInteractionStatus.Cancelled)
+        val record = assertNotNull(writer.interactionEnded(state).getOrThrow()).record
+        records.append(record.copy(recordId = interactionRecordId("other"))).getOrThrow()
+        val result = writer.interactionEnded(shareState("other", WalletInteractionStatus.Cancelled))
+        assertTrue(result.isErr)
+        assertEquals(IdkError.ALREADY_EXISTS_ERROR().code, result.error.code)
+    }
 
     @Test
     fun aCompletedReceiveSealsTheNewInstancesClaimsAndContact() =
@@ -154,6 +193,61 @@ class DefaultWalletInteractionRecordWriterTest {
             assertEquals("brabantzorg", card.relyingParties.single().partyId)
             assertEquals("adl-v1-1", card.relyingParties.single().instanceId)
         }
+
+    @Test
+    fun shouldSealOnlyDisclosedClaimsAndCountPossibleUseWithoutSuccessfulShares() = runTest {
+        credentials.putCredential(UNIT, adlRecord(instances = (1..3).map { instance("adl", "i-$it", "receive") }))
+        writer.interactionEnded(receiveState("receive")).getOrThrow()
+        val enabled = DefaultWalletInteractionRecordWriter(records, snapshotter, clock = clock, credentialStore = credentials, deliveryOutcomesEnabled = true)
+        val cases = listOf(PresentationDelivery.REFUSED to WalletRecordOutcome.REFUSED, PresentationDelivery.UNCONFIRMED to WalletRecordOutcome.UNCONFIRMED)
+        cases.forEachIndexed { index, (delivery, outcome) ->
+            val id = "i-${index + 1}"
+            val submission = PresentationSubmission(delivery, "verifier", mapOf("adl" to listOf("adl")), mapOf("adl" to listOf(id)))
+            val state = shareState("share-$id", WalletInteractionStatus.Failed).copy(presentationSubmission = submission)
+            val record = assertNotNull(enabled.interactionEnded(state).getOrThrow()).record
+            assertEquals(WalletInteractionRecordKind.FAILED, record.kind)
+            assertEquals(outcome, record.outcome)
+            val card = record.credentials.single()
+            assertEquals(id, card.instances.single().instanceId)
+            assertEquals(setOf("assessment_result", "level"), snapshotter.open(UNIT, record.recordId, card).getOrThrow().keys)
+            assertEquals(record, enabled.interactionEnded(state).getOrThrow()?.record)
+            assertEquals(1, credentials.records.getValue("adl").instances[index].bindingRefs.size)
+        }
+        val events = records.collect(WalletInteractionRecordQuery(UNIT, credentialRecordId = "adl", order = WalletRecordOrder.OLDEST_FIRST, limit = 50)).getOrThrow()
+        val history = assertNotNull(WalletCardHistoryProjector.project(UNIT, "adl", events))
+        assertTrue(history.relyingParties.isEmpty())
+        assertEquals(listOf(WalletCardInstanceState.USED, WalletCardInstanceState.USED, WalletCardInstanceState.AVAILABLE), history.versions.single().instances.map { it.state })
+    }
+
+    @Test
+    fun shouldDistinguishAbsentEvidenceFromProvenNonTransmission() = runTest {
+        credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "i-1", "receive"))))
+        val old = assertNotNull(writer.interactionEnded(shareState("old", WalletInteractionStatus.Failed)).getOrThrow()).record
+        assertEquals(WalletRecordOutcome.FAILED, old.outcome)
+        val decoded = WalletRecordChainHasher.decode(WalletRecordChainHasher.canonical(old))
+        assertEquals(old, decoded)
+        assertTrue(!decoded.provenNotSent)
+        val state = shareState("preflight", WalletInteractionStatus.Failed).copy(presentationSubmission = PresentationSubmission(PresentationDelivery.NOT_SENT))
+        val record = assertNotNull(writer.interactionEnded(state).getOrThrow()).record
+        assertTrue(record.provenNotSent)
+        assertEquals(WalletRecordOutcome.FAILED, record.outcome)
+        assertTrue(record.credentials.all { it.claims.sealedValues == null && it.instances.isEmpty() })
+    }
+
+    @Test
+    fun shouldPreserveDeliveryWhileRepairingLocalBindingAndReadingCompatibleOutcomes() = runTest {
+        credentials.putCredential(UNIT, adlRecord(instances = listOf(instance("adl", "i-1", "receive"))))
+        val repairing = DefaultWalletInteractionRecordWriter(records, snapshotter, clock = clock, credentialStore = credentials)
+        val evidence = PresentationSubmission(PresentationDelivery.DELIVERED, "verifier", mapOf("adl" to listOf("adl")), mapOf("adl" to listOf("i-1")))
+        val state = shareState("repair", WalletInteractionStatus.Failed).copy(presentationSubmission = evidence)
+        val delivered = assertNotNull(repairing.interactionEnded(state).getOrThrow()).record
+        assertEquals(WalletRecordOutcome.DELIVERED, delivered.outcome)
+        assertEquals(WalletInteractionRecordKind.SHARED, delivered.kind)
+        val uncertain = shareState("uncertain", WalletInteractionStatus.Failed).copy(presentationSubmission = evidence.copy(delivery = PresentationDelivery.UNCONFIRMED))
+        val compatible = assertNotNull(repairing.interactionEnded(uncertain).getOrThrow()).record
+        assertEquals(WalletRecordOutcome.FAILED, compatible.outcome)
+        assertEquals(WalletRecordOutcome.UNCONFIRMED, compatible.deliveryOutcome)
+    }
 
     @Test
     fun aDeclinedRequestKeepsWhatWasAskedButNoValues() =

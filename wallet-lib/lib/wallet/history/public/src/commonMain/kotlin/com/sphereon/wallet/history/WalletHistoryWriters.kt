@@ -16,9 +16,8 @@ import kotlinx.serialization.json.JsonElement
 /**
  * Writes the sealed record of an interaction when it reaches its final state.
  *
- * Session stores call this once per interaction, on the save that makes the state terminal. The
- * record id is derived from the session id, so a repeated call for the same session returns the
- * existing record instead of writing a second one.
+ * The terminal save and later reads or saves can overlap while history is pending. The writer
+ * uses the wallet unit and session id to return the same sealed record on retries.
  */
 interface WalletInteractionRecordWriter {
     /** Returns null when the final state does not describe an interaction worth recording, such as an unsupported entry point. */

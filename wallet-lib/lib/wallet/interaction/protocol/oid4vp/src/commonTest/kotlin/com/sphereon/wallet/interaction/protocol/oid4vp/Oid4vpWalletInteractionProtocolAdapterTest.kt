@@ -141,6 +141,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
+import com.sphereon.wallet.interaction.PresentationDelivery
+import com.sphereon.openid.oid4vp.holder.HolderDeliveryErrorCodes
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertFailsWith
@@ -2573,8 +2575,21 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         }
 
     @Test
-    fun walletStoreResolverDoesNotRecordBindingWhenVerifierSubmissionFails() =
-        runTest {
+    fun shouldAccountForRefusedAndAmbiguousSubmissionsOnlyOnce() = runTest {
+        verifySubmission(RecordingOid4vpHolderService(SubmissionResult.Error("invalid_request", protocolRefusal = true)), PresentationDelivery.REFUSED)
+        verifySubmission(RecordingOid4vpHolderService(SubmissionResult.Error("http_error_502")), PresentationDelivery.UNCONFIRMED)
+        verifySubmission(RecordingOid4vpHolderService(submitError = IdkError.fromString(message = "lost reply", code = "SUBMISSION_FAILED")), PresentationDelivery.UNCONFIRMED)
+        verifySubmission(RecordingOid4vpHolderService(submitError = IdkError.fromString(message = "preflight", code = "OID4VP_NOT_SENT")), PresentationDelivery.NOT_SENT)
+        val preparationError = HolderDeliveryErrorCodes.notSent(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "JARM failed"))
+        verifySubmission(RecordingOid4vpHolderService(submitError = preparationError), PresentationDelivery.NOT_SENT)
+        verifySubmission(RecordingOid4vpHolderService(), PresentationDelivery.DELIVERED, failBinding = true)
+    }
+
+    private suspend fun verifySubmission(
+        holder: RecordingOid4vpHolderService,
+        expected: PresentationDelivery,
+        failBinding: Boolean = false,
+    ) {
             val store =
                 RecordingWalletCredentialStore(
                     walletCredentialRecord(
@@ -2596,29 +2611,23 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
                         ),
                 ),
             )
+            store.failBinding = failBinding
             val executor =
                 Oid4vpHolderPresentationExecutor(
-                    holder = RecordingOid4vpHolderService(SubmissionResult.Error("invalid_request")),
+                    holder = holder,
                     selectedCredentialResolver = WalletStoreOid4vpCredentialResolver(store),
                     sdJwtHolderBindingProvider = preparedOnlyHolderBindingProvider,
                 )
-
-            val result =
-                executor.submitPresentation(
-                    context = walletContext(privateSessionStore = privateStore),
-                    state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true)),
-                )
-
-            assertTrue(result is Oid4vpPresentationExecutionResult.Failed)
-            assertEquals(
-                emptyList(),
-                store.records
-                    .getValue("pid-record")
-                    .instances
-                    .single()
-                    .bindingRefs
+            val result = executor.submitPresentation(
+                context = walletContext(privateSessionStore = privateStore),
+                state = credentialSelectionState(WalletCredentialSelectionRequest(emptyList(), satisfiable = true)),
             )
-        }
+            assertTrue(result is Oid4vpPresentationExecutionResult.Failed)
+            assertEquals(expected, result.submission?.delivery)
+            assertEquals(1, holder.submitCalls)
+            val bindings = store.records.getValue("pid-record").instances.single().bindingRefs
+            assertEquals(if (expected == PresentationDelivery.NOT_SENT || failBinding) 0 else 1, bindings.size)
+    }
 
     @Test
     fun holderPresentationExecutorPropagatesProviderErrorDetailsOnSubmissionFailure() =
@@ -3739,12 +3748,16 @@ class Oid4vpWalletInteractionProtocolAdapterTest {
         val typeRefQueries: MutableList<CredentialTypeRef> = mutableListOf()
         val credentialReads: MutableList<String> = mutableListOf()
         val envelopeReads: MutableList<String> = mutableListOf()
+        var failBinding = false
         val putRecords: MutableList<CredentialRecord> = mutableListOf()
 
         override suspend fun putCredential(
             walletUnitId: String,
             record: CredentialRecord,
         ): IdkResult<CredentialRecord, IdkError> {
+            if (failBinding) {
+                return Err(IdkError.INVALID_STATE(message = "binding write failed"))
+            }
             records[record.id] = record
             putRecords += record
             return Ok(record).asResult()

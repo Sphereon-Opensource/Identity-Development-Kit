@@ -85,6 +85,24 @@ class SignedTransactionRequestMergeTest {
     }
 
     @Test
+    fun shouldExposeVerifiedLoginPromptOnce() = runTest {
+        val parsed = parser().parseAuthorizationRequest(uri(signed(null, prompt = "login consent")), null)
+
+        assertTrue(parsed.isOk)
+        assertEquals("login consent", parsed.value.prompt)
+        assertTrue("prompt" !in parsed.value.additionalParameters)
+    }
+
+    @Test
+    fun shouldNotTreatOuterPromptAsSignedLogin() = runTest {
+        val parsed = parser().parseAuthorizationRequest(uri(signed(null)) + "&prompt=login", null)
+
+        assertTrue(parsed.isOk)
+        assertEquals(null, parsed.value.prompt)
+        assertTrue("prompt" !in parsed.value.additionalParameters)
+    }
+
+    @Test
     fun verifiedSignedArraySurvivesNativeMergeWithOriginalEntryOrderAndBytes() = runTest {
         val parsed = parser().parseAuthorizationRequest(uri(signed(entries)), null)
         assertTrue(parsed.isOk, "Native signed request must verify and merge")
@@ -138,7 +156,7 @@ class SignedTransactionRequestMergeTest {
     private fun uri(jwt: String, queryTx: String? = null): String = "openid4vp://?request=" +
         URLEncoder.encode(jwt, Charsets.UTF_8) + (queryTx?.let { "&transaction_data=" + URLEncoder.encode(it, Charsets.UTF_8) } ?: "")
 
-    private fun signed(tx: JsonElement?, interactiveAuthorizationOrigins: JsonArray? = null): String {
+    private fun signed(tx: JsonElement?, interactiveAuthorizationOrigins: JsonArray? = null, prompt: String? = null): String {
         val now = Clock.System.now().epochSeconds
         val header = buildJsonObject { put("alg", "ES256"); put("typ", "oauth-authz-req+jwt"); put("kid", kid) }
         val payload = buildJsonObject {
@@ -148,6 +166,7 @@ class SignedTransactionRequestMergeTest {
             } else {
                 put("response_mode", "ia_post"); put("expected_origins", interactiveAuthorizationOrigins)
             }
+            prompt?.let { put("prompt", it) }
             put("nonce", "nonce-12345678")
             put("iat", now); put("exp", now + 300); put("aud", "https://self-issued.me/v2")
             put("dcql_query", dcql); tx?.let { put("transaction_data", it) }

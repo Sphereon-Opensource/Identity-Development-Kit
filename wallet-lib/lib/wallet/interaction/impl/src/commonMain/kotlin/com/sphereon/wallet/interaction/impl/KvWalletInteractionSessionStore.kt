@@ -6,6 +6,7 @@
 
 package com.sphereon.wallet.interaction.impl
 
+import com.sphereon.core.api.log.Log
 import com.sphereon.data.store.kv.KotlinxSerializationJsonKvCodec
 import com.sphereon.data.store.kv.KvNamespace
 import com.sphereon.data.store.kv.KvStore
@@ -66,7 +67,10 @@ class KvWalletInteractionSessionStore(
 
     override suspend fun save(session: WalletInteractionStoredSession) {
         val previous = kv.get(sessionNamespace, session.sessionId.value).getOrThrow()
-        kv.put(sessionNamespace, session.sessionId.value, session, ttl).getOrThrow()
+        val pending = previous?.historyPending == true ||
+            (recordWriter != null && session.state.endsInteraction() && previous?.state?.endsInteraction() != true)
+        val stored = session.copy(historyPending = pending)
+        kv.put(sessionNamespace, session.sessionId.value, stored, ttl).getOrThrow()
 
         val event = session.state.toEvent()
         val history = eventHistory(session.sessionId)
@@ -75,13 +79,40 @@ class KvWalletInteractionSessionStore(
             liveEventBus.publish(event)
         }
         recordTask(session.state)
-        if (session.state.endsInteraction() && previous?.state?.endsInteraction() != true) {
-            // The writer seals at most one record per session and reports its own failures.
-            walletInteractionStage("session-store.history-record") { recordWriter?.interactionEnded(session.state) }
-        }
+        repairHistory(stored)
     }
 
-    override suspend fun load(sessionId: WalletInteractionSessionId): WalletInteractionStoredSession? = kv.get(sessionNamespace, sessionId.value).getOrThrow()
+    /**
+     * Seals the record of a session whose history write is still pending, then clears the marker.
+     *
+     * A failed write leaves the marker for the next [save] or [load] without blocking terminal cleanup.
+     * The marker is cleared only while the stored session is still the one that was repaired, and the store
+     * has no atomic compare-and-set, so a save of the same session that lands between that check and the write is
+     * overwritten by the repaired copy.
+     */
+    private suspend fun repairHistory(session: WalletInteractionStoredSession): WalletInteractionStoredSession {
+        if (!session.historyPending || recordWriter == null) {
+            return session
+        }
+        walletInteractionStage("session-store.history-record") { recordWriter.interactionEnded(session.state) }
+            .getOrElse { error ->
+                Log.app().withTag("wallet.history").warn(
+                    message = "History write pending for session ${session.sessionId.value}",
+                    metadata = mapOf("code" to error.code),
+                )
+                return session
+            }
+        val current = kv.get(sessionNamespace, session.sessionId.value).getOrThrow()
+        if (current != session) {
+            return checkNotNull(current) { "Session ${session.sessionId.value} expired during repair" }
+        }
+        val repaired = session.copy(historyPending = false)
+        kv.put(sessionNamespace, session.sessionId.value, repaired, ttl).getOrThrow()
+        return repaired
+    }
+
+    override suspend fun load(sessionId: WalletInteractionSessionId): WalletInteractionStoredSession? =
+        kv.get(sessionNamespace, sessionId.value).getOrThrow()?.let { repairHistory(it) }
 
     override suspend fun events(
         sessionId: WalletInteractionSessionId,
