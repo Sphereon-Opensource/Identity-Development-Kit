@@ -50,7 +50,10 @@ import com.sphereon.openid.oid4vci.issuer.lifecycle.Oid4vciPhaseLifecycleArgs
 import com.sphereon.openid.oid4vci.issuer.lifecycle.authorizeIssuerBusinessAction
 import com.sphereon.openid.oid4vci.issuer.impl.format.INVALID_PREPARED_CREDENTIAL
 import com.sphereon.openid.oid4vci.issuer.impl.format.governedSdJwtApplicationClaims
+import com.sphereon.openid.oid4vci.issuer.port.FinalClaimsAttestationPermitPort
 import com.sphereon.openid.oid4vci.issuer.proof.VerifiedProof
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerControllerDocumentUrlResolver
 import com.sphereon.openid.oid4vci.issuer.spi.IssuerFederationEntityResolver
 import com.sphereon.openid.oid4vci.issuer.store.DeferredCredentialFailureCode
@@ -171,6 +174,8 @@ internal class CredentialIssuanceStep(
     private val governedCredentialTransformerFactory: GovernedCredentialTransformerFactory? = null,
     /** Resolves the controller URL of native Data Integrity credentials; null leaves it unset. */
     private val issuerControllerDocumentUrlResolver: IssuerControllerDocumentUrlResolver? = null,
+    /** Optional neutral attestation permit port enforcing verified-source claim receipts before signing. */
+    private val finalClaimsAttestationPermitPort: Provider<FinalClaimsAttestationPermitPort>? = null,
 ) {
     suspend fun issue(
         input: CredentialIssuanceInput,
@@ -369,13 +374,33 @@ internal class CredentialIssuanceStep(
             if (!claimBoundary().getOrElse { return Err(it) }) return Ok(CredentialIssuanceOutcome.SigningBusy)
         }
 
+        // Fail closed before claiming or signing if this credential configuration requires verified
+        // authentic-source claims and no attestation permit port is wired.
+        val requiredVerifiedClaimPaths =
+            input.configuration.verifiedSourceClaimPaths.filter { it.isNotBlank() }.toSet()
+        val resolvedPermitPort = finalClaimsAttestationPermitPort?.invoke()
+        if (requiredVerifiedClaimPaths.isNotEmpty() && resolvedPermitPort == null) {
+            return Err(
+                IdkError.ILLEGAL_ARGUMENT_ERROR(
+                    message = "Credential configuration '$configId' requires verified source claims $requiredVerifiedClaimPaths but no FinalClaimsAttestationPermitPort is configured",
+                ),
+            )
+        }
+
         // A configuration without proofs signs one credential with no holder binding.
         val proofs: List<VerifiedProof?> = input.verifiedProofs.ifEmpty { listOf(null) }
         val results =
             coroutineScope {
                 proofs
-                    .map { proof ->
+                    .mapIndexed { proofIndex, proof ->
                         async {
+                            @OptIn(ExperimentalUuidApi::class)
+                            val attestationOpId =
+                                if (requiredVerifiedClaimPaths.isNotEmpty()) {
+                                    "${session?.sessionId ?: input.tokenContext.subject}:$configId:$proofIndex:${Uuid.random()}"
+                                } else {
+                                    null
+                                }
                             handler.issueCredential(
                                 input.request,
                                 IssuanceContext(
@@ -400,6 +425,11 @@ internal class CredentialIssuanceStep(
                                     holderDid = input.holderDid,
                                     governedContentValidator = handlerValidator,
                                     governedCredentialTransformer = governedTransformer,
+                                    finalClaimsAttestationPermitPort =
+                                        if (requiredVerifiedClaimPaths.isNotEmpty()) resolvedPermitPort else null,
+                                    attestationOperationId = attestationOpId,
+                                    requiredVerifiedClaimPaths = requiredVerifiedClaimPaths,
+                                    issuanceSessionId = session?.sessionId ?: input.tokenContext.subject,
                                     tenantId = tenantId,
                                     sdPolicies = sdPolicies,
                                     mandatoryClaims = mandatoryClaims,

@@ -162,6 +162,10 @@ data class TokenClaimsContext(
      * it only to decide what to release and never echoes it.
      */
     val claimsRequest: JsonObject? = null,
+    /** Resolved RFC 8707 resource / target audience for the token being minted, when known. */
+    val resolvedAudience: String? = null,
+    /** True only when the current authorization flow is bound to an active authentic-source proofing transaction. */
+    val proofingTransactionActive: Boolean = false,
 )
 
 /**

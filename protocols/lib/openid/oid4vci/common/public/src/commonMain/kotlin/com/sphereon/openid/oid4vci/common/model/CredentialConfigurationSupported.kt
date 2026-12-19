@@ -17,6 +17,7 @@
 package com.sphereon.openid.oid4vci.common.model
 
 import com.sphereon.core.compat.JsExportCompat
+import com.sphereon.core.compat.JsExportIgnoreCompat
 import com.sphereon.openid.oid4vc.common.DisplayProperties
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmCredentialSchema
 import com.sphereon.openid.oid4vci.common.serializer.CredentialConfigurationSupportedSerializer
@@ -60,6 +61,13 @@ data class CredentialConfigurationSupported(
     val additionalParameters: Map<String, JsonElement> = emptyMap(),
     /** Issuer-side schema declaration. It is not part of the OID4VCI metadata document. */
     val issuanceCredentialSchema: VcdmCredentialSchema? = null,
+    /**
+     * Issuer-side declaration of claim paths (e.g. `"given_name"`, `"address.country"`,
+     * `"org.iso.18013.5.1.family_name"`) that require a verified authentic-source attestation
+     * receipt before signing. Not part of the public OID4VCI metadata document.
+     */
+    @JsExportIgnoreCompat
+    val verifiedSourceClaimPaths: Set<String> = emptySet(),
 )
 
 @JsExportCompat

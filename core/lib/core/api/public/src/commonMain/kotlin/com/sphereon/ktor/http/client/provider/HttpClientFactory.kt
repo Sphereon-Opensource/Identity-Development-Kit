@@ -80,6 +80,17 @@ data class HttpClientOptions(
     val timeout: HttpTimeoutProperties? = null,
     val retry: HttpRetryProperties? = null,
 ) {
+    /**
+     * Approved host-to-IP address pins from egress evaluation (medium 17). When non-empty,
+     * the transport connects strictly to these addresses without performing a second DNS lookup.
+     * Kept outside the primary constructor to preserve binary compatibility of [copy] with
+     * callers compiled against the develop baseline.
+     */
+    var pinnedHostAddresses: Map<String, List<String>> = emptyMap()
+
+    fun withPinnedHostAddresses(pins: Map<String, List<String>>): HttpClientOptions =
+        copy().also { it.pinnedHostAddresses = pins }
+
     companion object {
         @JvmStatic
         fun createDefault(loggingConfig: LoggerConfig = LoggerConfig.Default): HttpClientOptions =

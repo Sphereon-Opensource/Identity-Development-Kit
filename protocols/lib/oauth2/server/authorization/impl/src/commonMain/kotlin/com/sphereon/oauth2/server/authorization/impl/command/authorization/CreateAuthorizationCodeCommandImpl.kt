@@ -318,6 +318,20 @@ class CreateAuthorizationCodeCommandImpl(
                 }
             }
 
+        // H23: Mark an interactive user-consented authentic-source proofing transaction when the user granted
+        // verify/retrieve scope with an explicit RFC 8707 resource indicator and PKCE challenge. Downstream
+        // EdkPidReleasePolicyGate still enforces admitted (tenantId, serverId, clientId, audience, scopes).
+        val grantedScopesSet = consent.grantedScopes?.toSet().orEmpty()
+        val isAuthenticSourceProofing =
+            ("verify" in grantedScopesSet || "retrieve" in grantedScopesSet) &&
+                session.resource?.any { it.isNotBlank() } == true &&
+                !session.codeChallenge.isNullOrBlank()
+        val finalAdditionalData = if (isAuthenticSourceProofing) {
+            codeAdditionalData + ("authentic_source_proofing_active" to true)
+        } else {
+            codeAdditionalData
+        }
+
         // Create authorization code data
         val codeData =
             AuthorizationCodeData(
@@ -341,7 +355,7 @@ class CreateAuthorizationCodeCommandImpl(
                 acr = effectiveAcr,
                 amr = amr,
                 userClaims = userClaims,
-                additionalData = codeAdditionalData,
+                additionalData = finalAdditionalData,
                 // Prefer the caller-resolved authoritative session id (the federated
                 // authentication session id or a store-validated OidcLoginSession id) so an
                 // arbitrary or stale `oidc_login_sid` cookie can never hijack token/ID-token

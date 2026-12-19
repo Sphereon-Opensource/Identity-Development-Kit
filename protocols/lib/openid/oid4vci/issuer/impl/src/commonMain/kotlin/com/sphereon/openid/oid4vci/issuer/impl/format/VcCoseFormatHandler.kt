@@ -205,17 +205,23 @@ class VcCoseFormatHandler(
 
             val keyAlias = context.requireSigningKeyName().getOrElse { return Err(it) }
             val signed =
-                signer.signCoseCredential(
-                    IssuerCoseSigningRequest(
-                        key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, context.signingVerificationMethodId, context.signingX5c),
-                        payload = vcBody,
-                        typ = VcCose.MEDIA_TYPE,
-                        contentType = VcCose.CONTENT_TYPE,
-                        configuredSignatureAlgorithm =
-                            context.credentialConfiguration.signingAlgorithms.firstOrNull()
-                                ?.let { runCatching { SignatureAlgorithm.fromJose(it) }.getOrNull() },
-                    ),
-                ).getOrElse { return Err(it) }
+                withFinalClaimsAttestationPermit(
+                    context = context,
+                    format = supportedFormat,
+                    finalClaimsByPath = extractFinalClaimsByPath(vcBody),
+                ) {
+                    signer.signCoseCredential(
+                        IssuerCoseSigningRequest(
+                            key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, context.signingVerificationMethodId, context.signingX5c),
+                            payload = vcBody,
+                            typ = VcCose.MEDIA_TYPE,
+                            contentType = VcCose.CONTENT_TYPE,
+                            configuredSignatureAlgorithm =
+                                context.credentialConfiguration.signingAlgorithms.firstOrNull()
+                                    ?.let { runCatching { SignatureAlgorithm.fromJose(it) }.getOrNull() },
+                        ),
+                    )
+                }.getOrElse { return Err(it) }
             reservedStatus?.let { reserved ->
                 checkNotNull(statusEnricher)
                     .bind(reserved.handle, credentialId = credentialId, credentialHash = null)

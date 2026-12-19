@@ -85,6 +85,11 @@ data class HttpClientRequestContext(
     /** Opaque connector security-profile revision used to bind higher-level execution caches. */
     val connectorProfileRevision: String? = null,
 ) {
+    /** Resolved IP address approved by egress policy evaluation; pinned at transport connect time. */
+    var pinnedAddress: String? = null
+
+    fun withPinnedAddress(address: String?): HttpClientRequestContext =
+        copy().also { it.pinnedAddress = address }
     init {
         listOf(
             "tenantId" to tenantId,
@@ -162,6 +167,9 @@ data class HttpClientRequestContext(
             // request-line logging would copy them into service logs. Connector telemetry records outcomes
             // without values instead.
             enableLogging = false,
+        ).withPinnedHostAddresses(
+            pinnedAddress?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { mapOf(destinationHost to listOf(it)) } ?: emptyMap(),
         )
     }
 }

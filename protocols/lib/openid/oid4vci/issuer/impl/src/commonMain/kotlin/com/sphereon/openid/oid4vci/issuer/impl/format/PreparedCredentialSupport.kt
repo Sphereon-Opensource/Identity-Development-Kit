@@ -15,7 +15,11 @@ import com.sphereon.crypto.core.jose.Jwk
 import com.sphereon.jsonld.processor.JsonLdProcessor
 import com.sphereon.openid.oid4vc.common.vcdm.VcdmUris
 import com.sphereon.openid.oid4vci.issuer.format.IssuanceContext
+import com.sphereon.openid.oid4vci.issuer.port.FinalClaimsPermitContext
+import com.sphereon.openid.oid4vci.issuer.port.FinalClaimsPermitGrant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -46,6 +50,180 @@ internal fun refusePreparedCredential(
     } else {
         invalidPreparedCredential("a prepared credential can only be issued as ldp_vc or vc (Data Integrity), not as $format")
     }
+
+/**
+ * Extracts a canonical flat map of logical claim paths to their exact frozen JSON values from
+ * either a top-level claims map or a VCDM credential document (flattening `credentialSubject`
+ * fields as both bare keys and nested dot-paths).
+ */
+internal fun extractFinalClaimsByPath(
+    source: Map<String, JsonElement>,
+    includeCredentialSubjectRoot: Boolean = true,
+): Map<String, JsonElement> {
+    val result = LinkedHashMap<String, JsonElement>()
+    fun flatten(prefix: String, element: JsonElement) {
+        if (prefix.isNotEmpty() && !result.containsKey(prefix)) {
+            result[prefix] = element
+        }
+        if (element is JsonObject) {
+            for ((k, v) in element) {
+                val next = if (prefix.isEmpty()) k else "$prefix.$k"
+                flatten(next, v)
+            }
+        }
+    }
+    if (includeCredentialSubjectRoot) {
+        when (val cs = source["credentialSubject"]) {
+            is JsonObject -> {
+                for ((k, v) in cs) {
+                    flatten(k, v)
+                }
+            }
+            is JsonArray -> {
+                for (entry in cs) {
+                    if (entry is JsonObject) {
+                        for ((k, v) in entry) {
+                            flatten(k, v)
+                        }
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+    for ((k, v) in source) {
+        flatten(k, v)
+    }
+    return result
+}
+
+/**
+ * Enforces post-transform, pre-sign final-claims attestation permit reservation, consumption, and
+ * reconciliation across every credential format handler (immediate, deferred, and prepared).
+ *
+ * Fails closed whenever [IssuanceContext.requiredVerifiedClaimPaths] is non-empty and
+ * [IssuanceContext.finalClaimsAttestationPermitPort] is absent, or when permit validation fails.
+ */
+internal suspend fun <T> withFinalClaimsAttestationPermit(
+    context: IssuanceContext,
+    format: String,
+    finalClaimsByPath: Map<String, JsonElement>,
+    signAndBuild: suspend () -> IdkResult<T, IdkError>,
+): IdkResult<T, IdkError> {
+    val requiredPaths = context.requiredVerifiedClaimPaths.filter { it.isNotBlank() }.toSet()
+    val permitPort = context.finalClaimsAttestationPermitPort
+    if (requiredPaths.isEmpty() && permitPort == null) {
+        return signAndBuild()
+    }
+    if (permitPort == null) {
+        return Err(
+            IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "Format '$format' requires verified source claims $requiredPaths but no FinalClaimsAttestationPermitPort is configured",
+            ),
+        )
+    }
+    val attestationOpId = context.attestationOperationId?.takeIf { it.isNotBlank() }
+        ?: return Err(
+            IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "attestationOperationId is required when finalClaimsAttestationPermitPort is enforced (format='$format')",
+            ),
+        )
+    val holderThumbprints = verifiedHolderThumbprintsForPermit(context).getOrElse { return Err(it) }
+    val sessionId = context.issuanceSessionId?.takeIf { it.isNotBlank() } ?: context.subject
+    var reservedPermit: FinalClaimsPermitGrant? = null
+    var permitConsumed = false
+    try {
+        reservedPermit = permitPort.validateAndReserve(
+            FinalClaimsPermitContext(
+                tenantId = context.tenantId ?: "",
+                issuerId = context.issuerIdentifier,
+                issuanceSessionId = sessionId,
+                credentialConfigurationId = context.credentialConfigurationId,
+                uniqueIssuanceOperationId = attestationOpId,
+                formatId = format,
+                holderKeyThumbprints = holderThumbprints,
+                credentialCount = 1,
+                finalTransformedClaimsByPath = finalClaimsByPath,
+                requiredVerifiedClaimPaths = requiredPaths,
+            ),
+        ).getOrElse { return Err(it) }
+
+        val signed = signAndBuild().getOrElse { return Err(it) }
+
+        permitPort.markConsumed(reservedPermit.permitId, reservedPermit.fencingToken, attestationOpId)
+            .getOrElse { return Err(it) }
+        permitConsumed = true
+        return Ok(signed)
+    } finally {
+        if (!permitConsumed && reservedPermit != null) {
+            try {
+                withContext(NonCancellable) {
+                    permitPort.markReconciliationRequired(reservedPermit.permitId, reservedPermit.fencingToken)
+                }
+            } catch (_: Exception) {
+                // Reconciliation failure must never mask the primary signing or consumption error.
+            }
+        }
+    }
+}
+
+/**
+ * Computes canonical RFC 7638 JWK SHA-256 thumbprint (base64url, no padding) from a public JWK JSON object.
+ */
+internal fun computeRfc7638JwkThumbprint(jwkElement: JsonElement): IdkResult<String, IdkError> {
+    val obj = jwkElement as? JsonObject
+        ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Holder binding key must be a JSON object JWK"))
+    val kty = (obj["kty"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Holder binding JWK missing required string 'kty'"))
+    val requiredKeys = when (kty) {
+        "EC" -> listOf("crv", "kty", "x", "y")
+        "OKP" -> listOf("crv", "kty", "x")
+        "RSA" -> listOf("e", "kty", "n")
+        "oct" -> listOf("k", "kty")
+        else -> return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Unsupported JWK kty '$kty' for RFC 7638 thumbprint"))
+    }
+    val canonicalMembers = LinkedHashMap<String, JsonElement>(requiredKeys.size)
+    for (key in requiredKeys) {
+        val value = (obj[key] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }
+            ?: return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Holder binding JWK (kty=$kty) missing required string '$key'"))
+        canonicalMembers[key] = value
+    }
+    val canonicalJson = Json.encodeToString(JsonObject.serializer(), JsonObject(canonicalMembers))
+    val digest = com.sphereon.crypto.core.generic.hash(
+        canonicalJson.encodeToByteArray(),
+        com.sphereon.crypto.core.generic.DigestAlg.SHA256,
+    )
+    return Ok(digest.encodeToBase64Url())
+}
+
+/**
+ * Resolves verified holder binding thumbprints/identifiers for attestation permit enforcement.
+ * Never trusts unverified [IssuanceContext.holderKeyId] on its own; fails closed when no verified
+ * holder binding key or verified holder DID is present.
+ */
+internal fun verifiedHolderThumbprintsForPermit(context: IssuanceContext): IdkResult<List<String>, IdkError> {
+    val result = mutableListOf<String>()
+    context.holderBindingKey?.let { key ->
+        val jktRes = computeRfc7638JwkThumbprint(key)
+        if (jktRes.isErr) return Err(jktRes.error)
+        result.add(jktRes.value)
+    }
+    val verifiedDid = context.verifiedHolderDid ?: context.holderDid
+    if (!verifiedDid.isNullOrBlank()) {
+        if (!isDid(verifiedDid)) {
+            return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "Verified holder DID is malformed"))
+        }
+        result.add(verifiedDid)
+    }
+    if (result.isEmpty()) {
+        return Err(
+            IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "Attestation permit requires verified holder binding material (holderBindingKey or verifiedHolderDid)",
+            ),
+        )
+    }
+    return Ok(result)
+}
 
 /**
  * The DID that the holder proved at the credential request, for holder binding of a prepared

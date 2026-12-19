@@ -250,6 +250,8 @@ class HandleCredentialRequestCommandImpl(
     private val preSigningReservation: Provider<PreSigningReservation>? = null,
     /** Which claims of the authorization server identify the signed-in user on the principal a reservation receives. */
     private val recipientIdentifierClaims: RecipientIdentifierClaimsSource,
+    /** Optional neutral attestation permit port enforcing verified-source claim receipts before signing. */
+    private val finalClaimsAttestationPermitPort: Provider<com.sphereon.openid.oid4vci.issuer.port.FinalClaimsAttestationPermitPort>? = null,
 ) : TypedServiceCommandAdapter<HandleCredentialRequestArgs, CredentialResponse, IdkError>(
         commandId = HandleCredentialRequestCommand.COMMAND_ID,
         execution = execution,
@@ -307,6 +309,7 @@ class HandleCredentialRequestCommandImpl(
             governedContentValidatorFactory = governedContentValidatorFactory,
             governedCredentialTransformerFactory = governedCredentialTransformerFactory,
             issuerControllerDocumentUrlResolver = issuerControllerDocumentUrlResolver,
+            finalClaimsAttestationPermitPort = finalClaimsAttestationPermitPort,
         )
 
     private data class HookContext(

@@ -85,6 +85,7 @@ class DeferredPipelineReExecutorFactory(
         val issuanceDesignVersionSelector: IssuanceDesignVersionSelector? = null,
         val governedContentValidatorFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedContentValidatorFactory? = null,
         val governedCredentialTransformerFactory: com.sphereon.openid.oid4vci.issuer.format.GovernedCredentialTransformerFactory? = null,
+        val finalClaimsAttestationPermitPort: Provider<com.sphereon.openid.oid4vci.issuer.port.FinalClaimsAttestationPermitPort>? = null,
     )
 
     /**
@@ -126,6 +127,7 @@ class DeferredPipelineReExecutorFactory(
                     businessModeProvider = businessModeProvider,
                     governedContentValidatorFactory = formatDispatch.governedContentValidatorFactory,
                     governedCredentialTransformerFactory = formatDispatch.governedCredentialTransformerFactory,
+                    finalClaimsAttestationPermitPort = formatDispatch.finalClaimsAttestationPermitPort,
                 ),
         )
     }

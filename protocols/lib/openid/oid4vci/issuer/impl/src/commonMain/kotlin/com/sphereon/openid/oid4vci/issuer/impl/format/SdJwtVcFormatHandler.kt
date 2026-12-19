@@ -123,9 +123,17 @@ class SdJwtVcFormatHandler(
         }
 
         // These are the exact application claim values emitted below, after disclosure-policy filtering.
+        val needsFrozenClaims =
+            context.governedContentValidator != null ||
+                context.finalClaimsAttestationPermitPort != null ||
+                context.requiredVerifiedClaimPaths.isNotEmpty()
+        val frozenFinalClaims = if (needsFrozenClaims) {
+            governedSdJwtApplicationClaims(attributes, policies).getOrElse { return Err(it) }
+        } else {
+            null
+        }
         context.governedContentValidator?.let { validator ->
-            val claims = governedSdJwtApplicationClaims(attributes, policies).getOrElse { return Err(it) }
-            validator.validate(claims).getOrElse { return Err(it) }
+            validator.validate(checkNotNull(frozenFinalClaims)).getOrElse { return Err(it) }
         }
 
         // Server-resolved signing key. The same name backs the `iss` DID and the JWT header, so a
@@ -252,14 +260,19 @@ class SdJwtVcFormatHandler(
         // SD-JWT VC `typ` header inside the signing operation. `vc+sd-jwt` has distinct W3C VCDM
         // payload semantics and is not an alias accepted by this IETF SD-JWT VC handler.
         val result =
-            signer
-                .issueSdJwtCredential(
+            withFinalClaimsAttestationPermit(
+                context = context,
+                format = supportedFormat,
+                finalClaimsByPath = frozenFinalClaims?.let { extractFinalClaimsByPath(it, includeCredentialSubjectRoot = false) } ?: emptyMap(),
+            ) {
+                signer.issueSdJwtCredential(
                     IssuerSdJwtSigningRequest(
                         key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, signingVerificationMethodId, context.signingX5c),
                         baseProtectedHeader = buildJsonObject { put("typ", JsonPrimitive(CredentialFormat.SD_JWT_VC.value)) },
                         payload = selectedPayload,
                     ),
-                ).getOrElse { return Err(it) }
+                )
+            }.getOrElse { return Err(it) }
 
         reservedStatus?.let { reserved ->
             checkNotNull(statusEnricher)

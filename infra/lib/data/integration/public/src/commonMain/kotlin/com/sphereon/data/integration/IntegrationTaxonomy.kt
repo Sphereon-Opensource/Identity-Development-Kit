@@ -55,6 +55,7 @@ enum class AccessProtocol {
     NATS,
     OIDC,
     DIDCOMM,
+    AS4_EBMS3,
     VAULT,
     INTERNAL,
     CUSTOM,
@@ -154,6 +155,7 @@ enum class OperationKind {
     INVOKE,
     DISCOVER,
     VALIDATE,
+    VERIFY,
 }
 
 /**

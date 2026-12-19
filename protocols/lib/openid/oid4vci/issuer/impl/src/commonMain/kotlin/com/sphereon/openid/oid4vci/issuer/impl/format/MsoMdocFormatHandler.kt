@@ -257,21 +257,27 @@ class MsoMdocFormatHandler(
         // The key read, the MSO build around it and the COSE_Sign1 signature all run in the signer;
         // the handler hands over only the unsigned MSO inputs.
         val issuerSignedBytes =
-            signer.signMdoc(
-                IssuerMdocSigningRequest(
-                    key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, SigningKeyMode.X5c, configuredX5c = context.signingX5c),
-                    doctype = doctype,
-                    status = mdocStatus,
-                    attributes = context.attributes,
-                    holderBindingKey = context.holderBindingKey,
-                    issuanceClockSkewInSeconds = context.issuanceClockSkewInSeconds,
-                    expirationInDays = context.expirationInDays,
-                    configuredSignatureAlgorithm =
-                        context.credentialConfiguration.signingAlgorithms.firstOrNull()?.let { SignatureAlgorithm.fromJose(it) },
-                    issuerSignedCborCodec = issuerSignedCborCodec,
-                    issuerSignedItemCborCodec = issuerSignedItemCborCodec,
-                ),
-            ).getOrElse { return Err(it) }
+            withFinalClaimsAttestationPermit(
+                context = context,
+                format = supportedFormat,
+                finalClaimsByPath = extractFinalClaimsByPath(context.attributes, includeCredentialSubjectRoot = false),
+            ) {
+                signer.signMdoc(
+                    IssuerMdocSigningRequest(
+                        key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, SigningKeyMode.X5c, configuredX5c = context.signingX5c),
+                        doctype = doctype,
+                        status = mdocStatus,
+                        attributes = context.attributes,
+                        holderBindingKey = context.holderBindingKey,
+                        issuanceClockSkewInSeconds = context.issuanceClockSkewInSeconds,
+                        expirationInDays = context.expirationInDays,
+                        configuredSignatureAlgorithm =
+                            context.credentialConfiguration.signingAlgorithms.firstOrNull()?.let { SignatureAlgorithm.fromJose(it) },
+                        issuerSignedCborCodec = issuerSignedCborCodec,
+                        issuerSignedItemCborCodec = issuerSignedItemCborCodec,
+                    ),
+                )
+            }.getOrElse { return Err(it) }
 
         reservedStatus?.let { reserved ->
             checkNotNull(statusEnricher)

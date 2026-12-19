@@ -156,6 +156,18 @@ data class IssuanceContext(
     @JsExportIgnoreCompat
     val governedContentValidator: PreparedGovernedContentValidator? = null,
     /**
+     * Optional neutral attestation permit port invoked on the exact frozen final logical claims
+     * consumed by signing (e.g. authentic-source receipt reservation, consumption & reconciliation).
+     */
+    @JsExportIgnoreCompat
+    val finalClaimsAttestationPermitPort: com.sphereon.openid.oid4vci.issuer.port.FinalClaimsAttestationPermitPort? = null,
+    @JsExportIgnoreCompat
+    val attestationOperationId: String? = null,
+    @JsExportIgnoreCompat
+    val requiredVerifiedClaimPaths: Set<String> = emptySet(),
+    @JsExportIgnoreCompat
+    val issuanceSessionId: String? = null,
+    /**
      * Prepared from the same governed design version as [governedContentValidator]. The VCDM handlers (`ldp_vc`, `vc`,
      * `jwt_vc_json`, `jwt_vc_json-ld`, `vc+jwt`) apply it to the unsigned credential before status and signing; every other handler
      * refuses it before signing. Null for raw designs.

@@ -204,6 +204,20 @@ class HttpClientFactoryJvmImpl(
             SSLContext.getInstance("TLS").apply {
                 init(null, arrayOf(trustManager), null)
             }
+            val normalizedPins: Map<String, List<InetAddress>> = options.pinnedHostAddresses.entries.associate { (host, ips) ->
+                host.trim().trimEnd('.').lowercase() to ips.map { ip ->
+                    InetAddress.getByName(ip.trim().removePrefix("[").removeSuffix("]"))
+                }
+            }
+            val effectiveResolver: (String) -> List<InetAddress> = if (normalizedPins.isNotEmpty()) {
+                { host ->
+                    val key = host.trim().trimEnd('.').lowercase()
+                    normalizedPins[key]?.takeIf { it.isNotEmpty() }
+                        ?: throw java.net.UnknownHostException("Host '$host' is not in the approved pinned host map")
+                }
+            } else {
+                egressResolver
+            }
             // A policy that blocks address ranges is enforced on the addresses the connection actually resolves to,
             // not only on the host text, so names that map to internal addresses and DNS rebinding are refused.
             val egressGuard =
@@ -212,7 +226,7 @@ class HttpClientFactoryJvmImpl(
                     ?.let { policy ->
                         EgressGuard(
                             addressPolicy = { address -> EgressAddressPolicy.isAllowed(address, policy) },
-                            resolver = egressResolver,
+                            resolver = effectiveResolver,
                         ).also { guard ->
                             guard.installResolvedPrivateAddressException { host, addresses ->
                                 policy.permitsResolvedPrivateIpv4Exception(host, addresses.map { it.hostAddress })
@@ -231,6 +245,9 @@ class HttpClientFactoryJvmImpl(
                         // client always connects directly.
                         proxy(java.net.Proxy.NO_PROXY)
                         addInterceptor(egressGuard.literalInterceptor)
+                    } else if (normalizedPins.isNotEmpty()) {
+                        dns(okhttp3.Dns { hostname -> effectiveResolver(hostname) })
+                        proxy(java.net.Proxy.NO_PROXY)
                     }
                 val versions =
                     when (sslConfig.client.minimumTlsVersion) {

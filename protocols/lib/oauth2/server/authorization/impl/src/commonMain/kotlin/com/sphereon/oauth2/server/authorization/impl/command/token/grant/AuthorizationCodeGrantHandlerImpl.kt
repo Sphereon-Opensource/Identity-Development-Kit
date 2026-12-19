@@ -262,6 +262,10 @@ class AuthorizationCodeGrantHandlerImpl(
         })
         // Access-token claims from the contributors (RFC 9068 section 2.2.3.1 `roles`, deployment claims). Each
         // contributor marks per claim whether it belongs in access tokens; identity claims stay out.
+        val singleResolvedAudience = accessTokenAudience.singleOrNull()
+        val proofingTxnActive =
+            (verified.additionalData["authentic_source_proofing_active"] as? Boolean) == true ||
+                (verified.codeData.additionalData["authentic_source_proofing_active"] as? Boolean) == true
         val contributedAccessTokenClaims =
             tokenClaims
                 .resolve(
@@ -275,6 +279,8 @@ class AuthorizationCodeGrantHandlerImpl(
                         grantedScopes = grantedScopes,
                         subjectClaims = verified.userClaims,
                         authorizationDetails = authorizationDetails.assigned,
+                        resolvedAudience = singleResolvedAudience,
+                        proofingTransactionActive = proofingTxnActive,
                     ),
                 ).getOrElse { error ->
                     logTokenRefusal(log, "Authorization code grant refused stage=access-token-claims")
@@ -368,6 +374,8 @@ class AuthorizationCodeGrantHandlerImpl(
                                     VerifiedClaimsRequests.parse(
                                         verified.codeData.additionalData[SESSION_KEY_OIDC_CLAIMS_REQUEST] as? String,
                                     ),
+                                resolvedAudience = singleResolvedAudience,
+                                proofingTransactionActive = proofingTxnActive,
                             ),
                         ).getOrElse { error ->
                             logTokenRefusal(log, "Authorization code grant refused stage=id-token-claims")

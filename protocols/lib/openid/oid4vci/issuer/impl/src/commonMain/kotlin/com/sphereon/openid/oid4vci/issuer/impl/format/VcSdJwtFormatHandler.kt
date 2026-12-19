@@ -226,7 +226,14 @@ class VcSdJwtFormatHandler(
             val claims = buildClaims(vcBody, context, credentialIssuer, now, credentialId)
             validateVcdm2JwtPayload(claims).getOrElse { return Err(it) }
             val selection = vcdmSelectiveDisclosure(claims, context.sdPolicies).getOrElse { return Err(it) }
-            val issued = issueSdJwt(selection, context).getOrElse { return Err(it) }
+            val issued =
+                withFinalClaimsAttestationPermit(
+                    context = context,
+                    format = supportedFormat,
+                    finalClaimsByPath = extractFinalClaimsByPath(vcBody),
+                ) {
+                    issueSdJwt(selection, context)
+                }.getOrElse { return Err(it) }
             reservedStatus?.let { reserved ->
                 checkNotNull(statusEnricher)
                     .bind(reserved.handle, credentialId = credentialId, credentialHash = null)

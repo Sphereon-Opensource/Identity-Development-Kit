@@ -303,15 +303,20 @@ abstract class Vcdm11JwtFormatHandler protected constructor(
         // VCDM 1.1 requires typ=JWT when typ is present. Emit it consistently so generic
         // JOSE processors do not confuse this legacy wrapper with VCDM 2.0 vc+jwt.
         val jwt =
-            signer
-                .signJwtCredential(
+            withFinalClaimsAttestationPermit(
+                context = context,
+                format = supportedFormat,
+                finalClaimsByPath = extractFinalClaimsByPath(vcPayload),
+            ) {
+                signer.signJwtCredential(
                     IssuerJwtSigningRequest(
                         key = IssuerSigningKey(context.credentialConfigurationId, keyAlias, context.signingKeyMode, signingVerificationMethodId, context.signingX5c),
                         baseProtectedHeader = buildJsonObject { put("typ", JsonPrimitive("JWT")) },
                         payload = jwtPayload,
                         alwaysOmitManagedIdentifier = true,
                     ),
-                ).getOrElse { return Err(it) }
+                )
+            }.getOrElse { return Err(it) }
 
         reservedStatus?.let { reserved ->
             checkNotNull(statusEnricher)

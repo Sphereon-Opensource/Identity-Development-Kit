@@ -261,7 +261,14 @@ class VcLdJsonJwtFormatHandler(
 
         val jwtPayload = buildJwtPayload(vcBody, context, credentialIssuer, nowEpochSeconds, credentialId)
         validateVcdm2JwtPayload(jwtPayload).getOrElse { return Err(it) }
-        val envelope = signEnvelope(jwtPayload, context).getOrElse { return Err(it) }
+        val envelope =
+            withFinalClaimsAttestationPermit(
+                context = context,
+                format = supportedFormat,
+                finalClaimsByPath = extractFinalClaimsByPath(vcBody),
+            ) {
+                signEnvelope(jwtPayload, context)
+            }.getOrElse { return Err(it) }
         reservedStatus?.let { reserved ->
             checkNotNull(statusEnricher)
                 .bind(reserved.handle, credentialId = credentialId, credentialHash = null)

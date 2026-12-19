@@ -309,8 +309,12 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
             }
 
             val secured =
-                signer
-                    .addDataIntegrityProof(
+                withFinalClaimsAttestationPermit(
+                    context = context,
+                    format = supportedFormat,
+                    finalClaimsByPath = extractFinalClaimsByPath(signable),
+                ) {
+                    signer.addDataIntegrityProof(
                         IssuerDataIntegrityProofSigningRequest(
                             key = IssuerSigningKey(
                                 credentialConfigurationId = context.credentialConfigurationId,
@@ -325,7 +329,8 @@ abstract class DataIntegrityVcFormatHandler protected constructor(
                             proofPurpose = ProofPurpose.ASSERTION_METHOD,
                             created = now.toString(),
                         ),
-                    ).getOrElse { return Err(it) }
+                    )
+                }.getOrElse { return Err(it) }
 
             reservedStatus?.let { reserved ->
                 checkNotNull(statusEnricher)
