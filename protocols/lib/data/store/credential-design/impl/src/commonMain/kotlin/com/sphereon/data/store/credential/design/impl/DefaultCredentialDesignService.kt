@@ -33,6 +33,7 @@ import com.sphereon.data.store.blob.BlobStoreIdResolver
 import com.sphereon.data.store.blob.ListOptions
 import com.sphereon.data.store.credential.design.CredentialDesignService
 import com.sphereon.data.store.credential.design.PublicDesignAssetPaths
+import com.sphereon.data.store.credential.design.detectAllowedDesignAssetContentType
 import com.sphereon.data.store.credential.design.config.CredentialDesignConfigProvider
 import com.sphereon.data.store.credential.design.impl.mapper.SdJwtVctDesignMapper
 import com.sphereon.data.store.credential.design.impl.mapper.Oid4vciDesignMapper
@@ -1057,6 +1058,10 @@ class DefaultCredentialDesignService(
         tenantId: String,
         input: UploadDesignAssetInput,
     ): IdkResult<AssetReference, IdkError> {
+        // The stored type is the one detected from the bytes; the client's declared type is ignored.
+        // Content that does not fit the asset type is refused before anything is stored.
+        val contentType = detectAllowedDesignAssetContentType(input.assetType, input.data).getOrElse { return Err(it) }
+
         // Content-address the asset: identical bytes collapse to ONE hash (and ONE public URL),
         // so a wallet that pre-fetches assets downloads byte-identical images exactly once.
         // The locale stays in the DISPLAY metadata, not in the image URL.
@@ -1066,17 +1071,11 @@ class DefaultCredentialDesignService(
 
         val blobPath = DesignAssetBlobPaths.contentAddressed(tenantId, hexHash)
 
-        // Dedup: only write when this content is not already stored for the tenant. The content
-        // type is persisted with the blob so it can be served back later by hash.
-        val existing = blobService.getBlobInfo(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
-        if (existing.isErr) {
-            val storeResult =
-                blobService.storeBlob(
-                    target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = input.contentType),
-                    data = input.data,
-                )
-            if (storeResult.isErr) return Err(storeResult.error)
-        }
+        // Dedup: only write when this content is not already stored for the tenant, or is stored
+        // under another type (an earlier upload kept the client's type), which this corrects. The
+        // content type is persisted with the blob so it can be served back later by hash.
+        val storeResult = storeContentAddressedAsset(tenantId, blobPath, input.data, contentType)
+        if (storeResult.isErr) return Err(storeResult.error)
 
         val slotResult =
             blobService.storeBlob(
@@ -1096,13 +1095,13 @@ class DefaultCredentialDesignService(
         // issuer advertises for `credential_issuer` / `vct` (see PublicDesignAssetPaths.toAbsolute),
         // so in multi-tenant gateway mode each tenant's logo URI carries that tenant's host rather
         // than one static configured host. Content-addressing is unchanged — only the host differs.
-        val publicUri = PublicDesignAssetPaths.assetPath(hexHash, input.contentType)
+        val publicUri = PublicDesignAssetPaths.assetPath(hexHash, contentType)
 
         val reference =
             AssetReference(
                 uri = publicUri,
                 integrity = "sha256-$b64",
-                contentType = input.contentType,
+                contentType = contentType,
                 localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
             )
         return Ok(reference)
@@ -1134,33 +1133,47 @@ class DefaultCredentialDesignService(
         tenantId: String,
         input: UploadTenantAssetInput,
     ): IdkResult<AssetReference, IdkError> {
-        // Same content-addressing/dedup logic as [uploadDesignAsset], minus designId/locale: the
-        // asset is shared tenant-wide and keyed solely by the SHA-256 of its bytes.
+        // Same type detection and content-addressing/dedup logic as [uploadDesignAsset], minus
+        // designId/locale: the asset is shared tenant-wide and keyed solely by the SHA-256 of its bytes.
+        val contentType = detectAllowedDesignAssetContentType(input.assetType, input.data).getOrElse { return Err(it) }
         val digest = hash(input.data, DigestAlg.SHA256)
         val hexHash = digest.encodeToHex()
         val b64 = digest.encodeToBase64()
 
         val blobPath = DesignAssetBlobPaths.contentAddressed(tenantId, hexHash)
 
-        val existing = blobService.getBlobInfo(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
-        if (existing.isErr) {
-            val storeResult =
-                blobService.storeBlob(
-                    target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = input.contentType),
-                    data = input.data,
-                )
-            if (storeResult.isErr) return Err(storeResult.error)
-        }
+        val storeResult = storeContentAddressedAsset(tenantId, blobPath, input.data, contentType)
+        if (storeResult.isErr) return Err(storeResult.error)
 
-        val publicUri = PublicDesignAssetPaths.assetPath(hexHash, input.contentType)
+        val publicUri = PublicDesignAssetPaths.assetPath(hexHash, contentType)
         return Ok(
             AssetReference(
                 uri = publicUri,
                 integrity = "sha256-$b64",
-                contentType = input.contentType,
+                contentType = contentType,
                 localBlob = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId),
             ),
         )
+    }
+
+    /**
+     * Writes the content-addressed asset blob unless it is already stored with [contentType]. A blob
+     * stored under another type is rewritten, so uploading the same bytes again corrects its type.
+     */
+    private suspend fun storeContentAddressedAsset(
+        tenantId: String,
+        blobPath: String,
+        data: ByteArray,
+        contentType: String,
+    ): IdkResult<Unit, IdkError> {
+        val existing = blobService.getBlobInfo(BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId))
+        if (existing.isOk && existing.value.contentType == contentType) return Ok(Unit)
+        val storeResult =
+            blobService.storeBlob(
+                target = BlobInfo(storeId = designStoreId(), path = blobPath, tenantId = tenantId, contentType = contentType),
+                data = data,
+            )
+        return if (storeResult.isErr) Err(storeResult.error) else Ok(Unit)
     }
 
     override suspend fun getDesignAsset(

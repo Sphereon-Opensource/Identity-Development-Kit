@@ -216,6 +216,10 @@ data class DesignFilter
         val sourceType: DesignSourceType? = null,
     )
 
+/**
+ * Input for an asset upload to a design slot. [contentType] is the type the client declared; the
+ * service ignores it and stores the type it detects from [data].
+ */
 @JsExportCompat
 @Serializable
 data class UploadDesignAssetInput(
@@ -249,8 +253,10 @@ data class UploadDesignAssetInput(
 /**
  * Input for the DESIGN-AGNOSTIC, tenant-scoped asset upload surface. Unlike [UploadDesignAssetInput]
  * this carries no `designId`/`locale`: the asset is content-addressed and shared tenant-wide. The
- * [assetType] is informational (it comes from the request path) and does not affect the storage key,
- * since identical bytes always dedup onto the same content-addressed blob regardless of asset type.
+ * [assetType] comes from the request path and decides which content types are accepted; it does not
+ * affect the storage key, since identical bytes always dedup onto the same content-addressed blob
+ * regardless of asset type. [contentType] is the type the client declared; the
+ * service ignores it and stores the type it detects from [data].
  */
 @JsExportCompat
 @Serializable

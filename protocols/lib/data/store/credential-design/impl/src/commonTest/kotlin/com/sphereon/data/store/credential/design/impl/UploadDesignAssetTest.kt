@@ -88,12 +88,19 @@ class UploadDesignAssetTest {
     private val tenantId = "tenant-test-001"
     private val locale = "en"
     private val assetType = DesignAssetType.LOGO
-    private val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+    private val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52)
+    private val jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+    private val svgBytes = """<?xml version="1.0"?><!-- logo --><svg xmlns="http://www.w3.org/2000/svg"/>""".encodeToByteArray()
+    private val pdfBytes = "%PDF-1.7\n1 0 obj\n".encodeToByteArray()
+    private val htmlBytes = "<html><body><script>alert(1)</script></body></html>".encodeToByteArray()
+    private val zipBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+    private val randomBytes = byteArrayOf(0x13, 0x37, 0x00, 0x7F, 0x42, 0x01, 0x02, 0x03)
     private val contentType = "image/png"
 
-    // SHA-256 of pngBytes (0x89 0x50 0x4E 0x47), lowercase hex + standard base64.
-    private val expectedHash = "0f4636c78f65d3639ece5a064b5ae753e3408614a14fb18ab4d7540d2c248543"
-    private val expectedIntegrity = "sha256-D0Y2x49l02OezloGS1rnU+NAhhShT7GKtNdUDSwkhUM="
+    // SHA-256 of pngBytes, lowercase hex + standard base64.
+    private val expectedHash = "02a3e298f1533f62558c58e4c70edcab9af5a50d62d925fd5390942020fb0fb8"
+    private val expectedIntegrity = "sha256-AqPimPFTP2JVjFjkxw7cq5r1pQ1i2SX9U5CUICD7D7g="
+    private val expectedBlobPath = "vc-designs/$tenantId/assets/by-hash/$expectedHash"
 
     // ---------------------------------------------------------------------------
     // Fixture helpers
@@ -261,25 +268,133 @@ class UploadDesignAssetTest {
         }
 
     @Test
-    fun uploadDesignAsset_unknownContentType_uriHasNoExtension() =
+    fun uploadDesignAsset_declaredTypeIgnored_storesAndServesDetectedType() =
         runTest {
-            val service = makeService(externalBaseUrl = null)
-            val input =
-                UploadDesignAssetInput(
-                    designId = designId,
-                    locale = locale,
-                    assetType = assetType,
-                    data = pngBytes,
-                    contentType = "application/octet-stream",
-                )
+            for (declared in listOf("application/octet-stream", "", "image/svg+xml", "text/html")) {
+                val blob = StubBlobService()
+                val service = makeService(externalBaseUrl = null, blobService = blob)
 
-            val result = service.uploadDesignAsset(tenantId, input)
+                val result = service.uploadDesignAsset(tenantId, makeInput().copy(contentType = declared))
+
+                assertTrue(result.isOk, "Upload declared as '$declared' failed: ${if (result.isErr) result.error else ""}")
+                assertEquals("image/png", result.value.contentType)
+                assertEquals("/public/assets/design/$expectedHash.png", result.value.uri)
+                assertEquals("image/png", blob.contentTypeAt(expectedBlobPath))
+                assertEquals("image/png", service.getDesignAssetByHash(tenantId, expectedHash).value.contentType)
+            }
+        }
+
+    @Test
+    fun uploadDesignAsset_eachAllowedImageType_storedWithDetectedTypeAndExtension() =
+        runTest {
+            val cases = listOf(pngBytes to ("image/png" to "png"), jpegBytes to ("image/jpeg" to "jpg"), svgBytes to ("image/svg+xml" to "svg"))
+            for (assetType in listOf(DesignAssetType.LOGO, DesignAssetType.BACKGROUND_IMAGE)) {
+                for ((bytes, expected) in cases) {
+                    val service = makeService(externalBaseUrl = null)
+                    val result = service.uploadDesignAsset(tenantId, makeInput().copy(assetType = assetType, data = bytes, contentType = "application/octet-stream"))
+                    assertTrue(result.isOk)
+                    assertEquals(expected.first, result.value.contentType)
+                    assertTrue(result.value.uri.endsWith(".${expected.second}"), result.value.uri)
+                }
+            }
+        }
+
+    @Test
+    fun uploadDesignAsset_pdfTemplate_storedAsPdf() =
+        runTest {
+            val blob = StubBlobService()
+            val service = makeService(externalBaseUrl = null, blobService = blob)
+
+            val result = service.uploadDesignAsset(tenantId, makeInput().copy(assetType = DesignAssetType.PDF_TEMPLATE, data = pdfBytes, contentType = "application/octet-stream"))
 
             assertTrue(result.isOk)
-            val uri = result.value.uri
-            val leaf = uri.substringAfterLast('/')
-            // No dot in leaf — no extension appended for unknown content-type
-            assertTrue(!leaf.contains('.'), "Expected no extension for unknown content-type but got: $leaf")
+            assertEquals("application/pdf", result.value.contentType)
+            assertTrue(result.value.uri.endsWith(".pdf"), result.value.uri)
+            assertEquals("application/pdf", blob.contentTypeAt(result.value.localBlob!!.path!!))
+        }
+
+    @Test
+    fun uploadDesignAsset_nonImageAsLogoOrBackground_refusedAndNothingStored() =
+        runTest {
+            for (assetType in listOf(DesignAssetType.LOGO, DesignAssetType.BACKGROUND_IMAGE)) {
+                for (bytes in listOf(htmlBytes, zipBytes, randomBytes, pdfBytes)) {
+                    val blob = StubBlobService()
+                    val service = makeService(externalBaseUrl = null, blobService = blob)
+
+                    val result = service.uploadDesignAsset(tenantId, makeInput().copy(assetType = assetType, data = bytes, contentType = "image/png"))
+
+                    assertTrue(result.isErr)
+                    assertEquals("ILLEGAL_ARGUMENT_ERROR", result.error.code)
+                    val message = result.error.message.defaultMessage
+                    listOf("image/png", "image/jpeg", "image/webp", "image/svg+xml").forEach { assertTrue(it in message, message) }
+                    assertEquals(0, blob.storeCount)
+                }
+            }
+        }
+
+    @Test
+    fun uploadDesignAsset_wrongTemplateContent_refusedAndNothingStored() =
+        runTest {
+            val blob = StubBlobService()
+            val service = makeService(externalBaseUrl = null, blobService = blob)
+
+            val svgAsPdf = service.uploadDesignAsset(tenantId, makeInput().copy(assetType = DesignAssetType.PDF_TEMPLATE, data = svgBytes, contentType = "application/pdf"))
+            val pngAsSvgTemplate = service.uploadDesignAsset(tenantId, makeInput().copy(assetType = DesignAssetType.SVG_TEMPLATE, data = pngBytes, contentType = "image/svg+xml"))
+
+            assertTrue(svgAsPdf.isErr)
+            assertTrue("application/pdf" in svgAsPdf.error.message.defaultMessage)
+            assertTrue(pngAsSvgTemplate.isErr)
+            assertTrue("image/svg+xml" in pngAsSvgTemplate.error.message.defaultMessage)
+            assertEquals(0, blob.storeCount)
+        }
+
+    @Test
+    fun uploadDesignAsset_bytesStoredUnderAnotherType_storedTypeReplaced() =
+        runTest {
+            val blob = StubBlobService()
+            blob.seed(expectedBlobPath, pngBytes, "application/octet-stream")
+            val service = makeService(externalBaseUrl = null, blobService = blob)
+
+            val result = service.uploadDesignAsset(tenantId, makeInput())
+
+            assertTrue(result.isOk)
+            assertEquals("/public/assets/design/$expectedHash.png", result.value.uri)
+            assertEquals("image/png", blob.contentTypeAt(expectedBlobPath))
+            assertEquals("image/png", service.getDesignAssetByHash(tenantId, expectedHash).value.contentType)
+        }
+
+    @Test
+    fun uploadTenantAsset_detectsTypeRefusesAndReplacesStoredType() =
+        runTest {
+            val blob = StubBlobService()
+            blob.seed(expectedBlobPath, pngBytes, "application/octet-stream")
+            val service = makeService(externalBaseUrl = null, blobService = blob)
+
+            val uploaded = service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.LOGO, pngBytes, "application/octet-stream"))
+            assertTrue(uploaded.isOk)
+            assertEquals("image/png", uploaded.value.contentType)
+            assertEquals("/public/assets/design/$expectedHash.png", uploaded.value.uri)
+            assertEquals("image/png", service.getDesignAssetByHash(tenantId, expectedHash).value.contentType)
+            assertEquals(1, blob.contentAddressedStoreCount)
+
+            val again = service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.LOGO, pngBytes, "image/png"))
+            assertTrue(again.isOk)
+            assertEquals(1, blob.contentAddressedStoreCount)
+
+            val pdf = service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.PDF_TEMPLATE, pdfBytes, ""))
+            assertTrue(pdf.isOk)
+            assertEquals("application/pdf", pdf.value.contentType)
+            assertTrue(pdf.value.uri.endsWith(".pdf"))
+
+            val storesBeforeRefusals = blob.storeCount
+            for (bytes in listOf(htmlBytes, zipBytes, randomBytes)) {
+                val refused = service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.BACKGROUND_IMAGE, bytes, "image/png"))
+                assertTrue(refused.isErr)
+                assertEquals("ILLEGAL_ARGUMENT_ERROR", refused.error.code)
+            }
+            assertTrue(service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.LOGO, pdfBytes, "image/png")).isErr)
+            assertTrue(service.uploadTenantAsset(tenantId, UploadTenantAssetInput(DesignAssetType.PDF_TEMPLATE, svgBytes, "application/pdf")).isErr)
+            assertEquals(storesBeforeRefusals, blob.storeCount)
         }
 
     @Test
@@ -292,7 +407,6 @@ class UploadDesignAssetTest {
             assertTrue(result.isOk)
             val ref = result.value
             // localBlob path is the internal content-addressed storage key (no extension — raw hash only)
-            val expectedBlobPath = "vc-designs/$tenantId/assets/by-hash/$expectedHash"
             assertEquals(expectedBlobPath, ref.localBlob?.path)
             // The PUBLIC URI carries the extension and is RELATIVE (host applied at serve time);
             // the internal blob path does NOT carry the extension.
@@ -340,7 +454,7 @@ class UploadDesignAssetTest {
                     designId = designId,
                     locale = locale,
                     assetType = assetType,
-                    data = byteArrayOf(0x01, 0x02, 0x03),
+                    data = jpegBytes,
                     contentType = contentType,
                 )
             val second = service.uploadDesignAsset(tenantId, otherInput)
@@ -386,7 +500,7 @@ class UploadDesignAssetTest {
         runTest {
             val service = makeService(externalBaseUrl = null)
             service.uploadDesignAsset(tenantId, makeInput())
-            val latestBytes = byteArrayOf(0x01, 0x02, 0x03)
+            val latestBytes = jpegBytes
             val latest = service.uploadDesignAsset(tenantId, makeInput().copy(data = latestBytes))
             assertTrue(latest.isOk)
 
@@ -493,6 +607,12 @@ class UploadDesignAssetTest {
     /** Minimal in-memory blob service: stores bytes + content-type by path, counts writes and reads. */
     private class StubBlobService : BlobService {
         private val store = mutableMapOf<String, Pair<ByteArray, String?>>()
+
+        fun seed(path: String, data: ByteArray, contentType: String?) {
+            store[path] = data to contentType
+        }
+
+        fun contentTypeAt(path: String): String? = store[path]?.second
         var storeCount: Int = 0
             private set
         var contentAddressedStoreCount: Int = 0

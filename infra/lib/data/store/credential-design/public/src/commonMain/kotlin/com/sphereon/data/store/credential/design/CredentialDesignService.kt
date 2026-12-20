@@ -259,6 +259,14 @@ interface CredentialDesignService {
     ): IdkResult<ResolvedVerifierDesign, IdkError>
 
     // Assets
+
+    /**
+     * Stores an asset for a design slot. The asset's type is detected from its bytes
+     * ([detectAllowedDesignAssetContentType]) and must fit [UploadDesignAssetInput.assetType];
+     * other content is refused with ILLEGAL_ARGUMENT_ERROR and nothing is stored. The detected type
+     * is stored, replacing the type of the same bytes stored earlier, and drives the URL extension;
+     * [UploadDesignAssetInput.contentType] is ignored.
+     */
     suspend fun uploadDesignAsset(
         tenantId: String,
         input: UploadDesignAssetInput,
@@ -275,7 +283,8 @@ interface CredentialDesignService {
 
     /**
      * DESIGN-AGNOSTIC, tenant-scoped asset upload. Content-addresses the bytes (SHA-256) and dedups
-     * within the tenant, mirroring [uploadDesignAsset] but without a `designId`/`locale`.
+     * within the tenant, mirroring [uploadDesignAsset] but without a `designId`/`locale`. The type is
+     * detected and checked against [UploadTenantAssetInput.assetType] as in [uploadDesignAsset].
      */
     suspend fun uploadTenantAsset(
         tenantId: String,
