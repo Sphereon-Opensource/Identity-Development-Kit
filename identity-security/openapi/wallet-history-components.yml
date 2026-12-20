@@ -14,6 +14,11 @@ components:
       schema:
         type: string
         minLength: 1
+    CardClaims:
+      name: cardClaims
+      in: query
+      description: Set to true when the reader matches claims by card ID and path. Otherwise multi-card records omit claims and refuse reveal.
+      schema: { type: boolean, default: false }
     RecordId:
       name: recordId
       in: path
@@ -67,7 +72,7 @@ components:
       enum: [RECEIVED, SHARED, DECLINED, FAILED, STATUS_CHANGED, EXPIRED, REFRESHED, DELETED, ATTENDED_CHECK, SIGN_IN, APPROVAL, DOCUMENT_SIGNING]
     WalletRecordOutcome:
       type: string
-      enum: [STORED, DELIVERED, DECLINED, CANCELLED, FAILED, REVOKED, SUSPENDED, REINSTATED, EXPIRED, REPLACED, REMOVED, COMPLETED]
+      enum: [STORED, DELIVERED, DECLINED, CANCELLED, FAILED, REFUSED, UNCONFIRMED, REVOKED, SUSPENDED, REINSTATED, EXPIRED, REPLACED, REMOVED, COMPLETED]
     WalletRecordEntryKind:
       type: string
       description: How the request or offer reached the wallet, as the wallet observed it.
@@ -116,6 +121,7 @@ components:
         issuerName: { type: string }
         description: { type: string }
         backgroundColor: { type: string }
+        backgroundImageUri: { type: string }
         textColor: { type: string }
         logoUri: { type: string }
         logoSource:
@@ -131,8 +137,9 @@ components:
         face: { $ref: '#/components/schemas/HolderHistoryCardFace' }
     HolderHistoryContactRef:
       type: object
-      required: [contactId, displayName]
+      required: [contactId, displayName, linkable]
       properties:
+        linkable: { type: boolean, description: True when the wallet can open a contact detail for this reference. }
         contactId: { type: string }
         displayName: { type: string }
         logoUri: { type: string, description: The winning logo after source precedence; absent means draw an initial badge. }
@@ -149,12 +156,19 @@ components:
 
     HolderHistoryRecordSummary:
       type: object
-      required: [recordId, kind, outcome, occurredAt]
+      required: [recordId, sequence, kind, outcome, occurredAt]
       properties:
         recordId: { type: string }
+        sequence:
+          type: integer
+          format: int64
+          description: The record's position in the wallet unit's sealed record chain (its seal sequence); the list pages by it.
         kind: { $ref: '#/components/schemas/WalletInteractionRecordKind' }
         outcome: { $ref: '#/components/schemas/WalletRecordOutcome' }
         occurredAt: { type: string, format: date-time }
+        provenNotSent:
+          type: boolean
+          description: True only when the wallet can establish that no presentation was sent. Absence provides no evidence of delivery.
         flow: { $ref: '#/components/schemas/HolderHistoryFlow' }
         contact: { $ref: '#/components/schemas/HolderHistoryContactRef' }
         cards:
@@ -187,6 +201,7 @@ components:
       type: object
       required: [path, label]
       properties:
+        cardId: { type: string, description: Credential that owns this claim within the record. }
         path:
           type: array
           items: { type: string }
@@ -199,6 +214,7 @@ components:
       type: object
       required: [path, label, value]
       properties:
+        cardId: { type: string, description: Credential that owns this claim within the record. }
         path:
           type: array
           items: { type: string }
@@ -233,7 +249,7 @@ components:
         at: { type: string, format: date-time }
         step:
           type: string
-          enum: [OPENED, APPROVED, DECLINED, ACCEPTED_BY_VERIFIER, STORED, REVOKED_SEEN, REPLACED, DELETED]
+          enum: [OPENED, APPROVED, DECLINED, ACCEPTED_BY_VERIFIER, DELIVERED, STATUS_CHANGED, STORED, REVOKED_SEEN, REPLACED, DELETED]
     HolderHistoryRelatedRecord:
       type: object
       required: [recordId, kind, occurredAt]
@@ -271,7 +287,11 @@ components:
           type: array
           description: The claims that moved, by path and label. Values only come from a reveal.
           items: { $ref: '#/components/schemas/HolderHistoryClaim' }
-        claimValuesSealed: { type: boolean, description: True when the record sealed the claim values, so a reveal can return them. }
+        claimValuesSealed: { type: boolean, description: True when at least one credential has captured values available to this reader. }
+        claimValuesSealedByCard:
+          type: object
+          description: Capture availability keyed by card ID.
+          additionalProperties: { type: boolean }
         approval: { $ref: '#/components/schemas/HolderHistoryApproval' }
         trust: { $ref: '#/components/schemas/HolderHistoryTrust' }
         timeline:

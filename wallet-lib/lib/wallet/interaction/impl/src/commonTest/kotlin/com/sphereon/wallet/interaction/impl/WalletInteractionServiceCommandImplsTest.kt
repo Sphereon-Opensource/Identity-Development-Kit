@@ -114,9 +114,16 @@ class WalletInteractionServiceCommandImplsTest {
         }
 
     @Test
-    fun registerSensitiveInputCommandPreservesSecurityGrantsAsTypedOneUseValues() =
+    fun registerSensitiveInputCommandPreservesAuthorityIssuedSecurityGrantsAsTypedOneUseValues() =
         runTest {
-            val authority = StoreBackedWalletInteractionSensitiveInputAuthority(InMemoryWalletInteractionPrivateSessionStore())
+            val fixedClock = object : kotlin.time.Clock {
+                override fun now(): kotlin.time.Instant = kotlin.time.Instant.fromEpochSeconds(1_799_999_900L)
+            }
+            val authority =
+                StoreBackedWalletInteractionSensitiveInputAuthority(
+                    InMemoryWalletInteractionPrivateSessionStore(),
+                    clock = fixedClock,
+                )
             val engine =
                 testWalletInteractionEngine(
                     adapters = listOf(StaticWalletInteractionProtocolAdapter.oid4vci()),
@@ -131,7 +138,7 @@ class WalletInteractionServiceCommandImplsTest {
                         entryPoint = WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=x"),
                     ),
                 )
-            val grant =
+            val issuedGrant =
                 WalletSecurityGrant(
                     grantId = "security-challenge-a",
                     assurance = WalletSecurityAssurance.PASSKEY,
@@ -143,19 +150,186 @@ class WalletInteractionServiceCommandImplsTest {
                             "operation_binding" to "operation-binding-a",
                         ),
                 )
+            val registerCommand = RegisterWalletInteractionSensitiveInputCommandImpl(TestSessionExecution(), engine, authority)
+
+            // Forged security grant without authority-issued token is rejected
+            val forged =
+                registerCommand.execute(
+                    RegisterWalletInteractionSensitiveInputArgs(
+                        walletUnitId = WALLET_UNIT_ID,
+                        sessionId = started.sessionId,
+                        purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                        value = Json.encodeToString(issuedGrant.copy(evidence = issuedGrant.evidence + ("grant_token" to "forged"))),
+                    ),
+                )
+            assertEquals(true, forged.isErr)
+
+            // Authority-issued grant succeeds once and is consumed once
+            val grantToken = authority.issueSecurityGrant(started.sessionId, issuedGrant)
+            val expectedGrant =
+                issuedGrant.copy(
+                    evidence = issuedGrant.evidence + (StoreBackedWalletInteractionSensitiveInputAuthority.GRANT_TOKEN_EVIDENCE_KEY to grantToken),
+                )
             val result =
-                RegisterWalletInteractionSensitiveInputCommandImpl(TestSessionExecution(), engine, authority)
+                registerCommand
                     .execute(
                         RegisterWalletInteractionSensitiveInputArgs(
                             walletUnitId = WALLET_UNIT_ID,
                             sessionId = started.sessionId,
                             purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
-                            value = Json.encodeToString(grant),
+                            value = Json.encodeToString(expectedGrant),
                         ),
                     ).getOrThrow()
 
-            assertEquals(grant, authority.consumeSecurityGrant(started.sessionId, result.ref))
+            assertEquals(expectedGrant, authority.consumeSecurityGrant(started.sessionId, result.ref))
             assertEquals(null, authority.consumeSecurityGrant(started.sessionId, result.ref), "security grants must remain one-use")
+        }
+
+    @Test
+    fun registerSensitiveInputCommandVerifiesRemoteActivationDecisionGrantViaVerifierAndRejectsReplay() =
+        runTest {
+            val fixedClock = object : kotlin.time.Clock {
+                override fun now(): kotlin.time.Instant = kotlin.time.Instant.fromEpochSeconds(1_799_999_900L)
+            }
+            val authority =
+                StoreBackedWalletInteractionSensitiveInputAuthority(
+                    InMemoryWalletInteractionPrivateSessionStore(),
+                    clock = fixedClock,
+                )
+            val engine =
+                testWalletInteractionEngine(
+                    adapters = listOf(StaticWalletInteractionProtocolAdapter.oid4vci()),
+                    sessionIdGenerator = FixedWalletInteractionSessionIdGenerator(),
+                    sensitiveInputAuthority = authority,
+                    sessionStore = InMemoryWalletInteractionSessionStore(),
+                )
+            val started =
+                engine.start(
+                    WalletInteractionInput(
+                        walletUnitId = WALLET_UNIT_ID,
+                        entryPoint = WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=x"),
+                    ),
+                )
+            val verifier =
+                com.sphereon.wallet.interaction.WalletSecurityGrantIssuerVerifier { _, submitted ->
+                    val decisionId = submitted.evidence["activationDecisionId"]
+                    if (decisionId != "decision-valid-1") return@WalletSecurityGrantIssuerVerifier null
+                    WalletSecurityGrant(
+                        grantId = submitted.grantId,
+                        assurance = WalletSecurityAssurance.PASSKEY,
+                        expiresAtEpochSeconds = 1_800_000_000L,
+                        evidence =
+                            submitted.evidence +
+                                mapOf(
+                                    "wallet_unit_id" to WALLET_UNIT_ID,
+                                    "activation_decision_id" to decisionId,
+                                ),
+                    )
+                }
+            val registerCommand =
+                RegisterWalletInteractionSensitiveInputCommandImpl(
+                    execution = TestSessionExecution(),
+                    client = engine,
+                    sensitiveInputAuthority = authority,
+                    grantIssuerVerifiers = setOf(verifier),
+                )
+            val remoteGrant =
+                WalletSecurityGrant(
+                    grantId = "security-challenge-remote",
+                    assurance = WalletSecurityAssurance.HARDWARE_BACKED, // caller attempt to escalate
+                    expiresAtEpochSeconds = 1_900_000_000L,
+                    evidence =
+                        mapOf(
+                            "challenge_id" to "security-challenge-remote",
+                            "walletUnitId" to WALLET_UNIT_ID,
+                            "operation_binding" to "op-remote",
+                            "operationHash" to "hash-remote",
+                            "activationDecisionId" to "decision-valid-1",
+                        ),
+                )
+            // Forged decision ID fails closed.
+            val forged =
+                registerCommand.execute(
+                    RegisterWalletInteractionSensitiveInputArgs(
+                        walletUnitId = WALLET_UNIT_ID,
+                        sessionId = started.sessionId,
+                        purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                        value = Json.encodeToString(remoteGrant.copy(evidence = remoteGrant.evidence + ("activationDecisionId" to "forged"))),
+                    ),
+                )
+            assertEquals(true, forged.isErr)
+
+            // Valid server decision mints and registers once with authoritative assurance & expiry.
+            val registered =
+                registerCommand
+                    .execute(
+                        RegisterWalletInteractionSensitiveInputArgs(
+                            walletUnitId = WALLET_UNIT_ID,
+                            sessionId = started.sessionId,
+                            purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                            value = Json.encodeToString(remoteGrant),
+                        ),
+                    ).getOrThrow()
+
+            // Replaying the same activationDecisionId in the session is rejected.
+            val replayed =
+                registerCommand.execute(
+                    RegisterWalletInteractionSensitiveInputArgs(
+                        walletUnitId = WALLET_UNIT_ID,
+                        sessionId = started.sessionId,
+                        purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                        value = Json.encodeToString(remoteGrant),
+                    ),
+                )
+            assertEquals(true, replayed.isErr)
+
+            val consumed = authority.consumeSecurityGrant(started.sessionId, registered.ref)
+            assertEquals(WalletSecurityAssurance.PASSKEY, consumed?.assurance)
+            assertEquals(1_800_000_000L, consumed?.expiresAtEpochSeconds)
+            assertEquals(null, authority.consumeSecurityGrant(started.sessionId, registered.ref))
+
+            // Cross-session replay of the same activationDecisionId in a SECOND interaction session is ALSO rejected
+            // even after clearing the first session's private state!
+            authority.clear(started.sessionId)
+            val secondSession =
+                engine.start(
+                    WalletInteractionInput(
+                        walletUnitId = WALLET_UNIT_ID,
+                        entryPoint = WalletEntryPoint.rawQr("openid-credential-offer://?credential_offer=y"),
+                    ),
+                )
+            val crossSessionReplay =
+                registerCommand.execute(
+                    RegisterWalletInteractionSensitiveInputArgs(
+                        walletUnitId = WALLET_UNIT_ID,
+                        sessionId = secondSession.sessionId,
+                        purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                        value = Json.encodeToString(remoteGrant),
+                    ),
+                )
+            assertEquals(true, crossSessionReplay.isErr)
+
+            // Conflicting snake_case/camelCase evidence in submitted grant is rejected before minting a grant token.
+            val conflictingSubmit =
+                registerCommand.execute(
+                    RegisterWalletInteractionSensitiveInputArgs(
+                        walletUnitId = WALLET_UNIT_ID,
+                        sessionId = secondSession.sessionId,
+                        purpose = WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT,
+                        value =
+                            Json.encodeToString(
+                                remoteGrant.copy(
+                                    evidence =
+                                        remoteGrant.evidence +
+                                            mapOf(
+                                                "operation_hash" to "hash-tampered",
+                                                "operationHash" to "hash-remote",
+                                            ),
+                                ),
+                            ),
+                    ),
+                )
+            assertEquals(true, conflictingSubmit.isErr)
         }
 
     @Test

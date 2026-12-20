@@ -23,6 +23,8 @@ import com.sphereon.statuslist.AllocateEntryArgs
 import com.sphereon.statuslist.CreateStatusListArgs
 import com.sphereon.statuslist.EntryRef
 import com.sphereon.statuslist.ListStatusListsArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensResult
 import com.sphereon.statuslist.StatusListEntry
 import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListRef
@@ -113,6 +115,21 @@ interface StatusListDriver {
      * covers the requested timestamp.
      */
     suspend fun getStatusListToken(ref: StatusListRef): IdkResult<StatusListToken?, IdkError>
+
+    /**
+     * Re-sign the session tenant's hosted lists whose token is due for renewal
+     * ([com.sphereon.statuslist.StatusListTokenRenewal.dueAt]) over their current bits, with a new `iat`, at most
+     * [RenewDueStatusListTokensArgs.limit] of them. This is the issuer-side writer that keeps a token with a `ttl` fresh
+     * while its bits do not change; it never runs on a public read. A list a status mutation re-signed in between is
+     * no longer due and is left alone, so concurrent callers renew a list at most once per window.
+     *
+     * Drivers that persist signed tokens must implement it. The default refuses, so a deployment whose driver cannot
+     * renew sees that in the renewal worker instead of serving tokens that silently go stale.
+     */
+    suspend fun renewDueStatusListTokens(args: RenewDueStatusListTokensArgs): IdkResult<RenewDueStatusListTokensResult, IdkError> =
+        com.sphereon.core.api.Err(
+            IdkError.UNSUPPORTED_OPERATION_ERROR(operation = "statuslist.token.renew-due", reason = "This status list driver does not renew status list tokens"),
+        )
 
     /**
      * Returns the immutable timestamped status-transition history for [ref] ordered newest-first.

@@ -118,15 +118,23 @@ abstract class AbstractGetStatusListTokenEndpointCommand(
         return trimmed.toLongOrNull()?.takeIf { it >= 0L }
     }
 
+    private fun StatusListToken.remainingFreshnessSeconds(): Long? {
+        val ttl = ttlSeconds?.takeIf { it > 0 } ?: return null
+        val issued = issuedAt ?: return ttl
+        val remaining = issued.epochSeconds + ttl - kotlinx.datetime.Clock.System.now().epochSeconds
+        return remaining.coerceIn(0, ttl)
+    }
+
     private fun StatusListToken.toRawResponse(isHistorical: Boolean): GenericHttpResponse {
         val cacheControl =
             if (isHistorical) {
                 // Historical tokens at a fixed past timestamp are immutable once issued.
                 "public, max-age=31536000, immutable"
             } else {
+                // A token is fresh until iat + ttl; a cache must not hold it past that, so the hint is what remains.
                 val maxAge =
                     hostingConfig.cacheMaxAgeSeconds
-                        ?: ttlSeconds
+                        ?: remainingFreshnessSeconds()
                         ?: StatusListHostingApiConstants.DEFAULT_CACHE_MAX_AGE_SECONDS
                 "public, max-age=$maxAge"
             }

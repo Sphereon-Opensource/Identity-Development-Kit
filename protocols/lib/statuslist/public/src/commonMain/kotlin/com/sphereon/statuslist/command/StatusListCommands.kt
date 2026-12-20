@@ -128,6 +128,20 @@ interface GetStatusListTokenCommand : ServiceCommand<StatusListRef, StatusListTo
     }
 }
 
+/**
+ * Re-sign the session tenant's hosted status-list tokens that are due, so a token with a `ttl` stays fresh while its
+ * bits do not change. Run by the issuer's renewal worker; see [com.sphereon.statuslist.RenewDueStatusListTokensArgs].
+ */
+@JsExportCompat
+interface RenewDueStatusListTokensCommand :
+    ServiceCommand<com.sphereon.statuslist.RenewDueStatusListTokensArgs, com.sphereon.statuslist.RenewDueStatusListTokensResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+
+    companion object {
+        const val COMMAND_ID = "statuslist.token.renew-due"
+    }
+}
+
 /** Resolve + verify the status of a credential by status-list reference (holder/verifier). */
 @JsExportCompat
 interface CheckCredentialStatusCommand : ServiceCommand<ResolveStatusArgs, ResolvedStatus, IdkError> {

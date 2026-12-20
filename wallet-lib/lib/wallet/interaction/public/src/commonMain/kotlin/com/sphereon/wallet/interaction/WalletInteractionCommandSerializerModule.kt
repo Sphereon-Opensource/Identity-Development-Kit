@@ -47,6 +47,11 @@ interface WalletInteractionCommandSerializerModule {
 
     @Provides
     @IntoSet
+    fun provideWalletInteractionDispatchResultSerializerEntry(): CommandSerializerEntry =
+        CommandSerializerEntry(WalletInteractionDispatchResult::class, WalletInteractionDispatchResult.serializer())
+
+    @Provides
+    @IntoSet
     fun provideCancelWalletInteractionArgsSerializerEntry(): CommandSerializerEntry = CommandSerializerEntry(CancelWalletInteractionArgs::class, CancelWalletInteractionArgs.serializer())
 
     @Provides

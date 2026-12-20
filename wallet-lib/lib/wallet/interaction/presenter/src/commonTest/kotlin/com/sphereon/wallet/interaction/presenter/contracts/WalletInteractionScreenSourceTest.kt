@@ -56,9 +56,44 @@ class WalletInteractionScreenSourceTest {
                 )
             val source = DefaultWalletInteractionScreenSource(client, backgroundScope)
 
-            source.dispatch(sessionId.value, WalletScreenIntent.CONTINUE)
+            val outcome = source.dispatch(sessionId.value, WalletScreenIntent.CONTINUE)
 
+            assertEquals(WalletInteractionPresentationActionResult.Applied(replayed = false), outcome)
             assertEquals(WalletInteractionAction.continueFlow(), client.dispatched.single())
+        }
+
+    @Test
+    fun dispatchWithDisplayedRevisionDistinguishesReplayFromConflict() =
+        runTest {
+            val sessionId = WalletInteractionSessionId("s1")
+            val client =
+                FakeWalletInteractionClient(
+                    WalletInteractionState(
+                        sessionId = sessionId,
+                        walletUnitId = "wallet",
+                        status = WalletInteractionStatus.DisclosureConsent,
+                        revision = 5,
+                    ),
+                )
+            val source = DefaultWalletInteractionScreenSource(client, backgroundScope)
+
+            // Retrying an already-applied (displayedRevision, idempotencyKey) after SSE advanced to rev 5 returns Applied(replayed = true).
+            client.replayedKeys += 4L to "screen:s1:4:continue"
+            val replayed = source.dispatch(sessionId.value, WalletScreenIntent.CONTINUE, displayedRevision = 4L)
+            assertEquals(WalletInteractionPresentationActionResult.Applied(replayed = true), replayed)
+
+            // A fresh decision against stale displayedRevision = 4 returns Conflict(4, 5), never Applied or generic Rejected.
+            val conflict =
+                source.dispatch(
+                    sessionId.value,
+                    WalletScreenIntent.DECLINE,
+                    displayedRevision = 4L,
+                    idempotencyKey = "screen:s1:4:decline",
+                )
+            assertEquals(
+                WalletInteractionPresentationActionResult.Conflict(expectedRevision = 4L, actualRevision = 5L),
+                conflict,
+            )
         }
 
     private class FakeWalletInteractionClient(
@@ -66,6 +101,7 @@ class WalletInteractionScreenSourceTest {
     ) : WalletInteractionClient {
         private val state = MutableStateFlow(initialState)
         val dispatched = mutableListOf<WalletInteractionAction>()
+        val replayedKeys = mutableSetOf<Pair<Long, String>>()
 
         fun push(next: WalletInteractionState) {
             state.value = next
@@ -80,6 +116,26 @@ class WalletInteractionScreenSourceTest {
             action: WalletInteractionAction,
         ) {
             dispatched += action
+        }
+
+        override suspend fun dispatchWithReceipt(
+            sessionId: WalletInteractionSessionId,
+            action: WalletInteractionAction,
+            expectedRevision: Long,
+            idempotencyKey: String,
+        ): com.sphereon.wallet.interaction.WalletInteractionDispatchResult {
+            if ((expectedRevision to idempotencyKey) in replayedKeys) {
+                return com.sphereon.wallet.interaction.WalletInteractionDispatchResult(state = state.value, replayed = true)
+            }
+            if (state.value.revision != expectedRevision) {
+                throw com.sphereon.wallet.interaction.WalletInteractionRevisionConflictException(
+                    expectedRevision = expectedRevision,
+                    actualRevision = state.value.revision,
+                    latestState = state.value,
+                )
+            }
+            dispatched += action
+            return com.sphereon.wallet.interaction.WalletInteractionDispatchResult(state = state.value, replayed = false)
         }
 
         override suspend fun cancel(sessionId: WalletInteractionSessionId) {

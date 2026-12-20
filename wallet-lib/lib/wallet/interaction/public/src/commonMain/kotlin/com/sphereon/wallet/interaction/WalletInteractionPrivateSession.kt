@@ -7,6 +7,7 @@
 package com.sphereon.wallet.interaction
 
 import kotlinx.serialization.Serializable
+import kotlin.time.Duration
 
 @Serializable
 data class WalletInteractionPrivateSessionData(
@@ -28,6 +29,20 @@ interface WalletInteractionPrivateSessionStore {
         sessionId: WalletInteractionSessionId,
         namespace: String,
     ): WalletInteractionPrivateSessionData?
+
+    /**
+     * Atomically writes [data] for ([sessionId], [data.namespace]) only when no live entry exists,
+     * expiring after [ttl]. Returns `true` if claimed, `false` if already present.
+     */
+    suspend fun claimIfAbsent(
+        sessionId: WalletInteractionSessionId,
+        data: WalletInteractionPrivateSessionData,
+        ttl: Duration = Duration.INFINITE,
+    ): Boolean {
+        if (get(sessionId, data.namespace) != null) return false
+        put(sessionId, data)
+        return true
+    }
 
     suspend fun remove(
         sessionId: WalletInteractionSessionId,

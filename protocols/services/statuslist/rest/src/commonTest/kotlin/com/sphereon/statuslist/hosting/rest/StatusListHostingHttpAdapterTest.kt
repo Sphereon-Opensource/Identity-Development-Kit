@@ -32,6 +32,7 @@ import dev.zacsweers.metro.Provider
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -310,6 +311,28 @@ class StatusListHostingHttpAdapterTest {
             assertEquals(StatusListContentTypes.STATUSLIST_CWT, response.contentType)
             assertEquals(bytes.toList(), response.bodyBytes?.toList())
             assertEquals("public, max-age=300", response.headers["Cache-Control"])
+        }
+
+    @Test
+    fun cacheHintIsTheFreshnessThatRemains() =
+        runTest {
+            val issuedAt = kotlinx.datetime.Clock.System.now() - kotlin.time.Duration.parse("200s")
+            val fixture = Fixture(
+                ttlSeconds = 300,
+                hostedToken = StatusListToken(
+                    token = "0oRAoEBA",
+                    contentType = StatusListContentTypes.STATUSLIST_CWT,
+                    ttlSeconds = 300,
+                    tokenBytes = byteArrayOf(0xd2.toByte(), 0x84.toByte(), 0x40, 0xa0.toByte(), 0x40, 0x40),
+                    issuedAt = issuedAt,
+                ),
+            )
+            val response = fixture.adapter.dispatch(
+                GenericHttpRequest.withTextBody(method = "GET", path = base("/mdoc-revocation"), body = null),
+            )
+            val maxAge = response.headers["Cache-Control"]?.substringAfter("max-age=")?.toLong()
+            // 100 seconds remain of the 300-second freshness; allow one second of test runtime.
+            assertTrue(maxAge != null && maxAge in 99..100, "Cache-Control was ${response.headers["Cache-Control"]}")
         }
 
     @Test

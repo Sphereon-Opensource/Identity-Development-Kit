@@ -551,6 +551,55 @@ class WalletInteractionHttpAdapterTest {
         }
 
     @Test
+    fun actionsEndpointReplaysMatchingIdempotencyReceiptAfterSessionAdvances() =
+        runTest {
+            val engine = testEngine()
+            val adapter = testAdapter(engine)
+            val session = start(adapter)
+            val initialRevision = session.state.revision
+
+            val first =
+                dispatch(
+                    adapter = adapter,
+                    sessionId = session.sessionId,
+                    expectedRevision = initialRevision,
+                    idempotencyKey = "idem-http-replay-1",
+                )
+            assertEquals(200, first.statusCode)
+            val committed =
+                defaultWalletInteractionJson
+                    .decodeFromString(WalletInteractionStateEnvelope.serializer(), requireBody(first.body))
+                    .state
+            assertTrue(committed.revision > initialRevision)
+
+            // Retry with the original expectedRevision + idempotencyKey (simulating a lost response):
+            val replayed =
+                dispatch(
+                    adapter = adapter,
+                    sessionId = session.sessionId,
+                    expectedRevision = initialRevision,
+                    idempotencyKey = "idem-http-replay-1",
+                )
+            assertEquals(200, replayed.statusCode)
+            val replayedState =
+                defaultWalletInteractionJson
+                    .decodeFromString(WalletInteractionStateEnvelope.serializer(), requireBody(replayed.body))
+                    .state
+            assertEquals(committed, replayedState)
+
+            // Reusing the same idempotencyKey with a different action must fail rather than replay:
+            val substitution =
+                dispatch(
+                    adapter = adapter,
+                    sessionId = session.sessionId,
+                    expectedRevision = initialRevision,
+                    idempotencyKey = "idem-http-replay-1",
+                    action = WalletInteractionAction.decline(),
+                )
+            assertTrue(substitution.statusCode >= 400)
+        }
+
+    @Test
     fun frameEndpointRefusesDispatchFrameAgainstStaleRevision() =
         runTest {
             val engine = testEngine()
@@ -979,6 +1028,8 @@ class WalletInteractionHttpAdapterTest {
         adapter: TestWalletInteractionHttpAdapter,
         sessionId: WalletInteractionSessionId,
         expectedRevision: Long?,
+        idempotencyKey: String? = null,
+        action: WalletInteractionAction = WalletInteractionAction.continueFlow(),
     ): GenericHttpResponse =
         adapter.handle(
             GenericHttpRequest.withTextBody(
@@ -988,8 +1039,9 @@ class WalletInteractionHttpAdapterTest {
                     defaultWalletInteractionJson.encodeToString(
                         DispatchWalletInteractionActionBody.serializer(),
                         DispatchWalletInteractionActionBody(
-                            action = WalletInteractionAction.continueFlow(),
+                            action = action,
                             expectedRevision = expectedRevision,
+                            idempotencyKey = idempotencyKey,
                         ),
                     ),
             ),

@@ -9,6 +9,7 @@ package com.sphereon.wallet.interaction.presenter
 import androidx.compose.runtime.Composable
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
 import com.sphereon.wallet.interaction.WalletInteractionState
+import com.sphereon.wallet.interaction.presenter.contracts.WalletInteractionPresentationActionResult
 import com.sphereon.wallet.interaction.presenter.contracts.WalletInteractionScreenSource
 import com.sphereon.wallet.interaction.presenter.contracts.WalletScreenModel
 import com.sphereon.wallet.interaction.presenter.WalletScreenModelMapper
@@ -49,9 +50,15 @@ class WalletInteractionSessionPresenter(
             .map { WalletInteractionScreenModel(it) }
             .stateInPresenter(scope) { WalletInteractionScreenModel(screenModels.value) }
 
-    suspend fun dispatch(intent: WalletScreenIntent) {
-        screenSource.dispatch(sessionId.value, intent)
-    }
+    suspend fun dispatch(intent: WalletScreenIntent): WalletInteractionPresentationActionResult =
+        screenSource.dispatch(sessionId.value, intent, displayedRevision = model.value.screen.revision)
+
+    suspend fun dispatch(
+        intent: WalletScreenIntent,
+        displayedRevision: Long,
+        idempotencyKey: String = "screen:${sessionId.value}:$displayedRevision:${intent.name.lowercase()}",
+    ): WalletInteractionPresentationActionResult =
+        screenSource.dispatch(sessionId.value, intent, displayedRevision = displayedRevision, idempotencyKey = idempotencyKey)
 }
 
 /**

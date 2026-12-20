@@ -28,6 +28,10 @@ import com.sphereon.statuslist.AllocateEntryArgs
 import com.sphereon.statuslist.CreateStatusListArgs
 import com.sphereon.statuslist.EntryRef
 import com.sphereon.statuslist.ListStatusListsArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensResult
+import com.sphereon.statuslist.StatusListHostingMode
+import com.sphereon.statuslist.StatusListTokenRenewal
 import com.sphereon.statuslist.StatusListEntry
 import com.sphereon.statuslist.StatusListEntryHistoryRecord
 import com.sphereon.statuslist.StatusListErrors
@@ -208,6 +212,43 @@ class InMemoryStatusListStore {
                 state.snapshots.add(token.copy(hostingMode = state.args.hostingMode))
             }
             Ok(Unit)
+        }
+
+    /**
+     * The tenant's hosted lists whose signed token is due for renewal at [now], earliest first, with their current token,
+     * and the earliest due time among the tenant's other hosted lists.
+     */
+    internal suspend fun dueForRenewal(
+        tenantId: String,
+        now: Instant,
+    ): Pair<List<Pair<String, StatusListToken>>, Instant?> =
+        mutex.withLock {
+            val hosted = tenantState(tenantId).lists.values
+                .filter { it.args.hostingMode == StatusListHostingMode.HOSTED }
+                .mapNotNull { state ->
+                    val token = state.signedToken ?: return@mapNotNull null
+                    val dueAt = StatusListTokenRenewal.dueAt(token.issuedAt ?: state.updatedAt, token.ttlSeconds)
+                        ?: return@mapNotNull null
+                    Triple(state.id, token, dueAt)
+                }
+                .sortedBy { it.third }
+            val (due, later) = hosted.partition { it.third <= now }
+            due.map { it.first to it.second } to later.firstOrNull()?.third
+        }
+
+    /** Replaces the list's token only while it is still [expected], so a renewal never overwrites a newer mutation. */
+    internal suspend fun replaceTokenIfUnchanged(
+        tenantId: String,
+        listId: String,
+        expected: StatusListToken,
+        token: StatusListToken,
+    ): Boolean =
+        mutex.withLock {
+            val state = tenantState(tenantId).lists[listId] ?: return@withLock false
+            if (state.signedToken !== expected) return@withLock false
+            state.signedToken = token
+            if (token.issuedAt != null) state.snapshots.add(token.copy(hostingMode = state.args.hostingMode))
+            true
         }
 
     internal suspend fun listEntryHistory(
@@ -785,6 +826,30 @@ class InMemoryStatusListDriver(
 
     override suspend fun listEntryHistory(ref: EntryRef): IdkResult<List<StatusListEntryHistoryRecord>, IdkError> =
         Ok(store.listEntryHistory(tenantId(), ref))
+
+    override suspend fun renewDueStatusListTokens(
+        args: RenewDueStatusListTokensArgs,
+    ): IdkResult<RenewDueStatusListTokensResult, IdkError> {
+        val tenant = tenantId()
+        val now = Clock.System.now()
+        val (due, laterDueAt) = store.dueForRenewal(tenant, now)
+        var renewed = 0
+        var failed = 0
+        var nextDueAt = laterDueAt
+        for ((listId, current) in due.take(args.limit)) {
+            val state = store.getState(tenant, StatusListRef(id = listId)) ?: continue
+            val signed = signToken(state)
+            if (signed.isErr) {
+                failed++
+                continue
+            }
+            if (store.replaceTokenIfUnchanged(tenant, listId, current, signed.value)) renewed++
+            val dueAt = StatusListTokenRenewal.dueAt(signed.value.issuedAt ?: now, signed.value.ttlSeconds)
+            if (dueAt != null && (nextDueAt == null || dueAt < nextDueAt)) nextDueAt = dueAt
+        }
+        if (due.size > args.limit) nextDueAt = now
+        return Ok(RenewDueStatusListTokensResult(renewed = renewed, failed = failed, nextDueAt = nextDueAt))
+    }
 
     private suspend fun refreshToken(
         ref: StatusListRef,

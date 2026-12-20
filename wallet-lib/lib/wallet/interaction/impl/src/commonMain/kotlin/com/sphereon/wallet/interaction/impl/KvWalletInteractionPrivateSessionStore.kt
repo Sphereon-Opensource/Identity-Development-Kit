@@ -9,6 +9,8 @@ package com.sphereon.wallet.interaction.impl
 import com.sphereon.data.store.kv.KotlinxSerializationJsonKvCodec
 import com.sphereon.data.store.kv.KvNamespace
 import com.sphereon.data.store.kv.KvStore
+import com.sphereon.data.store.kv.KvStoreVersioning
+import com.sphereon.data.store.kv.KvVersionAppendResult
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
@@ -62,12 +64,46 @@ class KvWalletInteractionPrivateSessionStore(
         return walletInteractionStage("private-store.get") { kv.get(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow() }
     }
 
+    override suspend fun claimIfAbsent(
+        sessionId: WalletInteractionSessionId,
+        data: WalletInteractionPrivateSessionData,
+        ttl: Duration,
+    ): Boolean =
+        walletInteractionStage("private-store.claim-if-absent") {
+            val key = privateSessionKey(sessionId, data.namespace)
+            val versioning = kv as? KvStoreVersioning
+            if (versioning != null) {
+                when (
+                    versioning
+                        .append(
+                            namespace = dataNamespace,
+                            key = key,
+                            expectedPreviousVersionId = null,
+                            value = data,
+                            ttl = ttl,
+                        ).getOrThrow()
+                ) {
+                    is KvVersionAppendResult.Applied -> true
+                    is KvVersionAppendResult.Conflict -> false
+                }
+            } else {
+                if (kv.get(dataNamespace, key).getOrThrow() != null) {
+                    false
+                } else {
+                    kv.put(dataNamespace, key, data, ttl).getOrThrow()
+                    true
+                }
+            }
+        }
+
     override suspend fun remove(
         sessionId: WalletInteractionSessionId,
         namespace: String,
     ) {
         require(namespace.isNotBlank()) { "wallet_interaction_private_session_namespace_blank" }
-        kv.delete(dataNamespace, privateSessionKey(sessionId, namespace)).getOrThrow()
+        val key = privateSessionKey(sessionId, namespace)
+        kv.delete(dataNamespace, key).getOrThrow()
+        (kv as? KvStoreVersioning)?.deleteVersioned(dataNamespace, key)?.getOrThrow()
         val remaining = privateSessionIndex(sessionId).namespaces.filterNot { it == namespace }
         if (remaining.isEmpty()) {
             kv.delete(indexNamespace, sessionId.value).getOrThrow()

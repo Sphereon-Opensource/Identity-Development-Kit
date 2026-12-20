@@ -224,6 +224,14 @@ class StaticTenantResolverTest {
     }
 
     @Test
+    fun doesNotTakeAHostOrPathForATenantId() {
+        val resolver = StaticTenantResolver()
+        assertFalse(resolver.supports(HostTenantInput("enterprise-tenant-as")))
+        assertFalse(resolver.supports(PathTenantInput("/tenants/acme/keys")))
+        assertFalse(EmailDomainTenantResolver().supports(HostTenantInput("user@acme.example")))
+    }
+
+    @Test
     fun resolveTenantTrimsAndLowercases() {
         val resolver = StaticTenantResolver()
         val input = DefaultTenantInputString("  MY-TENANT  ")

@@ -16,6 +16,39 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 
+/**
+ * Authoritative outcome of a revision-bound [WalletInteractionClient.dispatchWithReceipt] call.
+ */
+@Serializable
+enum class WalletInteractionActionOutcome {
+    APPLIED,
+}
+
+/**
+ * Result of a revision-bound, idempotent [WalletInteractionClient.dispatchWithReceipt] call,
+ * carrying the authoritative [outcome], whether the authority answered from a durable
+ * idempotency receipt ([replayed] = `true`) rather than executing the transition anew, and the
+ * committed [state].
+ */
+@Serializable
+data class WalletInteractionDispatchResult(
+    val state: WalletInteractionState,
+    val replayed: Boolean = false,
+    val outcome: WalletInteractionActionOutcome = WalletInteractionActionOutcome.APPLIED,
+)
+
+/**
+ * Typed conflict exception thrown when a revision-bound [WalletInteractionClient.dispatch]
+ * targets an [expectedRevision] that the authoritative session has already advanced past.
+ */
+class WalletInteractionRevisionConflictException(
+    val expectedRevision: Long,
+    val actualRevision: Long,
+    val latestState: WalletInteractionState,
+) : IllegalStateException(
+        "Wallet interaction revision conflict: expected=$expectedRevision actual=$actualRevision",
+    )
+
 interface WalletInteractionClient {
     suspend fun start(input: WalletInteractionInput): WalletInteractionSession
 
@@ -37,6 +70,46 @@ interface WalletInteractionClient {
         sessionId: WalletInteractionSessionId,
         action: WalletInteractionAction,
     )
+
+    /**
+     * Revision-bound, idempotent dispatch forwarding [expectedRevision] and [idempotencyKey]
+     * end-to-end to the authoritative engine or remote backend. Throws
+     * [WalletInteractionRevisionConflictException] carrying the authoritative latest state when
+     * the session has moved past [expectedRevision].
+     */
+    suspend fun dispatch(
+        sessionId: WalletInteractionSessionId,
+        action: WalletInteractionAction,
+        expectedRevision: Long,
+        idempotencyKey: String,
+    ): WalletInteractionState {
+        val current = observe(sessionId).value
+        if (current.revision != expectedRevision) {
+            throw WalletInteractionRevisionConflictException(
+                expectedRevision = expectedRevision,
+                actualRevision = current.revision,
+                latestState = current,
+            )
+        }
+        dispatch(sessionId, action)
+        return observe(sessionId).value
+    }
+
+    /**
+     * Revision-bound, idempotent dispatch returning [WalletInteractionDispatchResult] with
+     * authoritative [WalletInteractionDispatchResult.replayed] provenance across handle recreation
+     * and terminal no-ops.
+     */
+    suspend fun dispatchWithReceipt(
+        sessionId: WalletInteractionSessionId,
+        action: WalletInteractionAction,
+        expectedRevision: Long,
+        idempotencyKey: String,
+    ): WalletInteractionDispatchResult =
+        WalletInteractionDispatchResult(
+            state = dispatch(sessionId, action, expectedRevision, idempotencyKey),
+            replayed = false,
+        )
 
     suspend fun cancel(sessionId: WalletInteractionSessionId)
 

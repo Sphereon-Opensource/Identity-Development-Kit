@@ -73,6 +73,15 @@ interface TenantInputString : TenantInput {
 }
 
 /**
+ * A request address, such as a host or a path, that names a tenant only through a resolver that maps it. The address
+ * itself is never a tenant id, so a resolver that takes its input literally does not accept it: an address that no
+ * mapping resolver knows stays unresolved.
+ */
+@OptIn(ExperimentalObjCName::class)
+@ObjCName("AddressTenantInput", exact = true)
+interface AddressTenantInput : TenantInput
+
+/**
  * Marker interface for Tenant context input for the resolution process
  */
 @OptIn(ExperimentalObjCName::class)

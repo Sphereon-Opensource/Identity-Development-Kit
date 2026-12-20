@@ -72,6 +72,17 @@ interface WalletInteractionSensitiveInputAuthority {
         ref: WalletInteractionSensitiveInputRef,
     ): String? = throw UnsupportedOperationException("wallet_interaction_sensitive_input_peek_required")
 
+    /**
+     * Mints an unguessable, single-use, session-bound grant token for an authoritative [grant]
+     * verified by a trusted local ceremony producer before submitting it to [registerSecurityGrant].
+     * Remote client authorities leave this unsupported; server-side command handlers verify remote
+     * proofs (such as wallet-unit `activationDecisionId`) through [WalletSecurityGrantIssuerVerifier].
+     */
+    suspend fun issueSecurityGrant(
+        sessionId: WalletInteractionSessionId,
+        grant: WalletSecurityGrant,
+    ): String = throw UnsupportedOperationException("wallet_interaction_security_grant_issue_unsupported")
+
     suspend fun registerSecurityGrant(
         sessionId: WalletInteractionSessionId,
         grant: WalletSecurityGrant,
@@ -83,4 +94,20 @@ interface WalletInteractionSensitiveInputAuthority {
     ): WalletSecurityGrant?
 
     suspend fun clear(sessionId: WalletInteractionSessionId)
+}
+
+/**
+ * Server-side verifier for security grants arriving across a remote command boundary without a
+ * pre-issued local `grant_token` (for example, a remote host/BFF registering a grant backed by a
+ * server-issued wallet-unit `activationDecisionId`).
+ *
+ * Implementations MUST verify the submitted proof against an authoritative server record (never
+ * trusting caller-asserted `assurance` or `expiresAtEpochSeconds`) and return the authoritative
+ * [WalletSecurityGrant] to mint and register once, or `null` to fail closed.
+ */
+fun interface WalletSecurityGrantIssuerVerifier {
+    suspend fun verifyAndResolve(
+        sessionId: WalletInteractionSessionId,
+        submitted: WalletSecurityGrant,
+    ): WalletSecurityGrant?
 }

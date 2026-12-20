@@ -24,6 +24,7 @@ import com.sphereon.wallet.interaction.WalletInteractionInput
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionData
 import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionProtocolAdapter
+import com.sphereon.wallet.interaction.WalletInteractionRevisionConflictException
 import com.sphereon.wallet.interaction.WalletInteractionSession
 import com.sphereon.wallet.interaction.WalletInteractionSessionId
 import com.sphereon.wallet.interaction.WalletInteractionState
@@ -40,6 +41,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.random.Random
@@ -67,6 +70,11 @@ class DefaultWalletInteractionEngine(
     WalletInteractionStateEventSource {
     private val registry = WalletInteractionProtocolRegistry(adapters)
     private val sessions = mutableMapOf<WalletInteractionSessionId, SessionRecord>()
+    private val mutexMapLock = Mutex()
+    private val sessionMutexes = mutableMapOf<WalletInteractionSessionId, Mutex>()
+
+    private suspend fun sessionMutex(sessionId: WalletInteractionSessionId): Mutex =
+        mutexMapLock.withLock { sessionMutexes.getOrPut(sessionId) { Mutex() } }
 
     fun register(adapter: WalletInteractionProtocolAdapter): DefaultWalletInteractionEngine {
         registry.register(adapter)
@@ -136,41 +144,113 @@ class DefaultWalletInteractionEngine(
         return WalletInteractionSession(sessionId, updated)
     }
 
-    override suspend fun load(sessionId: WalletInteractionSessionId): WalletInteractionSession {
-        val record = requireRecord(sessionId)
-        return WalletInteractionSession(sessionId, record.state.value)
-    }
+    override suspend fun load(sessionId: WalletInteractionSessionId): WalletInteractionSession =
+        sessionMutex(sessionId).withLock {
+            val record = requireRecord(sessionId)
+            WalletInteractionSession(sessionId, record.state.value)
+        }
 
-    override suspend fun resume(sessionId: WalletInteractionSessionId): WalletInteractionSession {
-        val loaded = load(sessionId)
-        val state = loaded.state
-        if (state.status != WalletInteractionStatus.Failed) {
-            return loaded
+    override suspend fun resume(sessionId: WalletInteractionSessionId): WalletInteractionSession =
+        sessionMutex(sessionId).withLock {
+            val record = requireRecord(sessionId)
+            val state = record.state.value
+            if (state.status != WalletInteractionStatus.Failed) {
+                return@withLock WalletInteractionSession(sessionId, state)
+            }
+            if (state.error?.disposition != WalletFailureDisposition.RESUMABLE) {
+                throw IllegalStateException("wallet_interaction_resume_not_allowed")
+            }
+            val waiting =
+                lastWaitingState(sessionId)
+                    ?: throw IllegalStateException("wallet_interaction_resume_not_allowed")
+            update(
+                record,
+                waiting.copy(
+                    revision = state.revision + 1,
+                    error = null,
+                    terminal = false,
+                ),
+            )
+            WalletInteractionSession(sessionId, record.state.value)
         }
-        if (state.error?.disposition != WalletFailureDisposition.RESUMABLE) {
-            throw IllegalStateException("wallet_interaction_resume_not_allowed")
-        }
-        val waiting =
-            lastWaitingState(sessionId)
-                ?: throw IllegalStateException("wallet_interaction_resume_not_allowed")
-        val record = requireRecord(sessionId)
-        update(
-            record,
-            waiting.copy(
-                revision = state.revision + 1,
-                error = null,
-                terminal = false,
-            ),
-        )
-        return WalletInteractionSession(sessionId, record.state.value)
-    }
 
     override suspend fun dispatch(
         sessionId: WalletInteractionSessionId,
         action: WalletInteractionAction,
     ) {
-        val record = walletInteractionStage("engine.record-load") { requireRecord(sessionId) }
-        if (record.state.value.terminal && action.type != WalletInteractionActionType.CANCEL) return
+        sessionMutex(sessionId).withLock {
+            val record = walletInteractionStage("engine.record-load") { requireRecord(sessionId) }
+            dispatchLocked(sessionId, record, action, onBeforePersist = null)
+        }
+    }
+
+    override suspend fun dispatch(
+        sessionId: WalletInteractionSessionId,
+        action: WalletInteractionAction,
+        expectedRevision: Long,
+        idempotencyKey: String,
+    ): WalletInteractionState =
+        dispatchWithReceipt(sessionId, action, expectedRevision, idempotencyKey).state
+
+    override suspend fun dispatchWithReceipt(
+        sessionId: WalletInteractionSessionId,
+        action: WalletInteractionAction,
+        expectedRevision: Long,
+        idempotencyKey: String,
+    ): com.sphereon.wallet.interaction.WalletInteractionDispatchResult =
+        sessionMutex(sessionId).withLock {
+            require(idempotencyKey.isNotBlank()) { "wallet_interaction_action_idempotency_key_blank" }
+            require(expectedRevision >= 0) { "wallet_interaction_expected_process_revision_invalid" }
+            val record = walletInteractionStage("engine.record-load") { requireRecord(sessionId) }
+            val canonicalJson = engineJson.encodeToString(WalletInteractionAction.serializer(), action.canonicalize())
+            record.receipts[idempotencyKey]?.let { existing ->
+                if (existing.expectedRevision == expectedRevision && existing.canonicalActionJson == canonicalJson) {
+                    return@withLock com.sphereon.wallet.interaction.WalletInteractionDispatchResult(
+                        state = existing.resultingState,
+                        replayed = true,
+                    )
+                }
+                throw IllegalStateException("wallet_interaction_idempotency_conflict")
+            }
+            val current = record.state.value
+            if (current.revision != expectedRevision) {
+                throw WalletInteractionRevisionConflictException(
+                    expectedRevision = expectedRevision,
+                    actualRevision = current.revision,
+                    latestState = current,
+                )
+            }
+            val updated =
+                dispatchLocked(sessionId, record, action) { finalState ->
+                    while (record.receipts.size >= MAX_ACTION_RECEIPTS) {
+                        val oldest = record.receipts.keys.firstOrNull() ?: break
+                        record.receipts.remove(oldest)
+                    }
+                    record.receipts[idempotencyKey] =
+                        WalletInteractionActionReceipt(
+                            idempotencyKey = idempotencyKey,
+                            expectedRevision = expectedRevision,
+                            canonicalActionJson = canonicalJson,
+                            resultingState = finalState,
+                        )
+                }
+            com.sphereon.wallet.interaction.WalletInteractionDispatchResult(state = updated, replayed = false)
+        }
+
+    private suspend fun dispatchLocked(
+        sessionId: WalletInteractionSessionId,
+        record: SessionRecord,
+        action: WalletInteractionAction,
+        onBeforePersist: ((WalletInteractionState) -> Unit)?,
+    ): WalletInteractionState {
+        if (record.state.value.terminal && action.type != WalletInteractionActionType.CANCEL) {
+            val terminalState = record.state.value
+            if (onBeforePersist != null) {
+                onBeforePersist(terminalState)
+                walletInteractionStage("engine.state-persist") { persist(record) }
+            }
+            return terminalState
+        }
 
         val next =
             when (action.type) {
@@ -218,8 +298,9 @@ class DefaultWalletInteractionEngine(
                 }
             }
 
-        val updated = walletInteractionStage("engine.state-persist") { update(record, next) }
+        val updated = walletInteractionStage("engine.state-persist") { update(record, next, onBeforePersist) }
         walletInteractionStage("engine.private-cleanup") { cleanupPrivateSessionIfTerminal(updated) }
+        return updated
     }
 
     override suspend fun cancel(sessionId: WalletInteractionSessionId) {
@@ -304,6 +385,7 @@ class DefaultWalletInteractionEngine(
     private suspend fun update(
         record: SessionRecord,
         state: WalletInteractionState,
+        onBeforePersist: ((WalletInteractionState) -> Unit)? = null,
     ): WalletInteractionState {
         val current = record.state.value
         val updated =
@@ -313,6 +395,7 @@ class DefaultWalletInteractionEngine(
                 state
             }
         record.state.value = updated
+        onBeforePersist?.invoke(updated)
         updated.error?.takeIf { it != current.error }?.let { error ->
             diagnostics.warn(
                 event = "interaction.failed",
@@ -340,6 +423,7 @@ class DefaultWalletInteractionEngine(
                 input = record.input.redactedForReplay(),
                 adapterId = record.adapter?.capability?.adapterId ?: state.adapterId,
                 state = state,
+                actionReceipts = record.receipts.values.toList(),
             ),
         )
     }
@@ -348,10 +432,13 @@ class DefaultWalletInteractionEngine(
         val stored = sessionStore.load(sessionId) ?: return null
         val adapter = stored.adapterId?.let { adapterId -> registry.get(adapterId) }
         val input = restoreLaunchInput(sessionId, stored.input)
+        val receipts = LinkedHashMap<String, WalletInteractionActionReceipt>()
+        stored.actionReceipts.takeLast(MAX_ACTION_RECEIPTS).forEach { receipts[it.idempotencyKey] = it }
         return SessionRecord(
             input = input,
             state = MutableStateFlow(stored.state),
             adapter = adapter,
+            receipts = receipts,
         ).also { record -> sessions[sessionId] = record }
     }
 
@@ -365,6 +452,15 @@ class DefaultWalletInteractionEngine(
         if (stored.state.revision >= cached.state.value.revision) {
             cached.state.value = stored.state
             cached.adapter = stored.adapterId?.let { registry.get(it) }
+        }
+        stored.actionReceipts.forEach { receipt ->
+            if (!cached.receipts.containsKey(receipt.idempotencyKey)) {
+                while (cached.receipts.size >= MAX_ACTION_RECEIPTS) {
+                    val oldest = cached.receipts.keys.firstOrNull() ?: break
+                    cached.receipts.remove(oldest)
+                }
+                cached.receipts[receipt.idempotencyKey] = receipt
+            }
         }
         return cached
     }
@@ -416,7 +512,10 @@ private data class SessionRecord(
     val input: WalletInteractionInput,
     val state: MutableStateFlow<WalletInteractionState>,
     var adapter: WalletInteractionProtocolAdapter?,
+    val receipts: LinkedHashMap<String, WalletInteractionActionReceipt> = LinkedHashMap(),
 )
+
+private const val MAX_ACTION_RECEIPTS = 64
 
 fun interface WalletInteractionSessionIdGenerator {
     fun next(): WalletInteractionSessionId

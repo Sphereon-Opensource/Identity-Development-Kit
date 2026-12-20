@@ -185,6 +185,7 @@ data class WalletInteractionSessionEnvelope(
 @Serializable
 data class WalletInteractionStateEnvelope(
     val state: WalletInteractionState,
+    val replayed: Boolean = false,
 )
 
 @Serializable

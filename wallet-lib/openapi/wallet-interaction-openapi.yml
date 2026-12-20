@@ -173,11 +173,19 @@ paths:
       summary: Dispatch a wallet interaction action
       operationId: dispatchWalletInteractionAction
       x-command-id: wallet.interaction.submit-action
+      x-receipt-command-id: wallet.interaction.submit-action-with-receipt
       description: |
         Dispatches one user or client action into the interaction state
         machine and returns the resulting state. Sensitive values such as
         transaction codes and security grants are passed by sensitive-input
         reference, never inline.
+
+        RECEIPT-AWARE DISPATCH COMMAND. Command-transport callers that need
+        typed replay/outcome metadata (`replayed`, `outcome`, and resulting
+        `state`) invoke `wallet.interaction.submit-action-with-receipt` with
+        the same `SubmitWalletInteractionActionArgs` contract (including
+        `expectedProcessRevision` and `idempotencyKey`) and receive
+        `WalletInteractionDispatchResult`.
 
         OPTIMISTIC CONCURRENCY. A client that sends expectedRevision in the
         request body makes the dispatch a conditional write: the server reads

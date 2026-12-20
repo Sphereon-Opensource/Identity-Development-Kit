@@ -26,6 +26,7 @@ import com.sphereon.statuslist.command.GetStatusListEntryCommand
 import com.sphereon.statuslist.command.GetStatusListTokenCommand
 import com.sphereon.statuslist.command.ListStatusListEntryHistoryCommand
 import com.sphereon.statuslist.command.ListStatusListsCommand
+import com.sphereon.statuslist.command.RenewDueStatusListTokensCommand
 import com.sphereon.statuslist.command.RevokeCredentialStatusCommand
 import com.sphereon.statuslist.command.UpdateCredentialStatusCommand
 import dev.zacsweers.metro.ContributesTo
@@ -80,6 +81,11 @@ interface StatusListCommandDescriptors {
     @IntoMap
     @StringKey(GetStatusListTokenCommand.COMMAND_ID)
     fun getStatusListToken(impl: GetStatusListTokenCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides
+    @IntoMap
+    @StringKey(RenewDueStatusListTokensCommand.COMMAND_ID)
+    fun renewDueStatusListTokens(impl: RenewDueStatusListTokensCommandImpl): ServiceCommand<*, *, *> = impl
 
     @Provides
     @IntoMap

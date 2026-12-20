@@ -16,25 +16,72 @@ import com.sphereon.wallet.interaction.taskProjection
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Instant
 
 /** Test-only process-local storage. Production graphs must bind durable stores. */
-class InMemoryWalletInteractionPrivateSessionStore : WalletInteractionPrivateSessionStore {
-    private val sessions = mutableMapOf<WalletInteractionSessionId, MutableMap<String, WalletInteractionPrivateSessionData>>()
+class InMemoryWalletInteractionPrivateSessionStore(
+    private val clock: Clock = Clock.System,
+) : WalletInteractionPrivateSessionStore {
+    private val mutex = Mutex()
+    private val sessions = mutableMapOf<WalletInteractionSessionId, MutableMap<String, StoredEntry>>()
 
     override suspend fun put(sessionId: WalletInteractionSessionId, data: WalletInteractionPrivateSessionData) {
-        sessions.getOrPut(sessionId) { linkedMapOf() }[data.namespace] = data
+        mutex.withLock {
+            sessions.getOrPut(sessionId) { linkedMapOf() }[data.namespace] = StoredEntry(data, expiresAt = null)
+        }
     }
 
     override suspend fun get(sessionId: WalletInteractionSessionId, namespace: String): WalletInteractionPrivateSessionData? =
-        sessions[sessionId]?.get(namespace)
+        mutex.withLock {
+            val map = sessions[sessionId] ?: return@withLock null
+            val entry = map[namespace] ?: return@withLock null
+            if (entry.isExpired(clock.now())) {
+                map.remove(namespace)
+                if (map.isEmpty()) sessions.remove(sessionId)
+                return@withLock null
+            }
+            entry.data
+        }
+
+    override suspend fun claimIfAbsent(
+        sessionId: WalletInteractionSessionId,
+        data: WalletInteractionPrivateSessionData,
+        ttl: Duration,
+    ): Boolean =
+        mutex.withLock {
+            val now = clock.now()
+            val map = sessions.getOrPut(sessionId) { linkedMapOf() }
+            val existing = map[data.namespace]
+            if (existing != null && !existing.isExpired(now)) {
+                return@withLock false
+            }
+            val expiresAt = if (ttl.isFinite()) now + ttl else null
+            map[data.namespace] = StoredEntry(data, expiresAt = expiresAt)
+            true
+        }
 
     override suspend fun remove(sessionId: WalletInteractionSessionId, namespace: String) {
-        sessions[sessionId]?.remove(namespace)
-        if (sessions[sessionId]?.isEmpty() == true) sessions.remove(sessionId)
+        mutex.withLock {
+            sessions[sessionId]?.remove(namespace)
+            if (sessions[sessionId]?.isEmpty() == true) sessions.remove(sessionId)
+        }
     }
 
     override suspend fun removeSession(sessionId: WalletInteractionSessionId) {
-        sessions.remove(sessionId)
+        mutex.withLock {
+            sessions.remove(sessionId)
+        }
+    }
+
+    private data class StoredEntry(
+        val data: WalletInteractionPrivateSessionData,
+        val expiresAt: Instant?,
+    ) {
+        fun isExpired(now: Instant): Boolean = expiresAt != null && now >= expiresAt
     }
 }
 

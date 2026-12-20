@@ -24,12 +24,21 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class WalletInteractionActionReceipt(
+    val idempotencyKey: String,
+    val expectedRevision: Long,
+    val canonicalActionJson: String,
+    val resultingState: WalletInteractionState,
+)
+
+@Serializable
 data class WalletInteractionStoredSession(
     val sessionId: WalletInteractionSessionId,
     val input: WalletInteractionInput,
     val adapterId: String?,
     val state: WalletInteractionState,
     val historyPending: Boolean = false,
+    val actionReceipts: List<WalletInteractionActionReceipt> = emptyList(),
 )
 
 interface WalletInteractionSessionStore {

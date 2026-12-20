@@ -50,13 +50,18 @@ import com.sphereon.wallet.interaction.StartWalletInteractionCommand
 import com.sphereon.wallet.interaction.StartCapturedWalletInteractionCommand
 import com.sphereon.wallet.interaction.SubmitWalletInteractionActionArgs
 import com.sphereon.wallet.interaction.SubmitWalletInteractionActionCommand
+import com.sphereon.wallet.interaction.SubmitWalletInteractionActionWithReceiptCommand
+import com.sphereon.wallet.interaction.WalletInteractionActionOutcome
 import com.sphereon.wallet.interaction.WalletInteractionClient
+import com.sphereon.wallet.interaction.WalletInteractionDispatchResult
 import com.sphereon.wallet.interaction.WalletCounterpartyEncounterRegistry
 import com.sphereon.wallet.interaction.WalletCounterpartyEncounterRequest
 import com.sphereon.wallet.interaction.WalletCounterpartyEncounterResult
+import com.sphereon.wallet.interaction.WalletInteractionAction
 import com.sphereon.wallet.interaction.WalletInteractionActionAuthority
 import com.sphereon.wallet.interaction.WalletInteractionActionPermit
 import com.sphereon.wallet.interaction.WalletInteractionInput
+import com.sphereon.wallet.interaction.WalletInteractionRevisionConflictException
 import com.sphereon.wallet.interaction.WalletInteractionSession
 import com.sphereon.wallet.interaction.WalletInteractionState
 import com.sphereon.wallet.interaction.WalletInteractionStateEvent
@@ -65,6 +70,8 @@ import com.sphereon.wallet.interaction.WalletInteractionPrivateSessionStore
 import com.sphereon.wallet.interaction.WalletInteractionSensitiveInputAuthority
 import com.sphereon.wallet.interaction.WalletInteractionSensitiveInputPurpose
 import com.sphereon.wallet.interaction.WalletInteractionStageClock
+import com.sphereon.wallet.interaction.WalletSecurityGrant
+import com.sphereon.wallet.interaction.WalletSecurityGrantIssuerVerifier
 import com.sphereon.wallet.interaction.consumeOpenableAuthorizationHandoff
 import com.sphereon.wallet.interaction.WalletClientRegistrationKey
 import com.sphereon.wallet.unit.SecureComponentUsage
@@ -73,12 +80,15 @@ import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.ContributesIntoSet
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.IntoMap
+import dev.zacsweers.metro.Multibinds
 import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.StringKey
 import dev.zacsweers.metro.binding
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onEach
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 @Inject
 @SingleIn(SessionScope::class)
@@ -261,17 +271,31 @@ class SubmitWalletInteractionActionCommandImpl(
         val clock = WalletInteractionStageClock(SUBMIT_ACTION_STAGE_COMMAND)
         var failed = true
         try {
-            return submit(args, applyDuring, clock).also { failed = false }
+            val result = submitWithReceipt(args, applyDuring, clock)
+            if (result.isOk) failed = false
+            return if (result.isOk) Ok(result.value.state) else Err(result.error)
         } finally {
             clock.finish(failed)
         }
     }
 
-    private suspend fun submit(
+    override suspend fun executeWithReceipt(
+        args: SubmitWalletInteractionActionArgs,
+    ): IdkResult<com.sphereon.wallet.interaction.WalletInteractionDispatchResult, IdkError> {
+        val clock = WalletInteractionStageClock(SUBMIT_ACTION_STAGE_COMMAND)
+        var failed = true
+        try {
+            return submitWithReceipt(args, { it }, clock).also { if (it.isOk) failed = false }
+        } finally {
+            clock.finish(failed)
+        }
+    }
+
+    private suspend fun submitWithReceipt(
         args: SubmitWalletInteractionActionArgs,
         applyDuring: (SubmitWalletInteractionActionArgs) -> SubmitWalletInteractionActionArgs,
         clock: WalletInteractionStageClock,
-    ): IdkResult<WalletInteractionState, IdkError> {
+    ): IdkResult<com.sphereon.wallet.interaction.WalletInteractionDispatchResult, IdkError> {
         val input = applyDuring(args)
         val current =
             clock.stage("submit.state-load") {
@@ -288,23 +312,65 @@ class SubmitWalletInteractionActionCommandImpl(
         val permit = clock.stage("submit.authorize") { selected.single().authorize(input, current) }.getOrElse { return Err(it) }
         if (permit is WalletInteractionActionPermit.Replay) {
             permit.state.requireWallet(input.walletUnitId)
-            return Ok(permit.state)
+            return Ok(
+                WalletInteractionDispatchResult(
+                    state = permit.state,
+                    replayed = true,
+                    outcome = WalletInteractionActionOutcome.APPLIED,
+                ),
+            )
         }
         permit as WalletInteractionActionPermit.Proceed
         val executionResult =
             walletInteractionCommand {
-                clock.stage("submit.dispatch") { client.dispatch(input.sessionId, input.action) }
-                clock.stage("submit.state-reload") {
-                    client.load(input.sessionId).state.also { value -> value.requireWallet(input.walletUnitId) }
+                val expectedRevision = input.expectedProcessRevision
+                if (expectedRevision != null) {
+                    val key =
+                        input.idempotencyKey
+                            ?: "implicit:${input.sessionId.value}:$expectedRevision:${commandJson.encodeToString(WalletInteractionAction.serializer(), input.action.canonicalize()).hashCode()}"
+                    clock.stage("submit.dispatch") {
+                        client.dispatchWithReceipt(input.sessionId, input.action, expectedRevision, key)
+                    }.also { value -> value.state.requireWallet(input.walletUnitId) }
+                } else {
+                    clock.stage("submit.dispatch") { client.dispatch(input.sessionId, input.action) }
+                    val reloaded =
+                        clock.stage("submit.state-reload") {
+                            client.load(input.sessionId).state.also { value -> value.requireWallet(input.walletUnitId) }
+                        }
+                    WalletInteractionDispatchResult(
+                        state = reloaded,
+                        replayed = false,
+                        outcome = WalletInteractionActionOutcome.APPLIED,
+                    )
                 }
             }
-        val state = executionResult.getOrElse { error ->
+        val dispatched = executionResult.getOrElse { error ->
             clock.stage("submit.abort") { selected.single().abort(permit) }.getOrElse { return Err(it) }
             return Err(error)
         }
-        clock.stage("submit.complete") { selected.single().complete(permit, state) }.getOrElse { return Err(it) }
-        return Ok(state)
+        clock.stage("submit.complete") { selected.single().complete(permit, dispatched.state) }.getOrElse { return Err(it) }
+        return Ok(dispatched)
     }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+class SubmitWalletInteractionActionWithReceiptCommandImpl(
+    execution: SessionExecution,
+    private val submitActionCommand: SubmitWalletInteractionActionCommandImpl,
+) : TypedServiceCommandAdapter<SubmitWalletInteractionActionArgs, WalletInteractionDispatchResult, IdkError>(
+        commandId = SubmitWalletInteractionActionWithReceiptCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<SubmitWalletInteractionActionArgs>(),
+        outputTypeToken = typeToken<WalletInteractionDispatchResult>(),
+    ),
+    SubmitWalletInteractionActionWithReceiptCommand {
+    override val commandId: String get() = SubmitWalletInteractionActionWithReceiptCommand.COMMAND_ID
+
+    override suspend fun doExecute(
+        args: SubmitWalletInteractionActionArgs,
+        applyDuring: (SubmitWalletInteractionActionArgs) -> SubmitWalletInteractionActionArgs,
+    ): IdkResult<WalletInteractionDispatchResult, IdkError> = submitActionCommand.executeWithReceipt(applyDuring(args))
 }
 
 @Inject
@@ -454,6 +520,7 @@ class RegisterWalletInteractionSensitiveInputCommandImpl(
     execution: SessionExecution,
     private val client: WalletInteractionClient,
     private val sensitiveInputAuthority: WalletInteractionSensitiveInputAuthority,
+    private val grantIssuerVerifiers: Set<WalletSecurityGrantIssuerVerifier> = emptySet(),
 ) : TypedServiceCommandAdapter<RegisterWalletInteractionSensitiveInputArgs, RegisterWalletInteractionSensitiveInputResult, IdkError>(
         commandId = RegisterWalletInteractionSensitiveInputCommand.COMMAND_ID,
         execution = execution,
@@ -470,9 +537,50 @@ class RegisterWalletInteractionSensitiveInputCommandImpl(
         walletInteractionCommand {
             val input = applyDuring(args)
             client.load(input.sessionId).state.requireWallet(input.walletUnitId)
-            RegisterWalletInteractionSensitiveInputResult(
-                sensitiveInputAuthority.register(input.sessionId, input.purpose, input.value),
-            )
+            val ref =
+                if (input.purpose == WalletInteractionSensitiveInputPurpose.INTERACTION_SECURITY_GRANT && grantIssuerVerifiers.isNotEmpty()) {
+                    val submitted =
+                        runCatching { commandJson.decodeFromString(WalletSecurityGrant.serializer(), input.value) }
+                            .getOrElse { throw IllegalArgumentException("wallet_interaction_security_grant_malformed", it) }
+                    val hasGrantToken =
+                        submitted.evidence[StoreBackedWalletInteractionSensitiveInputAuthority.GRANT_TOKEN_EVIDENCE_KEY]
+                            ?.trim()
+                            ?.isNotEmpty() == true
+                    if (!hasGrantToken) {
+                        val verified =
+                            grantIssuerVerifiers.firstNotNullOfOrNull { verifier ->
+                                verifier.verifyAndResolve(input.sessionId, submitted)
+                            } ?: throw IllegalArgumentException("wallet_interaction_security_grant_unverified")
+                        if (verified.grantId != submitted.grantId) {
+                            throw IllegalArgumentException("wallet_interaction_security_grant_id_mismatch")
+                        }
+                        StoreBackedWalletInteractionSensitiveInputAuthority.verifySubmittedAgainstVerifiedGrant(
+                            verified = verified,
+                            submitted = submitted,
+                        )
+                        val verifiedUnit =
+                            StoreBackedWalletInteractionSensitiveInputAuthority.effectiveBindingValue(
+                                verified.evidence,
+                                listOf("wallet_unit_id", "walletUnitId"),
+                            )
+                        if (verifiedUnit == null || verifiedUnit != input.walletUnitId) {
+                            throw IllegalArgumentException("wallet_interaction_security_grant_binding_mismatch:wallet_unit_id")
+                        }
+                        val token = sensitiveInputAuthority.issueSecurityGrant(input.sessionId, verified)
+                        val authoritativeWithToken =
+                            verified.copy(
+                                evidence =
+                                    verified.evidence +
+                                        (StoreBackedWalletInteractionSensitiveInputAuthority.GRANT_TOKEN_EVIDENCE_KEY to token),
+                            )
+                        sensitiveInputAuthority.registerSecurityGrant(input.sessionId, authoritativeWithToken)
+                    } else {
+                        sensitiveInputAuthority.registerSecurityGrant(input.sessionId, submitted)
+                    }
+                } else {
+                    sensitiveInputAuthority.register(input.sessionId, input.purpose, input.value)
+                }
+            RegisterWalletInteractionSensitiveInputResult(ref)
         }
 }
 
@@ -568,6 +676,9 @@ class ListWalletInteractionTasksCommandImpl(
 
 @ContributesTo(SessionScope::class)
 interface WalletInteractionCommandDescriptors {
+    @Multibinds(allowEmpty = true)
+    fun walletSecurityGrantIssuerVerifiers(): Set<WalletSecurityGrantIssuerVerifier>
+
     @Provides
     @IntoMap
     @StringKey(EnsureWalletClientRegistrationKeyCommand.COMMAND_ID)
@@ -594,6 +705,13 @@ interface WalletInteractionCommandDescriptors {
     @IntoMap
     @StringKey(SubmitWalletInteractionActionCommand.COMMAND_ID)
     fun submitWalletInteractionAction(impl: SubmitWalletInteractionActionCommandImpl): ServiceCommand<*, *, *> = impl
+
+    @Provides
+    @IntoMap
+    @StringKey(SubmitWalletInteractionActionWithReceiptCommand.COMMAND_ID)
+    fun submitWalletInteractionActionWithReceipt(
+        impl: SubmitWalletInteractionActionWithReceiptCommandImpl,
+    ): ServiceCommand<*, *, *> = impl
 
     @Provides
     @IntoMap
@@ -638,10 +756,18 @@ interface WalletInteractionCommandDescriptors {
 
 private const val SUBMIT_ACTION_STAGE_COMMAND = "submit-action"
 private const val START_STAGE_COMMAND = "start"
+private val commandJson = Json { encodeDefaults = true; explicitNulls = false; classDiscriminator = "type" }
 
 private suspend fun <T : Any> walletInteractionCommand(block: suspend () -> T): IdkResult<T, IdkError> =
     try {
         Ok(block())
+    } catch (expected: WalletInteractionRevisionConflictException) {
+        Err(
+            IdkError.INVALID_STATE(
+                message = "wallet_interaction_revision_conflict",
+                throwable = expected,
+            ),
+        )
     } catch (expected: IllegalArgumentException) {
         Err(
             IdkError.ILLEGAL_ARGUMENT_ERROR(

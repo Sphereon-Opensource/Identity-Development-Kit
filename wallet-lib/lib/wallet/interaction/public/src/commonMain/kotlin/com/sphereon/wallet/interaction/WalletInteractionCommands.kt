@@ -74,8 +74,40 @@ interface SubmitWalletInteractionActionCommand : ServiceCommand<SubmitWalletInte
     override val commandId: String get() = COMMAND_ID
     override val actionType: ActionType get() = ActionType.EXECUTE
 
+    suspend fun executeWithReceipt(
+        args: SubmitWalletInteractionActionArgs,
+    ): IdkResult<WalletInteractionDispatchResult, IdkError> {
+        val result = execute(args)
+        return if (result.isOk) {
+            com.sphereon.core.api.Ok(
+                WalletInteractionDispatchResult(
+                    state = result.value,
+                    replayed = false,
+                    outcome = WalletInteractionActionOutcome.APPLIED,
+                ),
+            )
+        } else {
+            Err(result.error)
+        }
+    }
+
     companion object {
         const val COMMAND_ID: String = "wallet.interaction.submit-action"
+    }
+}
+
+/**
+ * Routed action submission command returning the full authoritative
+ * [WalletInteractionDispatchResult] (`{ outcome, replayed, state }`) over the wire so remote
+ * clients preserve authoritative idempotent replay provenance across restarts.
+ */
+interface SubmitWalletInteractionActionWithReceiptCommand :
+    ServiceCommand<SubmitWalletInteractionActionArgs, WalletInteractionDispatchResult, IdkError> {
+    override val commandId: String get() = COMMAND_ID
+    override val actionType: ActionType get() = ActionType.EXECUTE
+
+    companion object {
+        const val COMMAND_ID: String = "wallet.interaction.submit-action-with-receipt"
     }
 }
 
@@ -293,6 +325,13 @@ interface WalletInteractionCommandBindings {
     fun submitWalletInteractionAction(registry: SessionScopedCommandRegistry): SubmitWalletInteractionActionCommand =
         registry.get(SubmitWalletInteractionActionCommand.COMMAND_ID) as? SubmitWalletInteractionActionCommand
             ?: error("No binding for ${SubmitWalletInteractionActionCommand.COMMAND_ID}")
+
+    @Provides
+    fun submitWalletInteractionActionWithReceipt(
+        registry: SessionScopedCommandRegistry,
+    ): SubmitWalletInteractionActionWithReceiptCommand =
+        registry.get(SubmitWalletInteractionActionWithReceiptCommand.COMMAND_ID) as? SubmitWalletInteractionActionWithReceiptCommand
+            ?: error("No binding for ${SubmitWalletInteractionActionWithReceiptCommand.COMMAND_ID}")
 
     @Provides
     fun cancelWalletInteraction(registry: SessionScopedCommandRegistry): CancelWalletInteractionCommand =

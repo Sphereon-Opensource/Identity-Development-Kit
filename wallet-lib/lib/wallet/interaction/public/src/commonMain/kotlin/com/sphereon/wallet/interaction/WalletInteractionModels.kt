@@ -1176,6 +1176,32 @@ data class WalletInteractionAction(
         }
     }
 
+    /**
+     * Returns a deterministically ordered copy of this action so idempotency comparisons and
+     * payload digests are invariant to map/list insertion order.
+     */
+    fun canonicalize(): WalletInteractionAction {
+        val canonicalSelection =
+            selection?.let { sel ->
+                val sortedMap =
+                    sel.selectedCredentialIdsByRequirement.entries
+                        .sortedBy { it.key }
+                        .associate { (reqId, ids) -> reqId to ids.sorted() }
+                WalletCredentialSelection(sortedMap)
+            }
+        val canonicalAssociation =
+            when (val assoc = counterpartyAssociation) {
+                is WalletCounterpartyAssociationDecision.KeepSeparate ->
+                    assoc.copy(displayName = assoc.displayName.trim())
+                else -> assoc
+            }
+        return copy(
+            implementationId = implementationId?.trim(),
+            selection = canonicalSelection,
+            counterpartyAssociation = canonicalAssociation,
+        )
+    }
+
     companion object {
         fun continueFlow(): WalletInteractionAction = WalletInteractionAction(WalletInteractionActionType.CONTINUE)
 

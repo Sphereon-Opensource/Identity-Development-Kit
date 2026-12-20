@@ -433,30 +433,47 @@ class DispatchWalletInteractionActionHttpEndpointCommandImpl(
             val walletUnitId = request.walletUnitId().orAbort()
             val sessionId = request.sessionId().orAbort()
             val body = request.requireJsonBody<DispatchWalletInteractionActionBody>(json).orAbort()
-            // Conditional write. A dispatch that names the revision it was decided against is
-            // refused outright when the session has moved on, so an approval given on a screen
-            // the user is no longer looking at never reaches the state machine. The check reads
-            // the state immediately before dispatching: it deterministically refuses the
-            // stale-render case, and the managed deployment's action authority is what turns
-            // two dispatches racing at the same revision into a single atomic claim.
-            val conflict = revisionConflict(walletUnitId, sessionId, body.expectedRevision)
-            if (conflict != null) {
-                conflict.json(WalletInteractionRevisionConflict.serializer(), statusCode = HTTP_CONFLICT)
-            } else {
-                WalletInteractionStateEnvelope(
-                    command
-                        .execute(
-                            SubmitWalletInteractionActionArgs(
-                                walletUnitId = walletUnitId,
-                                sessionId = sessionId,
-                                action = body.action,
-                                expectedProcessRevision = body.expectedRevision,
-                                idempotencyKey = body.idempotencyKey,
-                                appRegistrationId = body.appRegistrationId,
-                                controllerLeaseId = body.controllerLeaseId,
-                            ),
-                        ).orAbort(),
-                ).json(WalletInteractionStateEnvelope.serializer())
+            // Conditional write with idempotent replay. SubmitWalletInteractionActionCommand
+            // evaluates `(sessionId, idempotencyKey)` receipts before checking `expectedRevision`,
+            // so retries of an already-applied action after a lost HTTP response replay `200 OK`,
+            // whereas a genuine stale revision without a matching receipt returns `409 Conflict`
+            // carrying the latest state so the client can re-render without a second round trip.
+            val result =
+                command.executeWithReceipt(
+                    SubmitWalletInteractionActionArgs(
+                        walletUnitId = walletUnitId,
+                        sessionId = sessionId,
+                        action = body.action,
+                        expectedProcessRevision = body.expectedRevision,
+                        idempotencyKey = body.idempotencyKey,
+                        appRegistrationId = body.appRegistrationId,
+                        controllerLeaseId = body.controllerLeaseId,
+                    ),
+                )
+            when (result) {
+                is Ok ->
+                    WalletInteractionStateEnvelope(
+                        state = result.value.state,
+                        replayed = result.value.replayed,
+                    ).json(WalletInteractionStateEnvelope.serializer())
+                is Err -> {
+                    val errorMsg = result.error.message.defaultMessage
+                    val isIdempotencySubstitution =
+                        errorMsg == "wallet_interaction_idempotency_conflict" ||
+                            errorMsg == "wallet_interaction_action_substitution_detected"
+                    val conflict =
+                        if (body.expectedRevision != null && !isIdempotencySubstitution) {
+                            revisionConflict(walletUnitId, sessionId, body.expectedRevision)
+                        } else {
+                            null
+                        }
+                    if (conflict != null) {
+                        conflict.json(WalletInteractionRevisionConflict.serializer(), statusCode = HTTP_CONFLICT)
+                    } else {
+                        abort(result.error)
+                    }
+                }
+                else -> abort(IdkError.INVALID_STATE(message = "wallet_interaction_dispatch_unexpected_result"))
             }
         }
 

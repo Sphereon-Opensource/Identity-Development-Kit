@@ -28,6 +28,8 @@ import com.sphereon.di.session.SessionScope
 import com.sphereon.statuslist.CreateStatusListArgs
 import com.sphereon.statuslist.EntryRef
 import com.sphereon.statuslist.ListStatusListsArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensArgs
+import com.sphereon.statuslist.RenewDueStatusListTokensResult
 import com.sphereon.statuslist.ResolveStatusArgs
 import com.sphereon.statuslist.ResolvedStatus
 import com.sphereon.statuslist.RevokeCredentialStatusArgs
@@ -47,6 +49,7 @@ import com.sphereon.statuslist.command.GetStatusListEntryCommand
 import com.sphereon.statuslist.command.GetStatusListTokenCommand
 import com.sphereon.statuslist.command.ListStatusListEntryHistoryCommand
 import com.sphereon.statuslist.command.ListStatusListsCommand
+import com.sphereon.statuslist.command.RenewDueStatusListTokensCommand
 import com.sphereon.statuslist.command.RevokeCredentialStatusCommand
 import com.sphereon.statuslist.command.UpdateCredentialStatusCommand
 import com.sphereon.statuslist.spi.StatusListDriver
@@ -242,6 +245,30 @@ class GetStatusListTokenCommandImpl(
         val token = driver.getStatusListToken(ref).getOrElse { return Err(it) }
         return token?.let { Ok(it) } ?: Err(StatusListErrors.listNotFound(ref.id ?: ref.correlationId ?: "<none>"))
     }
+}
+
+@Inject
+@SingleIn(SessionScope::class)
+@ExposeImplBinding
+@ContributesBinding(SessionScope::class, binding = binding<RenewDueStatusListTokensCommand>())
+class RenewDueStatusListTokensCommandImpl(
+    execution: SessionExecution,
+    private val driver: StatusListDriver,
+) : TypedServiceCommandAdapter<RenewDueStatusListTokensArgs, RenewDueStatusListTokensResult, IdkError>(
+        commandId = RenewDueStatusListTokensCommand.COMMAND_ID,
+        execution = execution,
+        inputTypeToken = typeToken<RenewDueStatusListTokensArgs>(),
+        outputTypeToken = typeToken<RenewDueStatusListTokensResult>(),
+    ),
+    RenewDueStatusListTokensCommand {
+    override val commandId: String get() = RenewDueStatusListTokensCommand.COMMAND_ID
+
+    override suspend fun supports(args: Any): Boolean = args is RenewDueStatusListTokensArgs
+
+    override suspend fun doExecute(
+        args: RenewDueStatusListTokensArgs,
+        applyDuring: (RenewDueStatusListTokensArgs) -> RenewDueStatusListTokensArgs,
+    ): IdkResult<RenewDueStatusListTokensResult, IdkError> = driver.renewDueStatusListTokens(applyDuring(args))
 }
 
 @Inject

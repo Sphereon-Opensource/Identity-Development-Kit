@@ -28,6 +28,7 @@ import com.sphereon.di.context.PrincipalResolutionHandler
 import com.sphereon.di.context.PrincipalResolver
 import com.sphereon.di.context.TenantAware
 import com.sphereon.di.context.TenantContextData
+import com.sphereon.di.context.AddressTenantInput
 import com.sphereon.di.context.TenantInput
 import com.sphereon.di.context.TenantInputString
 import com.sphereon.di.context.TenantResolutionHandler
@@ -184,7 +185,7 @@ data class DefaultPrincipalInputString(
 @ObjCName("HostTenantInput", exact = true)
 data class HostTenantInput(
     val host: String,
-) : TenantInput {
+) : AddressTenantInput {
     override val tenant: Any get() = host
 }
 
@@ -198,7 +199,7 @@ data class HostTenantInput(
 @ObjCName("PathTenantInput", exact = true)
 data class PathTenantInput(
     val path: String,
-) : TenantInput {
+) : AddressTenantInput {
     override val tenant: Any get() = path
 }
 
@@ -208,7 +209,9 @@ data class PathTenantInput(
 class StaticTenantResolver : TenantResolver {
     override val order: Int = Order.LOWEST.orderValue
 
-    override fun supports(tenantInput: TenantInput) = tenantInput.tenant is String && tenantInput.asString().isNotBlank()
+    // A host or path is an address, never a tenant id; only a resolver that maps it may resolve it.
+    override fun supports(tenantInput: TenantInput) =
+        tenantInput !is AddressTenantInput && tenantInput.tenant is String && tenantInput.asString().isNotBlank()
 
     override suspend fun resolveTenant(tenantInput: TenantInput) = tenantInput.asString().trim().lowercase()
 }
@@ -219,7 +222,8 @@ class StaticTenantResolver : TenantResolver {
 class EmailDomainTenantResolver : TenantResolver {
     override val order: Int = Order.MEDIUM.orderValue
 
-    override fun supports(tenantInput: TenantInput) = tenantInput.tenant is String && tenantInput.asString().contains("@")
+    override fun supports(tenantInput: TenantInput) =
+        tenantInput !is AddressTenantInput && tenantInput.tenant is String && tenantInput.asString().contains("@")
 
     override suspend fun resolveTenant(tenantInput: TenantInput): String =
         tenantInput
