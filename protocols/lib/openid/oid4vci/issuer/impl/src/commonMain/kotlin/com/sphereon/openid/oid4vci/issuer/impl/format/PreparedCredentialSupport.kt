@@ -56,19 +56,32 @@ internal fun refusePreparedCredential(
  * either a top-level claims map or a VCDM credential document (flattening `credentialSubject`
  * fields as both bare keys and nested dot-paths).
  */
+private val CONFLICTING_MULTI_SUBJECT_CLAIM = JsonObject(
+    mapOf("\$sphereon_conflicting_multi_subject_claim" to JsonPrimitive(true)),
+)
+
 internal fun extractFinalClaimsByPath(
     source: Map<String, JsonElement>,
     includeCredentialSubjectRoot: Boolean = true,
 ): Map<String, JsonElement> {
     val result = LinkedHashMap<String, JsonElement>()
-    fun flatten(prefix: String, element: JsonElement) {
-        if (prefix.isNotEmpty() && !result.containsKey(prefix)) {
+    fun record(prefix: String, element: JsonElement, detectConflict: Boolean) {
+        if (prefix.isEmpty()) return
+        val existing = result[prefix]
+        if (existing == null) {
             result[prefix] = element
+        } else if (detectConflict && existing != element) {
+            // Multiple credentialSubject entries disagree on this claim path: mark as conflicting
+            // so attestation permit verification fails closed rather than checking only the first subject.
+            result[prefix] = CONFLICTING_MULTI_SUBJECT_CLAIM
         }
+    }
+    fun flatten(prefix: String, element: JsonElement, detectConflict: Boolean) {
+        record(prefix, element, detectConflict)
         if (element is JsonObject) {
             for ((k, v) in element) {
                 val next = if (prefix.isEmpty()) k else "$prefix.$k"
-                flatten(next, v)
+                flatten(next, v, detectConflict)
             }
         }
     }
@@ -76,14 +89,14 @@ internal fun extractFinalClaimsByPath(
         when (val cs = source["credentialSubject"]) {
             is JsonObject -> {
                 for ((k, v) in cs) {
-                    flatten(k, v)
+                    flatten(k, v, detectConflict = false)
                 }
             }
             is JsonArray -> {
                 for (entry in cs) {
                     if (entry is JsonObject) {
                         for ((k, v) in entry) {
-                            flatten(k, v)
+                            flatten(k, v, detectConflict = true)
                         }
                     }
                 }
@@ -92,7 +105,7 @@ internal fun extractFinalClaimsByPath(
         }
     }
     for ((k, v) in source) {
-        flatten(k, v)
+        flatten(k, v, detectConflict = false)
     }
     return result
 }
@@ -128,6 +141,16 @@ internal suspend fun <T> withFinalClaimsAttestationPermit(
                 message = "attestationOperationId is required when finalClaimsAttestationPermitPort is enforced (format='$format')",
             ),
         )
+    val conflictingPaths = requiredPaths.filter { path ->
+        finalClaimsByPath[path] == CONFLICTING_MULTI_SUBJECT_CLAIM
+    }
+    if (conflictingPaths.isNotEmpty()) {
+        return Err(
+            IdkError.ILLEGAL_ARGUMENT_ERROR(
+                message = "Credential contains conflicting values across multiple credentialSubject entries for required verified claim paths $conflictingPaths (format='$format')",
+            ),
+        )
+    }
     val holderThumbprints = verifiedHolderThumbprintsForPermit(context).getOrElse { return Err(it) }
     val sessionId = context.issuanceSessionId?.takeIf { it.isNotBlank() } ?: context.subject
     var reservedPermit: FinalClaimsPermitGrant? = null

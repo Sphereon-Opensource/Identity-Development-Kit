@@ -216,6 +216,11 @@ class CredentialConfigurationBuilder(
      */
     var order: List<String>? = null
 
+    /**
+     * Claim paths that must be backed by a verified authentic-source attestation receipt before signing.
+     */
+    var verifiedSourceClaimPaths: Set<String> = emptySet()
+
     private val cryptographicBindingMethods = mutableListOf<String>()
     private val signingAlgorithms = mutableListOf<JwaAlgorithm>()
     private val proofTypes = mutableMapOf<String, ProofTypeSupported>()
@@ -473,6 +478,7 @@ class CredentialConfigurationBuilder(
             order = order,
             credentialResponseEncryption = responseEncryption,
             credentialMetadata = mergedCredentialMetadata,
+            verifiedSourceClaimPaths = verifiedSourceClaimPaths,
         )
     }
 }

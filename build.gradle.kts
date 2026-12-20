@@ -178,7 +178,6 @@ subprojects {
         }
     }
 
-    // xmlutil 0.90.1: duplicate function declarations in JS ESM output. 0.91.3 fixes this.
     // kotlinx-datetime: pin to the `0.7.1-0.6.x-compat` flavour. Vanilla
     // 0.7.1 moved `kotlinx.datetime.Instant` into `kotlin.time` (typealias)
     // and ships no class file on the runtime classpath. Kotlin Dataframe's
@@ -191,8 +190,6 @@ subprojects {
     // so without an explicit force the non-compat variant wins).
     configurations.configureEach {
         resolutionStrategy {
-            force("io.github.pdvrieze.xmlutil:core:0.91.3")
-            force("io.github.pdvrieze.xmlutil:serialization:0.91.3")
             force("org.jetbrains.kotlinx:kotlinx-datetime:0.7.1-0.6.x-compat")
             // Kotlin RC: force all Kotlin artifacts to match compiler version across all targets
             val kotlinVersion = extra["kotlin.version"] as String

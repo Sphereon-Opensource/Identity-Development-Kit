@@ -540,6 +540,13 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
         val credentialDefinitionContexts =
             credentialProperty(configId, "credentialDefinition.context")
                 ?.splitComma()
+        val verifiedSourceClaimPaths =
+            credentialProperty(configId, "verifiedSourceClaimPaths")
+                ?.splitComma()
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.toSet()
+                ?: emptySet()
 
         // Read claim names from config
         val claimNames = discoverClaimNames(configId)
@@ -548,6 +555,7 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
             this.scope = scope
             this.vct = vct
             this.doctype = doctype
+            this.verifiedSourceClaimPaths = verifiedSourceClaimPaths
 
             // Per OID4VCI 1.0 final §A.5 (claims path pointer):
             //   - JWS-based formats (`dc+sd-jwt`, `jwt_vc_json`, …): `path` is field-name

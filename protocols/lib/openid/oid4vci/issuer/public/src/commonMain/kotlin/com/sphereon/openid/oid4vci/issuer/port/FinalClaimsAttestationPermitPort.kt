@@ -30,6 +30,8 @@ data class FinalClaimsPermitContext(
     val credentialCount: Int,
     val finalTransformedClaimsByPath: Map<String, JsonElement>,
     val requiredVerifiedClaimPaths: Set<String> = emptySet(),
+    val activePolicyRevision: String? = null,
+    val activeTrustRevision: String? = null,
 )
 
 data class FinalClaimsPermitGrant(
