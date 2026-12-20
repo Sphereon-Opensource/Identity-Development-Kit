@@ -273,7 +273,7 @@ class JwsStatusListSigner(
                     code = "statuslist_did_assertion_method_mismatch",
                     message =
                         "The configured status-list verification method '$configuredId' is not the unique assertionMethod " +
-                            "bound to the exact signing key in the resolved DID document " +
+                            "with that identifier and signing key in the resolved DID document " +
                             "(assertionMethods=${match.assertionMethodCount}, keyMatches=${match.keyMatchCount}).",
                     method = method,
                     totalStarted = totalStarted,
@@ -498,17 +498,25 @@ internal fun matchStatusListAssertionMethod(
             ?: return StatusListAssertionMethodMatch(null, 0, 0)
     val expected = signingKey.publicMaterial()
     val assertionMethods = resolution.getAssertionMethods()
-    val matches =
-        assertionMethods
-            .filter { it.publicKeyJwk?.publicMaterial() == expected }
-            .mapNotNull { method ->
-                when {
-                    method.id.startsWith("$did#") && method.id.length > did.length + 1 -> method.id
-                    method.id.startsWith("#") && method.id.length > 1 -> "$did${method.id}"
-                    else -> null
-                }
-            }.distinct()
-    val id = matches.singleOrNull()?.takeIf { requiredId == null || it == requiredId }
+    val namedAssertions =
+        assertionMethods.mapNotNull { method ->
+            when {
+                method.id.startsWith("$did#") && method.id.length > did.length + 1 -> method.id to method
+                method.id.startsWith("#") && method.id.length > 1 -> "$did${method.id}" to method
+                else -> null
+            }
+        }
+    val matches = namedAssertions
+        .filter { (_, method) -> method.publicKeyJwk?.publicMaterial() == expected }
+        .map { (id, _) -> id }
+        .distinct()
+    // An explicit ID already disambiguates legacy and current methods publishing the same key.
+    // Implicit lookup must still find only one possible ID, and a repeated explicit ID is invalid.
+    val id = if (requiredId == null) {
+        matches.singleOrNull()
+    } else {
+        requiredId.takeIf { it in matches && namedAssertions.count { (id, _) -> id == requiredId } == 1 }
+    }
     return StatusListAssertionMethodMatch(id, assertionMethods.size, matches.size)
 }
 

@@ -43,6 +43,26 @@ class StatusListDidKidResolutionTest {
     }
 
     @Test
+    fun explicitIdDisambiguatesAliasesButImplicitSelectionStillRefusesThem() {
+        val legacy = verificationMethod("$did#old-issuer-key", signingKey)
+        val current = verificationMethod("#issuer-assertion-7", signingKey)
+        val resolution = resolution(listOf(legacy, current), listOf(legacy.id, current.id))
+
+        assertEquals("$did#issuer-assertion-7", findStatusListAssertionMethodId(resolution, signingKey, "$did#issuer-assertion-7"))
+        assertEquals(legacy.id, findStatusListAssertionMethodId(resolution, signingKey, legacy.id))
+        assertNull(findStatusListAssertionMethodId(resolution, signingKey))
+    }
+
+    @Test
+    fun anExplicitIdMustNotHaveTwoDefinitionsAfterNormalization() {
+        val absolute = verificationMethod("$did#issuer-assertion", signingKey)
+        val relative = verificationMethod("#issuer-assertion", signingKey.copy(x = "other-x"))
+        val resolution = resolution(listOf(absolute, relative), listOf(absolute.id, relative.id))
+
+        assertNull(findStatusListAssertionMethodId(resolution, signingKey, absolute.id))
+    }
+
+    @Test
     fun reportsAssertionAndExactKeyMatchCountsWithoutExposingKeyMaterial() {
         val actual = verificationMethod("$did#issuer-assertion", signingKey)
         val other = verificationMethod("$did#other", signingKey.copy(x = "other-x", y = "other-y"))
