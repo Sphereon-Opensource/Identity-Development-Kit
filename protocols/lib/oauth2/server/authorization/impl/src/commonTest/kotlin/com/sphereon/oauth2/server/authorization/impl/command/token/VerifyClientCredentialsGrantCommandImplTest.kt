@@ -62,6 +62,18 @@ class VerifyClientCredentialsGrantCommandImplTest {
         }
 
     @Test
+    fun accessTokenNamesTheClientCredentialsGrantType() =
+        runTest {
+            val result =
+                registered(workloadClient).execute(
+                    VerifyClientCredentialsGrantArgs(clientId = workloadClient.clientId, requestedScope = "read"),
+                )
+
+            assertTrue(result.isOk)
+            assertEquals("client_credentials", result.value.additionalClaims["gty"])
+        }
+
+    @Test
     fun rolesClaimIsAbsentWhenNoPrincipalRolesAreRegistered() =
         runTest {
             val client = workloadClient.copy(principalRoles = emptyList())
@@ -73,7 +85,7 @@ class VerifyClientCredentialsGrantCommandImplTest {
 
             assertTrue(result.isOk)
             assertFalse(result.value.additionalClaims.containsKey("roles"))
-            assertEquals(mapOf("tenant_id" to "tenant-acme"), result.value.additionalClaims)
+            assertEquals(mapOf("tenant_id" to "tenant-acme", "gty" to "client_credentials"), result.value.additionalClaims)
         }
 
     @Test

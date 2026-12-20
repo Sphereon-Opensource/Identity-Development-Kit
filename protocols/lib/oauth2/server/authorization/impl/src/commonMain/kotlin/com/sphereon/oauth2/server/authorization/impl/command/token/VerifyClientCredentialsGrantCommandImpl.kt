@@ -201,6 +201,9 @@ class VerifyClientCredentialsGrantCommandImpl(
             buildMap<String, Any> {
                 client.tenantId?.let { put(TENANT_ID_CLAIM, it) }
                 if (principalRoles.isNotEmpty()) put(ROLES_CLAIM, principalRoles)
+                // Lets a resource server tell a workload token from a user token with the same client id; the
+                // platform's BFF OAuth-client facade admits only client_credentials tokens.
+                put(GRANT_TYPE_CLAIM, CLIENT_CREDENTIALS_GRANT_TYPE)
             }
 
         // RFC 9396 section 6: without an authorization request, the client's policy decides. The details are
@@ -270,5 +273,7 @@ class VerifyClientCredentialsGrantCommandImpl(
     private companion object {
         const val TENANT_ID_CLAIM = "tenant_id"
         const val ROLES_CLAIM = "roles"
+        const val GRANT_TYPE_CLAIM = "gty"
+        const val CLIENT_CREDENTIALS_GRANT_TYPE = "client_credentials"
     }
 }

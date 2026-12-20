@@ -134,7 +134,7 @@ class CompleteOidcLoginCommandImpl(
         if (responseIssuer == null || responseIssuer != transaction.issuer) {
             return Err(IdkError.fromDTO(Oauth2Error.InvalidGrant(reason = "Authorization response issuer mismatch")))
         }
-        if (applied.callbackUrl.substringBefore('?').substringBefore('#') != transaction.redirectUri) {
+        if (!callbackMatchesRedirectUri(applied.callbackUrl, transaction.redirectUri)) {
             return Err(IdkError.fromDTO(Oauth2Error.InvalidGrant(reason = "Authorization response redirect URI mismatch")))
         }
 
@@ -270,4 +270,18 @@ class CompleteOidcLoginCommandImpl(
             is ClientAuthenticationConfig.None -> ClientAuthenticationMethod.NONE
             else -> ClientAuthenticationMethod.CLIENT_SECRET_POST
         }
+}
+
+/**
+ * Whether the authorization response arrived at [redirectUri]. A redirect URI may carry its own query (RFC 6749
+ * section 3.1.2); the authorization server appends the response parameters after it, so the callback is the
+ * registered URI itself, or the registered URI followed by further parameters. Without a query in [redirectUri]
+ * everything after `?` is the response.
+ */
+internal fun callbackMatchesRedirectUri(callbackUrl: String, redirectUri: String): Boolean {
+    val callback = callbackUrl.substringBefore('#')
+    if ('?' !in redirectUri) return callback.substringBefore('?') == redirectUri
+    if (!callback.startsWith(redirectUri)) return false
+    val rest = callback.removePrefix(redirectUri)
+    return rest.isEmpty() || rest.startsWith("&")
 }

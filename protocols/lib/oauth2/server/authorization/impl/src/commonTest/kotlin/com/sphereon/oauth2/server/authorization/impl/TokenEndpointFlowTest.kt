@@ -585,7 +585,7 @@ class TokenEndpointFlowTest {
             assertEquals(client.clientId, result.value.clientId)
             assertEquals("read", result.value.scope)
             assertEquals(listOf("enterprise-platform"), result.value.audience)
-            assertEquals(mapOf("tenant_id" to "tenant-acme"), result.value.additionalClaims)
+            assertEquals(mapOf("tenant_id" to "tenant-acme", "gty" to "client_credentials"), result.value.additionalClaims)
         }
 
     @Test
