@@ -7,7 +7,7 @@
 package com.sphereon.trust.core.revocation
 
 import at.asitplus.awesn1.Asn1Element
-import at.asitplus.awesn1.Asn1EncapsulatingOctetString
+import at.asitplus.awesn1.Asn1Exception
 import at.asitplus.awesn1.Asn1Sequence
 import at.asitplus.awesn1.encoding.parse
 import com.sphereon.crypto.core.interop.toX509Certificate
@@ -36,8 +36,7 @@ object CertificateRevocationUtils {
                     it.oid.toString() == X509ExtensionOids.AUTHORITY_INFORMATION_ACCESS
                 } ?: return null
 
-            val octet = aiaExt.value as? Asn1EncapsulatingOctetString ?: return null
-            val seq = Asn1Element.parse(octet.content) as? Asn1Sequence ?: return null
+            val seq = Asn1Element.parse(aiaExt.value) as? Asn1Sequence ?: return null
 
             for (accessDesc in seq.children) {
                 val adSeq = accessDesc as? Asn1Sequence ?: continue
@@ -49,6 +48,8 @@ object CertificateRevocationUtils {
                     return extractUriFromTaggedObject(adSeq.children[1])
                 }
             }
+            null
+        } catch (_: Asn1Exception) {
             null
         } catch (_: Exception) {
             // Ignored: failed to extract OCSP URL from certificate
@@ -69,12 +70,23 @@ object CertificateRevocationUtils {
                     it.oid.toString() == X509ExtensionOids.CRL_DISTRIBUTION_POINTS
                 } ?: return emptyList()
 
-            val octet = cdpExt.value as? Asn1EncapsulatingOctetString ?: return emptyList()
-            val seq = Asn1Element.parse(octet.content) as? Asn1Sequence ?: return emptyList()
-
-            val urls = mutableListOf<String>()
-            collectUris(seq, urls)
-            urls
+            val points = parseDer(cdpExt.value).asSequence().children
+            points.flatMap { point ->
+                val fields = DerFields(point)
+                val name = fields.optional(0xa0)?.explicit(0xa0)
+                val reasons = fields.optional(0x81)
+                val crlIssuer = fields.optional(0xa2)
+                fields.finish()
+                if (name?.hasTag(0xa0) == true && reasons == null && crlIssuer == null) {
+                    name.asStructure().children.filter { it.hasTag(0x86) }
+                        .map { it.asPrimitive().content.decodeToString(throwOnInvalidSequence = true) }
+                        .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                } else {
+                    emptyList()
+                }
+            }
+        } catch (_: Asn1Exception) {
+            emptyList()
         } catch (_: Exception) {
             // Ignored: failed to extract CDP URLs from certificate
             emptyList()
@@ -87,30 +99,11 @@ object CertificateRevocationUtils {
     fun extractSerialNumber(certificateDer: ByteArray): String? =
         try {
             certificateFromDer(certificateDer).serialNumber
+        } catch (_: Asn1Exception) {
+            null
         } catch (_: Exception) {
             // Ignored: failed to extract serial number from certificate
             null
         }
 
-    /**
-     * Recursively collect URI strings from ASN.1 elements.
-     * CDP structure: SEQUENCE of DistributionPoint, each containing fullName GeneralNames.
-     */
-    private fun collectUris(
-        element: Asn1Element,
-        urls: MutableList<String>,
-    ) {
-        when (element) {
-            is Asn1Sequence -> {
-                element.children.forEach { collectUris(it, urls) }
-            }
-
-            else -> {
-                val uri = extractUriFromTaggedObject(element)
-                if (uri != null && (uri.startsWith("http://") || uri.startsWith("https://"))) {
-                    urls.add(uri)
-                }
-            }
-        }
-    }
 }

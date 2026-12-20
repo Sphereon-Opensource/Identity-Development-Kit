@@ -53,6 +53,7 @@ kotlin {
                 implementation(sphereonlib.org.jetbrains.kotlinx.datetime)
                 implementation(sphereonlib.io.ktor.client.core)
                 implementation(sphereonlib.org.kotlincrypto.hash.sha1)
+                implementation(sphereonlib.org.kotlincrypto.hash.sha2)
             }
         }
         val commonTest by getting {
@@ -79,6 +80,8 @@ kotlin {
         val jvmTest by getting {
             dependencies {
                 implementation(sphereonlib.io.ktor.client.cio.jvm)
+                implementation(sphereonlib.org.bouncycastle.bcpkix.jdk18on)
+                implementation(sphereonlib.io.ktor.client.mock)
             }
         }
         findByName("jsMain")?.dependencies {

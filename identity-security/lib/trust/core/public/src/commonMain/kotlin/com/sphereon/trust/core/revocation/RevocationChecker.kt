@@ -39,8 +39,14 @@ data class RevocationCheckOptions(
     val maxCacheAgeMs: Long = 3600000,
     val ocspResponderUrl: String? = null,
     val crlDistributionPoint: String? = null,
+    @Deprecated("Checkers return UNAVAILABLE when evidence cannot be verified. Apply acceptance policy at the call site.")
     val failOnUnknown: Boolean = false,
+    val clockSkewMs: Long = 60_000,
+    val ocspCertIdHash: OcspCertIdHash = OcspCertIdHash.SHA1,
 )
+
+@JsExportCompat
+enum class OcspCertIdHash { SHA1, SHA256 }
 
 @OptIn(ExperimentalObjCName::class)
 @ObjCName("RevocationCheckResult", exact = true)
@@ -128,6 +134,7 @@ interface OCSPChecker {
 interface CRLChecker {
     suspend fun checkCRL(
         certificate: ByteArray,
+        issuerCertificate: ByteArray?,
         options: RevocationCheckOptions,
     ): RevocationCheckResult
 }

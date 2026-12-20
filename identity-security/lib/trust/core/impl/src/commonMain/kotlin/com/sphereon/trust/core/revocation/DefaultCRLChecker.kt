@@ -6,13 +6,9 @@
 
 package com.sphereon.trust.core.revocation
 
-import at.asitplus.awesn1.Asn1Element
-import at.asitplus.awesn1.Asn1Primitive
-import at.asitplus.awesn1.Asn1Sequence
-import at.asitplus.awesn1.encoding.parse
+import at.asitplus.awesn1.Asn1Element.Tag
 import com.sphereon.core.api.cache.CacheRequirements
 import com.sphereon.core.api.cache.CacheService
-import com.sphereon.core.api.cache.CacheTtlConfig
 import com.sphereon.core.api.context.SessionExecution
 import com.sphereon.di.session.SessionScope
 import com.sphereon.ktor.http.client.provider.HttpClientFactory
@@ -21,19 +17,16 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
-import io.ktor.client.request.get
 import io.ktor.client.request.header
-import io.ktor.client.statement.readRawBytes
-import io.ktor.http.isSuccess
+import io.ktor.client.request.prepareGet
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
-/**
- * Cross-platform CRL checker using Ktor HTTP client and awesn1 ASN.1 parsing.
- *
- * Extracts CRL Distribution Point URLs from the certificate, fetches the CRL,
- * and checks if the certificate's serial number appears in the revoked list.
- */
 @Inject
 @SingleIn(SessionScope::class)
 @ContributesBinding(scope = SessionScope::class, binding = binding<CRLChecker>())
@@ -42,201 +35,136 @@ class DefaultCRLChecker(
     private val cacheService: CacheService,
     private val execution: SessionExecution,
 ) : CRLChecker {
-    private companion object {
-        const val BYTE_MASK = 0xFF
-        const val HEX_RADIX = 16
-    }
-
-    private val logger = execution.log.logManager.withTagAsync("DefaultCRLChecker")
+    private val logger = execution.log.logManager.withTag("DefaultCRLChecker")
     private val httpClient by lazy { httpClientFactory.createClient(HttpClientOptions()) }
-
-    private val cache by lazy {
-        cacheService.getCache(
-            CacheRequirements(
-                namespace = "trust.revocation.crl",
-                ttlConfig = CacheTtlConfig(app = 60.minutes),
-            ),
-        )
-    }
+    private val cache by lazy { cacheService.getCache(CacheRequirements(namespace = "trust.revocation.crl.der")) }
 
     override suspend fun checkCRL(
         certificate: ByteArray,
+        issuerCertificate: ByteArray?,
         options: RevocationCheckOptions,
     ): RevocationCheckResult {
         return try {
-            val serialNumber =
-                CertificateRevocationUtils.extractSerialNumber(certificate)
-                    ?: return RevocationCheckResult(
-                        status = RevocationStatus.UNAVAILABLE,
-                        method = RevocationCheckMethod.CRL,
-                        checkedAt = Clock.System.now().toEpochMilliseconds(),
-                        errorMessage = "Could not extract serial number from certificate",
+            val issuer = RevocationCertificate.parse(requireNotNull(issuerCertificate) { "Issuer certificate is required for CRL" })
+            val leaf = RevocationCertificate.parse(certificate)
+            decodeAsn1Evidence {
+                require(leaf.isIssuedBy(issuer)) { "Certificate was not issued by the supplied issuer" }
+                require(issuer.allowsKeyUsage(6)) { "Issuer key usage does not permit CRL signing" }
+            }
+            val urls = options.crlDistributionPoint?.let(::listOf) ?: CertificateRevocationUtils.extractCdpUrls(certificate)
+            require(urls.isNotEmpty()) { "No supported CRL distribution point found in certificate" }
+            var lastError = "No CRL available"
+            for (url in urls.distinct()) {
+                try {
+                    return cache.verifiedEvidence(
+                        key = revocationCacheKey(issuer, leaf, url),
+                        options = options,
+                        validate = { bytes -> verifyCrl(bytes, issuer, leaf.serialField.serial(), options.clockSkewMs.milliseconds) },
+                        download = {
+                            withTimeoutOrNull(options.timeoutMs) {
+                                httpClient.prepareGet(url) {
+                                    header("Accept", "application/pkix-crl")
+                                }.execute { it.readRevocationBody(MAX_CRL_BYTES) }
+                            } ?: throw IllegalArgumentException("CRL request timed out")
+                        },
                     )
-
-            val cdpUrl =
-                options.crlDistributionPoint
-                    ?: CertificateRevocationUtils.extractCdpUrls(certificate).firstOrNull()
-                    ?: return RevocationCheckResult(
-                        status = RevocationStatus.UNAVAILABLE,
-                        method = RevocationCheckMethod.CRL,
-                        checkedAt = Clock.System.now().toEpochMilliseconds(),
-                        errorMessage = "No CRL Distribution Point found in certificate",
-                    )
-
-            // Check cache
-            if (options.useCache) {
-                val cacheKey = "${serialNumber}_$cdpUrl"
-                val cached = cache.getApp(cacheKey)
-                if (cached != null) {
-                    logger.debug("Using cached CRL result for serial $serialNumber")
-                    return RevocationCheckResult(
-                        status = RevocationStatus.valueOf(cached),
-                        method = RevocationCheckMethod.CRL,
-                        checkedAt = Clock.System.now().toEpochMilliseconds(),
-                        fromCache = true,
-                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (expected: Exception) {
+                    lastError = expected.message ?: "CRL evidence unavailable"
+                    logger.debug("CRL distribution point unavailable: $lastError")
                 }
             }
-
-            logger.debug("Fetching CRL from $cdpUrl")
-            val response =
-                httpClient.get(cdpUrl) {
-                    header("Accept", "application/pkix-crl, application/x-pkcs7-crl")
-                }
-
-            if (!response.status.isSuccess()) {
-                return RevocationCheckResult(
-                    status = RevocationStatus.UNAVAILABLE,
-                    method = RevocationCheckMethod.CRL,
-                    checkedAt = Clock.System.now().toEpochMilliseconds(),
-                    errorMessage = "CRL server returned HTTP ${response.status.value}",
-                )
-            }
-
-            val crlBytes = response.readRawBytes()
-            val result = checkSerialInCrl(crlBytes, serialNumber)
-
-            // Update cache
-            if (options.useCache && result.status != RevocationStatus.UNAVAILABLE) {
-                val cacheKey = "${serialNumber}_$cdpUrl"
-                cache.putApp(cacheKey, result.status.name)
-            }
-
-            result
+            unavailable(lastError)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (expected: Exception) {
-            logger.error("CRL check failed", exception = expected)
-            RevocationCheckResult(
-                status = RevocationStatus.UNAVAILABLE,
-                method = RevocationCheckMethod.CRL,
-                checkedAt = Clock.System.now().toEpochMilliseconds(),
-                errorMessage = "CRL check failed: ${expected.message}",
-            )
+            unavailable(expected.message ?: "CRL evidence unavailable")
         }
     }
 
-    /**
-     * Parses the CRL DER bytes and checks if the serial number is in the revoked list.
-     *
-     * CRL ASN.1 structure (RFC 5280):
-     * CertificateList ::= SEQUENCE {
-     *   tbsCertList TBSCertList ::= SEQUENCE {
-     *     version, signature, issuer, thisUpdate, nextUpdate,
-     *     revokedCertificates SEQUENCE OF SEQUENCE {
-     *       userCertificate CertificateSerialNumber (INTEGER),
-     *       revocationDate Time,
-     *       crlEntryExtensions Extensions OPTIONAL
-     *     }
-     *   },
-     *   signatureAlgorithm, signatureValue
-     * }
-     */
-    private fun checkSerialInCrl(
-        crlBytes: ByteArray,
-        serialNumber: String,
-    ): RevocationCheckResult {
-        return try {
-            val element = Asn1Element.parse(crlBytes)
-            val certList =
-                element as? Asn1Sequence
-                    ?: return unavailable("CRL is not a valid ASN.1 SEQUENCE")
+    private fun unavailable(message: String) = RevocationCheckResult(
+        status = RevocationStatus.UNAVAILABLE,
+        method = RevocationCheckMethod.CRL,
+        checkedAt = Clock.System.now().toEpochMilliseconds(),
+        errorMessage = message,
+    )
 
-            val tbsCertList =
-                certList.children.firstOrNull() as? Asn1Sequence
-                    ?: return unavailable("TBSCertList not found in CRL")
+    private companion object {
+        const val MAX_CRL_BYTES = 8 * 1024 * 1024
+    }
+}
 
-            // revokedCertificates is typically the 6th element (after version, sig, issuer, thisUpdate, nextUpdate)
-            // but can vary. We look for a SEQUENCE of SEQUENCEs containing INTEGERs.
-            for (child in tbsCertList.children) {
-                val seq = child as? Asn1Sequence ?: continue
-                // Check if this looks like revokedCertificates (a sequence of sequences)
-                if (seq.children.isEmpty()) {
-                    continue
-                }
-                val firstEntry = seq.children.firstOrNull() as? Asn1Sequence ?: continue
-                // Each entry should start with an INTEGER (the serial number)
-                val firstPrim = firstEntry.children.firstOrNull() as? Asn1Primitive ?: continue
-                // Tag 0x02 = INTEGER
-                if (firstPrim.tag.tagValue != 2uL) {
-                    continue
-                }
+internal suspend fun verifyCrl(
+    bytes: ByteArray,
+    issuer: RevocationCertificate,
+    serial: ByteArray,
+    skew: Duration,
+    now: Instant = Clock.System.now(),
+): RevocationEvidence {
+    require(skew in Duration.ZERO..5.minutes) { "Invalid revocation clock skew" }
+    val certificateList = DerFields(parseDer(bytes))
+    val signed = certificateList.next().asSequence()
+    val signatureAlgorithm = certificateList.next()
+    val signature = certificateList.next()
+    certificateList.finish()
 
-                // This looks like the revokedCertificates list
-                for (entry in seq.children) {
-                    val entrySeq = entry as? Asn1Sequence ?: continue
-                    val serialPrim = entrySeq.children.firstOrNull() as? Asn1Primitive ?: continue
-                    if (serialPrim.tag.tagValue != 2uL) {
-                        continue
-                    }
+    val tbs = DerFields(signed)
+    val version = tbs.optional(Tag.INT)?.asPrimitive()?.content
+    require(version == null || version.contentEquals(byteArrayOf(1))) { "Unsupported CRL version" }
+    require(tbs.next().derEncoded.contentEquals(signatureAlgorithm.derEncoded)) { "CRL signature algorithm identifiers disagree" }
+    require(tbs.next().asSequence().derEncoded.contentEquals(issuer.subjectName)) { "CRL issuer does not match certificate issuer" }
+    val thisUpdate = tbs.next().time()
+    val nextUpdate = tbs.next().time()
+    checkFreshness(thisUpdate, nextUpdate, now, skew)
+    val entries = tbs.optional(Tag.SEQUENCE)?.asSequence()?.children.orEmpty()
+    val extensions = tbs.optional(0xa0)?.explicit(0xa0)?.extensions()
+    tbs.finish()
 
-                    val revokedSerial =
-                        serialPrim.content.joinToString("") {
-                            (it.toInt() and BYTE_MASK).toString(HEX_RADIX).padStart(2, '0')
-                        }
-                    val certSerial = normalizeSerial(serialNumber)
-
-                    if (revokedSerial == certSerial) {
-                        return RevocationCheckResult(
-                            status = RevocationStatus.REVOKED,
-                            method = RevocationCheckMethod.CRL,
-                            checkedAt = Clock.System.now().toEpochMilliseconds(),
-                        )
-                    }
-                }
-
-                // Found the revokedCertificates list and serial not in it
-                return RevocationCheckResult(
-                    status = RevocationStatus.GOOD,
-                    method = RevocationCheckMethod.CRL,
-                    checkedAt = Clock.System.now().toEpochMilliseconds(),
-                )
-            }
-
-            // No revokedCertificates found — CRL is empty, cert is not revoked
-            RevocationCheckResult(
-                status = RevocationStatus.GOOD,
-                method = RevocationCheckMethod.CRL,
-                checkedAt = Clock.System.now().toEpochMilliseconds(),
-            )
-        } catch (expected: Exception) {
-            unavailable("Failed to parse CRL: ${expected.message}")
+    require(extensions == null || version != null) { "CRL extensions require version 2" }
+    extensions.orEmpty().forEach { extension ->
+        when (extension.oid) {
+            "2.5.29.27" -> throw IllegalArgumentException("Delta CRLs are unsupported")
+            "2.5.29.28" -> throw IllegalArgumentException("Scoped and indirect CRLs are unsupported")
+            else -> require(!extension.critical) { "Unsupported critical CRL extension ${extension.oid}" }
         }
     }
+    require(issuer.verifies(signed, signatureAlgorithm, signature)) { "CRL signature could not be verified" }
 
-    /**
-     * Normalizes a serial number string to lowercase hex without separators.
-     */
-    private fun normalizeSerial(serial: String): String =
-        serial
-            .lowercase()
-            .replace(":", "")
-            .replace(" ", "")
-            .removePrefix("0x")
-
-    private fun unavailable(message: String) =
+    var revocationTime: Instant? = null
+    var revocationReason: RevocationReason? = null
+    for (entry in entries) {
+        val fields = DerFields(entry)
+        val revokedSerial = fields.next().serial()
+        val date = fields.next().time()
+        val entryExtensions = fields.optional(Tag.SEQUENCE)?.extensions()
+        fields.finish()
+        require(entryExtensions == null || version != null) { "CRL entry extensions require version 2" }
+        var reason: RevocationReason? = null
+        entryExtensions.orEmpty().forEach { extension ->
+            when (extension.oid) {
+                "2.5.29.21" -> {
+                    reason = parseDer(extension.value).revocationReason()
+                    require(reason != RevocationReason.REMOVE_FROM_CRL) { "Delta CRL entry is unsupported" }
+                }
+                "2.5.29.29" -> throw IllegalArgumentException("Indirect CRL entries are unsupported")
+                else -> require(!extension.critical) { "Unsupported critical CRL entry extension ${extension.oid}" }
+            }
+        }
+        if (serial.contentEquals(revokedSerial)) {
+            require(revocationTime == null) { "Duplicate matching CRL entry" }
+            revocationTime = date
+            revocationReason = reason
+        }
+    }
+    return RevocationEvidence(
         RevocationCheckResult(
-            status = RevocationStatus.UNAVAILABLE,
-            method = RevocationCheckMethod.CRL,
-            checkedAt = Clock.System.now().toEpochMilliseconds(),
-            errorMessage = message,
-        )
+            if (revocationTime == null) RevocationStatus.GOOD else RevocationStatus.REVOKED,
+            RevocationCheckMethod.CRL,
+            now.toEpochMilliseconds(),
+            revocationTime = revocationTime?.toEpochMilliseconds(),
+            revocationReason = revocationReason,
+        ),
+        nextUpdate,
+    )
 }

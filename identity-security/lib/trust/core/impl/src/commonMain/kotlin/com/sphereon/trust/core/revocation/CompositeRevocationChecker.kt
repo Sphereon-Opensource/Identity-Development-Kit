@@ -12,6 +12,7 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
+import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
 
 /**
@@ -54,7 +55,7 @@ class CompositeRevocationChecker(
                         RevocationCheckMethod.CRL -> {
                             if (options.checkCRL) {
                                 logger.debug("Attempting CRL revocation check")
-                                crlChecker.checkCRL(certificate, options)
+                                crlChecker.checkCRL(certificate, issuerCertificate, options)
                             } else {
                                 null
                             }
@@ -70,7 +71,9 @@ class CompositeRevocationChecker(
                     return result
                 }
 
-                lastError = result?.errorMessage
+                lastError = result?.errorMessage ?: lastError
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (expected: Exception) {
                 logger.warn("Revocation check failed using $method")
                 lastError = expected.message
@@ -79,22 +82,12 @@ class CompositeRevocationChecker(
 
         logger.warn("Could not determine revocation status: $lastError")
 
-        return if (options.failOnUnknown) {
-            RevocationCheckResult(
-                status = RevocationStatus.UNAVAILABLE,
-                method = RevocationCheckMethod.NONE,
-                checkedAt = Clock.System.now().toEpochMilliseconds(),
-                errorMessage = lastError ?: "Could not determine revocation status",
-            )
-        } else {
-            RevocationCheckResult(
-                status = RevocationStatus.GOOD,
-                method = RevocationCheckMethod.NONE,
-                checkedAt = Clock.System.now().toEpochMilliseconds(),
-                errorMessage = "Revocation check not performed: $lastError",
-                details = mapOf("assumed" to "true"),
-            )
-        }
+        return RevocationCheckResult(
+            status = RevocationStatus.UNAVAILABLE,
+            method = RevocationCheckMethod.NONE,
+            checkedAt = Clock.System.now().toEpochMilliseconds(),
+            errorMessage = lastError ?: "Could not determine revocation status",
+        )
     }
 
     private fun determineCheckOrder(options: RevocationCheckOptions): List<RevocationCheckMethod> {

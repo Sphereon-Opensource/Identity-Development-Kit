@@ -47,6 +47,7 @@ class CompositeRevocationCheckerTest {
         object : CRLChecker {
             override suspend fun checkCRL(
                 certificate: ByteArray,
+                issuerCertificate: ByteArray?,
                 options: RevocationCheckOptions,
             ) = RevocationCheckResult(
                 status = RevocationStatus.UNAVAILABLE,
@@ -62,7 +63,7 @@ class CompositeRevocationCheckerTest {
         )
 
     @Test
-    fun returnsGoodWhenCheckersUnavailableAndNotFailOnUnknown() =
+    fun returnsUnavailableWithDefaultOptions() =
         runTest {
             val checker =
                 CompositeRevocationChecker(
@@ -73,9 +74,8 @@ class CompositeRevocationCheckerTest {
             val result =
                 checker.checkRevocation(
                     certificate = "test-cert".encodeToByteArray(),
-                    options = RevocationCheckOptions(failOnUnknown = false),
                 )
-            assertEquals(RevocationStatus.GOOD, result.status)
+            assertEquals(RevocationStatus.UNAVAILABLE, result.status)
             assertEquals(RevocationCheckMethod.NONE, result.method)
         }
 
@@ -133,6 +133,7 @@ class CompositeRevocationCheckerTest {
                 object : CRLChecker {
                     override suspend fun checkCRL(
                         certificate: ByteArray,
+                        issuerCertificate: ByteArray?,
                         options: RevocationCheckOptions,
                     ) = RevocationCheckResult(
                         status = RevocationStatus.GOOD,
@@ -162,6 +163,7 @@ class CompositeRevocationCheckerTest {
                 object : CRLChecker {
                     override suspend fun checkCRL(
                         certificate: ByteArray,
+                        issuerCertificate: ByteArray?,
                         options: RevocationCheckOptions,
                     ) = RevocationCheckResult(
                         status = RevocationStatus.GOOD,
@@ -230,9 +232,8 @@ class CompositeRevocationCheckerTest {
             val result =
                 checker.checkRevocation(
                     certificate = "test-cert".encodeToByteArray(),
-                    options = RevocationCheckOptions(failOnUnknown = false),
                 )
-            assertEquals(RevocationStatus.GOOD, result.status)
+            assertEquals(RevocationStatus.UNAVAILABLE, result.status)
         }
 
     // -- Test infrastructure --
