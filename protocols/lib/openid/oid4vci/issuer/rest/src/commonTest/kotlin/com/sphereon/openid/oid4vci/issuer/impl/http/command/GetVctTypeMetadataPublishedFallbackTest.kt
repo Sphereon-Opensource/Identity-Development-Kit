@@ -59,4 +59,13 @@ class GetVctTypeMetadataPublishedFallbackTest {
         assertEquals(200, response.statusCode)
         assertEquals(published, response.body)
     }
+
+    @Test
+    fun unpublishedIdReturnsNotFoundWithoutConsultingIssuers() = runTest {
+        val reader = object : PublishedVctReader {
+            override suspend fun read(vctId: String): String? = null
+        }
+        val response = command(reader).execute(get("unpublished")).getOrElse { error(it.toString()) }
+        assertEquals(404, response.statusCode)
+    }
 }

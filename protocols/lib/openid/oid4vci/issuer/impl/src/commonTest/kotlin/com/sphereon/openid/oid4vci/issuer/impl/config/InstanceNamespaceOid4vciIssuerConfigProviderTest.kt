@@ -454,16 +454,20 @@ class InstanceNamespaceOid4vciIssuerConfigProviderTest {
         runTest {
             val properties =
                 mapOf<String, Any>(
-                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentialConfigurationIds" to "AcmePid",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.identifier" to "https://acme.example.com/issuer",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentialConfigurationIds" to "AcmePid,Name,Urn,External",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[Name].vct" to "EmployeeBadge",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[Urn].vct" to "urn:example:pid",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[External].vct" to "https://other.example/public/schema/vct/Elsewhere",
                     "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[AcmePid].format" to "dc+sd-jwt",
-                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[AcmePid].vct" to "https://acme.example.com/vct/Pid",
+                    "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[AcmePid].vct" to "https://acme.example.com/public/schema/vct/Pid",
                     "oid4vci.issuers.00000000-0000-4000-8000-000000000031.credentials.[AcmePid].display.[en-US].name" to "Acme PID",
                 )
             val (provider, holder) = newRegistryProvider(properties)
             holder.setCurrentInstanceId("00000000-0000-4000-8000-000000000031")
 
             val vcts = provider.listVcts()
-            assertTrue("Pid" in vcts, "expected the instance-scoped VCT to be discovered, got $vcts")
+            assertTrue(vcts == listOf("Pid"), "expected the instance-scoped VCT to be discovered, got $vcts")
             val resolved = provider.resolve("Pid")
             assertNotNull(resolved, "VCT type metadata should resolve from the instance namespace")
         }

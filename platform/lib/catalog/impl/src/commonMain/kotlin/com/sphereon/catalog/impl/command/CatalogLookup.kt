@@ -111,28 +111,6 @@ internal fun withTypeIdentityFormats(
     return documents + added
 }
 
-/**
- * SD-JWT VC schema URIs as the absolute URIs a vct must be. A relative hosted path such as
- * `/public/schema/vct/{id}` is resolved against [baseUrl] (the tenant public base URL). Other
- * formats and absolute values are kept; without a base URL nothing changes.
- */
-internal fun absoluteVctSchemaUris(
-    schemaURIs: List<SchemaUriRef>,
-    baseUrl: String,
-): List<SchemaUriRef> {
-    val base = baseUrl.trim().trimEnd('/')
-    if (base.isEmpty()) return schemaURIs
-    return schemaURIs.map { ref ->
-        val uri = ref.uri.trim()
-        if (ref.formatIdentifier == "dc+sd-jwt" && uri.startsWith("/") && !uri.startsWith("//")) {
-            SchemaUriRef(ref.formatIdentifier, "$base$uri")
-        } else {
-            ref
-        }
-    }
-}
-
-/** [supplied] documents replace the stored document of the same kind and format; the rest are kept. */
 /** The documents of a link and the schema URIs added for its W3C formats. */
 internal class W3cTypeDefinitions(
     val documents: List<AttestationSchemaDocument>,

@@ -47,19 +47,9 @@ import dev.zacsweers.metro.SingleIn
 import dev.zacsweers.metro.binding
 
 /**
- * Serves SD-JWT VC type metadata ("VCT" documents, draft-ietf-oauth-sd-jwt-vc §6) for the
- * credential types this issuer advertises.
- *
- * `GET /public/schema/vct/{vctId}` — wallets dereference the `vct` URL the issuer publishes (e.g.
- * `${baseUrl}/public/schema/vct/TestCredential`). Served from the public, unauthenticated `/public/schema/vct`
- * hosting adapter (decoupled from the `/oid4vci` protocol surface, like `/public/statuslists`), so
- * the endpoint pattern is `/{vctId}` relative to that base path.
- *
- * The body is produced by the bound [VctTypeMetadataProvider]. IDK's config-driven provider derives
- * it from the same `oid4vci.issuer` credential configuration that drives the OID4VCI metadata, so a
- * single config authors both. The feature is OPTIONAL: when no provider knows the requested type
- * (or none is bound), the endpoint returns 404 and a deployment is free to host VCTs statically or
- * not issue SD-JWT VC at all.
+ * GET /public/schema/vct/{vctId} serves the tenant's immutable publications, including on
+ * tenants without an issuer. Only standalone assemblies without a publication reader use
+ * [VctTypeMetadataProvider] to serve statically configured metadata.
  */
 interface GetVctTypeMetadataEndpointCommand : HttpEndpointCommand {
     companion object {
@@ -105,10 +95,11 @@ class GetVctTypeMetadataEndpointCommandImpl(
         val request = applyDuring(args).withExtractedParams(GetVctTypeMetadataEndpointCommand.ENDPOINT.pathPattern)
         val vctId = request.requirePathParam("vctId").getOrElse { return Err(it) }
 
-        // What the tenant explicitly published is served first and as stored: the projection is immutable and already
-        // absolute. Checking it first keeps metadata-only tenants, which have no issuer configuration, off the issuer
-        // provider, so issuer and metadata-only hosting share this one path.
-        publishedVctReader?.read(vctId)?.let { return Ok(jsonResponse(200, it)) }
+        // A missing or withdrawn publication must never expose an issuer's draft design.
+        publishedVctReader?.let { reader ->
+            val document = reader.read(vctId) ?: return Ok(jsonResponse(404, """{"error":"not_found"}"""))
+            return Ok(jsonResponse(200, document))
+        }
 
         val resolved =
             vctTypeMetadataProvider.resolve(vctId)
@@ -142,14 +133,11 @@ class GetVctTypeMetadataEndpointCommandImpl(
                 .let { if (it.isOk) it.value else null }
         val metadata =
             resolved
-                .withHostedVctUrl(publicUrls?.issuerIdentifier)
                 .withAbsoluteAssetUris(publicUrls?.endpointBaseUrl)
 
         return Ok(jsonResponse(200, protocolJson.encodeToString(SdJwtVcTypeMetadata.serializer(), metadata)))
     }
 }
-
-internal fun SdJwtVcTypeMetadata.withHostedVctUrl(externalBaseUrl: String?): SdJwtVcTypeMetadata = copy(vct = vct.toHostedVctUrl(externalBaseUrl))
 
 /**
  * Returns a copy of this [SdJwtVcTypeMetadata] with each display's `rendering.simple` logo /

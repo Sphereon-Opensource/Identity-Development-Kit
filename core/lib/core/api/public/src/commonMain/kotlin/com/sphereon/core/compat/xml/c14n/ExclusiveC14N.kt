@@ -201,7 +201,7 @@ object ExclusiveC14N {
             if (excludeNode != null && isSameNode(child, excludeNode)) {
                 continue
             }
-            when (child.nodetype) {
+            when (child.getNodetype()) {
                 NodeType.ELEMENT_NODE -> {
                     processElement(
                         child as Element,
@@ -251,7 +251,7 @@ object ExclusiveC14N {
             return true
         }
         // Structural comparison for wrapped DOM nodes
-        if (a.nodetype != b.nodetype) {
+        if (a.getNodetype() != b.getNodetype()) {
             return false
         }
         if (a is Element && b is Element) {

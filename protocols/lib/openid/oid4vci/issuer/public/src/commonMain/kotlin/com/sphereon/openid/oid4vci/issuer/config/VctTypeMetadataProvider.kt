@@ -36,8 +36,7 @@ import com.sphereon.sdjwt.vc.SdJwtVcTypeMetadata
 @JsExportCompat
 interface VctTypeMetadataProvider {
     /**
-     * Resolve the type metadata for [vct] (the bare identifier the issuer advertises, e.g. the last
-     * path segment of the `vct` URL). Returns null when this provider does not know the type — the
+     * Resolve the metadata for publication key [vct] on the local hosting route. Returns null when this provider does not know the type — the
      * caller treats that as "not found" rather than an error, so multiple providers / a static
      * fallback can coexist.
      */

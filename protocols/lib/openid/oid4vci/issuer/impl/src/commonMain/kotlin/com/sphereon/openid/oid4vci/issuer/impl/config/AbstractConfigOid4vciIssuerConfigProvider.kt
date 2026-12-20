@@ -720,29 +720,34 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
     // the same builder. Credentials without a `vct` (e.g. mso_mdoc) contribute no VCT.
     // -------------------------------------------------------------------------
 
-    private data class VctRef(
-        val configId: String,
-        val vctUrl: String
-    )
+    private data class VctRef(val configId: String, val typeName: String)
 
-    /** Served-VCT id (last `vct` URL segment) -> its config id + full URL, for every sd-jwt cred. */
-    private fun vctRefs(): Map<String, VctRef> {
-        val ids = credentialConfigIds() ?: return emptyMap()
-        val out = LinkedHashMap<String, VctRef>()
-        for (configId in ids) {
-            val vctUrl = credentialProperty(configId, "vct")?.takeIf { it.isNotEmpty() } ?: continue
-            val bare = vctUrl.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: configId
-            out[bare] = VctRef(configId, vctUrl)
+    /** Read presentation by configuration, independently of whether the VCT is served over HTTPS. */
+    fun configuredTypeMetadata(configId: String): SdJwtVcTypeMetadata? {
+        val name = credentialProperty(configId, "vct")?.takeIf { it.isNotBlank() } ?: return null
+        return buildVctTypeMetadataInput(VctRef(configId, name))?.let { buildSdJwtVcTypeMetadata(it) }
+    }
+
+    /** Standalone IDK can serve only explicit publication URLs on its own origin. */
+    private fun hostedConfigurations(): Map<String, String> {
+        val origin = namespaceProperty("identifier")?.takeIf { it.startsWith("https://") }
+            ?.removePrefix("https://")?.substringBefore('/')?.takeIf { it.isNotBlank() } ?: return emptyMap()
+        val prefix = "https://$origin/public/schema/vct/"
+        val keyPattern = Regex("[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
+        return buildMap {
+            for (configId in credentialConfigIds().orEmpty()) {
+                val name = credentialProperty(configId, "vct") ?: continue
+                if (!name.startsWith(prefix)) continue
+                val key = name.removePrefix(prefix)
+                if (keyPattern.matches(key)) put(key, configId)
+            }
         }
-        return out
     }
 
-    override suspend fun listVcts(): List<String> = vctRefs().keys.toList()
+    override suspend fun listVcts(): List<String> = hostedConfigurations().keys.toList()
 
-    override suspend fun resolve(vct: String): SdJwtVcTypeMetadata? {
-        val ref = vctRefs()[vct] ?: return null
-        return buildVctTypeMetadataInput(ref)?.let { buildSdJwtVcTypeMetadata(it) }
-    }
+    override suspend fun resolve(vct: String): SdJwtVcTypeMetadata? =
+        hostedConfigurations()[vct]?.let(::configuredTypeMetadata)
 
     private fun buildVctTypeMetadataInput(ref: VctRef): VctTypeMetadataInput? {
         val displays =
@@ -777,7 +782,7 @@ abstract class AbstractConfigOid4vciIssuerConfigProvider(
                 VctClaimInput(path = listOf(claimName), mandatory = mandatory, sd = sd, displays = claimDisplays)
             }
         if (displays.isEmpty() && claims.isEmpty()) return null
-        return VctTypeMetadataInput(vct = ref.vctUrl, displays = displays, claims = claims)
+        return VctTypeMetadataInput(vct = ref.typeName, displays = displays, claims = claims)
     }
 
     private fun parseClaimSd(value: String): ClaimSdMetadata? = ClaimSdMetadata.entries.firstOrNull { it.name.equals(value.trim(), ignoreCase = true) }

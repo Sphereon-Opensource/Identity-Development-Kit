@@ -160,87 +160,22 @@ class MetadataAssetUriRewriteTest {
     }
 
     @Test
-    fun rewritesHostedVctUrlsToPerTenantIssuerBase() {
-        val metadata =
-            CredentialIssuerMetadata(
+    fun tenantAssetResolutionPreservesAllTypeIdentifiers() {
+        for (type in listOf(
+            "https://types.example/public/schema/vct/EuPid",
+            "$ACME_BASE/oid4vci/public/schema/vct/EuPid",
+            "https://external.example/EuPid",
+            "urn:example:/public/schema/vct/EuPid",
+            "org.example.EmployeeBadge",
+        )) {
+            val metadata = CredentialIssuerMetadata(
                 credentialIssuer = ACME_BASE,
-                credentialEndpoint = "$ACME_BASE/oid4vci/credential",
-                credentialConfigurationsSupported =
-                    mapOf(
-                        "EuPid" to
-                            CredentialConfigurationSupported(
-                                format = "dc+sd-jwt",
-                                vct = "https://issuer.example.com/public/schema/vct/EuPid",
-                            ),
-                        "External" to
-                            CredentialConfigurationSupported(
-                                format = "dc+sd-jwt",
-                                vct = "https://schemas.example.com/types/External",
-                            ),
-                    ),
+                credentialEndpoint = "$ACME_BASE/credential",
+                credentialConfigurationsSupported = mapOf("Pid" to CredentialConfigurationSupported(format = "dc+sd-jwt", vct = type)),
             )
-
-        val rewritten = metadata.withHostedVctUrls(ACME_BASE)
-
-        assertEquals("$ACME_BASE/public/schema/vct/EuPid", rewritten.credentialConfigurationsSupported.getValue("EuPid").vct)
-        assertEquals(
-            "https://schemas.example.com/types/External",
-            rewritten.credentialConfigurationsSupported.getValue("External").vct,
-        )
-    }
-
-    @Test
-    fun keepsAHostedVctThisIssuerDoesNotServe() {
-        val shared = "https://network.example.com/public/schema/vct/adl-achievement-v2"
-        val metadata =
-            CredentialIssuerMetadata(
-                credentialIssuer = ACME_BASE,
-                credentialEndpoint = "$ACME_BASE/oid4vci/credential",
-                credentialConfigurationsSupported =
-                    mapOf(
-                        "EuPid" to CredentialConfigurationSupported(format = "dc+sd-jwt", vct = "https://platform.example.com/public/schema/vct/EuPid"),
-                        "Adl" to CredentialConfigurationSupported(format = "dc+sd-jwt", vct = shared),
-                    ),
-            )
-
-        val rewritten = metadata.withHostedVctUrls(ACME_BASE, setOf("EuPid")::contains)
-
-        assertEquals("$ACME_BASE/public/schema/vct/EuPid", rewritten.credentialConfigurationsSupported.getValue("EuPid").vct)
-        assertEquals(shared, rewritten.credentialConfigurationsSupported.getValue("Adl").vct, "a type another host publishes stays as issued")
-    }
-
-    @Test
-    fun rewritesHostedVctUrlsToOriginWhenIssuerBaseCarriesPath() {
-        val metadata =
-            CredentialIssuerMetadata(
-                credentialIssuer = "$ACME_BASE/oid4vci",
-                credentialEndpoint = "$ACME_BASE/oid4vci/api/oid4vci/v1/credential",
-                credentialConfigurationsSupported =
-                    mapOf(
-                        "EuPid" to
-                            CredentialConfigurationSupported(
-                                format = "dc+sd-jwt",
-                                vct = "$ACME_BASE/oid4vci/public/schema/vct/EuPid",
-                            ),
-                    ),
-            )
-
-        val rewritten = metadata.withHostedVctUrls("$ACME_BASE/oid4vci")
-
-        assertEquals("$ACME_BASE/public/schema/vct/EuPid", rewritten.credentialConfigurationsSupported.getValue("EuPid").vct)
-    }
-
-    @Test
-    fun rewritesHostedVctMetadataSelfUrlToPerTenantIssuerBase() {
-        val vct =
-            SdJwtVcTypeMetadata(
-                vct = "https://platform.example.com/public/schema/vct/EuPid",
-                display = listOf(DisplayInformation(locale = "en-US", name = "EU PID")),
-            )
-
-        val rewritten = vct.withHostedVctUrl(ACME_BASE)
-
-        assertEquals("$ACME_BASE/public/schema/vct/EuPid", rewritten.vct)
+            assertEquals(type, metadata.withAbsoluteAssetUris(ACME_BASE).credentialConfigurationsSupported.getValue("Pid").vct)
+            assertEquals(type, SdJwtVcTypeMetadata(vct = type).withAbsoluteAssetUris(ACME_BASE).vct)
+        }
     }
 
     @Test

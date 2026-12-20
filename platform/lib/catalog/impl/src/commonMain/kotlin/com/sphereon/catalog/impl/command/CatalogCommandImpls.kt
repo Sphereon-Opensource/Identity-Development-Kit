@@ -136,24 +136,6 @@ private fun publicOrigin(execution: SessionExecution): String {
         .orEmpty()
 }
 
-/**
- * The tenant's public base URL (`https://<tenant public host>`), the origin hosted VCTs are served
- * on. Falls back to the catalog's public issuer origin; empty when neither is configured.
- */
-private fun tenantPublicBaseUrl(execution: SessionExecution): String {
-    val candidates =
-        listOf(
-            runCatching { execution.conf.tenant.getPropertyAsString("tenant.public-base-url") }.getOrNull(),
-            runCatching { execution.conf.app.getPropertyAsString("tenant.public-base-url") }.getOrNull(),
-            runCatching { execution.conf.tenant.getPropertyAsString("catalog.public.iss") }.getOrNull(),
-        )
-    return candidates
-        .firstOrNull { !it.isNullOrBlank() }
-        ?.trim()
-        ?.trimEnd('/')
-        .orEmpty()
-}
-
 private fun hostedPath(
     origin: String,
     path: String
@@ -794,16 +776,13 @@ class LinkSchemaCommandImpl(
                 credentialDefinition = snapshot?.credentialDefinition,
                 hostedFormatUri = { format -> hostedFormatUri(publicOrigin(execution), catalog.slug, schemaId, format) },
             )
-        val resolvedUris = namedUris + w3c.schemaURIs
-        if (resolvedUris.isEmpty()) {
+        val schemaUris = namedUris + w3c.schemaURIs
+        if (schemaUris.isEmpty()) {
             if (snapshot?.credentialDefinition != null) {
                 return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "supportedFormats must name the W3C format of the linked type"))
             }
             return Err(IdkError.ILLEGAL_ARGUMENT_ERROR(message = "schemaURIs, vct, doctype, vctId, or designId is required"))
         }
-        // A vct must be an absolute URI. A hosted type resolved as `/public/schema/vct/{id}` (or sent
-        // that way by an older console) is made absolute on the tenant public base URL.
-        val schemaUris = absoluteVctSchemaUris(resolvedUris, tenantPublicBaseUrl(execution))
         val formats = input.supportedFormats.ifEmpty { schemaUris.map { it.formatIdentifier }.distinct() }
         // Supplied documents (a rulebook, a format document) replace the resolved type's document of
         // the same kind and format; the resolved type metadata is kept for the rest.

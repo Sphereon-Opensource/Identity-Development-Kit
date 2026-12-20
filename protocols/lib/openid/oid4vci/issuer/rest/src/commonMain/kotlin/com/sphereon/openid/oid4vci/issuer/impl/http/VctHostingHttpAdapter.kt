@@ -41,7 +41,7 @@ import dev.zacsweers.metro.binding
  * tenant-scoped: this adapter carries no tenant-path slug; the tenant is resolved from the request
  * (subdomain) and the principal stays anonymous, and the bound
  * [com.sphereon.openid.oid4vci.issuer.config.VctTypeMetadataProvider] resolves within that tenant's
- * config. (The EDK request-instance-aware replacement additionally selects the issuer instance.)
+ * config. EDK serves tenant publications independently of issuer instances.
  */
 @Inject
 @SingleIn(SessionScope::class)

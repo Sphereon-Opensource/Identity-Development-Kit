@@ -111,12 +111,9 @@ object SchemaMetaValidator {
         return uriSchemeRegex.matches(trimmed)
     }
 
-    /**
-     * An mdoc type is identified by its doctype, which is a reverse-domain name and not a URI. The
-     * platform stores that doctype as the `mso_mdoc` schemaURI (the verification evaluator and the
-     * type keys match on it), so it is accepted next to a URI for that format only.
-     */
+    /** The catalog indexes SD-JWT VC type names and mdoc doctypes as well as URI references. */
     fun isSchemaUriFor(formatIdentifier: String, value: String): Boolean {
+        if (formatIdentifier == AttestationFormatIdentifier.DC_SD_JWT.toWire()) return value.isNotEmpty() && value.none { it.isWhitespace() || it.isISOControl() }
         if (isUri(value)) return true
         return formatIdentifier == AttestationFormatIdentifier.MSO_MDOC.toWire() && doctypeRegex.matches(value.trim())
     }

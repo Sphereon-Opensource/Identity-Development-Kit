@@ -610,6 +610,22 @@ class CatalogCommandPathTest {
         }
 
     @Test
+    fun catalogLinkPreservesHostedExternalAndNonUrlTypeKeys() = runTest {
+        val env = Env()
+        val catalog = env.createCatalog.execute(CreateCatalogArgs("type-names", "Types")).value
+        val names = listOf("https://acme.example/public/schema/vct/Badge", "https://external.example/Badge",
+            "urn:example:Badge", "org.example.Badge", "EmployeeBadge")
+        for (name in names) {
+            val linked = env.link.execute(issuerLink(catalog.id, vct = name))
+            assertTrue(linked.isOk, linked.toString())
+            assertEquals(name, linked.value.schemaURIs.single().uri)
+        }
+        val records = env.store.listSchemas("acme", catalog.id).value
+        assertEquals(names.map { AttestationTypeKey(AttestationTypeKeyKind.VCT, it) }.toSet(),
+            records.map { CatalogTypeKeys.of(it) }.toSet())
+    }
+
+    @Test
     fun importLinkWithOpenListingAndRulebookIsServedAtOnce() =
         runTest {
             // Regression: the admin console import linked without a listing window, so every entry
